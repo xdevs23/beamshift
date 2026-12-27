@@ -1013,6 +1013,8 @@ pub struct SendManagerMessageResponse {
     pub conversation_id: i64,
     pub block_id: i64,
     pub queued: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleared_draft_revision: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

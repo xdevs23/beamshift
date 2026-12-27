@@ -56,9 +56,10 @@ use crate::client_state::{
     SessionsMode,
 };
 use crate::draft_sync::{
-    DraftSnapshot, DraftSyncController, DraftSyncTarget, SendClearToken, chat_draft_target_id,
-    delete_server_draft_bg, dtos_to_quotes, merge_and_persist_server_draft_bg,
-    merge_source_into_target_server_draft_bg, persist_server_draft_bg, quotes_to_dtos,
+    DraftSnapshot, DraftSyncController, DraftSyncTarget, SendClearOutcome, SendClearToken,
+    chat_draft_target_id, delete_server_draft_bg, dtos_to_quotes,
+    merge_and_persist_server_draft_bg, merge_source_into_target_server_draft_bg,
+    persist_server_draft_bg, quotes_to_dtos,
 };
 use crate::git_panel::{GitPanelCtx, bind_coding_session_git_context};
 use crate::harness_auth::{AuthRetryAction, HarnessAuthCtx};
@@ -75,8 +76,8 @@ use crate::manager::composer::{
 };
 use crate::manager::dictate::ManagerDictation;
 use crate::manager::loading_state::{
-    ConversationLoadContext, ConversationLoadController, ConversationLoadState,
-    derive_loading_signals, snapshot_for_active_target, snapshot_for_scope,
+    ConversationFetchStart, ConversationLoadContext, ConversationLoadController,
+    ConversationLoadState, derive_loading_signals, snapshot_for_active_target, snapshot_for_scope,
 };
 use crate::manager::model_selection::{
     pick_allowed_catalog_fallback, plan_snapshot_selection, reconcile_catalog_selection,
@@ -119,8 +120,8 @@ use crate::manager::spine::{
 pub(crate) use crate::manager::subagents::subagent_role_label;
 use crate::manager::subagents::{SubagentDrawerCtx, SubagentInspectDrawer, SubagentSpineContext};
 use crate::manager::thread_scroll::{
-    PrependHold, SentMessageReveal, is_element_pinned_to_bottom, observe_thread_resize,
-    scroll_element_to_bottom,
+    PrependHold, SentMessageReveal, ThreadAtSend, ThreadPaneSize, is_element_pinned_to_bottom,
+    observe_thread_resize, scroll_element_to_bottom, scrolls_thread_with_key,
 };
 pub(crate) use crate::manager::time_format::format_elapsed_ms;
 pub(crate) use crate::manager::tool_view::{
@@ -436,6 +437,7 @@ struct ActionCtx {
     quote_popover: RwSignal<Option<QuoteSelection>>,
     pinned_to_bottom: RwSignal<bool>,
     sent_message_reveal: RwSignal<SentMessageReveal>,
+    direct_scroll_seq: StoredValue<u64>,
     sending_targets: RwSignal<HashMap<(ChatScope, ThreadTarget), MessageDeliveryMode>>,
     recovering_targets: RwSignal<HashMap<(ChatScope, i64), RecoverManagerTurnMode>>,
     awaiting_run_snapshot: RwSignal<HashSet<(ChatScope, i64)>>,
@@ -890,6 +892,7 @@ impl ActionCtx {
             quote_popover: RwSignal::new(None),
             pinned_to_bottom: RwSignal::new(true),
             sent_message_reveal: RwSignal::new(SentMessageReveal::Idle),
+            direct_scroll_seq: StoredValue::new(0_u64),
             sending_targets: parts.sending_targets,
             recovering_targets: RwSignal::new(HashMap::new()),
             awaiting_run_snapshot: parts.awaiting_run_snapshot,
@@ -978,7 +981,7 @@ impl ActionCtx {
         setup_pending_harness_selection(self);
         setup_consent_model_fallback(self.composer.catalog, self.model, self.consent);
         setup_project_reset_and_launch(self, dictation, &reset_targets, launch_ctx);
-        setup_thread_dictation_cancel(self.thread_target, dictation);
+        setup_thread_dictation_cancel(self.thread_target, self.thread_epoch, dictation);
         setup_conversation_busy_composer_reset(
             self.composer.deleting_active,
             self.composer.open_popover,
@@ -2172,6 +2175,7 @@ fn ChatSessionView(
                 worktree_id=ctx.worktree_id
                 pinned_to_bottom=ctx.pinned_to_bottom
                 sent_message_reveal=ctx.sent_message_reveal
+                direct_scroll_seq=ctx.direct_scroll_seq
                 quotes=ctx.composer.quotes
                 quote_popover=ctx.quote_popover
                 spine_ui=ctx.spine_ui
@@ -2872,6 +2876,47 @@ fn try_switch_thread_target(
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SentThreadTargetChange {
+    Keep,
+    PinLoadedLatest,
+    Switch,
+}
+
+fn plan_sent_thread_target_change(
+    current: ThreadTarget,
+    active_conversation_id: Option<i64>,
+    sent_conversation_id: i64,
+) -> SentThreadTargetChange {
+    if active_conversation_id != Some(sent_conversation_id) {
+        return SentThreadTargetChange::Switch;
+    }
+    match current {
+        ThreadTarget::Selected(_) => SentThreadTargetChange::Keep,
+        ThreadTarget::Latest => SentThreadTargetChange::PinLoadedLatest,
+        ThreadTarget::NewChat => SentThreadTargetChange::Switch,
+    }
+}
+
+fn show_sent_conversation(
+    thread_target: RwSignal<ThreadTarget>,
+    thread_epoch: RwSignal<u64>,
+    active_conversation_id: Option<i64>,
+    sent_conversation_id: i64,
+) -> bool {
+    let Some(current) = thread_target.try_get_untracked() else {
+        return false;
+    };
+    let sent_target = ThreadTarget::Selected(sent_conversation_id);
+    match plan_sent_thread_target_change(current, active_conversation_id, sent_conversation_id) {
+        SentThreadTargetChange::Keep => true,
+        SentThreadTargetChange::PinLoadedLatest => thread_target.try_set(sent_target).is_none(),
+        SentThreadTargetChange::Switch => {
+            try_switch_thread_target(thread_target, thread_epoch, sent_target)
+        }
+    }
+}
+
 fn enter_new_chat(ctx: &ActionCtx, scope: Option<&ChatScope>, worktree: WorktreeChoice) {
     if let Some(active_scope) = scope {
         set_scope_new_chat(ctx.role, active_scope);
@@ -3127,11 +3172,12 @@ fn setup_chat_url_sync(
 
 fn setup_thread_dictation_cancel(
     thread_target: RwSignal<ThreadTarget>,
+    thread_epoch: RwSignal<u64>,
     dictation: ManagerDictation,
 ) {
-    let cancel_on_switch = Effect::new(move |previous: Option<ThreadTarget>| {
-        let current = thread_target.get();
-        if previous.is_some_and(|prev| prev != current) {
+    let cancel_on_switch = Effect::new(move |previous: Option<(ThreadTarget, u64)>| {
+        let current = (thread_target.get(), thread_epoch.get());
+        if previous.is_some_and(|prev| prev.0 != current.0 && prev.1 != current.1) {
             dictation.cancel();
         }
         current
@@ -3651,13 +3697,25 @@ fn setup_conversation_loader(
             let retry_changed = prev_state
                 .as_ref()
                 .is_some_and(|(_, prev_retry)| *prev_retry != retry_seq);
-            let foreground = context_changed || retry_changed;
-            if context_changed {
+            let pins_latest = prev_state.as_ref().is_some_and(|(prev_ctx, _)| {
+                let loaded_id = loader.snapshot.with_untracked(|snap| {
+                    snap.as_ref()?.active_conversation.as_ref().map(|c| c.id)
+                });
+                current_context.pins_loaded_latest(prev_ctx, loaded_id)
+            });
+            let start = if retry_changed || (context_changed && !pins_latest) {
+                ConversationFetchStart::Foreground
+            } else if pins_latest {
+                ConversationFetchStart::PinnedLatest
+            } else {
+                ConversationFetchStart::Background
+            };
+            if context_changed && !pins_latest {
                 older_blocks_reset.reset();
             }
             let Some(generation) = loader
                 .controller
-                .begin_fetch(current_context.clone(), foreground)
+                .begin_fetch(current_context.clone(), start)
             else {
                 return Some((current_context, retry_seq));
             };
@@ -3666,7 +3724,7 @@ fn setup_conversation_loader(
                 older_blocks_reset,
                 current_context.clone(),
                 generation,
-                foreground,
+                start.is_foreground(),
             );
 
             Some((current_context, retry_seq))
@@ -5687,7 +5745,13 @@ struct SendOrigin<'a> {
     materialized: Option<ManagerConversationDto>,
     requested_harness: Option<HarnessId>,
     send_clear: Option<SendClearToken>,
-    reveal_after_block_id: Option<i64>,
+    thread_at_send: Option<ThreadAtSend>,
+}
+
+struct DeliveredSend {
+    conversation_id: i64,
+    conversation: Option<ManagerConversationDto>,
+    cleared_draft_revision: Option<i64>,
 }
 
 struct SessionWorktreeCreateArgs {
@@ -5776,15 +5840,33 @@ fn build_slash_command_request(
     }
 }
 
-fn begin_sent_message_reveal(ctx: &ActionCtx, delivery_mode: MessageDeliveryMode) -> Option<i64> {
+fn begin_sent_message_reveal(
+    ctx: &ActionCtx,
+    delivery_mode: MessageDeliveryMode,
+) -> Option<ThreadAtSend> {
     ctx.sent_message_reveal.set(SentMessageReveal::ScrollNow);
     let starts_soon = delivery_mode == MessageDeliveryMode::Steer
         || !ctx.thread.activity.get_untracked().turn_running;
     starts_soon.then(|| {
-        ctx.thread
-            .blocks
-            .with_untracked(|blocks| blocks.last().map_or(0, |block| block.id))
+        let direct_scroll_seq = ctx.direct_scroll_seq.get_value();
+        ctx.thread.blocks.with_untracked(|blocks| {
+            ctx.thread
+                .streaming_tails
+                .with_untracked(|tails| ThreadAtSend::capture(blocks, tails, direct_scroll_seq))
+        })
     })
+}
+
+fn await_sent_message_reveal(ctx: &ActionCtx, at_send: ThreadAtSend, conversation_id: i64) {
+    let reveal = ctx
+        .direct_scroll_seq
+        .try_get_value()
+        .and_then(|scroll_seq| at_send.await_sent_message(conversation_id, scroll_seq));
+    if let Some(reveal) = reveal
+        && !ctx.sent_message_reveal.is_disposed()
+    {
+        ctx.sent_message_reveal.set(reveal);
+    }
 }
 
 struct ComposerMessageInput {
@@ -5840,7 +5922,7 @@ fn dispatch_message_from_composer(
     ctx.composer.draft_text.set(String::new());
     ctx.composer.quotes.set(Vec::new());
     let send_clear = ctx.composer.draft_sync.begin_send_clear();
-    let reveal_after_block_id = begin_sent_message_reveal(&ctx, delivery_mode);
+    let thread_at_send = begin_sent_message_reveal(&ctx, delivery_mode);
     ctx.sending_targets.maybe_update(|pending| {
         pending.insert((scope.clone(), origin_thread), delivery_mode) != Some(delivery_mode)
     });
@@ -5865,13 +5947,17 @@ fn dispatch_message_from_composer(
             materialized: materialized_conv,
             requested_harness: req.harness.take(),
             send_clear,
-            reveal_after_block_id,
+            thread_at_send,
         };
         handle_send_outcome(
             &ctx,
             origin,
             saved,
-            outcome.map(|resp| (resp.conversation_id, None)),
+            outcome.map(|resp| DeliveredSend {
+                conversation_id: resp.conversation_id,
+                conversation: None,
+                cleared_draft_revision: resp.cleared_draft_revision,
+            }),
             SendErrorDisplay::Toast,
         );
     });
@@ -5918,7 +6004,7 @@ fn dispatch_slash_command_from_composer(
     let session_worktree_fields = capture_session_worktree_fields(&ctx, target_conv_id);
     ctx.composer.draft_text.set(String::new());
     ctx.composer.draft_sync.clear_now(true);
-    let reveal_after_block_id = begin_sent_message_reveal(&ctx, MessageDeliveryMode::Queue);
+    let thread_at_send = begin_sent_message_reveal(&ctx, MessageDeliveryMode::Queue);
     ctx.sending_targets.maybe_update(|pending| {
         pending.insert((scope.clone(), origin_thread), MessageDeliveryMode::Queue)
             != Some(MessageDeliveryMode::Queue)
@@ -5944,13 +6030,17 @@ fn dispatch_slash_command_from_composer(
             materialized: materialized_conv,
             requested_harness: req.harness.take(),
             send_clear: None,
-            reveal_after_block_id,
+            thread_at_send,
         };
         handle_send_outcome(
             &ctx,
             origin,
             saved,
-            outcome.map(|resp| (resp.conversation.id, Some(resp.conversation))),
+            outcome.map(|resp| DeliveredSend {
+                conversation_id: resp.conversation.id,
+                conversation: Some(resp.conversation),
+                cleared_draft_revision: None,
+            }),
             SendErrorDisplay::InlineCommandError,
         );
     });
@@ -6168,7 +6258,7 @@ fn handle_send_outcome(
     ctx: &ActionCtx,
     mut origin: SendOrigin<'_>,
     saved: SavedComposerInput,
-    outcome: Result<(i64, Option<ManagerConversationDto>), ClientApiError>,
+    outcome: Result<DeliveredSend, ClientApiError>,
     error_display: SendErrorDisplay,
 ) {
     let scope = origin.scope;
@@ -6176,7 +6266,15 @@ fn handle_send_outcome(
     let live_scope = ctx.thread.scope.try_get_untracked().flatten();
     let same_scope = live_scope.as_ref() == Some(scope);
     if let Some(token) = origin.send_clear.take() {
-        ctx.composer.draft_sync.finish_send_clear(token);
+        let clear_outcome =
+            outcome
+                .as_ref()
+                .map_or(SendClearOutcome::NotSent, |sent| SendClearOutcome::Sent {
+                    cleared_revision: sent.cleared_draft_revision,
+                });
+        ctx.composer
+            .draft_sync
+            .finish_send_clear(token, clear_outcome);
     }
     let send_key = (scope.clone(), origin_thread);
     if !ctx.sending_targets.is_disposed() {
@@ -6184,7 +6282,11 @@ fn handle_send_outcome(
             .maybe_update(|pending| pending.remove(&send_key).is_some());
     }
     match outcome {
-        Ok((conversation_id, outcome_dto)) => {
+        Ok(DeliveredSend {
+            conversation_id,
+            conversation: outcome_dto,
+            ..
+        }) => {
             drop(saved);
             let resp_deleted = is_conversation_deleting_or_deleted(
                 ctx.deleting_targets,
@@ -6226,31 +6328,21 @@ fn handle_send_outcome(
                         );
                     });
                 }
-                let already_viewing_conversation = ctx
+                let active_conversation_id = ctx
                     .thread
                     .active_conversation
-                    .try_with_untracked(|conv| {
-                        conv.as_ref().is_some_and(|c| c.id == conversation_id)
-                    })
-                    .unwrap_or(false)
-                    && ctx.thread_target.try_get_untracked() != Some(ThreadTarget::NewChat);
-                if !already_viewing_conversation
-                    && !try_switch_thread_target(
-                        ctx.thread_target,
-                        ctx.thread_epoch,
-                        ThreadTarget::Selected(conversation_id),
-                    )
-                {
+                    .try_with_untracked(|conv| conv.as_ref().map(|item| item.id))
+                    .flatten();
+                if !show_sent_conversation(
+                    ctx.thread_target,
+                    ctx.thread_epoch,
+                    active_conversation_id,
+                    conversation_id,
+                ) {
                     return;
                 }
-                if let Some(newest_block_id) = origin.reveal_after_block_id {
-                    let reveal = SentMessageReveal::AwaitingMessage {
-                        conversation_id,
-                        newest_block_id,
-                    };
-                    if ctx.sent_message_reveal.try_set(reveal).is_none() {
-                        return;
-                    }
+                if let Some(at_send) = origin.thread_at_send {
+                    await_sent_message_reveal(ctx, at_send, conversation_id);
                 }
             }
             if ctx.set_local_refresh.is_disposed() {
@@ -6934,6 +7026,7 @@ fn ScrollableThreadPane(
     worktree_id: Memo<Option<String>>,
     pinned_to_bottom: RwSignal<bool>,
     sent_message_reveal: RwSignal<SentMessageReveal>,
+    direct_scroll_seq: StoredValue<u64>,
     quotes: RwSignal<Vec<String>>,
     quote_popover: RwSignal<Option<QuoteSelection>>,
     spine_ui: SpineUiState,
@@ -7009,6 +7102,7 @@ fn ScrollableThreadPane(
         older_blocks.on_seed_restored_viewport.run(());
     };
 
+    let pane_size = StoredValue::new(ThreadPaneSize::default());
     let reset_on_thread_switch = Effect::new(move |prev: Option<(u64, Option<i64>, bool)>| {
         let current = (
             thread_epoch.get(),
@@ -7022,6 +7116,7 @@ fn ScrollableThreadPane(
             let switched = prev_epoch != current.0 || prev_cid != current.1 || entered_loading;
             if switched {
                 scroll_restore.cancel_pending_save();
+                pane_size.set_value(ThreadPaneSize::default());
                 older_blocks.on_thread_switch.run(());
                 if let Some(el) = scroll_ref.get_untracked() {
                     scroll_element_to_bottom(el.as_ref());
@@ -7045,7 +7140,7 @@ fn ScrollableThreadPane(
         let step = thread.blocks.with(|blocks| {
             thread
                 .streaming_tails
-                .with(|tails| reveal.advance(active_id, blocks, tails))
+                .with(|tails| reveal.clone().advance(active_id, blocks, tails))
         });
         if step.next != reveal {
             sent_message_reveal.set(step.next);
@@ -7057,30 +7152,33 @@ fn ScrollableThreadPane(
 
     let on_direct_scroll_input = move || {
         scroll_restore.on_user_interact();
+        direct_scroll_seq.update_value(|seq| *seq = seq.wrapping_add(1));
         if sent_message_reveal.get_untracked() != SentMessageReveal::Idle {
             sent_message_reveal.set(SentMessageReveal::Idle);
         }
     };
 
-    let last_client_height = StoredValue::new(Option::<i32>::None);
     let sync_pinned = move || {
+        let Some(el) = scroll_ref.try_get_untracked().flatten() else {
+            return;
+        };
+        let Some(change) =
+            pane_size.try_update_value(|size| size.record(el.client_height(), el.scroll_height()))
+        else {
+            return;
+        };
         if scroll_restore.is_restoring() || !scroll_ready.try_get_untracked().unwrap_or(false) {
             return;
         }
-        if let Some(el) = scroll_ref.try_get_untracked().flatten() {
-            let next_client_height = el.client_height();
-            let prev_client_height = last_client_height
-                .try_update_value(|slot| slot.replace(next_client_height))
-                .flatten();
-            if prev_client_height.is_some_and(|prev| next_client_height < prev)
-                && pinned_to_bottom.try_get_untracked() == Some(true)
-            {
-                scroll_element_to_bottom(el.as_ref());
-            }
-            let is_pinned = is_element_pinned_to_bottom(el.as_ref());
-            if pinned_to_bottom.try_get_untracked() == Some(!is_pinned) {
-                pinned_to_bottom.set(is_pinned);
-            }
+        if change.viewport_shrank && pinned_to_bottom.try_get_untracked() == Some(true) {
+            scroll_element_to_bottom(el.as_ref());
+        }
+        let is_pinned = is_element_pinned_to_bottom(el.as_ref());
+        if pinned_to_bottom.try_get_untracked() == Some(!is_pinned) {
+            pinned_to_bottom.set(is_pinned);
+        }
+        if !is_pinned && change.content_resized {
+            scroll_restore.on_content_resized();
         }
     };
     observe_thread_resize(scroll_ref, sync_pinned);
@@ -7132,6 +7230,11 @@ fn ScrollableThreadPane(
                 }
                 on:touchstart=move |_| on_direct_scroll_input()
                 on:pointerdown=move |_| on_direct_scroll_input()
+                on:keydown=move |event| {
+                    if scrolls_thread_with_key(&event) {
+                        on_direct_scroll_input();
+                    }
+                }
                 on:scroll=move |_| {
                     quote_popover.set(None);
                     if scroll_restore.is_restoring() || !scroll_ready.get_untracked() {
@@ -8261,6 +8364,37 @@ mod tests {
                 }
             });
             assert!(signals.active_working.get_untracked());
+        });
+    }
+
+    #[test]
+    fn send_from_latest_pins_the_loaded_conversation_without_a_new_epoch() {
+        use super::show_sent_conversation;
+
+        let root_owner = Owner::new();
+        root_owner.with(|| {
+            for (current, active_id, expected_epoch) in [
+                (ThreadTarget::Latest, Some(10), 3),
+                (ThreadTarget::Selected(10), Some(10), 3),
+                (ThreadTarget::Latest, Some(20), 4),
+                (ThreadTarget::Latest, None, 4),
+                (ThreadTarget::NewChat, Some(10), 4),
+            ] {
+                let thread_target = RwSignal::new(current);
+                let thread_epoch = RwSignal::new(3_u64);
+                assert!(show_sent_conversation(
+                    thread_target,
+                    thread_epoch,
+                    active_id,
+                    10
+                ));
+                assert_eq!(thread_target.get_untracked(), ThreadTarget::Selected(10));
+                assert_eq!(
+                    thread_epoch.get_untracked(),
+                    expected_epoch,
+                    "{current:?} {active_id:?}"
+                );
+            }
         });
     }
 }

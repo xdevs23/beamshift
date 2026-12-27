@@ -10,8 +10,8 @@ use crate::icons::{
 };
 use crate::spinner::Spinner;
 use crate::staged_attachments::{
-    AttachmentPreviewUrl, FileVisualKind, StagedAttachmentController, StagedAttachmentStatus,
-    classify_file_kind, format_file_size,
+    AttachmentPreviewUrl, FileVisualKind, PendingStagedAttachment, StagedAttachmentController,
+    StagedAttachmentStatus, classify_file_kind, format_file_size,
 };
 
 #[component]
@@ -39,6 +39,19 @@ pub fn StagedAttachmentStrip(
     disabled: Memo<bool>,
 ) -> impl IntoView {
     let lightbox = RwSignal::new(Option::<LightboxTarget>::None);
+    let close_lightbox_for_removed_preview = Effect::new(move |_| {
+        let preview_removed = attachments.items.with(|items| {
+            lightbox.with_untracked(|target| {
+                target
+                    .as_ref()
+                    .is_some_and(|open| !has_preview(items, &open.inline_url))
+            })
+        });
+        if preview_removed {
+            lightbox.set(None);
+        }
+    });
+    on_cleanup(move || close_lightbox_for_removed_preview.stop());
 
     view! {
         <span class="sr-only" role="status" aria-live="polite">
@@ -68,6 +81,13 @@ pub fn StagedAttachmentStrip(
             <AttachmentImageLightbox target=lightbox />
         </Portal>
     }
+}
+
+fn has_preview(items: &[PendingStagedAttachment], url: &str) -> bool {
+    items
+        .iter()
+        .filter_map(|item| item.preview_url.as_ref())
+        .any(|preview| preview.as_str() == url)
 }
 
 type LiveAttachmentState = Memo<Option<(u64, StagedAttachmentStatus)>>;

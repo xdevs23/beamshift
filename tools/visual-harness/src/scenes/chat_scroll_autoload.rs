@@ -9,7 +9,7 @@ use beamshift_contracts::{
     ManagerConversationDto, ManagerConversationResponse, ManagerConversationSettingsDto,
     ManagerHistoryWindowDto, ManagerRole, ManagerStreamKind, ManagerStreamingTailDto,
     ManagerTailDeltaDto, ManagerToolKind, ManagerToolPresentationDto, ReasoningEffortLevel,
-    ScheduleListResponse, ServerMessage,
+    ScheduleListResponse, SendManagerMessageResponse, ServerMessage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -26,7 +26,7 @@ use crate::server::{FixturePolicy, FixtureSet, ResponseFixture};
 
 pub const SCENE: SceneDefinition = SceneDefinition {
     name: "chat-scroll-autoload",
-    purpose: "Verify chat threads start anchored at the bottom, resist rapid-switch sessionStorage debounce bleed, autoload older pages with <=1.5px viewport jump including at-ceiling loader unmount, return cleanly via Latest, auto-page deep scroll restore across reload, and keep visible text still while a response streams below it.",
+    purpose: "Verify chat threads start anchored at the bottom, resist rapid-switch sessionStorage debounce bleed, autoload older pages with <=1.5px viewport jump including at-ceiling loader unmount, return cleanly via Latest, auto-page deep scroll restore across reload, keep visible text still while a response streams below it, and reveal a sent message and the start of its response once without following the rest.",
     projection_version: PROJECTION_VERSION,
     source_files: &[
         "tools/visual-harness/src/scenes/chat_scroll_autoload.rs",
@@ -60,6 +60,8 @@ const STREAM_SHIFT_TOLERANCE_PX: f64 = 0.01;
 const STREAM_CHUNKS: usize = 8;
 const FIRST_REPLY_MARKER: &str = "First streamed reply";
 const SECOND_REPLY_MARKER: &str = "Second streamed reply";
+const THIRD_REPLY_MARKER: &str = "Third streamed reply";
+const SENT_MESSAGE: &str = "Sent while scrolled up";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1392,11 +1394,19 @@ fn streamed_reply(marker: &str, chunks: usize) -> String {
 }
 
 async fn install_stream_driver(ctx: &SceneRunContext<'_>) -> HarnessResult<()> {
+    let send_response = serde_json::to_string(&SendManagerMessageResponse {
+        conversation_id: CONV_B_ID,
+        block_id: 0,
+        queued: false,
+        cleared_draft_revision: None,
+    })
+    .and_then(|body| serde_json::to_string(&body))
+    .map_err(|err| HarnessError::json("encode send response", err))?;
     let installed = ctx
         .page
         .eval_json(&format!(
             r"(() => {{
-                const driver = {{ payload: null, socket: null }};
+                const driver = {{ payload: null, socket: null, acceptedSends: 0 }};
                 window.__vhStream = driver;
                 const originalSend = WebSocket.prototype.send;
                 WebSocket.prototype.send = function(data) {{
@@ -1409,6 +1419,13 @@ async fn install_stream_driver(ctx: &SceneRunContext<'_>) -> HarnessResult<()> {
                     if (driver.payload !== null && url.includes('/conversations/{CONV_B_ID}/tail')) {{
                         return Promise.resolve(new Response(driver.payload, {{
                             status: 200,
+                            headers: {{ 'content-type': 'application/json' }},
+                        }}));
+                    }}
+                    if (input && input.method === 'POST' && url.endsWith('/manager/messages')) {{
+                        driver.acceptedSends += 1;
+                        return Promise.resolve(new Response({send_response}, {{
+                            status: 201,
                             headers: {{ 'content-type': 'application/json' }},
                         }}));
                     }}
@@ -1609,6 +1626,112 @@ async fn step8_verify_growing_response_is_still_while_streaming(
     ctx.capture("conv-b-growing-response", None).await
 }
 
+async fn send_composer_message(ctx: &SceneRunContext<'_>, message: &str) -> HarnessResult<()> {
+    let message_json = serde_json::to_string(message)
+        .map_err(|err| HarnessError::json("encode composer message", err))?;
+    let typed = ctx
+        .page
+        .eval_json(&format!(
+            r"(() => {{
+                const composer = document.querySelector('main textarea');
+                if (!composer) return false;
+                const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+                setValue.call(composer, {message_json});
+                return composer.dispatchEvent(new Event('input', {{ bubbles: true }}));
+            }})()"
+        ))
+        .await?;
+    if typed.as_bool() != Some(true) {
+        return Err(HarnessError::assertion(
+            "composer rejected the message text",
+        ));
+    }
+    ctx.page
+        .wait_for_condition(
+            "send button enabled for the typed message",
+            r#"Boolean(document.querySelector('button[aria-label="Send message"]:not([disabled])'))"#,
+            Duration::from_secs(10),
+        )
+        .await?;
+    ctx.page
+        .click_selector(r#"button[aria-label="Send message"]"#)
+        .await?;
+    ctx.page
+        .wait_for_condition(
+            "sent message accepted",
+            "window.__vhStream.acceptedSends === 1",
+            Duration::from_secs(10),
+        )
+        .await?;
+    pump_frames(ctx, 4).await
+}
+
+async fn step9_verify_sent_message_is_revealed_once(
+    ctx: &mut SceneRunContext<'_>,
+    thread: &mut StreamedThread,
+) -> HarnessResult<()> {
+    thread.append_text(
+        ManagerRole::Assistant,
+        streamed_reply(SECOND_REPLY_MARKER, STREAM_CHUNKS),
+    );
+    deliver_stream_update(
+        ctx,
+        &thread.base,
+        &chunk_label(SECOND_REPLY_MARKER, STREAM_CHUNKS),
+    )
+    .await?;
+    let start = read_scroll_metrics(ctx).await?;
+    let scrolled_up = wheel_until_condition(
+        ctx,
+        start.center_x,
+        start.center_y,
+        -240.0,
+        4,
+        20,
+        || async {
+            let metrics = read_scroll_metrics(ctx).await?;
+            Ok(metrics.distance_from_bottom >= 600.0 && metrics.latest_button_visible)
+        },
+    )
+    .await?;
+
+    send_composer_message(ctx, SENT_MESSAGE).await?;
+    let after_send = read_scroll_metrics(ctx).await?;
+    thread.append_text(ManagerRole::User, String::from(SENT_MESSAGE));
+    deliver_stream_update(ctx, &thread.base, SENT_MESSAGE).await?;
+    let after_message = read_scroll_metrics(ctx).await?;
+    let first_label = chunk_label(THIRD_REPLY_MARKER, 1);
+    deliver_stream_update(
+        ctx,
+        &thread.streaming(streamed_reply(THIRD_REPLY_MARKER, 1)),
+        &first_label,
+    )
+    .await?;
+    let after_response_start = read_scroll_metrics(ctx).await?;
+
+    let distances = [&after_send, &after_message, &after_response_start]
+        .map(|metrics| metrics.distance_from_bottom);
+    ctx.check(MeasurementRecord {
+        predicate: String::from(
+            "Sending while scrolled up reveals the bottom on send, when the message lands and when its response starts",
+        ),
+        passed: scrolled_up && distances.iter().all(|distance| distance.abs() <= 1.0),
+        actual: json!({
+            "scrolledUpBeforeSend": scrolled_up,
+            "distanceAfterSend": after_send.distance_from_bottom,
+            "distanceAfterMessage": after_message.distance_from_bottom,
+            "distanceAfterResponseStart": after_response_start.distance_from_bottom,
+        }),
+        diagnostic: false,
+    });
+
+    let stability = stream_and_track_text(ctx, thread, THIRD_REPLY_MARKER, 2, &first_label).await?;
+    ctx.check(stability.into_measurement(
+        "After the response start is revealed the rest of it streams downward without being followed",
+    ));
+    ctx.capture("conv-b-sent-message-revealed", None).await
+}
+
 fn run_scene<'b>(ctx: &'b mut SceneRunContext<'_>) -> SceneFuture<'b> {
     Box::pin(async move {
         let conv_a = step1_verify_conv_a_initial_bottom(ctx).await?;
@@ -1620,6 +1743,7 @@ fn run_scene<'b>(ctx: &'b mut SceneRunContext<'_>) -> SceneFuture<'b> {
         let mut streamed = StreamedThread::for_conv_b()?;
         step7_verify_mid_thread_text_is_still_while_streaming(ctx, &mut streamed).await?;
         step8_verify_growing_response_is_still_while_streaming(ctx, &streamed).await?;
+        step9_verify_sent_message_is_revealed_once(ctx, &mut streamed).await?;
         Ok(())
     })
 }

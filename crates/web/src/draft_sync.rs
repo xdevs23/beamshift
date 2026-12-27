@@ -7,7 +7,7 @@ use std::task::{Poll, Waker};
 
 use beamshift_contracts::{
     DraftScopeKindWire, ManagerAttachmentUploadResponse, PutServerDraftRequest,
-    ServerDraftConflictResponse, ServerDraftDto, ServerDraftQuoteDto,
+    PutServerDraftResponse, ServerDraftConflictResponse, ServerDraftDto, ServerDraftQuoteDto,
 };
 use leptos::html::{Div, Textarea};
 use leptos::prelude::*;
@@ -23,6 +23,11 @@ use web_sys::{
 use crate::api::{self, ClientApiError, PutServerDraftOutcome};
 use crate::chat_role::ChatSurfaceRole;
 use crate::client_state::PersistedStagedAttachment;
+
+mod send_clear;
+
+use send_clear::{RemoteDraftReview, SendClearLedger};
+pub use send_clear::{SendClearFollowUp, SendClearOutcome, SendClearToken};
 
 pub const DRAFT_DEBOUNCE_MS: u64 = 250;
 pub const DRAFT_MAX_WAIT_MS: u64 = 1_000;
@@ -473,24 +478,20 @@ pub enum ComposingEndedOutcome {
     None,
     AppliedRemote,
     AppliedDictation(DictationBodyOutcome),
+    DiscardSentDraft { revision: i64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteDraftOutcome {
+    Applied,
+    Ignored,
+    DiscardSentDraft { revision: i64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DeferredRemote {
     Empty(Option<i64>),
     Snapshot(DraftSnapshot, Option<i64>),
-}
-
-#[must_use]
-#[derive(Debug)]
-pub struct SendClearToken {
-    target_epoch: u64,
-}
-
-impl SendClearToken {
-    const fn into_target_epoch(self) -> u64 {
-        self.target_epoch
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -505,10 +506,7 @@ pub struct DraftSyncMachine {
     initialized: bool,
     deferred_remote: Option<DeferredRemote>,
     deferred_dictation: Option<(String, i64)>,
-    target_epoch: u64,
-    cleared_through_revision: Option<i64>,
-    pending_send_clears: u32,
-    withheld_remote: bool,
+    send_clears: SendClearLedger,
 }
 
 impl DraftSyncMachine {
@@ -517,11 +515,18 @@ impl DraftSyncMachine {
         Self::default()
     }
 
-    pub fn reset(&mut self) {
+    pub fn switch_target(&mut self, next: Option<DraftSyncTarget>) {
+        let mut send_clears = std::mem::take(&mut self.send_clears);
+        send_clears.switch_target(next);
         *self = Self {
-            target_epoch: self.target_epoch.wrapping_add(1),
+            send_clears,
             ..Self::default()
         };
+    }
+
+    #[must_use]
+    pub const fn active_target(&self) -> Option<&DraftSyncTarget> {
+        self.send_clears.active_target()
     }
 
     #[must_use]
@@ -566,19 +571,27 @@ impl DraftSyncMachine {
             }
         }
         if let Some(deferred) = self.deferred_remote.take() {
-            let applied = match deferred {
+            let outcome = match deferred {
                 DeferredRemote::Snapshot(snap, rev) => self.apply_remote_snapshot(Some(&snap), rev),
                 DeferredRemote::Empty(rev) => self.apply_remote_snapshot(None, rev),
             };
-            if applied {
-                return ComposingEndedOutcome::AppliedRemote;
-            }
+            return match outcome {
+                RemoteDraftOutcome::Applied => ComposingEndedOutcome::AppliedRemote,
+                RemoteDraftOutcome::Ignored => ComposingEndedOutcome::None,
+                RemoteDraftOutcome::DiscardSentDraft { revision } => {
+                    ComposingEndedOutcome::DiscardSentDraft { revision }
+                }
+            };
         }
         ComposingEndedOutcome::None
     }
 
     pub fn record_local_edit(&mut self, next: DraftSnapshot, now_ms: u64) -> DraftScheduleAction {
-        self.local = next.normalized();
+        let next = next.normalized();
+        if next != self.local && !next.is_empty() {
+            self.send_clears.end_reconciliation_after_local_edit();
+        }
+        self.local = next;
         if self.local == self.synced {
             self.dirty_since_ms = None;
             self.last_edit_ms = None;
@@ -686,7 +699,7 @@ impl DraftSyncMachine {
             self.synced_revision = server_revision;
         }
         self.initialized = true;
-        let superseded = self.withhold_if_superseded_by_send(server_revision);
+        let superseded = self.send_clears.withhold_if_superseded(server_revision);
         match server_snapshot.filter(|_| !superseded) {
             None => {
                 self.synced = DraftSnapshot::default();
@@ -735,6 +748,7 @@ impl DraftSyncMachine {
         }
         let reconciled =
             reconcile_dictation_with_unsent_local(&self.synced.body, &self.local.body, &body);
+        self.send_clears.end_reconciliation_after_local_edit();
         self.synced.body = body;
         self.local.body.clone_from(&reconciled);
         self.synced_revision = Some(revision);
@@ -767,30 +781,34 @@ impl DraftSyncMachine {
         &mut self,
         remote: Option<&DraftSnapshot>,
         revision: Option<i64>,
-    ) -> bool {
+    ) -> RemoteDraftOutcome {
         if self.is_composing {
             self.deferred_remote = Some(match remote {
                 Some(snap) => DeferredRemote::Snapshot(snap.clone(), revision),
                 None => DeferredRemote::Empty(revision),
             });
-            return false;
+            return RemoteDraftOutcome::Ignored;
         }
         if self.in_flight.is_some() || self.local != self.synced {
-            return false;
+            return RemoteDraftOutcome::Ignored;
         }
-        if let Some(snapshot) = remote {
-            let normalized = snapshot.clone().normalized();
-            if !normalized.is_empty() && self.withhold_if_superseded_by_send(revision) {
-                return false;
+        let remote = remote.map(|snapshot| snapshot.clone().normalized());
+        match self.send_clears.review_remote(remote.as_ref(), revision) {
+            RemoteDraftReview::Accept => {}
+            RemoteDraftReview::Reject => return RemoteDraftOutcome::Ignored,
+            RemoteDraftReview::DiscardSent { revision } => {
+                return RemoteDraftOutcome::DiscardSentDraft { revision };
             }
+        }
+        if let Some(normalized) = remote {
             if self.initialized
                 && let (Some(current_rev), Some(incoming_rev)) = (self.synced_revision, revision)
             {
                 if incoming_rev < current_rev {
-                    return false;
+                    return RemoteDraftOutcome::Ignored;
                 }
                 if incoming_rev == current_rev && self.synced == normalized {
-                    return false;
+                    return RemoteDraftOutcome::Ignored;
                 }
             }
             self.synced = normalized.clone();
@@ -799,7 +817,7 @@ impl DraftSyncMachine {
                 self.synced_revision = revision;
             }
             self.initialized = true;
-            true
+            RemoteDraftOutcome::Applied
         } else {
             if revision.is_some()
                 && self
@@ -810,14 +828,14 @@ impl DraftSyncMachine {
             }
             if !self.initialized {
                 self.initialized = true;
-                return false;
+                return RemoteDraftOutcome::Ignored;
             }
             if self.synced.is_empty() {
-                return false;
+                return RemoteDraftOutcome::Ignored;
             }
             self.synced = DraftSnapshot::default();
             self.local = DraftSnapshot::default();
-            true
+            RemoteDraftOutcome::Applied
         }
     }
 
@@ -832,43 +850,68 @@ impl DraftSyncMachine {
         self.initialized = true;
     }
 
-    fn withhold_if_superseded_by_send(&mut self, revision: Option<i64>) -> bool {
-        if self.pending_send_clears > 0 {
-            self.withheld_remote = true;
-            return true;
-        }
-        revision
-            .zip(self.cleared_through_revision)
-            .is_some_and(|(incoming, cleared)| incoming <= cleared)
-    }
-
-    pub fn begin_send_clear(&mut self) -> SendClearToken {
+    pub fn begin_send_clear(&mut self) -> Option<SendClearToken> {
+        let sent = self.local.clone();
         self.mark_cleared();
-        self.track_pending_clear()
+        self.send_clears.begin_send(sent)
     }
 
-    pub fn track_pending_clear(&mut self) -> SendClearToken {
-        self.pending_send_clears = self.pending_send_clears.saturating_add(1);
-        SendClearToken {
-            target_epoch: self.target_epoch,
-        }
+    pub fn track_pending_clear(&mut self) -> Option<SendClearToken> {
+        self.send_clears.track_pending()
     }
 
     pub fn finish_send_clear(
         &mut self,
         token: SendClearToken,
+        outcome: SendClearOutcome,
+    ) -> SendClearFollowUp {
+        self.send_clears.finish_send(token, outcome)
+    }
+
+    pub fn finish_detached_put(
+        &mut self,
+        token: SendClearToken,
         cleared_revision: Option<i64>,
-    ) -> bool {
-        if token.into_target_epoch() != self.target_epoch {
-            return false;
+    ) -> SendClearFollowUp {
+        self.send_clears
+            .finish_detached_put(token, cleared_revision)
+    }
+
+    #[must_use]
+    pub fn detached_put_revision_to_discard(
+        &self,
+        token: &SendClearToken,
+        payload: &DraftSnapshot,
+        outcome: &PutServerDraftOutcome,
+    ) -> Option<i64> {
+        self.send_clears
+            .revision_to_discard(token, payload, outcome)
+    }
+
+    pub fn reconcile_parked_send(
+        &mut self,
+        target: &DraftSyncTarget,
+        remote: Option<&DraftSnapshot>,
+        revision: Option<i64>,
+    ) -> Option<i64> {
+        self.send_clears.reconcile_parked(target, remote, revision)
+    }
+
+    #[must_use]
+    pub fn needs_remote_refetch(&self) -> bool {
+        self.send_clears.active_needs_refetch()
+    }
+
+    pub fn on_keepalive_saved(&mut self, saved: &DraftSnapshot, revision: Option<i64>) {
+        if revision > self.synced_revision {
+            self.synced = saved.clone().normalized();
+            self.synced_revision = revision;
+            self.initialized = true;
         }
-        self.cleared_through_revision = self.cleared_through_revision.max(cleared_revision);
-        self.pending_send_clears = self.pending_send_clears.saturating_sub(1);
-        self.pending_send_clears == 0 && std::mem::take(&mut self.withheld_remote)
     }
 
     pub fn mark_cleared(&mut self) {
-        self.cleared_through_revision = self.cleared_through_revision.max(self.synced_revision);
+        self.send_clears.record_cleared(self.synced_revision);
         self.local = DraftSnapshot::default();
         self.synced = DraftSnapshot::default();
         self.in_flight = None;
@@ -953,7 +996,7 @@ fn now_millis_monotonic() -> u64 {
     }
 }
 
-type DirtyFlusherFn = Rc<dyn Fn() -> Option<(DraftSyncTarget, DraftSnapshot, Option<i64>)>>;
+type DirtyFlusherFn = Rc<dyn Fn()>;
 
 struct UnloadFlushRegistry {
     next_id: u64,
@@ -1058,19 +1101,23 @@ pub fn flush_all_dirty_keepalive() {
     let flushers: Vec<DirtyFlusherFn> =
         UNLOAD_REGISTRY.with(|cell| cell.borrow().flushers.values().cloned().collect());
     for flusher in flushers {
-        if let Some((target, snapshot, expected_revision)) = flusher() {
-            let normalized = snapshot.normalized();
-            let request = PutServerDraftRequest {
-                scope_kind: target.scope_kind,
-                target_id: target.target_id,
-                body: normalized.body,
-                title: normalized.title,
-                attachment_ids: normalized.attachment_ids,
-                quotes: normalized.quotes,
-                expected_revision,
-            };
-            api::put_server_draft_keepalive(target.project_id.as_deref(), &request);
-        }
+        flusher();
+    }
+}
+
+fn build_put_request(
+    target: &DraftSyncTarget,
+    snapshot: &DraftSnapshot,
+    expected_revision: Option<i64>,
+) -> PutServerDraftRequest {
+    PutServerDraftRequest {
+        scope_kind: target.scope_kind,
+        target_id: target.target_id.clone(),
+        body: snapshot.body.clone(),
+        title: snapshot.title.clone(),
+        attachment_ids: snapshot.attachment_ids.clone(),
+        quotes: snapshot.quotes.clone(),
+        expected_revision,
     }
 }
 
@@ -1164,7 +1211,10 @@ pub struct RemoteDraftUpdate {
 struct InFlightControl {
     handoff: Option<DraftSnapshot>,
     cleared_by_send: Option<SendClearToken>,
+    keepalive_payload: Option<DraftSnapshot>,
 }
+
+type SharedInFlightControl = Rc<RefCell<InFlightControl>>;
 
 type RemoteHookFn = Rc<dyn Fn(Option<RemoteDraftUpdate>)>;
 type DeferredDictationHookFn = Rc<dyn Fn(String)>;
@@ -1173,12 +1223,12 @@ type DeferredDictationHookFn = Rc<dyn Fn(String)>;
 pub struct DraftSyncController {
     machine: StoredValue<Rc<RefCell<DraftSyncMachine>>, LocalStorage>,
     flush_waiters: StoredValue<Rc<RefCell<Vec<Waker>>>, LocalStorage>,
-    in_flight_control: StoredValue<Option<Rc<RefCell<InFlightControl>>>, LocalStorage>,
+    in_flight_control: StoredValue<Option<SharedInFlightControl>, LocalStorage>,
+    keepalive_controls: StoredValue<Vec<SharedInFlightControl>, LocalStorage>,
     last_put_error: StoredValue<Option<ClientApiError>>,
     timer: StoredValue<DraftDebounceTimer, LocalStorage>,
     fetch_retry_timer: StoredValue<DraftDebounceTimer, LocalStorage>,
     generation: StoredValue<u64>,
-    active_target: StoredValue<Option<DraftSyncTarget>>,
     local_body: RwSignal<String>,
     synced_body: RwSignal<String>,
     local_title: RwSignal<String>,
@@ -1198,11 +1248,11 @@ impl DraftSyncController {
             machine: StoredValue::new_local(Rc::new(RefCell::new(DraftSyncMachine::new()))),
             flush_waiters: StoredValue::new_local(Rc::new(RefCell::new(Vec::new()))),
             in_flight_control: StoredValue::new_local(None),
+            keepalive_controls: StoredValue::new_local(Vec::new()),
             last_put_error: StoredValue::new(None),
             timer: StoredValue::new_local(DraftDebounceTimer::new()),
             fetch_retry_timer: StoredValue::new_local(DraftDebounceTimer::new()),
             generation: StoredValue::new(0_u64),
-            active_target: StoredValue::new(None),
             local_body: RwSignal::new(String::new()),
             synced_body: RwSignal::new(String::new()),
             local_title: RwSignal::new(String::new()),
@@ -1213,24 +1263,8 @@ impl DraftSyncController {
             on_deferred_dictation: StoredValue::new_local(None),
             toast,
         };
-        let flusher_id = register_dirty_flusher(Rc::new(move || {
-            let active = controller.active_target.try_get_value().flatten()?;
-            controller
-                .machine
-                .try_with_value(|cell| {
-                    let machine = cell.borrow();
-                    if machine.has_unsynced_changes() {
-                        Some((
-                            active,
-                            machine.local().clone(),
-                            Some(machine.expected_revision()),
-                        ))
-                    } else {
-                        None
-                    }
-                })
-                .flatten()
-        }));
+        let flusher_id =
+            register_dirty_flusher(Rc::new(move || controller.flush_dirty_keepalive()));
         let drafts_revs = use_context::<DraftsRevs>();
         let target_effect = Effect::new(move |prev_target: Option<Option<DraftSyncTarget>>| {
             let next_target = target.get();
@@ -1260,6 +1294,105 @@ impl DraftSyncController {
             controller.flush_unmount();
         });
         controller
+    }
+
+    fn active_target(self) -> Option<DraftSyncTarget> {
+        self.machine
+            .try_with_value(|cell| cell.borrow().active_target().cloned())
+            .flatten()
+    }
+
+    fn flush_dirty_keepalive(self) {
+        let Some(target) = self.active_target() else {
+            return;
+        };
+        let Some(cell) = self.machine.try_with_value(Rc::clone) else {
+            return;
+        };
+        let (payload, expected_revision) = {
+            let machine = cell.borrow();
+            if !machine.has_unsynced_changes() {
+                return;
+            }
+            (machine.local().clone(), machine.expected_revision())
+        };
+        if self.has_open_keepalive_for(&payload) {
+            return;
+        }
+        let request = build_put_request(&target, &payload, Some(expected_revision));
+        let keepalive_put =
+            match api::start_server_draft_keepalive_put(target.project_id.as_deref(), &request) {
+                Ok(started) => started,
+                Err(err) => {
+                    leptos::logging::warn!("keepalive draft save could not start: {err}");
+                    return;
+                }
+            };
+        self.cancel_timer();
+        let epoch = self.generation.try_get_value().unwrap_or(0);
+        let control = Rc::new(RefCell::new(InFlightControl {
+            keepalive_payload: Some(payload.clone()),
+            ..InFlightControl::default()
+        }));
+        let becomes_in_flight_put = cell.borrow_mut().flush_now().is_some();
+        if becomes_in_flight_put {
+            self.in_flight_control.set_value(Some(Rc::clone(&control)));
+            spawn_local(self.run_put_loop(target, epoch, payload, control, Some(keepalive_put)));
+        } else {
+            self.keepalive_controls
+                .update_value(|controls| controls.push(Rc::clone(&control)));
+            spawn_local(self.track_extra_keepalive_put(
+                target,
+                epoch,
+                payload,
+                control,
+                keepalive_put,
+            ));
+        }
+    }
+
+    fn has_open_keepalive_for(self, payload: &DraftSnapshot) -> bool {
+        let sends_payload = |control: &SharedInFlightControl| {
+            control.borrow().keepalive_payload.as_ref() == Some(payload)
+        };
+        self.in_flight_control
+            .try_with_value(|slot| slot.as_ref().is_some_and(sends_payload))
+            .unwrap_or(false)
+            || self
+                .keepalive_controls
+                .try_with_value(|controls| controls.iter().any(sends_payload))
+                .unwrap_or(false)
+    }
+
+    async fn track_extra_keepalive_put(
+        self,
+        target: DraftSyncTarget,
+        epoch: u64,
+        payload: DraftSnapshot,
+        control: SharedInFlightControl,
+        keepalive_put: api::KeepaliveDraftPut,
+    ) {
+        let outcome = keepalive_put.outcome().await;
+        if !self.keepalive_controls.is_disposed() {
+            self.keepalive_controls
+                .update_value(|controls| controls.retain(|open| !Rc::ptr_eq(open, &control)));
+        }
+        if self.generation.try_get_value() != Some(epoch) {
+            self.finish_detached_in_flight(target, &control, &payload, outcome.ok().as_ref())
+                .await;
+            return;
+        }
+        match outcome {
+            Ok(PutServerDraftOutcome::Saved(saved)) => {
+                if let Some(cell) = self.machine.try_with_value(Rc::clone) {
+                    cell.borrow_mut()
+                        .on_keepalive_saved(&payload, saved_revision(&saved));
+                    self.sync_signals_from_machine(&cell.borrow());
+                }
+            }
+            Ok(PutServerDraftOutcome::Conflict(_)) => {}
+            Err(err) => leptos::logging::warn!("keepalive draft save failed: {err}"),
+        }
     }
 
     pub fn set_on_remote(self, hook: impl Fn(Option<RemoteDraftUpdate>) + 'static) {
@@ -1332,6 +1465,14 @@ impl DraftSyncController {
                     hook(dictation_outcome.body);
                 }
             }
+            ComposingEndedOutcome::DiscardSentDraft { revision } => {
+                if !self.deferred_remote_attachments.is_disposed() {
+                    self.deferred_remote_attachments.set_value(None);
+                }
+                if let Some(target) = self.active_target() {
+                    delete_server_draft_bg(target, Some(revision));
+                }
+            }
         }
     }
 
@@ -1365,7 +1506,7 @@ impl DraftSyncController {
         let Some(cell) = self.machine.try_with_value(Rc::clone) else {
             return;
         };
-        let target = self.active_target.try_get_value().flatten();
+        let target = self.active_target();
         let now_ms = now_millis_monotonic();
         let action = cell.borrow_mut().record_local_edit(next, now_ms);
         self.sync_signals_from_machine(&cell.borrow());
@@ -1418,11 +1559,7 @@ impl DraftSyncController {
 
     pub async fn flush_and_wait(self) -> Result<Option<i64>, ClientApiError> {
         self.cancel_timer();
-        let target = self
-            .active_target
-            .try_get_value()
-            .flatten()
-            .ok_or(ClientApiError::RequestBuild)?;
+        let target = self.active_target().ok_or(ClientApiError::RequestBuild)?;
         let epoch = self.generation.try_get_value().unwrap_or(0);
         self.wait_until_idle(epoch).await;
         if self.generation.try_get_value() != Some(epoch) {
@@ -1437,7 +1574,7 @@ impl DraftSyncController {
             if !self.in_flight_control.is_disposed() {
                 self.in_flight_control.set_value(Some(Rc::clone(&control)));
             }
-            self.run_put_loop(target, epoch, first_payload, control)
+            self.run_put_loop(target, epoch, first_payload, control, None)
                 .await;
         }
         if self.generation.try_get_value() != Some(epoch) {
@@ -1460,7 +1597,7 @@ impl DraftSyncController {
 
     pub fn flush_now(self) {
         self.cancel_timer();
-        let Some(target) = self.active_target.try_get_value().flatten() else {
+        let Some(target) = self.active_target() else {
             return;
         };
         let Some(cell) = self.machine.try_with_value(Rc::clone) else {
@@ -1474,31 +1611,72 @@ impl DraftSyncController {
     }
 
     pub fn clear_now(self, send_delete: bool) {
-        let target = self.active_target.try_get_value().flatten();
+        let target = self.active_target();
         let current_rev = self.synced_revision();
         self.clear_locally(DraftSyncMachine::mark_cleared);
         if send_delete && let Some(target) = target {
             delete_server_draft_bg(target, current_rev);
         }
+        let awaits_remote = self
+            .machine
+            .try_with_value(|cell| cell.borrow().needs_remote_refetch())
+            .unwrap_or(false);
+        if awaits_remote {
+            self.fetch_remote_current();
+        }
     }
 
     pub fn begin_send_clear(self) -> Option<SendClearToken> {
         let mut token = None;
-        self.clear_locally(|machine| token = Some(machine.begin_send_clear()));
+        self.clear_locally(|machine| token = machine.begin_send_clear());
         token
     }
 
-    pub fn finish_send_clear(self, token: SendClearToken) {
-        self.settle_send_clear(token, None);
+    pub fn finish_send_clear(self, token: SendClearToken, outcome: SendClearOutcome) {
+        self.settle_send_clear(|machine| machine.finish_send_clear(token, outcome));
     }
 
-    fn settle_send_clear(self, token: SendClearToken, cleared_revision: Option<i64>) {
-        let refetch = self
+    fn settle_send_clear(self, settle: impl FnOnce(&mut DraftSyncMachine) -> SendClearFollowUp) {
+        let follow_up = self
             .machine
-            .try_with_value(|cell| cell.borrow_mut().finish_send_clear(token, cleared_revision))
-            .unwrap_or(false);
-        if refetch {
-            self.fetch_remote_current();
+            .try_with_value(|cell| settle(&mut cell.borrow_mut()))
+            .unwrap_or(SendClearFollowUp::None);
+        match follow_up {
+            SendClearFollowUp::None => {}
+            SendClearFollowUp::RefetchActive => self.fetch_remote_current(),
+            SendClearFollowUp::ReconcileParked(target) => {
+                spawn_local(self.reconcile_parked_send(target));
+            }
+        }
+    }
+
+    async fn reconcile_parked_send(self, target: DraftSyncTarget) {
+        let fetched = match api::fetch_server_draft(
+            target.project_id.as_deref(),
+            target.scope_kind,
+            &target.target_id,
+        )
+        .await
+        {
+            Ok(fetched) => fetched,
+            Err(err) => {
+                leptos::logging::warn!("sent draft check failed: {err}");
+                return;
+            }
+        };
+        let remote = fetched
+            .draft
+            .as_ref()
+            .map(|draft| DraftSnapshot::from_dto(draft).normalized());
+        let discard = self
+            .machine
+            .try_with_value(|cell| {
+                cell.borrow_mut()
+                    .reconcile_parked_send(&target, remote.as_ref(), fetched.revision)
+            })
+            .flatten();
+        if let Some(revision) = discard {
+            delete_server_draft_bg(target, Some(revision));
         }
     }
 
@@ -1515,9 +1693,12 @@ impl DraftSyncController {
         }
         if let Some(cell) = self.machine.try_with_value(Rc::clone) {
             clear(&mut cell.borrow_mut());
-            if let Some(control) = detached_put {
-                control.borrow_mut().cleared_by_send =
-                    Some(cell.borrow_mut().track_pending_clear());
+            let detached_keepalives = self
+                .keepalive_controls
+                .try_update_value(std::mem::take)
+                .unwrap_or_default();
+            for control in detached_put.into_iter().chain(detached_keepalives) {
+                control.borrow_mut().cleared_by_send = cell.borrow_mut().track_pending_clear();
             }
             self.sync_signals_from_machine(&cell.borrow());
         }
@@ -1538,8 +1719,8 @@ impl DraftSyncController {
                 *epoch
             })
             .unwrap_or(0);
-        if !self.active_target.is_disposed() {
-            self.active_target.set_value(next.clone());
+        if !self.keepalive_controls.is_disposed() {
+            self.keepalive_controls.set_value(Vec::new());
         }
         if !self.deferred_remote_attachments.is_disposed() {
             self.deferred_remote_attachments.set_value(None);
@@ -1548,7 +1729,7 @@ impl DraftSyncController {
             self.last_put_error.set_value(None);
         }
         if let Some(cell) = self.machine.try_with_value(Rc::clone) {
-            cell.borrow_mut().reset();
+            cell.borrow_mut().switch_target(next.clone());
             self.sync_signals_from_machine(&cell.borrow());
         }
         self.wake_flush_waiters();
@@ -1585,7 +1766,7 @@ impl DraftSyncController {
     }
 
     fn fetch_remote_current(self) {
-        let Some(target) = self.active_target.try_get_value().flatten() else {
+        let Some(target) = self.active_target() else {
             return;
         };
         let epoch = self.generation.try_get_value().unwrap_or(0);
@@ -1606,8 +1787,13 @@ impl DraftSyncController {
             let fetched = match outcome {
                 Ok(resp) => resp,
                 Err(err) => {
-                    if is_initial && !err.is_permanent_client_error() {
-                        self.arm_fetch_retry_timer(target, epoch);
+                    let awaits_remote = is_initial
+                        || self
+                            .machine
+                            .try_with_value(|cell| cell.borrow().needs_remote_refetch())
+                            .unwrap_or(false);
+                    if awaits_remote && !err.is_permanent_client_error() {
+                        self.arm_fetch_retry_timer(target, epoch, is_initial);
                     }
                     return;
                 }
@@ -1640,19 +1826,27 @@ impl DraftSyncController {
                         attachments: dto.attachments.clone(),
                         updated_at: dto.updated_at,
                     });
-            let applied = cell
+            let outcome = cell
                 .borrow_mut()
                 .apply_remote_snapshot(remote_snapshot.as_ref(), fetched.revision);
-            if applied {
-                self.sync_signals_from_machine(&cell.borrow());
-                if let Some(Some(hook)) = self.on_remote.try_with_value(Clone::clone) {
-                    hook(update_payload);
+            match outcome {
+                RemoteDraftOutcome::Applied => {
+                    self.sync_signals_from_machine(&cell.borrow());
+                    if let Some(Some(hook)) = self.on_remote.try_with_value(Clone::clone) {
+                        hook(update_payload);
+                    }
                 }
-            } else if !self.is_composing.is_disposed()
-                && self.is_composing.get_untracked()
-                && !self.deferred_remote_attachments.is_disposed()
-            {
-                self.deferred_remote_attachments.set_value(update_payload);
+                RemoteDraftOutcome::Ignored => {
+                    if !self.is_composing.is_disposed()
+                        && self.is_composing.get_untracked()
+                        && !self.deferred_remote_attachments.is_disposed()
+                    {
+                        self.deferred_remote_attachments.set_value(update_payload);
+                    }
+                }
+                RemoteDraftOutcome::DiscardSentDraft { revision } => {
+                    delete_server_draft_bg(target, Some(revision));
+                }
             }
         });
     }
@@ -1680,7 +1874,7 @@ impl DraftSyncController {
         });
     }
 
-    fn arm_fetch_retry_timer(self, target: DraftSyncTarget, epoch: u64) {
+    fn arm_fetch_retry_timer(self, target: DraftSyncTarget, epoch: u64, is_initial: bool) {
         if self.fetch_retry_timer.is_disposed() {
             return;
         }
@@ -1689,7 +1883,7 @@ impl DraftSyncController {
                 if self.generation.try_get_value() != Some(epoch) {
                     return;
                 }
-                self.spawn_fetch(target, epoch, true);
+                self.spawn_fetch(target, epoch, is_initial);
             });
         });
     }
@@ -1729,7 +1923,7 @@ impl DraftSyncController {
     fn flush_unmount(self) {
         self.cancel_timer();
         self.cancel_fetch_retry_timer();
-        if let Some(target) = self.active_target.try_get_value().flatten() {
+        if let Some(target) = self.active_target() {
             self.handoff_dirty_for_target(target);
         }
     }
@@ -1739,10 +1933,7 @@ impl DraftSyncController {
         if !self.in_flight_control.is_disposed() {
             self.in_flight_control.set_value(Some(Rc::clone(&control)));
         }
-        spawn_local(async move {
-            self.run_put_loop(target, epoch, first_payload, control)
-                .await;
-        });
+        spawn_local(self.run_put_loop(target, epoch, first_payload, control, None));
     }
 
     async fn run_put_loop(
@@ -1750,63 +1941,46 @@ impl DraftSyncController {
         target: DraftSyncTarget,
         epoch: u64,
         first_payload: DraftSnapshot,
-        control: Rc<RefCell<InFlightControl>>,
+        control: SharedInFlightControl,
+        mut started_put: Option<api::KeepaliveDraftPut>,
     ) {
         let mut current = first_payload;
         let mut conflict_retries = 0_u8;
         loop {
-            let expected_revision = self
-                .machine
-                .try_with_value(|cell| cell.borrow().expected_revision());
-            let request = PutServerDraftRequest {
-                scope_kind: target.scope_kind,
-                target_id: target.target_id.clone(),
-                body: current.body.clone(),
-                title: current.title.clone(),
-                attachment_ids: current.attachment_ids.clone(),
-                quotes: current.quotes.clone(),
-                expected_revision,
+            let outcome = if let Some(started) = started_put.take() {
+                let outcome = started.outcome().await;
+                control.borrow_mut().keepalive_payload = None;
+                outcome
+            } else {
+                let expected_revision = self
+                    .machine
+                    .try_with_value(|cell| cell.borrow().expected_revision());
+                let request = build_put_request(&target, &current, expected_revision);
+                api::put_server_draft(target.project_id.as_deref(), &request).await
             };
-            match api::put_server_draft(target.project_id.as_deref(), &request).await {
+            if self.generation.try_get_value() != Some(epoch) {
+                self.finish_detached_in_flight(target, &control, &current, outcome.ok().as_ref())
+                    .await;
+                break;
+            }
+            let follow_up = match outcome {
                 Ok(PutServerDraftOutcome::Saved(saved)) => {
-                    let server_rev = saved
-                        .revision
-                        .or_else(|| saved.draft.as_ref().map(|d| d.revision));
-                    if self.generation.try_get_value() != Some(epoch) {
-                        self.finish_detached_in_flight(target, &control, server_rev)
-                            .await;
-                        break;
-                    }
-                    match self.handle_put_saved(&current, server_rev) {
-                        Some(follow_up) => {
-                            conflict_retries = 0;
-                            current = follow_up;
-                        }
-                        None => break,
-                    }
+                    conflict_retries = 0;
+                    self.handle_put_saved(&current, saved_revision(&saved))
                 }
                 Ok(PutServerDraftOutcome::Conflict(conflict)) => {
-                    if self.generation.try_get_value() != Some(epoch) {
-                        self.finish_detached_in_flight(target, &control, conflict.revision)
-                            .await;
-                        break;
-                    }
-                    match self.handle_put_conflict(&conflict, conflict_retries) {
-                        Some(retry_payload) => {
-                            conflict_retries = conflict_retries.saturating_add(1);
-                            current = retry_payload;
-                        }
-                        None => break,
-                    }
+                    let retry = self.handle_put_conflict(&conflict, conflict_retries);
+                    conflict_retries = conflict_retries.saturating_add(1);
+                    retry
                 }
                 Err(err) => {
-                    if self.generation.try_get_value() != Some(epoch) {
-                        self.finish_detached_in_flight(target, &control, None).await;
-                        break;
-                    }
                     self.handle_put_error(&target, epoch, err);
-                    break;
+                    None
                 }
+            };
+            match follow_up {
+                Some(next) => current = next,
+                None => break,
             }
         }
         if self.generation.try_get_value() == Some(epoch) && !self.in_flight_control.is_disposed() {
@@ -1818,29 +1992,45 @@ impl DraftSyncController {
     async fn finish_detached_in_flight(
         self,
         target: DraftSyncTarget,
-        control: &Rc<RefCell<InFlightControl>>,
-        saved_revision: Option<i64>,
+        control: &SharedInFlightControl,
+        payload: &DraftSnapshot,
+        outcome: Option<&PutServerDraftOutcome>,
     ) {
         let (handoff, cleared_by_send) = {
             let mut ctrl = control.borrow_mut();
             (ctrl.handoff.take(), ctrl.cleared_by_send.take())
         };
         if let Some(latest) = handoff {
-            persist_chained_handoff(&target, latest, saved_revision).await;
+            let server_revision = outcome.and_then(|settled| match settled {
+                PutServerDraftOutcome::Saved(saved) => saved_revision(saved),
+                PutServerDraftOutcome::Conflict(conflict) => conflict.revision,
+            });
+            persist_chained_handoff(&target, latest, server_revision).await;
         }
         if let Some(token) = cleared_by_send {
-            if let Some(rev) = saved_revision
+            let discard = outcome.and_then(|settled| {
+                self.machine
+                    .try_with_value(|cell| {
+                        cell.borrow()
+                            .detached_put_revision_to_discard(&token, payload, settled)
+                    })
+                    .unwrap_or_else(|| match settled {
+                        PutServerDraftOutcome::Saved(saved) => saved_revision(saved),
+                        PutServerDraftOutcome::Conflict(_) => None,
+                    })
+            });
+            if let Some(revision) = discard
                 && let Err(err) = api::delete_server_draft(
                     target.project_id.as_deref(),
                     target.scope_kind,
                     &target.target_id,
-                    Some(rev),
+                    Some(revision),
                 )
                 .await
             {
                 leptos::logging::warn!("post-clear stale draft cleanup failed: {err}");
             }
-            self.settle_send_clear(token, saved_revision);
+            self.settle_send_clear(|machine| machine.finish_detached_put(token, discard));
         }
     }
 
@@ -1969,6 +2159,12 @@ impl DraftSyncController {
             self.synced_title.set(next_synced_title.to_owned());
         }
     }
+}
+
+fn saved_revision(saved: &PutServerDraftResponse) -> Option<i64> {
+    saved
+        .revision
+        .or_else(|| saved.draft.as_ref().map(|draft| draft.revision))
 }
 
 async fn persist_chained_handoff(
@@ -2454,13 +2650,19 @@ pub fn SyncedTextarea(
 
 #[cfg(test)]
 mod tests {
+    use beamshift_contracts::{
+        DraftScopeKindWire, PutServerDraftResponse, ServerDraftConflictResponse, ServerDraftDto,
+    };
+
     use super::{
         ComposingEndedOutcome, ConflictResolution, DRAFT_DEBOUNCE_MS, DRAFT_MAX_WAIT_MS,
         DictationBodyOutcome, DraftScheduleAction, DraftSnapshot, DraftSyncMachine, DraftSyncRun,
-        DraftSyncTone, HandoffAction, compute_draft_sync_runs, decode_legacy_local_draft,
+        DraftSyncTarget, DraftSyncTone, HandoffAction, RemoteDraftOutcome, SendClearFollowUp,
+        SendClearOutcome, SendClearToken, compute_draft_sync_runs, decode_legacy_local_draft,
         has_unsynced_text, merge_draft_snapshots, quotes_to_dtos,
         reconcile_dictation_with_unsent_local, should_render_body_mirror,
     };
+    use crate::api::PutServerDraftOutcome;
 
     fn run(tone: DraftSyncTone, text: &str) -> DraftSyncRun {
         DraftSyncRun {
@@ -2603,7 +2805,10 @@ mod tests {
     fn sync_machine_defers_remote_and_dictation_updates_during_ime_composition() {
         let mut machine = DraftSyncMachine::new();
         let remote_v1 = snap("from phone");
-        assert!(machine.apply_remote_snapshot(Some(&remote_v1), Some(1)));
+        assert_eq!(
+            machine.apply_remote_snapshot(Some(&remote_v1), Some(1)),
+            RemoteDraftOutcome::Applied
+        );
         assert_eq!(machine.local(), &remote_v1);
         assert_eq!(machine.synced(), &remote_v1);
         assert_eq!(machine.synced_revision(), Some(1));
@@ -2611,7 +2816,10 @@ mod tests {
         assert_eq!(machine.set_composing(true), ComposingEndedOutcome::None);
         assert!(!should_render_body_mirror(true, "a", "ab"));
         let remote_v2 = snap("from phone v2");
-        assert!(!machine.apply_remote_snapshot(Some(&remote_v2), Some(2)));
+        assert_eq!(
+            machine.apply_remote_snapshot(Some(&remote_v2), Some(2)),
+            RemoteDraftOutcome::Ignored
+        );
         assert_eq!(machine.local().body, "from phone");
 
         assert_eq!(
@@ -2642,7 +2850,10 @@ mod tests {
     #[test]
     fn apply_server_dictation_body_never_erases_unsent_local_typing() {
         let mut machine = DraftSyncMachine::new();
-        assert!(machine.apply_remote_snapshot(Some(&snap("Hello")), Some(1)));
+        assert_eq!(
+            machine.apply_remote_snapshot(Some(&snap("Hello")), Some(1)),
+            RemoteDraftOutcome::Applied
+        );
         assert_eq!(
             machine.record_local_edit(snap("Hello!"), 200),
             DraftScheduleAction::ScheduleTimerMs(DRAFT_DEBOUNCE_MS)
@@ -2670,7 +2881,10 @@ mod tests {
     #[test]
     fn sync_machine_reconciles_conflicts_and_stops_retrying_permanent_4xx_errors() {
         let mut machine = DraftSyncMachine::new();
-        assert!(machine.apply_remote_snapshot(Some(&snap("old")), Some(3)));
+        assert_eq!(
+            machine.apply_remote_snapshot(Some(&snap("old")), Some(3)),
+            RemoteDraftOutcome::Applied
+        );
         machine.mark_cleared();
         assert_eq!(machine.synced_revision(), Some(3));
 
@@ -2692,103 +2906,462 @@ mod tests {
         assert_eq!(machine.on_save_error(600, false), Some(1_500));
     }
 
+    fn chat_target(target_id: &str) -> DraftSyncTarget {
+        DraftSyncTarget::new("proj-1", DraftScopeKindWire::ManagerChat, target_id)
+    }
+
     fn synced_machine(body: &str, revision: i64) -> DraftSyncMachine {
         let mut machine = DraftSyncMachine::new();
-        assert!(machine.apply_remote_snapshot(Some(&snap(body)), Some(revision)));
+        machine.switch_target(Some(chat_target("a")));
+        assert_eq!(
+            machine.apply_remote_snapshot(Some(&snap(body)), Some(revision)),
+            RemoteDraftOutcome::Applied
+        );
         machine
     }
 
-    #[test]
-    fn fetch_racing_send_clear_never_repastes_acknowledged_draft() {
-        let mut machine = DraftSyncMachine::new();
-        machine.mark_initialized_empty(None);
+    fn begin_send(machine: &mut DraftSyncMachine) -> Result<SendClearToken, &'static str> {
+        machine.begin_send_clear().ok_or("send has no draft target")
+    }
+
+    fn start_put(machine: &mut DraftSyncMachine, body: &str) {
         assert_eq!(
-            machine.record_local_edit(snap("ship it"), 0),
+            machine.record_local_edit(snap(body), 0),
             DraftScheduleAction::ScheduleTimerMs(DRAFT_DEBOUNCE_MS)
         );
-        assert_eq!(machine.on_timer_fired(), Some(snap("ship it")));
-        assert_eq!(machine.on_save_ack(&snap("ship it"), Some(5)), None);
+        assert_eq!(machine.on_timer_fired(), Some(snap(body)));
+    }
 
-        let send = machine.begin_send_clear();
-        assert!(!machine.apply_remote_snapshot(Some(&snap("ship it")), Some(5)));
-        assert!(machine.local().is_empty());
+    fn conflict_with(body: &str, revision: i64) -> PutServerDraftOutcome {
+        PutServerDraftOutcome::Conflict(ServerDraftConflictResponse {
+            code: String::from("draft_revision_conflict"),
+            message: String::from("Draft revision conflict."),
+            draft: Some(ServerDraftDto {
+                project_id: Some(String::from("proj-1")),
+                scope_kind: DraftScopeKindWire::ManagerChat,
+                target_id: String::from("a"),
+                body: body.to_owned(),
+                title: None,
+                attachment_ids: Vec::new(),
+                attachments: Vec::new(),
+                quotes: Vec::new(),
+                revision,
+                updated_at: 0,
+                updated_by_link_id: None,
+            }),
+            revision: Some(revision),
+        })
+    }
 
-        assert!(machine.finish_send_clear(send, None));
-        assert!(!machine.apply_remote_snapshot(Some(&snap("ship it")), Some(5)));
-        assert!(machine.local().is_empty());
+    fn saved_at(revision: i64) -> PutServerDraftOutcome {
+        PutServerDraftOutcome::Saved(PutServerDraftResponse {
+            draft: None,
+            revision: Some(revision),
+        })
+    }
 
-        assert!(machine.apply_remote_snapshot(Some(&snap("from phone")), Some(6)));
-        assert_eq!(machine.local(), &snap("from phone"));
+    const UNCONFIRMED: SendClearOutcome = SendClearOutcome::Sent {
+        cleared_revision: None,
+    };
+
+    const fn cleared_at(revision: i64) -> SendClearOutcome {
+        SendClearOutcome::Sent {
+            cleared_revision: Some(revision),
+        }
     }
 
     #[test]
-    fn fetch_racing_detached_put_cleanup_never_repastes_late_saved_draft() {
-        let mut machine = synced_machine("ship", 5);
+    fn fetch_racing_confirmed_send_clear_never_repastes_acknowledged_draft()
+    -> Result<(), &'static str> {
+        let mut machine = synced_machine("ship", 4);
+        start_put(&mut machine, "ship it");
+        assert_eq!(machine.on_save_ack(&snap("ship it"), Some(5)), None);
+
+        let send = begin_send(&mut machine)?;
         assert_eq!(
-            machine.record_local_edit(snap("ship it"), 0),
-            DraftScheduleAction::ScheduleTimerMs(DRAFT_DEBOUNCE_MS)
+            machine.apply_remote_snapshot(Some(&snap("ship it")), Some(5)),
+            RemoteDraftOutcome::Ignored
         );
-        assert_eq!(machine.on_timer_fired(), Some(snap("ship it")));
-
-        let send = machine.begin_send_clear();
-        let detached_put = machine.track_pending_clear();
-        assert!(!machine.apply_remote_snapshot(Some(&snap("ship it")), Some(6)));
-
-        assert!(!machine.finish_send_clear(send, None));
-        assert!(!machine.apply_remote_snapshot(Some(&snap("ship it")), Some(6)));
-
-        assert!(machine.finish_send_clear(detached_put, Some(6)));
-        assert!(!machine.apply_remote_snapshot(Some(&snap("ship it")), Some(6)));
         assert!(machine.local().is_empty());
 
-        assert!(machine.apply_remote_snapshot(Some(&snap("from phone")), Some(8)));
+        assert_eq!(
+            machine.finish_send_clear(send, cleared_at(6)),
+            SendClearFollowUp::RefetchActive
+        );
+        assert_eq!(
+            machine.apply_remote_snapshot(Some(&snap("ship it")), Some(5)),
+            RemoteDraftOutcome::Ignored
+        );
+        assert!(machine.local().is_empty());
+
+        assert_eq!(
+            machine.apply_remote_snapshot(Some(&snap("ship it")), Some(7)),
+            RemoteDraftOutcome::Applied
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sent_draft_at_newer_server_revision_is_discarded_once_instead_of_repasted()
+    -> Result<(), &'static str> {
+        let mut machine = synced_machine("ship it", 5);
+        let send = begin_send(&mut machine)?;
+        assert_eq!(
+            machine.finish_send_clear(send, UNCONFIRMED),
+            SendClearFollowUp::RefetchActive
+        );
+        assert_eq!(
+            machine.apply_remote_snapshot(Some(&snap("ship it")), Some(6)),
+            RemoteDraftOutcome::DiscardSentDraft { revision: 6 }
+        );
+        assert!(machine.local().is_empty());
+        assert_eq!(
+            machine.apply_remote_snapshot(Some(&snap("ship it")), Some(6)),
+            RemoteDraftOutcome::Ignored
+        );
+        assert_eq!(
+            machine.apply_remote_snapshot(Some(&snap("ship it")), Some(8)),
+            RemoteDraftOutcome::Applied
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lost_put_response_discards_sent_text_but_keeps_different_drafts() -> Result<(), &'static str>
+    {
+        for (remote, expected) in [
+            (
+                "ship it",
+                RemoteDraftOutcome::DiscardSentDraft { revision: 6 },
+            ),
+            ("from phone", RemoteDraftOutcome::Applied),
+        ] {
+            let mut machine = synced_machine("ship", 5);
+            start_put(&mut machine, "ship it");
+            let send = begin_send(&mut machine)?;
+            let detached_put = machine.track_pending_clear().ok_or("no detached PUT")?;
+            assert_eq!(
+                machine.finish_detached_put(detached_put, None),
+                SendClearFollowUp::None
+            );
+            assert_eq!(
+                machine.finish_send_clear(send, UNCONFIRMED),
+                SendClearFollowUp::RefetchActive
+            );
+            assert_eq!(
+                machine.apply_remote_snapshot(Some(&snap(remote)), Some(6)),
+                expected
+            );
+            assert!(!machine.needs_remote_refetch());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn same_text_is_kept_after_local_edit_empty_server_or_failed_send() -> Result<(), &'static str>
+    {
+        let mut edited = synced_machine("go", 5);
+        let edited_send = begin_send(&mut edited)?;
+        assert_eq!(
+            edited.finish_send_clear(edited_send, UNCONFIRMED),
+            SendClearFollowUp::RefetchActive
+        );
+        start_put(&mut edited, "next");
+        assert_eq!(edited.on_save_ack(&snap("next"), Some(7)), None);
+        assert_eq!(
+            edited.apply_remote_snapshot(Some(&snap("go")), Some(8)),
+            RemoteDraftOutcome::Applied
+        );
+
+        let mut emptied = synced_machine("go", 5);
+        let emptied_send = begin_send(&mut emptied)?;
+        assert_eq!(
+            emptied.finish_send_clear(emptied_send, UNCONFIRMED),
+            SendClearFollowUp::RefetchActive
+        );
+        assert_eq!(
+            emptied.apply_remote_snapshot(None, Some(6)),
+            RemoteDraftOutcome::Ignored
+        );
+        assert_eq!(
+            emptied.apply_remote_snapshot(Some(&snap("go")), Some(7)),
+            RemoteDraftOutcome::Applied
+        );
+
+        let mut failed = synced_machine("go", 5);
+        let failed_send = begin_send(&mut failed)?;
+        assert_eq!(
+            failed.finish_send_clear(failed_send, SendClearOutcome::NotSent),
+            SendClearFollowUp::None
+        );
+        assert_eq!(
+            failed.apply_remote_snapshot(Some(&snap("go")), Some(5)),
+            RemoteDraftOutcome::Applied
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn detached_put_conflict_discards_only_the_sent_draft() -> Result<(), &'static str> {
+        let mut machine = synced_machine("ship", 5);
+        start_put(&mut machine, "ship it");
+        let send = begin_send(&mut machine)?;
+        let detached_put = machine.track_pending_clear().ok_or("no detached PUT")?;
+        let discard = |outcome: &PutServerDraftOutcome| {
+            machine.detached_put_revision_to_discard(&detached_put, &snap("ship it"), outcome)
+        };
+        assert_eq!(discard(&conflict_with("from phone", 6)), None);
+        assert_eq!(discard(&conflict_with("ship it", 6)), Some(6));
+        assert_eq!(discard(&saved_at(6)), Some(6));
+
+        assert_eq!(
+            machine.finish_detached_put(detached_put, None),
+            SendClearFollowUp::None
+        );
+        assert_eq!(
+            machine.finish_send_clear(send, UNCONFIRMED),
+            SendClearFollowUp::RefetchActive
+        );
+        assert_eq!(
+            machine.apply_remote_snapshot(Some(&snap("from phone")), Some(6)),
+            RemoteDraftOutcome::Applied
+        );
+        assert_eq!(machine.local(), &snap("from phone"));
+        Ok(())
+    }
+
+    #[test]
+    fn detached_put_conflict_after_plain_clear_discards_the_cleared_draft()
+    -> Result<(), &'static str> {
+        let mut machine = synced_machine("/comp", 5);
+        start_put(&mut machine, "/compact");
+        machine.mark_cleared();
+        let detached_put = machine.track_pending_clear().ok_or("no detached PUT")?;
+        let discard = |outcome: &PutServerDraftOutcome| {
+            machine.detached_put_revision_to_discard(&detached_put, &snap("/compact"), outcome)
+        };
+        assert_eq!(discard(&conflict_with("/compact", 6)), Some(6));
+        assert_eq!(discard(&conflict_with("from phone", 6)), None);
+        Ok(())
+    }
+
+    #[test]
+    fn detached_put_never_discards_draft_restored_by_failed_send() -> Result<(), &'static str> {
+        let mut machine = synced_machine("ship", 5);
+        start_put(&mut machine, "ship it");
+        let send = begin_send(&mut machine)?;
+        let detached_put = machine.track_pending_clear().ok_or("no detached PUT")?;
+        assert_eq!(
+            machine.finish_send_clear(send, SendClearOutcome::NotSent),
+            SendClearFollowUp::None
+        );
+        for outcome in [conflict_with("ship it", 6), saved_at(6)] {
+            assert_eq!(
+                machine.detached_put_revision_to_discard(&detached_put, &snap("ship it"), &outcome),
+                None
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fetch_racing_detached_put_cleanup_never_repastes_late_saved_draft()
+    -> Result<(), &'static str> {
+        let mut machine = synced_machine("ship", 5);
+        start_put(&mut machine, "ship it");
+
+        let send = begin_send(&mut machine)?;
+        let detached_put = machine.track_pending_clear().ok_or("no detached PUT")?;
+        assert_eq!(
+            machine.apply_remote_snapshot(Some(&snap("ship it")), Some(6)),
+            RemoteDraftOutcome::Ignored
+        );
+        assert_eq!(
+            machine.finish_send_clear(send, UNCONFIRMED),
+            SendClearFollowUp::None
+        );
+        assert_eq!(
+            machine.apply_remote_snapshot(Some(&snap("ship it")), Some(6)),
+            RemoteDraftOutcome::Ignored
+        );
+        assert_eq!(
+            machine.finish_detached_put(detached_put, Some(6)),
+            SendClearFollowUp::RefetchActive
+        );
+        assert_eq!(
+            machine.apply_remote_snapshot(None, Some(7)),
+            RemoteDraftOutcome::Ignored
+        );
+        assert_eq!(
+            machine.apply_remote_snapshot(Some(&snap("ship it")), Some(6)),
+            RemoteDraftOutcome::Ignored
+        );
+        assert!(machine.local().is_empty());
+        assert_eq!(
+            machine.apply_remote_snapshot(Some(&snap("from phone")), Some(8)),
+            RemoteDraftOutcome::Applied
+        );
+        Ok(())
     }
 
     #[test]
     fn plain_clear_rejects_cleared_revision() {
         let mut machine = synced_machine("done", 3);
         machine.mark_cleared();
-        assert!(!machine.apply_remote_snapshot(Some(&snap("done")), Some(3)));
-        assert!(machine.apply_remote_snapshot(Some(&snap("next")), Some(4)));
+        assert_eq!(
+            machine.apply_remote_snapshot(Some(&snap("done")), Some(3)),
+            RemoteDraftOutcome::Ignored
+        );
+        assert_eq!(
+            machine.apply_remote_snapshot(Some(&snap("next")), Some(4)),
+            RemoteDraftOutcome::Applied
+        );
     }
 
     #[test]
-    fn switching_target_mid_send_leaves_new_target_unaffected() {
+    fn returning_to_target_mid_send_withholds_the_sent_draft() -> Result<(), &'static str> {
         let mut machine = synced_machine("sent in a", 9);
-        let send_in_a = machine.begin_send_clear();
-        machine.reset();
-        assert!(machine.apply_remote_snapshot(Some(&snap("draft in b")), Some(1)));
-
-        let send_in_b = machine.begin_send_clear();
-        assert!(!machine.finish_send_clear(send_in_a, Some(9)));
-        assert!(!machine.apply_remote_snapshot(Some(&snap("draft in b")), Some(2)));
-        assert!(machine.finish_send_clear(send_in_b, None));
-        assert!(machine.apply_remote_snapshot(Some(&snap("newer in b")), Some(3)));
+        let send_in_a = begin_send(&mut machine)?;
+        machine.switch_target(Some(chat_target("b")));
+        assert_eq!(
+            machine.apply_remote_snapshot(Some(&snap("draft in b")), Some(1)),
+            RemoteDraftOutcome::Applied
+        );
+        machine.switch_target(Some(chat_target("a")));
+        assert_eq!(
+            machine.apply_remote_snapshot(Some(&snap("sent in a")), Some(9)),
+            RemoteDraftOutcome::Ignored
+        );
+        assert!(machine.local().is_empty());
+        assert_eq!(
+            machine.finish_send_clear(send_in_a, cleared_at(10)),
+            SendClearFollowUp::RefetchActive
+        );
+        assert_eq!(
+            machine.apply_remote_snapshot(Some(&snap("sent in a")), Some(9)),
+            RemoteDraftOutcome::Ignored
+        );
+        assert_eq!(
+            machine.apply_remote_snapshot(Some(&snap("from phone")), Some(11)),
+            RemoteDraftOutcome::Applied
+        );
+        Ok(())
     }
 
     #[test]
-    fn save_conflict_against_sent_draft_keeps_local_text_and_never_repastes() {
+    fn send_settling_for_a_parked_target_leaves_the_active_target_unaffected()
+    -> Result<(), &'static str> {
+        let mut machine = synced_machine("sent in a", 9);
+        let send_in_a = begin_send(&mut machine)?;
+        machine.switch_target(Some(chat_target("b")));
+        assert_eq!(
+            machine.apply_remote_snapshot(Some(&snap("draft in b")), Some(1)),
+            RemoteDraftOutcome::Applied
+        );
+        let send_in_b = begin_send(&mut machine)?;
+        assert_eq!(
+            machine.finish_send_clear(send_in_a, UNCONFIRMED),
+            SendClearFollowUp::ReconcileParked(chat_target("a"))
+        );
+        assert_eq!(
+            machine.reconcile_parked_send(&chat_target("a"), Some(&snap("sent in a")), Some(10)),
+            Some(10)
+        );
+        assert_eq!(
+            machine.apply_remote_snapshot(Some(&snap("draft in b")), Some(2)),
+            RemoteDraftOutcome::Ignored
+        );
+        assert_eq!(
+            machine.finish_send_clear(send_in_b, cleared_at(3)),
+            SendClearFollowUp::RefetchActive
+        );
+        machine.switch_target(Some(chat_target("a")));
+        assert_eq!(
+            machine.apply_remote_snapshot(Some(&snap("sent in a")), Some(10)),
+            RemoteDraftOutcome::Ignored
+        );
+        assert_eq!(
+            machine.apply_remote_snapshot(Some(&snap("sent in a")), Some(12)),
+            RemoteDraftOutcome::Applied
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn withheld_remote_draft_survives_failed_refetch_and_rapid_second_send()
+    -> Result<(), &'static str> {
+        let mut machine = synced_machine("first", 5);
+        let first = begin_send(&mut machine)?;
+        assert_eq!(
+            machine.apply_remote_snapshot(Some(&snap("from phone")), Some(7)),
+            RemoteDraftOutcome::Ignored
+        );
+        assert!(!machine.needs_remote_refetch());
+        assert_eq!(
+            machine.finish_send_clear(first, cleared_at(6)),
+            SendClearFollowUp::RefetchActive
+        );
+        assert!(machine.needs_remote_refetch());
+
+        assert_eq!(
+            machine.record_local_edit(snap("second"), 0),
+            DraftScheduleAction::ScheduleTimerMs(DRAFT_DEBOUNCE_MS)
+        );
+        let second = begin_send(&mut machine)?;
+        assert_eq!(
+            machine.finish_send_clear(second, UNCONFIRMED),
+            SendClearFollowUp::RefetchActive
+        );
+        assert_eq!(
+            machine.apply_remote_snapshot(Some(&snap("from phone")), Some(7)),
+            RemoteDraftOutcome::Applied
+        );
+        assert!(!machine.needs_remote_refetch());
+        Ok(())
+    }
+
+    #[test]
+    fn keepalive_save_advances_the_revision_used_by_the_next_send() {
+        let mut machine = synced_machine("ship", 5);
+        start_put(&mut machine, "ship i");
+        assert_eq!(
+            machine.record_local_edit(snap("ship it"), 1),
+            DraftScheduleAction::WaitForInFlight
+        );
+        machine.on_keepalive_saved(&snap("ship it"), Some(6));
+        assert_eq!(machine.synced_revision(), Some(6));
+        assert!(!machine.has_unsynced_changes());
+        machine.on_keepalive_saved(&snap("older"), Some(4));
+        assert_eq!(machine.synced(), &snap("ship it"));
+    }
+
+    #[test]
+    fn save_conflict_against_sent_draft_keeps_local_text_and_never_repastes()
+    -> Result<(), &'static str> {
         let mut emptied = synced_machine("sent", 5);
-        let emptied_send = emptied.begin_send_clear();
+        let emptied_send = begin_send(&mut emptied)?;
         assert_eq!(
             emptied.on_save_conflict(Some(&snap("sent")), Some(6), true),
             ConflictResolution::Synced
         );
         assert!(emptied.local().is_empty());
-        assert!(emptied.finish_send_clear(emptied_send, None));
+        assert_eq!(
+            emptied.finish_send_clear(emptied_send, UNCONFIRMED),
+            SendClearFollowUp::RefetchActive
+        );
 
         let mut restored = synced_machine("sent", 5);
-        let restored_send = restored.begin_send_clear();
-        assert_eq!(
-            restored.record_local_edit(snap("sent"), 0),
-            DraftScheduleAction::ScheduleTimerMs(DRAFT_DEBOUNCE_MS)
-        );
-        assert_eq!(restored.flush_now(), Some(snap("sent")));
+        let restored_send = begin_send(&mut restored)?;
+        start_put(&mut restored, "sent");
         assert_eq!(
             restored.on_save_conflict(Some(&snap("sent")), Some(6), true),
             ConflictResolution::RetryLocal(snap("sent"))
         );
-        assert!(restored.finish_send_clear(restored_send, None));
+        assert_eq!(
+            restored.finish_send_clear(restored_send, UNCONFIRMED),
+            SendClearFollowUp::RefetchActive
+        );
+        Ok(())
     }
 
     #[test]

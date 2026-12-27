@@ -179,8 +179,9 @@ fn reconcile_launcher_target(
 ) -> Option<LauncherTarget> {
     current
         .filter(|target| {
-            let awaiting_refresh = targets.loading && matches!(target, LauncherTarget::Worktree(_));
-            !project_switched && (awaiting_refresh || targets.contains(target))
+            let list_may_be_stale = (targets.loading || targets.has_error)
+                && matches!(target, LauncherTarget::Worktree(_));
+            !project_switched && (list_may_be_stale || targets.contains(target))
         })
         .or_else(|| targets.default_target())
 }
@@ -1563,14 +1564,17 @@ mod tests {
     #[test]
     fn created_worktree_stays_selected_until_the_refreshed_list_arrives() {
         let created = Some(LauncherTarget::Worktree(String::from("wt-new")));
-        let refreshing = LauncherTargets {
-            loading: true,
-            ..local_targets(&[])
-        };
-        assert_eq!(
-            reconcile_launcher_target(created.clone(), false, refreshing),
-            created
-        );
+        for (loading, has_error) in [(true, false), (false, true)] {
+            let unlisted = LauncherTargets {
+                loading,
+                has_error,
+                ..local_targets(&[])
+            };
+            assert_eq!(
+                reconcile_launcher_target(created.clone(), false, unlisted),
+                created
+            );
+        }
         let refreshed = [sample_worktree("wt-new", false)];
         assert_eq!(
             reconcile_launcher_target(created.clone(), false, local_targets(&refreshed)),

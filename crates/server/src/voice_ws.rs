@@ -479,15 +479,6 @@ async fn listen<S: ActiveVoiceSession>(
                 session.cancel();
                 return DictationEnd::ServerShutdown;
             }
-            delta = session.next_delta() => {
-                let Some(text) = delta else {
-                    return ended_without_stop(session).await;
-                };
-                if let Err(end) = deliver_transcript(sink, context, target, text).await {
-                    session.cancel();
-                    return end;
-                }
-            }
             frame = stream.next() => match read_frame(frame) {
                 ClientFrame::Audio(frame) => {
                     if let Err(failure) = push_pcm(&session, &frame) {
@@ -520,6 +511,15 @@ async fn listen<S: ActiveVoiceSession>(
                     return DictationEnd::ClientLeft;
                 }
             },
+            delta = session.next_delta() => {
+                let Some(text) = delta else {
+                    return ended_without_stop(session).await;
+                };
+                if let Err(end) = deliver_transcript(sink, context, target, text).await {
+                    session.cancel();
+                    return end;
+                }
+            }
         }
     }
 }
@@ -545,15 +545,6 @@ async fn finish_dictation<S: ActiveVoiceSession>(
                 session.cancel();
                 return DictationEnd::ServerShutdown;
             }
-            delta = session.next_delta() => {
-                let Some(text) = delta else {
-                    break;
-                };
-                if let Err(end) = deliver_transcript(sink, context, target, text).await {
-                    session.cancel();
-                    return end;
-                }
-            }
             frame = stream.next() => match read_frame(frame) {
                 ClientFrame::Control(VoiceClientMessage::Cancel) => {
                     session.cancel();
@@ -577,6 +568,15 @@ async fn finish_dictation<S: ActiveVoiceSession>(
                 | ClientFrame::Audio(_)
                 | ClientFrame::Ignored => {}
             },
+            delta = session.next_delta() => {
+                let Some(text) = delta else {
+                    break;
+                };
+                if let Err(end) = deliver_transcript(sink, context, target, text).await {
+                    session.cancel();
+                    return end;
+                }
+            }
         }
     }
     match session.join().await {
@@ -1024,8 +1024,11 @@ mod tests {
     }
 
     impl FakeVoiceSession {
-        fn new(on_audio: Vec<&str>, on_flush: Vec<&str>) -> Self {
+        fn new(already_recognized: Vec<&str>, on_audio: Vec<&str>, on_flush: Vec<&str>) -> Self {
             let (tx, rx) = unbounded_channel();
+            for delta in already_recognized {
+                assert!(tx.send(delta.to_owned()).is_ok());
+            }
             Self {
                 scripted_on_audio: Mutex::new(on_audio.into_iter().map(str::to_owned).collect()),
                 flush_deltas: Mutex::new(on_flush.into_iter().map(str::to_owned).collect()),
@@ -1430,6 +1433,7 @@ mod tests {
         actor_link_id: AccessLinkId,
         initial_offset: Option<usize>,
         initial_base_revision: Option<i64>,
+        already_recognized: Vec<&'static str>,
         on_audio: Vec<&'static str>,
         on_flush: Vec<&'static str>,
         shutdown: CancellationToken,
@@ -1444,10 +1448,12 @@ mod tests {
             actor_link_id,
             initial_offset,
             initial_base_revision,
+            already_recognized,
             on_audio,
             on_flush,
             shutdown,
         } = config;
+        let already_recognized = Arc::new(already_recognized);
         let on_audio = Arc::new(on_audio);
         let on_flush = Arc::new(on_flush);
         let fake_route = Router::new().route(
@@ -1455,6 +1461,7 @@ mod tests {
             get(move |upgrade: WebSocketUpgrade| {
                 let ctx = Arc::clone(&ctx);
                 let key = key.clone();
+                let already_recognized = Arc::clone(&already_recognized);
                 let on_audio = Arc::clone(&on_audio);
                 let on_flush = Arc::clone(&on_flush);
                 async move {
@@ -1478,6 +1485,7 @@ mod tests {
                         {
                             Ok(_) => {
                                 let session = FakeVoiceSession::new(
+                                    already_recognized.iter().copied().collect(),
                                     on_audio.iter().copied().collect(),
                                     on_flush.iter().copied().collect(),
                                 );
@@ -1582,6 +1590,7 @@ mod tests {
             actor_link_id: owner_link_id,
             initial_offset: Some(5),
             initial_base_revision: Some(1),
+            already_recognized: Vec::new(),
             on_audio: vec!["world", "Hey", "tail"],
             on_flush: vec![" there"],
             shutdown: server.shutdown.clone(),
@@ -1674,6 +1683,7 @@ mod tests {
             actor_link_id: owner_link_id,
             initial_offset: Some(0),
             initial_base_revision: Some(0),
+            already_recognized: Vec::new(),
             on_audio: vec!["first"],
             on_flush: vec![" second", " third"],
             shutdown: server.shutdown.clone(),
@@ -1724,6 +1734,82 @@ mod tests {
 
         server.shutdown.cancel();
         fake_task.await?;
+        server.finish().await
+    }
+
+    async fn send_in_one_write(
+        ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+        messages: &[VoiceClientMessage],
+    ) -> Result<(), Box<dyn Error>> {
+        for message in messages {
+            ws.feed(WsMessage::Text(serde_json::to_string(message)?.into()))
+                .await?;
+        }
+        ws.flush().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn waiting_cancel_wins_over_ready_transcript_while_listening_and_finishing()
+    -> Result<(), Box<dyn Error>> {
+        let server = VoiceTestServer::start("bs-voice-cancel-first").await?;
+        let pid = server.create_project("proj-dict-cancel")?;
+        let (owner_link_id, _) = server.redeem_role_cookie(server.owner_role_id()?).await?;
+        let start = VoiceClientMessage::Start {
+            sample_rate: 16_000,
+            insert_offset: Some(0),
+        };
+
+        for (target_id, already_recognized, on_flush, messages) in [
+            (
+                "listening",
+                vec!["late words"],
+                Vec::new(),
+                vec![start, VoiceClientMessage::Cancel],
+            ),
+            (
+                "finishing",
+                Vec::new(),
+                vec!["late words"],
+                vec![start, VoiceClientMessage::Stop, VoiceClientMessage::Cancel],
+            ),
+        ] {
+            let key = DraftKey::new(pid.clone(), DraftScopeKind::ManagerChat, target_id);
+            let endpoint_shutdown = server.shutdown.child_token();
+            let (fake_addr, fake_task) =
+                spawn_fake_dictation_endpoint(FakeDictationEndpointConfig {
+                    ctx: Arc::clone(&server.fixture.context),
+                    key: key.clone(),
+                    actor_link_id: owner_link_id,
+                    initial_offset: Some(0),
+                    initial_base_revision: Some(0),
+                    already_recognized,
+                    on_audio: Vec::new(),
+                    on_flush,
+                    shutdown: endpoint_shutdown.clone(),
+                })
+                .await?;
+            let (mut ws, _) =
+                tokio_tungstenite::connect_async(format!("ws://{fake_addr}/test-dictate")).await?;
+            send_in_one_write(&mut ws, &messages).await?;
+
+            let mut received = Vec::new();
+            while let Some(frame) = ws.next().await {
+                match frame? {
+                    WsMessage::Text(text) => {
+                        received.push(serde_json::from_str::<VoiceServerMessage>(text.as_str())?);
+                    }
+                    WsMessage::Close(_) => break,
+                    _ => {}
+                }
+            }
+            assert_eq!(received, vec![VoiceServerMessage::Listening], "{target_id}");
+            assert_eq!(server.fixture.context.store.get_draft(&key)?, None);
+            drop(ws);
+            endpoint_shutdown.cancel();
+            fake_task.await?;
+        }
+
         server.finish().await
     }
 }

@@ -324,6 +324,9 @@ impl ScrollRestoreHandle {
             }
             if let Ok(timer) = set_timeout_with_handle(
                 move || {
+                    if !handle.save_timer.is_disposed() {
+                        handle.save_timer.set_value(None);
+                    }
                     handle.flush_for_key(&expected_key);
                 },
                 Duration::from_millis(SCROLL_SAVE_DEBOUNCE_MS),
@@ -331,6 +334,16 @@ impl ScrollRestoreHandle {
                 *slot = Some(timer);
             }
         });
+    }
+
+    pub fn on_content_resized(self) {
+        let save_is_scheduled = self
+            .save_timer
+            .try_with_value(Option::is_some)
+            .unwrap_or(false);
+        if !save_is_scheduled {
+            self.on_scroll();
+        }
     }
 
     pub fn on_user_interact(self) {

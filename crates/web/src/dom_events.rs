@@ -7,7 +7,7 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::spawn_local;
-use web_sys::{AddEventListenerOptions, Event, EventTarget, HtmlElement, PointerEvent};
+use web_sys::{AddEventListenerOptions, Element, Event, EventTarget, HtmlElement, PointerEvent};
 
 use crate::float_convert::float_to_u32;
 
@@ -25,6 +25,21 @@ pub fn has_open_modal_dialog() -> bool {
         .and_then(|win| win.document())
         .and_then(|doc| doc.query_selector("[role='dialog']").ok().flatten())
         .is_some()
+}
+
+pub fn is_editable_target(target: Option<EventTarget>) -> bool {
+    let Some(el) = target.and_then(|t| t.dyn_into::<Element>().ok()) else {
+        return false;
+    };
+    let tag = el.tag_name();
+    if tag.eq_ignore_ascii_case("INPUT")
+        || tag.eq_ignore_ascii_case("TEXTAREA")
+        || tag.eq_ignore_ascii_case("SELECT")
+    {
+        return true;
+    }
+    el.dyn_ref::<HtmlElement>()
+        .is_some_and(HtmlElement::is_content_editable)
 }
 
 pub fn update_rim_pointer(event: &PointerEvent) {

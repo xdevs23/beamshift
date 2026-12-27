@@ -19,6 +19,8 @@ use crate::timer::BrowserTimer;
 
 const STALL_NOTICE_MS: i32 = 8_000;
 const STALL_GIVE_UP_MS: i32 = 25_000;
+const RESPONSE_STALL_NOTICE_MS: i32 = 15_000;
+const RESPONSE_GIVE_UP_MS: i32 = 90_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UploadProgressHealth {
@@ -404,9 +406,16 @@ enum SilenceVerdict {
     GiveUp,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadStage {
+    SendingBytes,
+    WaitingForResponse,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct UploadStallTracker {
     bytes_loaded: f64,
+    stage: UploadStage,
     health: UploadProgressHealth,
 }
 
@@ -414,15 +423,25 @@ impl UploadStallTracker {
     const fn new() -> Self {
         Self {
             bytes_loaded: 0.0,
+            stage: UploadStage::SendingBytes,
             health: UploadProgressHealth::Active,
         }
     }
 
     const fn allowed_silence_ms(self) -> i32 {
+        let (notice_ms, give_up_ms) = match self.stage {
+            UploadStage::SendingBytes => (STALL_NOTICE_MS, STALL_GIVE_UP_MS),
+            UploadStage::WaitingForResponse => (RESPONSE_STALL_NOTICE_MS, RESPONSE_GIVE_UP_MS),
+        };
         match self.health {
-            UploadProgressHealth::Active => STALL_NOTICE_MS,
-            UploadProgressHealth::Stalled => STALL_GIVE_UP_MS - STALL_NOTICE_MS,
+            UploadProgressHealth::Active => notice_ms,
+            UploadProgressHealth::Stalled => give_up_ms - notice_ms,
         }
+    }
+
+    const fn record_all_bytes_sent(&mut self) {
+        self.stage = UploadStage::WaitingForResponse;
+        self.health = UploadProgressHealth::Active;
     }
 
     fn record_loaded(&mut self, loaded: f64) -> bool {
@@ -491,6 +510,11 @@ impl UploadWatchdog {
         advanced
     }
 
+    fn record_all_bytes_sent(&mut self) {
+        self.tracker.record_all_bytes_sent();
+        self.arm();
+    }
+
     fn record_silence(&mut self) -> SilenceVerdict {
         let verdict = self.tracker.record_silence();
         if verdict == SilenceVerdict::Stalled {
@@ -543,9 +567,9 @@ pub(crate) struct StreamingFileUpload {
     xhr: XmlHttpRequest,
     watchdog: Rc<RefCell<UploadWatchdog>>,
     _on_progress: Closure<dyn FnMut(ProgressEvent)>,
+    _on_all_bytes_sent: Closure<dyn FnMut()>,
     _on_load: Closure<dyn FnMut()>,
     _on_connection_lost: Closure<dyn FnMut()>,
-    _on_timeout: Closure<dyn FnMut()>,
 }
 
 impl StreamingFileUpload {
@@ -569,24 +593,24 @@ impl StreamingFileUpload {
             stuck_completion.give_up();
         })?;
 
+        let on_all_bytes_sent_cb = all_bytes_sent_handler(&watchdog, Rc::clone(&on_health));
         let on_progress_cb = progress_handler(&watchdog, on_health, file.size(), on_progress);
         let on_load_cb = completion.finish_handler(&watchdog, |xhr| Ok(read_upload_response(xhr)?));
         let on_connection_lost_cb =
             completion.finish_handler(&watchdog, |_| Err(ClientApiError::Network.into()));
-        let on_timeout_cb = completion.finish_handler(&watchdog, |_| Err(UploadError::Stalled));
         upload.set_onprogress(Some(on_progress_cb.as_ref().unchecked_ref()));
+        upload.set_onload(Some(on_all_bytes_sent_cb.as_ref().unchecked_ref()));
         xhr.set_onload(Some(on_load_cb.as_ref().unchecked_ref()));
         xhr.set_onerror(Some(on_connection_lost_cb.as_ref().unchecked_ref()));
         xhr.set_onabort(Some(on_connection_lost_cb.as_ref().unchecked_ref()));
-        xhr.set_ontimeout(Some(on_timeout_cb.as_ref().unchecked_ref()));
 
         let request = Self {
             xhr,
             watchdog,
             _on_progress: on_progress_cb,
+            _on_all_bytes_sent: on_all_bytes_sent_cb,
             _on_load: on_load_cb,
             _on_connection_lost: on_connection_lost_cb,
-            _on_timeout: on_timeout_cb,
         };
         request
             .xhr
@@ -602,9 +626,11 @@ impl Drop for StreamingFileUpload {
         self.xhr.set_onload(None);
         self.xhr.set_onerror(None);
         self.xhr.set_onabort(None);
-        self.xhr.set_ontimeout(None);
         match self.xhr.upload() {
-            Ok(upload) => upload.set_onprogress(None),
+            Ok(upload) => {
+                upload.set_onprogress(None);
+                upload.set_onload(None);
+            }
             Err(cause) => warn_attachment_failure("upload progress detach", &cause),
         }
         if self.xhr.ready_state() != XmlHttpRequest::DONE {
@@ -654,6 +680,17 @@ fn progress_handler(
     })
 }
 
+fn all_bytes_sent_handler(
+    watchdog: &Rc<RefCell<UploadWatchdog>>,
+    on_health: Rc<dyn Fn(UploadProgressHealth)>,
+) -> Closure<dyn FnMut()> {
+    let watchdog = Rc::clone(watchdog);
+    Closure::new(move || {
+        watchdog.borrow_mut().record_all_bytes_sent();
+        on_health(UploadProgressHealth::Active);
+    })
+}
+
 fn abort_upload(xhr: &XmlHttpRequest) {
     if let Err(cause) = xhr.abort() {
         warn_attachment_failure("upload cancel", &cause);
@@ -691,7 +728,8 @@ fn warn_attachment_failure(step: &'static str, cause: &JsValue) {
 #[cfg(test)]
 mod tests {
     use super::{
-        STALL_GIVE_UP_MS, STALL_NOTICE_MS, SilenceVerdict, UploadProgressHealth, UploadStallTracker,
+        RESPONSE_GIVE_UP_MS, RESPONSE_STALL_NOTICE_MS, STALL_GIVE_UP_MS, STALL_NOTICE_MS,
+        SilenceVerdict, UploadProgressHealth, UploadStallTracker,
     };
 
     #[test]
@@ -721,5 +759,24 @@ mod tests {
         assert!(tracker.record_loaded(513.0));
         assert_eq!(tracker.health, UploadProgressHealth::Active);
         assert_eq!(tracker.record_silence(), SilenceVerdict::Stalled);
+    }
+
+    #[test]
+    fn fully_sent_upload_waits_longer_for_the_server_before_it_is_given_up() {
+        let mut tracker = UploadStallTracker::new();
+        assert!(tracker.record_loaded(512.0));
+        assert_eq!(tracker.record_silence(), SilenceVerdict::Stalled);
+
+        tracker.record_all_bytes_sent();
+        assert_eq!(tracker.health, UploadProgressHealth::Active);
+        let notice_after = tracker.allowed_silence_ms();
+        assert_eq!(notice_after, RESPONSE_STALL_NOTICE_MS);
+        assert_eq!(tracker.record_silence(), SilenceVerdict::Stalled);
+        assert_eq!(
+            notice_after + tracker.allowed_silence_ms(),
+            RESPONSE_GIVE_UP_MS
+        );
+        assert_eq!(tracker.record_silence(), SilenceVerdict::GiveUp);
+        assert!(tracker.allowed_silence_ms() > STALL_GIVE_UP_MS);
     }
 }

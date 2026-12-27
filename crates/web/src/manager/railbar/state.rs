@@ -8,11 +8,11 @@ use leptos::html::Button;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
-use web_sys::{Element, EventTarget, HtmlElement, KeyboardEvent};
+use web_sys::{EventTarget, HtmlElement, KeyboardEvent};
 
 use crate::chat_role::ChatScope;
 use crate::client_state::ManagerRailMode;
-use crate::dom_events::has_open_modal_dialog;
+use crate::dom_events::{has_open_modal_dialog, is_editable_target};
 use crate::manager::composer::ComposerPopover;
 use crate::manager::railbar::RailbarCtx;
 use crate::manager::railbar::delete_flow::{PendingDelete, RailbarDeleteController};
@@ -81,21 +81,6 @@ impl Drop for ShortcutKeydownGuard {
             web_sys::console::warn_2(&"railbar keydown listener removal failed".into(), &err);
         }
     }
-}
-
-fn is_editable_target(target: Option<EventTarget>) -> bool {
-    let Some(el) = target.and_then(|t| t.dyn_into::<Element>().ok()) else {
-        return false;
-    };
-    let tag = el.tag_name();
-    if tag.eq_ignore_ascii_case("INPUT")
-        || tag.eq_ignore_ascii_case("TEXTAREA")
-        || tag.eq_ignore_ascii_case("SELECT")
-    {
-        return true;
-    }
-    el.dyn_ref::<HtmlElement>()
-        .is_some_and(HtmlElement::is_content_editable)
 }
 
 pub(super) fn hidden_ids_for_scope(

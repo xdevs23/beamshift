@@ -1283,8 +1283,16 @@ async fn execute_request(
     url: &str,
     json_body: Option<&str>,
 ) -> Result<Response, ClientApiError> {
+    await_response(start_request(&RequestInit::new(), method, url, json_body)?).await
+}
+
+fn start_request(
+    init: &RequestInit,
+    method: &str,
+    url: &str,
+    json_body: Option<&str>,
+) -> Result<JsFuture, ClientApiError> {
     let window = web_sys::window().ok_or(ClientApiError::NoWindow)?;
-    let init = RequestInit::new();
     init.set_method(method);
     init.set_mode(RequestMode::SameOrigin);
 
@@ -1301,11 +1309,12 @@ async fn execute_request(
     init.set_headers(&headers);
 
     let request =
-        Request::new_with_str_and_init(url, &init).map_err(|_| ClientApiError::RequestBuild)?;
-    let promise = window.fetch_with_request(&request);
-    let raw = JsFuture::from(promise)
-        .await
-        .map_err(|_| ClientApiError::Network)?;
+        Request::new_with_str_and_init(url, init).map_err(|_| ClientApiError::RequestBuild)?;
+    Ok(JsFuture::from(window.fetch_with_request(&request)))
+}
+
+async fn await_response(pending: JsFuture) -> Result<Response, ClientApiError> {
+    let raw = pending.await.map_err(|_| ClientApiError::Network)?;
     raw.dyn_into::<Response>()
         .map_err(|_| ClientApiError::InvalidResponse)
 }
@@ -1479,7 +1488,13 @@ pub async fn put_server_draft(
         .ok_or(ClientApiError::RequestBuild)?;
     let encoded = serde_json::to_string(payload).map_err(|_| ClientApiError::RequestBuild)?;
     let response = execute_request("PUT", &url, Some(&encoded)).await?;
-    let text = read_text(&response).await?;
+    read_put_server_draft_outcome(&response).await
+}
+
+async fn read_put_server_draft_outcome(
+    response: &Response,
+) -> Result<PutServerDraftOutcome, ClientApiError> {
+    let text = read_text(response).await?;
     if response.status() == StatusCode::CONFLICT.as_u16() {
         let conflict: ServerDraftConflictResponse =
             serde_json::from_str(&text).map_err(|_| ClientApiError::InvalidResponse)?;
@@ -1495,19 +1510,26 @@ pub async fn put_server_draft(
 
 const KEEPALIVE_MAX_BODY_BYTES: usize = 60_000;
 
-pub fn put_server_draft_keepalive(project_id: Option<&str>, payload: &PutServerDraftRequest) {
-    let Some(window) = web_sys::window() else {
-        return;
-    };
-    let Ok(encoded) = serde_json::to_string(payload) else {
-        return;
-    };
-    let Some(url) = server_draft_base_url(project_id, payload.scope_kind) else {
-        return;
-    };
+#[must_use]
+pub struct KeepaliveDraftPut {
+    response: JsFuture,
+}
+
+impl KeepaliveDraftPut {
+    pub async fn outcome(self) -> Result<PutServerDraftOutcome, ClientApiError> {
+        let response = await_response(self.response).await?;
+        read_put_server_draft_outcome(&response).await
+    }
+}
+
+pub fn start_server_draft_keepalive_put(
+    project_id: Option<&str>,
+    payload: &PutServerDraftRequest,
+) -> Result<KeepaliveDraftPut, ClientApiError> {
+    let url = server_draft_base_url(project_id, payload.scope_kind)
+        .ok_or(ClientApiError::RequestBuild)?;
+    let encoded = serde_json::to_string(payload).map_err(|_| ClientApiError::RequestBuild)?;
     let init = RequestInit::new();
-    init.set_method("PUT");
-    init.set_mode(RequestMode::SameOrigin);
     if encoded.len() <= KEEPALIVE_MAX_BODY_BYTES
         && let Err(err) = js_sys::Reflect::set(
             init.as_ref(),
@@ -1517,19 +1539,9 @@ pub fn put_server_draft_keepalive(project_id: Option<&str>, payload: &PutServerD
     {
         web_sys::console::warn_2(&"keepalive flag failed".into(), &err);
     }
-    let Ok(headers) = Headers::new() else {
-        return;
-    };
-    if headers.set("Accept", "application/json").is_err()
-        || headers.set("Content-Type", "application/json").is_err()
-    {
-        return;
-    }
-    init.set_headers(&headers);
-    init.set_body(&JsValue::from_str(&encoded));
-    if let Ok(request) = Request::new_with_str_and_init(&url, &init) {
-        drop(window.fetch_with_request(&request));
-    }
+    Ok(KeepaliveDraftPut {
+        response: start_request(&init, "PUT", &url, Some(&encoded))?,
+    })
 }
 
 pub async fn delete_server_draft(

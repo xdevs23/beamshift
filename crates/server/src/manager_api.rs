@@ -1728,7 +1728,7 @@ async fn maybe_direct_steer_message(
     if !should_direct_steer {
         return Ok(None);
     }
-    let Some(steered_response) = try_send_direct_steer(
+    let Some(mut steered_response) = try_send_direct_steer(
         session,
         context,
         DirectSteerInput {
@@ -1747,7 +1747,7 @@ async fn maybe_direct_steer_message(
     else {
         return Ok(None);
     };
-    clear_sent_conversation_draft_best_effort(
+    steered_response.cleared_draft_revision = clear_sent_conversation_draft_best_effort(
         &context.store,
         &context.bus,
         ClearSentDraftTarget {
@@ -1833,7 +1833,7 @@ async fn send_message_for_kind(
     });
 
     let project_id_for_draft = project_id.clone();
-    let response = run_storage(&context.store, move |store| {
+    let mut response = run_storage(&context.store, move |store| {
         commit_send_message(
             store,
             &harnesses,
@@ -1852,7 +1852,7 @@ async fn send_message_for_kind(
     })
     .await?;
 
-    clear_sent_conversation_draft_best_effort(
+    response.cleared_draft_revision = clear_sent_conversation_draft_best_effort(
         &context.store,
         &context.bus,
         ClearSentDraftTarget {
@@ -2005,6 +2005,7 @@ async fn commit_direct_steered_message(
             conversation_id: conv_id.as_i64(),
             block_id: block_id.as_i64(),
             queued: false,
+            cleared_draft_revision: None,
         })
     })
     .await;
@@ -2813,6 +2814,7 @@ fn commit_new_conversation_send(
             conversation_id: conversation.id.as_i64(),
             block_id: block_id.as_i64(),
             queued: false,
+            cleared_draft_revision: None,
         });
     }
 
@@ -2837,6 +2839,7 @@ fn commit_new_conversation_send(
                     conversation_id: conversation.id.as_i64(),
                     block_id: block_id.as_i64(),
                     queued: false,
+                    cleared_draft_revision: None,
                 })
             } else {
                 materialized.rollback();
@@ -4321,56 +4324,58 @@ async fn clear_sent_conversation_draft_best_effort(
     store: &Arc<SqliteStore>,
     bus: &ChangeHub,
     params: ClearSentDraftTarget<'_>,
-) {
+) -> Option<i64> {
     let scope_kind = match params.kind {
         ConversationKind::Manager => DraftScopeKind::ManagerChat,
         ConversationKind::Coding => DraftScopeKind::CodingChat,
         ConversationKind::Scratch => DraftScopeKind::ScratchChat,
-        ConversationKind::Subagent => return,
+        ConversationKind::Subagent => return None,
     };
     let make_key = |target_id: String| match params.project_id {
         Some(project_id) => DraftKey::new(project_id.clone(), scope_kind, target_id),
         None => DraftKey::scratch(target_id),
     };
-    let mut keys = Vec::new();
-    if let Some(explicit_target) = params.draft_target_id {
-        keys.push(make_key(explicit_target.to_owned()));
-    } else {
-        keys.push(make_key(params.conversation_id.to_string()));
-        if params.clear_new_slot {
-            keys.push(make_key(String::from("new")));
-        }
-    }
+    let conversation_key = || make_key(params.conversation_id.to_string());
+    let (composer_key, unused_key) = match params.draft_target_id {
+        Some(explicit_target) => (make_key(explicit_target.to_owned()), None),
+        None if params.clear_new_slot => (make_key(String::from("new")), Some(conversation_key())),
+        None => (conversation_key(), None),
+    };
     let store = Arc::clone(store);
     let expected_revision = params.draft_revision;
     let actor_link_id = params.actor_link_id;
     let outcome = task::spawn_blocking(move || {
-        let mut any_cleared = false;
-        for key in keys {
-            if matches!(
-                store.clear_draft(&key, expected_revision, actor_link_id)?,
-                ClearServerDraftOutcome::Cleared(_)
-            ) {
-                any_cleared = true;
-            }
-        }
-        Ok::<bool, StoreError>(any_cleared)
+        let clear = |key: &DraftKey| {
+            store
+                .clear_draft(key, expected_revision, actor_link_id)
+                .map(|outcome| match outcome {
+                    ClearServerDraftOutcome::Cleared(revision) => Some(revision),
+                    ClearServerDraftOutcome::AlreadyEmpty(_)
+                    | ClearServerDraftOutcome::Conflict(_) => None,
+                })
+        };
+        let cleared_unused = unused_key.as_ref().map(clear).transpose()?.flatten();
+        let cleared_composer = clear(&composer_key)?;
+        Ok::<_, StoreError>((cleared_composer, cleared_unused.is_some()))
     })
     .await;
     match outcome {
-        Ok(Ok(true)) => {
-            bus.push(ChangeSignal::scoped(
-                scope_kind.change_topic(),
-                scope_for_project_id(params.project_id.cloned()),
-            ));
+        Ok(Ok((cleared_composer, cleared_unused))) => {
+            if cleared_composer.is_some() || cleared_unused {
+                bus.push(ChangeSignal::scoped(
+                    scope_kind.change_topic(),
+                    scope_for_project_id(params.project_id.cloned()),
+                ));
+            }
+            cleared_composer
         }
-        Ok(Ok(false)) => {}
         Ok(Err(err)) => {
             warn!(
                 %err,
                 project_id = params.project_id.map(ProjectId::as_str),
                 "failed to clear conversation draft"
             );
+            None
         }
         Err(err) => {
             warn!(
@@ -4378,6 +4383,7 @@ async fn clear_sent_conversation_draft_best_effort(
                 project_id = params.project_id.map(ProjectId::as_str),
                 "conversation draft clear task failed"
             );
+            None
         }
     }
 }
@@ -4924,6 +4930,7 @@ fn append_or_queue_user_message(
                     conversation_id: conv_id.as_i64(),
                     block_id: block_id.as_i64(),
                     queued,
+                    cleared_draft_revision: None,
                 });
             }
             CasOutcome::Stale { .. } => {}

@@ -620,8 +620,8 @@ mod tests {
         CreateManagerConversationResponse, CreateTaskCommentRequest, CreateTaskRequest,
         DraftScopeKindWire, GetServerDraftResponse, HarnessId, MessageDeliveryMode,
         PutServerDraftRequest, PutServerDraftResponse, SendManagerMessageRequest,
-        ServerDraftConflictResponse, ServerDraftQuoteDto, ServerMessage, TaskCommentRecord,
-        TaskRecord,
+        SendManagerMessageResponse, ServerDraftConflictResponse, ServerDraftQuoteDto,
+        ServerMessage, TaskCommentRecord, TaskRecord,
     };
     use beamshift_core::access::{
         AccessStore, AppendPermissionEventSpec, CreateAccessLinkSpec, LedgerEventType, Permission,
@@ -1189,6 +1189,19 @@ mod tests {
         }
     }
 
+    async fn send_coding_message(
+        server: &DraftsApiTestServer,
+        send_path: &str,
+        cookie: &str,
+        request: &SendManagerMessageRequest,
+    ) -> Result<SendManagerMessageResponse, Box<dyn Error>> {
+        let sent = server
+            .req_json("POST", send_path, Some(cookie), request)
+            .await?;
+        assert_eq!(sent.status, StatusCode::CREATED);
+        Ok(sent.json()?)
+    }
+
     #[tokio::test]
     async fn sending_first_coding_session_clears_new_draft_and_preserves_next_typed_draft()
     -> Result<(), Box<dyn Error>> {
@@ -1235,15 +1248,14 @@ mod tests {
         .await?;
         assert_eq!(put_new.json::<PutServerDraftResponse>()?.revision, Some(1));
 
-        let send_first = server
-            .req_json(
-                "POST",
-                &send_path,
-                Some(&owner_cookie),
-                &coding_send_req(conv_id, "first prompt", "new", 1),
-            )
-            .await?;
-        assert_eq!(send_first.status, StatusCode::CREATED);
+        let send_first = send_coding_message(
+            &server,
+            &send_path,
+            &owner_cookie,
+            &coding_send_req(conv_id, "first prompt", "new", 1),
+        )
+        .await?;
+        assert_eq!(send_first.cleared_draft_revision, Some(2));
 
         let after_first = get_draft_dto(&server, &pid, &owner_cookie, "coding_chat", "new").await?;
         assert_eq!(after_first.draft, None);
@@ -1280,15 +1292,14 @@ mod tests {
         .await?;
         assert_eq!(put_next.status, StatusCode::OK);
 
-        let send_msg1 = server
-            .req_json(
-                "POST",
-                &send_path,
-                Some(&owner_cookie),
-                &coding_send_req(conv_id, "msg 1", &conv_target, 1),
-            )
-            .await?;
-        assert_eq!(send_msg1.status, StatusCode::CREATED);
+        let send_msg1 = send_coding_message(
+            &server,
+            &send_path,
+            &owner_cookie,
+            &coding_send_req(conv_id, "msg 1", &conv_target, 1),
+        )
+        .await?;
+        assert_eq!(send_msg1.cleared_draft_revision, None);
 
         let preserved =
             get_draft_dto(&server, &pid, &owner_cookie, "coding_chat", &conv_target).await?;

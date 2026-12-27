@@ -22,6 +22,34 @@ impl ConversationLoadContext {
             epoch,
         }
     }
+
+    pub(super) fn pins_loaded_latest(
+        &self,
+        previous: &Self,
+        loaded_conversation_id: Option<i64>,
+    ) -> bool {
+        previous.target == ThreadTarget::Latest
+            && matches!(self.target, ThreadTarget::Selected(id) if Some(id) == loaded_conversation_id)
+            && previous.scope == self.scope
+            && previous.epoch == self.epoch
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConversationFetchStart {
+    Foreground,
+    Background,
+    PinnedLatest,
+}
+
+impl ConversationFetchStart {
+    const fn replaces_running_fetch(self) -> bool {
+        matches!(self, Self::Foreground | Self::PinnedLatest)
+    }
+
+    pub(super) const fn is_foreground(self) -> bool {
+        matches!(self, Self::Foreground)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,15 +253,15 @@ impl ConversationLoadController {
     pub(super) fn begin_fetch(
         self,
         context: ConversationLoadContext,
-        foreground: bool,
+        start: ConversationFetchStart,
     ) -> Option<u64> {
         let generation = self
             .loader
-            .try_update_value(|slot| slot.begin_or_mark_dirty(foreground))
+            .try_update_value(|slot| slot.begin_or_mark_dirty(start.replaces_running_fetch()))
             .flatten()?;
         if !self.state.is_disposed() {
             self.state.update(|slot| {
-                slot.begin_fetch(context, foreground);
+                slot.begin_fetch(context, start.is_foreground());
             });
         }
         Some(generation)
@@ -561,12 +589,13 @@ mod tests {
     use leptos::prelude::*;
 
     use super::{
-        ConversationLoadContext, ConversationLoadController, ConversationLoadState,
-        active_chat_load_error_state, chats_load_error_state, is_loading_active_chat_state,
-        is_loading_chats_state,
+        ConversationFetchStart, ConversationLoadContext, ConversationLoadController,
+        ConversationLoadState, active_chat_load_error_state, chats_load_error_state,
+        is_loading_active_chat_state, is_loading_chats_state,
     };
     use crate::chat_role::ChatScope;
     use crate::manager::new_chat::seed_optimistic_sent_conversation;
+    use crate::manager::pagination::resolve_incremental_tail_target;
     use crate::manager::{ThreadTarget, derive_thread_signals};
 
     fn scope_for(project_id: &str) -> ChatScope {
@@ -972,7 +1001,7 @@ mod tests {
             );
 
             let ctx_10 = ConversationLoadContext::new(p1.clone(), ThreadTarget::Selected(10), 0);
-            let gen_10 = controller.begin_fetch(ctx_10.clone(), true);
+            let gen_10 = controller.begin_fetch(ctx_10.clone(), ConversationFetchStart::Foreground);
             assert!(gen_10.is_some());
             set_snapshot.set(Some(snap_10));
             controller.record_snapshot_loaded(ctx_10.clone());
@@ -991,7 +1020,8 @@ mod tests {
             thread_epoch.set(1);
             thread_target.set(ThreadTarget::Selected(404));
             let ctx_404 = ConversationLoadContext::new(p1.clone(), ThreadTarget::Selected(404), 1);
-            let gen_404 = controller.begin_fetch(ctx_404.clone(), true);
+            let gen_404 =
+                controller.begin_fetch(ctx_404.clone(), ConversationFetchStart::Foreground);
             assert!(gen_404.is_some());
             assert!(signals.is_loading_active_chat.get_untracked());
             assert!(signals.active_conversation.get_untracked().is_none());
@@ -1012,7 +1042,8 @@ mod tests {
             assert_eq!(signals.selected_conversation_id.get_untracked(), None);
 
             let ctx_latest = ConversationLoadContext::new(p1, ThreadTarget::Latest, 2);
-            let gen_latest = controller.begin_fetch(ctx_latest.clone(), true);
+            let gen_latest =
+                controller.begin_fetch(ctx_latest.clone(), ConversationFetchStart::Foreground);
             assert!(gen_latest.is_some());
             assert!(signals.is_loading_active_chat.get_untracked());
 
@@ -1032,6 +1063,57 @@ mod tests {
             assert_eq!(signals.selected_conversation_id.get_untracked(), Some(25));
         });
         Ok(())
+    }
+
+    #[test]
+    fn pinning_latest_keeps_the_loaded_thread_and_replaces_the_running_fetch() {
+        let root_owner = Owner::new();
+        root_owner.with(|| {
+            let p1 = scope_for("proj-1");
+            let latest = ConversationLoadContext::new(p1.clone(), ThreadTarget::Latest, 3);
+            let pinned = ConversationLoadContext::new(p1.clone(), ThreadTarget::Selected(10), 3);
+            assert!(pinned.pins_loaded_latest(&latest, Some(10)));
+            assert!(!pinned.pins_loaded_latest(&latest, Some(20)));
+            assert!(!pinned.pins_loaded_latest(&latest, None));
+            assert!(!latest.pins_loaded_latest(&pinned, Some(10)));
+            assert!(
+                !ConversationLoadContext::new(p1.clone(), ThreadTarget::Selected(10), 4)
+                    .pins_loaded_latest(&latest, Some(10))
+            );
+
+            let snapshot = snapshot_with_active("proj-1", 10);
+            let controller = ConversationLoadController::new();
+            let latest_generation =
+                controller.begin_fetch(latest.clone(), ConversationFetchStart::Foreground);
+            controller.record_snapshot_loaded(latest);
+            let pinned_generation =
+                controller.begin_fetch(pinned.clone(), ConversationFetchStart::PinnedLatest);
+            assert!(pinned_generation.is_some());
+            assert_ne!(pinned_generation, latest_generation);
+            assert!(
+                latest_generation
+                    .is_some_and(|generation| !controller.is_current_generation(generation))
+            );
+
+            let state = controller.state_signal().get_untracked();
+            assert!(!is_loading_active_chat_state(
+                Some(&p1),
+                pinned.target,
+                pinned.epoch,
+                Some(&snapshot),
+                &state
+            ));
+            assert_eq!(
+                resolve_incremental_tail_target(
+                    &pinned,
+                    ConversationFetchStart::PinnedLatest.is_foreground(),
+                    Some(&snapshot),
+                    &state,
+                )
+                .map(|target| target.conversation_id),
+                Some(10)
+            );
+        });
     }
 
     #[test]
@@ -1065,7 +1147,7 @@ mod tests {
             );
 
             let ctx = ConversationLoadContext::new(p1, ThreadTarget::Selected(20), 1);
-            let fetch_gen = controller.begin_fetch(ctx.clone(), true);
+            let fetch_gen = controller.begin_fetch(ctx.clone(), ConversationFetchStart::Foreground);
             assert!(fetch_gen.is_some());
             assert!(signals.is_loading_active_chat.get_untracked());
 
@@ -1141,7 +1223,8 @@ mod tests {
             assert!(signals.active_working.get_untracked());
 
             let fetch_ctx = ConversationLoadContext::new(p1, ThreadTarget::Selected(42), 2);
-            let fetch_gen = controller.begin_fetch(fetch_ctx.clone(), true);
+            let fetch_gen =
+                controller.begin_fetch(fetch_ctx.clone(), ConversationFetchStart::Foreground);
             assert!(fetch_gen.is_some());
             assert!(!signals.is_loading_active_chat.get_untracked());
         });
@@ -1181,7 +1264,7 @@ mod tests {
             );
 
             let ctx_10 = ConversationLoadContext::new(p1.clone(), ThreadTarget::Selected(10), 0);
-            let gen_10 = controller.begin_fetch(ctx_10.clone(), true);
+            let gen_10 = controller.begin_fetch(ctx_10.clone(), ConversationFetchStart::Foreground);
             set_snapshot.set(Some(snap_10));
             controller.record_snapshot_loaded(ctx_10.clone());
             if let Some(generation) = gen_10 {
@@ -1195,7 +1278,7 @@ mod tests {
             thread_epoch.set(1);
             thread_target.set(ThreadTarget::Selected(20));
             let ctx_20 = ConversationLoadContext::new(p1, ThreadTarget::Selected(20), 1);
-            let gen_20 = controller.begin_fetch(ctx_20.clone(), true);
+            let gen_20 = controller.begin_fetch(ctx_20.clone(), ConversationFetchStart::Foreground);
             assert!(gen_20.is_some());
             assert!(signals.is_loading_active_chat.get_untracked());
             assert_eq!(signals.selected_conversation_id.get_untracked(), Some(20));
@@ -1231,7 +1314,7 @@ mod tests {
             assert!(!signals.activity.get_untracked().is_active());
             assert_eq!(signals.selected_conversation_id.get_untracked(), Some(20));
 
-            let bg_gen = controller.begin_fetch(ctx_20.clone(), false);
+            let bg_gen = controller.begin_fetch(ctx_20.clone(), ConversationFetchStart::Background);
             assert!(bg_gen.is_some());
             assert!(!signals.is_loading_active_chat.get_untracked());
             assert_eq!(
@@ -1252,7 +1335,8 @@ mod tests {
                 Some("server returned 500")
             );
 
-            let retry_gen = controller.begin_fetch(ctx_20.clone(), true);
+            let retry_gen =
+                controller.begin_fetch(ctx_20.clone(), ConversationFetchStart::Foreground);
             assert!(retry_gen.is_some());
             assert!(signals.is_loading_active_chat.get_untracked());
             assert_eq!(signals.active_chat_load_error.get_untracked(), None);

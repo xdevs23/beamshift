@@ -44,6 +44,13 @@ pub enum AttachmentPreviewUrl {
 
 impl AttachmentPreviewUrl {
     #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::ObjectBlob(url) | Self::Server(url) => url,
+        }
+    }
+
+    #[must_use]
     pub fn into_string(self) -> String {
         match self {
             Self::ObjectBlob(url) | Self::Server(url) => url,

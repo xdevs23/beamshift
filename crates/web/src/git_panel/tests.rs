@@ -8,12 +8,12 @@ use beamshift_contracts::{
 
 use super::model::{
     DiffPayloadUpdate, DiffResponseUpdate, GitBannerTone, GitFileKey, GitTriggerTone,
-    GitTriggerVisibility, TargetChangeKind, branch_display_label, can_open_git_drawer,
-    change_kind_code, classify_target_change, compute_sync_controls, dirty_summary_label,
-    filter_files, format_changed_files_summary, group_label, group_row_tone, last_sync_label,
-    replace_if_changed, resolve_diff_response, should_highlight_conflict_marker,
-    should_show_file_filter, split_dir_and_name, status_find_file, sync_action_label, trigger_tone,
-    trigger_visibility,
+    GitTriggerVisibility, TargetChangeKind, agent_activity_needs_status_refresh,
+    branch_display_label, can_open_git_drawer, change_kind_code, classify_target_change,
+    compute_sync_controls, dirty_summary_label, filter_files, format_changed_files_summary,
+    group_label, group_row_tone, last_sync_label, replace_if_changed, resolve_diff_response,
+    should_highlight_conflict_marker, should_show_file_filter, split_dir_and_name,
+    status_find_file, sync_action_label, trigger_tone, trigger_visibility,
 };
 use crate::api::{project_git_diff_url, project_git_sync_url};
 use crate::styles::RimTone;
@@ -663,4 +663,30 @@ fn formats_relative_last_sync_elapsed_and_banner_aria_roles() {
     assert_eq!(GitBannerTone::Failed.aria_role(), "alert");
     assert_eq!(GitBannerTone::Warn.aria_role(), "status");
     assert_eq!(GitBannerTone::Done.aria_role(), "status");
+}
+
+#[test]
+fn closed_drawer_refreshes_status_only_when_a_turn_finishes() {
+    let drawer_open = true;
+    let drawer_closed = false;
+    assert!(agent_activity_needs_status_refresh(
+        true,
+        false,
+        drawer_closed
+    ));
+    assert!(!agent_activity_needs_status_refresh(
+        false,
+        true,
+        drawer_closed
+    ));
+    assert!(agent_activity_needs_status_refresh(
+        false,
+        true,
+        drawer_open
+    ));
+    assert!(!agent_activity_needs_status_refresh(
+        false,
+        false,
+        drawer_open
+    ));
 }

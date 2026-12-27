@@ -18,6 +18,7 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::{CloseEvent, Event, EventTarget, MessageEvent, WebSocket, Window};
 
 use crate::api::{ClientApiError, PutServerDraftOutcome};
+use crate::http_health;
 use crate::server_identity::{check_server_identity, requires_frontend_reload};
 use crate::timer::BrowserTimer;
 
@@ -913,6 +914,7 @@ fn handle_server_event(handle: &SocketHandle, event: &MessageEvent) {
                 .realtime
                 .accept_hello(realtime_sync);
             handle.send_all(resubscribe);
+            http_health::record_server_reached();
             set_state.set(ConnectionState::Connected {
                 url: current_url,
                 server_version,

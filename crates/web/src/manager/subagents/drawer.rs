@@ -9,7 +9,7 @@ use crate::icons::IconAlertCircle;
 use crate::manager::ScrollToLatestButton;
 use crate::manager::spine::SpineUiState;
 use crate::manager::thread_scroll::{
-    is_element_pinned_to_bottom, observe_thread_resize, scroll_element_to_bottom,
+    ThreadViewport, observe_thread_resize, scroll_element_to_bottom,
 };
 use crate::styles::{GLASS_SHEET, RimTone};
 
@@ -49,12 +49,12 @@ fn DrawerScrollableBody(
     spine_ui: SpineUiState,
 ) -> impl IntoView {
     let scroll_ref = NodeRef::<html::Div>::new();
-    let pinned_to_bottom = RwSignal::new(true);
+    let is_far_from_bottom = RwSignal::new(false);
 
     let scroll_to_bottom = move || {
         if let Some(el) = scroll_ref.try_get_untracked().flatten() {
             scroll_element_to_bottom(el.as_ref());
-            pinned_to_bottom.set(true);
+            is_far_from_bottom.set(false);
         }
     };
 
@@ -76,22 +76,22 @@ fn DrawerScrollableBody(
         settle_on_open.stop();
     });
 
-    let sync_pinned = move || {
+    let sync_jump_button = move || {
         if let Some(el) = scroll_ref.try_get_untracked().flatten() {
-            let is_pinned = is_element_pinned_to_bottom(el.as_ref());
-            if pinned_to_bottom.try_get_untracked() == Some(!is_pinned) {
-                pinned_to_bottom.set(is_pinned);
+            let is_far = ThreadViewport::measure(el.as_ref()).needs_jump_button();
+            if is_far_from_bottom.try_get_untracked() == Some(!is_far) {
+                is_far_from_bottom.set(is_far);
             }
         }
     };
-    observe_thread_resize(scroll_ref, sync_pinned);
+    observe_thread_resize(scroll_ref, sync_jump_button);
 
     view! {
         <div class="relative flex-1 min-h-0">
             <div
                 node_ref=scroll_ref
                 class="absolute inset-0 flex flex-col overflow-y-auto overflow-x-hidden overscroll-contain [overflow-anchor:none]"
-                on:scroll=move |_| sync_pinned()
+                on:scroll=move |_| sync_jump_button()
             >
                 <div class="min-w-0 w-full min-h-full flex-none flex flex-col gap-3.5 px-4 py-3.5">
                     <DrawerTaskPrompt detail=ctx.detail />
@@ -126,7 +126,7 @@ fn DrawerScrollableBody(
             </div>
 
             <ScrollToLatestButton
-                visible=Signal::derive(move || !pinned_to_bottom.get())
+                visible=is_far_from_bottom.into()
                 on_click=Callback::new(move |()| scroll_to_bottom())
             />
         </div>

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod deadline;
+
 use std::error::Error;
 use std::fmt;
 
@@ -49,8 +51,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{Headers, Request, RequestInit, RequestMode, Response, UrlSearchParams};
+use web_sys::{Headers, Request, RequestInit, RequestMode, Response, UrlSearchParams, Window};
 
+use self::deadline::{RequestDeadline, RequestTimeout, TimedResponse};
 use crate::chat_role::ChatSurfaceRole;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,7 +135,7 @@ pub async fn fetch_projects() -> Result<Vec<ProjectRecord>, ClientApiError> {
 pub async fn create_project(
     payload: &CreateProjectRequest,
 ) -> Result<ProjectRecord, ClientApiError> {
-    receive_json("POST", "/api/projects", payload).await
+    receive_json_within(RequestTimeout::Long, "POST", "/api/projects", payload).await
 }
 
 pub async fn update_project(
@@ -151,7 +154,7 @@ pub async fn delete_project(id: &str, force: bool) -> Result<(), ClientApiError>
     } else {
         format!("/api/projects/{encoded_id}")
     };
-    send_json::<()>("DELETE", &url, None).await
+    send_json_within::<()>(RequestTimeout::Long, "DELETE", &url, None).await
 }
 
 pub async fn list_project_worktrees(
@@ -159,7 +162,7 @@ pub async fn list_project_worktrees(
 ) -> Result<Vec<ProjectWorktreeRecord>, ClientApiError> {
     let encoded_id = encode_path_segment(project_id);
     let url = format!("/api/projects/{encoded_id}/worktrees");
-    get_json(&url).await
+    request_json_within(RequestTimeout::Long, "GET", &url).await
 }
 
 pub async fn create_project_worktree(
@@ -168,7 +171,7 @@ pub async fn create_project_worktree(
 ) -> Result<ProjectWorktreeRecord, ClientApiError> {
     let encoded_id = encode_path_segment(project_id);
     let url = format!("/api/projects/{encoded_id}/worktrees");
-    receive_json("POST", &url, request).await
+    receive_json_within(RequestTimeout::Long, "POST", &url, request).await
 }
 
 pub async fn delete_project_worktree(
@@ -183,7 +186,7 @@ pub async fn delete_project_worktree(
     } else {
         format!("/api/projects/{encoded_project}/worktrees/{encoded_worktree}")
     };
-    send_json::<()>("DELETE", &url, None).await
+    send_json_within::<()>(RequestTimeout::Long, "DELETE", &url, None).await
 }
 
 pub async fn browse_fs(
@@ -265,19 +268,19 @@ pub async fn open_tab(
 ) -> Result<OpenTabResponse, ClientApiError> {
     let encoded_id = encode_path_segment(project_id);
     let url = format!("/api/projects/{encoded_id}/tabs");
-    receive_json("POST", &url, payload).await
+    receive_json_within(RequestTimeout::Long, "POST", &url, payload).await
 }
 
 pub async fn open_scratch_tab(
     payload: &OpenScratchTabRequest,
 ) -> Result<OpenTabResponse, ClientApiError> {
-    receive_json("POST", "/api/scratch/tabs", payload).await
+    receive_json_within(RequestTimeout::Long, "POST", "/api/scratch/tabs", payload).await
 }
 
 pub async fn close_tab(tab_id: &str) -> Result<(), ClientApiError> {
     let encoded_id = encode_path_segment(tab_id);
     let url = format!("/api/tabs/{encoded_id}");
-    send_json::<()>("DELETE", &url, None).await
+    send_json_within::<()>(RequestTimeout::Long, "DELETE", &url, None).await
 }
 
 pub async fn check_tab_paths(
@@ -303,7 +306,7 @@ pub async fn create_file_share_link(
 pub async fn stop_vm(vm_id: &str) -> Result<StopVmResponse, ClientApiError> {
     let encoded_id = encode_path_segment(vm_id);
     let url = format!("/api/vms/{encoded_id}/stop");
-    request_json("POST", &url).await
+    request_json_within(RequestTimeout::Long, "POST", &url).await
 }
 
 pub async fn fetch_board(project_id: &str) -> Result<BoardSnapshot, ClientApiError> {
@@ -368,7 +371,7 @@ pub async fn start_or_resume_task_session(
 ) -> Result<StartTaskSessionResponse, ClientApiError> {
     let encoded_id = encode_path_segment(project_id);
     let url = format!("/api/projects/{encoded_id}/tasks/{task_id}/session");
-    receive_json("POST", &url, payload).await
+    receive_json_within(RequestTimeout::Long, "POST", &url, payload).await
 }
 
 pub async fn prune_task_checkout(
@@ -382,7 +385,7 @@ pub async fn prune_task_checkout(
     } else {
         format!("/api/projects/{encoded_id}/tasks/{task_id}/checkout")
     };
-    send_json::<()>("DELETE", &url, None).await
+    send_json_within::<()>(RequestTimeout::Long, "DELETE", &url, None).await
 }
 
 pub async fn fetch_project_branches(
@@ -390,7 +393,7 @@ pub async fn fetch_project_branches(
 ) -> Result<ProjectBranchesResponse, ClientApiError> {
     let encoded_id = encode_path_segment(project_id);
     let url = format!("/api/projects/{encoded_id}/branches");
-    get_json(&url).await
+    request_json_within(RequestTimeout::Long, "GET", &url).await
 }
 
 pub async fn start_branch_session(
@@ -399,7 +402,7 @@ pub async fn start_branch_session(
 ) -> Result<StartBranchSessionResponse, ClientApiError> {
     let encoded_id = encode_path_segment(project_id);
     let url = format!("/api/projects/{encoded_id}/sessions/branch");
-    receive_json("POST", &url, payload).await
+    receive_json_within(RequestTimeout::Long, "POST", &url, payload).await
 }
 
 pub async fn fetch_project_session_mutex(
@@ -532,7 +535,7 @@ pub async fn fetch_manager_catalog() -> Result<ManagerCatalogResponse, ClientApi
 }
 
 pub async fn refresh_manager_catalog() -> Result<ManagerCatalogResponse, ClientApiError> {
-    request_json("POST", "/api/manager/catalog/refresh").await
+    request_json_within(RequestTimeout::Long, "POST", "/api/manager/catalog/refresh").await
 }
 
 pub async fn fetch_harness_consent() -> Result<HarnessConsentResponse, ClientApiError> {
@@ -652,7 +655,7 @@ pub async fn update_access_link(
 
 pub async fn revoke_access_link(id: i64) -> Result<RevokeAccessLinkResponse, ClientApiError> {
     let url = format!("/api/access/links/{id}/revoke");
-    request_json("POST", &url).await
+    request_json_within(RequestTimeout::Default, "POST", &url).await
 }
 
 pub(crate) fn chat_snapshot_url(
@@ -858,7 +861,7 @@ pub async fn create_conversation(
     payload: &CreateManagerConversationRequest,
 ) -> Result<CreateManagerConversationResponse, ClientApiError> {
     let url = chat_conversations_url(role, project_id).ok_or(ClientApiError::RequestBuild)?;
-    receive_json("POST", &url, payload).await
+    receive_json_within(RequestTimeout::Long, "POST", &url, payload).await
 }
 
 pub async fn send_conversation_message(
@@ -868,7 +871,7 @@ pub async fn send_conversation_message(
 ) -> Result<SendManagerMessageResponse, ClientApiError> {
     let url = chat_send_message_url(role, project_id, payload.conversation_id)
         .ok_or(ClientApiError::RequestBuild)?;
-    receive_json("POST", &url, payload).await
+    receive_json_within(RequestTimeout::Long, "POST", &url, payload).await
 }
 
 pub async fn send_slash_command(
@@ -878,7 +881,7 @@ pub async fn send_slash_command(
 ) -> Result<SendSlashCommandResponse, ClientApiError> {
     let url = send_slash_command_url(role, project_id, req.conversation_id)
         .ok_or(ClientApiError::RequestBuild)?;
-    receive_json("POST", &url, req).await
+    receive_json_within(RequestTimeout::Long, "POST", &url, req).await
 }
 
 pub async fn update_session_worktree(
@@ -889,7 +892,7 @@ pub async fn update_session_worktree(
     let base = chat_conversation_url(ChatSurfaceRole::CodingSession, Some(project_id), conv_id)
         .ok_or(ClientApiError::RequestBuild)?;
     let url = format!("{base}/worktree");
-    receive_json("PATCH", &url, payload).await
+    receive_json_within(RequestTimeout::Long, "PATCH", &url, payload).await
 }
 
 pub async fn delete_resource(url: &str) -> Result<(), ClientApiError> {
@@ -897,7 +900,7 @@ pub async fn delete_resource(url: &str) -> Result<(), ClientApiError> {
 }
 
 pub async fn check_url_exists(url: &str) -> Result<bool, ClientApiError> {
-    let response = execute_request("HEAD", url, None).await?;
+    let response = execute_request(RequestTimeout::Default, "HEAD", url, None).await?;
     let status = response.status();
     if response.ok() {
         return Ok(true);
@@ -922,7 +925,7 @@ pub async fn fork_conversation(
     let base =
         chat_conversation_url(role, project_id, conv_id).ok_or(ClientApiError::RequestBuild)?;
     let url = format!("{base}/fork");
-    receive_json("POST", &url, payload).await
+    receive_json_within(RequestTimeout::Long, "POST", &url, payload).await
 }
 
 pub async fn stop_conversation(
@@ -933,7 +936,7 @@ pub async fn stop_conversation(
     let base =
         chat_conversation_url(role, project_id, conv_id).ok_or(ClientApiError::RequestBuild)?;
     let url = format!("{base}/stop");
-    request_json("POST", &url).await
+    request_json_within(RequestTimeout::Long, "POST", &url).await
 }
 
 pub async fn recover_conversation(
@@ -945,7 +948,7 @@ pub async fn recover_conversation(
     let base =
         chat_conversation_url(role, project_id, conv_id).ok_or(ClientApiError::RequestBuild)?;
     let url = format!("{base}/recover");
-    receive_json("POST", &url, payload).await
+    receive_json_within(RequestTimeout::Long, "POST", &url, payload).await
 }
 
 pub async fn update_conversation_settings(
@@ -981,7 +984,7 @@ pub async fn steer_conversation_queued_message(
     let base =
         chat_conversation_url(role, project_id, conv_id).ok_or(ClientApiError::RequestBuild)?;
     let url = format!("{base}/queue/{block_id}/steer");
-    send_json::<()>("POST", &url, None).await
+    send_json_within::<()>(RequestTimeout::Long, "POST", &url, None).await
 }
 
 pub async fn delete_conversation(
@@ -991,7 +994,7 @@ pub async fn delete_conversation(
 ) -> Result<(), ClientApiError> {
     let url =
         chat_conversation_url(role, project_id, conv_id).ok_or(ClientApiError::RequestBuild)?;
-    send_json::<()>("DELETE", &url, None).await
+    send_json_within::<()>(RequestTimeout::Long, "DELETE", &url, None).await
 }
 
 pub fn delete_conversation_keepalive(
@@ -1035,7 +1038,7 @@ pub async fn transfer_manager_conversation(
 ) -> Result<TransferManagerConversationResponse, ClientApiError> {
     let encoded_id = encode_path_segment(project_id);
     let url = format!("/api/projects/{encoded_id}/manager/conversations/{conv_id}/transfer");
-    receive_json("POST", &url, payload).await
+    receive_json_within(RequestTimeout::Long, "POST", &url, payload).await
 }
 
 pub async fn set_manager_board_notifications(
@@ -1074,7 +1077,7 @@ pub async fn regenerate_conversation_title(
     let base = chat_conversation_url(role, project_id, conversation_id)
         .ok_or(ClientApiError::RequestBuild)?;
     let url = format!("{base}/title/regenerate");
-    request_json("POST", &url).await
+    request_json_within(RequestTimeout::Long, "POST", &url).await
 }
 
 pub async fn fetch_subagent_detail(
@@ -1098,7 +1101,7 @@ pub async fn stop_subagent(
     let base =
         chat_conversation_url(role, project_id, conv_id).ok_or(ClientApiError::RequestBuild)?;
     let url = format!("{base}/subagents/{subagent_id}/stop");
-    request_json("POST", &url).await
+    request_json_within(RequestTimeout::Long, "POST", &url).await
 }
 
 pub fn project_file_url(project_id: &str, relative_path: &str) -> String {
@@ -1210,7 +1213,7 @@ pub async fn fetch_project_git_status(
     worktree_id: Option<&str>,
 ) -> Result<GitStatusResponse, ClientApiError> {
     let url = project_git_status_url(project_id, worktree_id);
-    get_json(&url).await
+    request_json_within(RequestTimeout::Long, "GET", &url).await
 }
 
 pub async fn fetch_project_git_diff(
@@ -1221,7 +1224,7 @@ pub async fn fetch_project_git_diff(
     group: GitFileGroupWire,
 ) -> Result<GitFileDiffResponse, ClientApiError> {
     let url = project_git_diff_url(project_id, worktree_id, path, old_path, group);
-    get_json(&url).await
+    request_json_within(RequestTimeout::Long, "GET", &url).await
 }
 
 pub async fn run_project_git_sync(
@@ -1230,7 +1233,13 @@ pub async fn run_project_git_sync(
     worktree_id: Option<String>,
 ) -> Result<GitSyncResponse, ClientApiError> {
     let url = project_git_sync_url(project_id, action);
-    receive_json("POST", &url, &GitSyncRequest { worktree_id }).await
+    receive_json_within(
+        RequestTimeout::Long,
+        "POST",
+        &url,
+        &GitSyncRequest { worktree_id },
+    )
+    .await
 }
 
 async fn receive_json<B: Serialize, R: DeserializeOwned>(
@@ -1238,29 +1247,53 @@ async fn receive_json<B: Serialize, R: DeserializeOwned>(
     url: &str,
     body: &B,
 ) -> Result<R, ClientApiError> {
+    receive_json_within(RequestTimeout::Default, method, url, body).await
+}
+
+async fn receive_json_within<B: Serialize, R: DeserializeOwned>(
+    timeout: RequestTimeout,
+    method: &str,
+    url: &str,
+    body: &B,
+) -> Result<R, ClientApiError> {
     let encoded = serde_json::to_string(body).map_err(|_| ClientApiError::RequestBuild)?;
-    let response = execute_request(method, url, Some(&encoded)).await?;
-    let text = read_text(&response).await?;
-    if !response.ok() {
-        return Err(parse_server_error(response.status(), &text));
+    parse_json_response(execute_request(timeout, method, url, Some(&encoded)).await?).await
+}
+
+async fn get_json<T: DeserializeOwned>(url: &str) -> Result<T, ClientApiError> {
+    request_json_within(RequestTimeout::Default, "GET", url).await
+}
+
+async fn request_json_within<T: DeserializeOwned>(
+    timeout: RequestTimeout,
+    method: &str,
+    url: &str,
+) -> Result<T, ClientApiError> {
+    parse_json_response(execute_request(timeout, method, url, None).await?).await
+}
+
+async fn parse_json_response<T: DeserializeOwned>(
+    response: TimedResponse,
+) -> Result<T, ClientApiError> {
+    let status = response.status();
+    let ok = response.ok();
+    let text = response.read_text().await?;
+    if !ok {
+        return Err(parse_server_error(status, &text));
     }
     serde_json::from_str(&text).map_err(|_| ClientApiError::InvalidResponse)
 }
 
-async fn get_json<T: DeserializeOwned>(url: &str) -> Result<T, ClientApiError> {
-    request_json("GET", url).await
-}
-
-async fn request_json<T: DeserializeOwned>(method: &str, url: &str) -> Result<T, ClientApiError> {
-    let response = execute_request(method, url, None).await?;
-    let body = read_text(&response).await?;
-    if !response.ok() {
-        return Err(parse_server_error(response.status(), &body));
-    }
-    serde_json::from_str(&body).map_err(|_| ClientApiError::InvalidResponse)
-}
-
 async fn send_json<B: Serialize>(
+    method: &str,
+    url: &str,
+    body: Option<&B>,
+) -> Result<(), ClientApiError> {
+    send_json_within(RequestTimeout::Default, method, url, body).await
+}
+
+async fn send_json_within<B: Serialize>(
+    timeout: RequestTimeout,
     method: &str,
     url: &str,
     body: Option<&B>,
@@ -1271,29 +1304,36 @@ async fn send_json<B: Serialize>(
         }
         None => None,
     };
-    let response = execute_request(method, url, encoded.as_deref()).await?;
+    let response = execute_request(timeout, method, url, encoded.as_deref()).await?;
     if response.ok() {
         return Ok(());
     }
-    let text = read_text(&response).await.unwrap_or_default();
-    Err(parse_server_error(response.status(), &text))
+    let status = response.status();
+    let text = response.read_text().await.unwrap_or_default();
+    Err(parse_server_error(status, &text))
 }
 
 async fn execute_request(
+    timeout: RequestTimeout,
     method: &str,
     url: &str,
     json_body: Option<&str>,
-) -> Result<Response, ClientApiError> {
-    await_response(start_request(&RequestInit::new(), method, url, json_body)?).await
+) -> Result<TimedResponse, ClientApiError> {
+    let window = web_sys::window().ok_or(ClientApiError::NoWindow)?;
+    let deadline = RequestDeadline::start(&window, timeout)?;
+    let init = RequestInit::new();
+    init.set_signal(Some(&deadline.borrow().signal()));
+    let pending = start_request(&window, &init, method, url, json_body)?;
+    TimedResponse::receive(pending, deadline).await
 }
 
 fn start_request(
+    window: &Window,
     init: &RequestInit,
     method: &str,
     url: &str,
     json_body: Option<&str>,
 ) -> Result<JsFuture, ClientApiError> {
-    let window = web_sys::window().ok_or(ClientApiError::NoWindow)?;
     init.set_method(method);
     init.set_mode(RequestMode::SameOrigin);
 
@@ -1336,7 +1376,7 @@ pub async fn check_harness_auth(
 ) -> Result<HarnessAuthCheckResponse, ClientApiError> {
     let encoded = encode_path_segment(harness.as_str());
     let url = format!("/api/harnesses/{encoded}/auth/check");
-    receive_json("POST", &url, payload).await
+    receive_json_within(RequestTimeout::Long, "POST", &url, payload).await
 }
 
 pub async fn start_harness_login(
@@ -1345,7 +1385,7 @@ pub async fn start_harness_login(
 ) -> Result<OpenTabResponse, ClientApiError> {
     let encoded = encode_path_segment(harness.as_str());
     let url = format!("/api/harnesses/{encoded}/auth/login");
-    receive_json("POST", &url, payload).await
+    receive_json_within(RequestTimeout::Long, "POST", &url, payload).await
 }
 
 pub(crate) fn parse_server_error(status: u16, body: &str) -> ClientApiError {
@@ -1399,7 +1439,7 @@ pub async fn list_terminal_import_sessions(
     } else {
         format!("/api/projects/{encoded_project}/sessions/terminal-imports?{qs}")
     };
-    get_json(&url).await
+    request_json_within(RequestTimeout::Long, "GET", &url).await
 }
 
 pub async fn preview_terminal_import_session(
@@ -1424,7 +1464,7 @@ pub async fn preview_terminal_import_session(
             "/api/projects/{encoded_project}/sessions/terminal-imports/{encoded_harness}/{encoded_session}"
         ),
     };
-    get_json(&url).await
+    request_json_within(RequestTimeout::Long, "GET", &url).await
 }
 
 pub async fn import_terminal_session(
@@ -1433,7 +1473,7 @@ pub async fn import_terminal_session(
 ) -> Result<ImportTerminalSessionResponse, ClientApiError> {
     let encoded_project = encode_path_segment(project_id);
     let url = format!("/api/projects/{encoded_project}/sessions/terminal-imports");
-    receive_json("POST", &url, request).await
+    receive_json_within(RequestTimeout::Long, "POST", &url, request).await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1488,24 +1528,27 @@ pub async fn put_server_draft(
     let url = server_draft_base_url(project_id, payload.scope_kind)
         .ok_or(ClientApiError::RequestBuild)?;
     let encoded = serde_json::to_string(payload).map_err(|_| ClientApiError::RequestBuild)?;
-    let response = execute_request("PUT", &url, Some(&encoded)).await?;
-    read_put_server_draft_outcome(&response).await
+    let response = execute_request(RequestTimeout::Default, "PUT", &url, Some(&encoded)).await?;
+    let status = response.status();
+    let ok = response.ok();
+    read_put_server_draft_outcome(status, ok, &response.read_text().await?)
 }
 
-async fn read_put_server_draft_outcome(
-    response: &Response,
+fn read_put_server_draft_outcome(
+    status: u16,
+    ok: bool,
+    text: &str,
 ) -> Result<PutServerDraftOutcome, ClientApiError> {
-    let text = read_text(response).await?;
-    if response.status() == StatusCode::CONFLICT.as_u16() {
+    if status == StatusCode::CONFLICT.as_u16() {
         let conflict: ServerDraftConflictResponse =
-            serde_json::from_str(&text).map_err(|_| ClientApiError::InvalidResponse)?;
+            serde_json::from_str(text).map_err(|_| ClientApiError::InvalidResponse)?;
         return Ok(PutServerDraftOutcome::Conflict(conflict));
     }
-    if !response.ok() {
-        return Err(parse_server_error(response.status(), &text));
+    if !ok {
+        return Err(parse_server_error(status, text));
     }
     let saved: PutServerDraftResponse =
-        serde_json::from_str(&text).map_err(|_| ClientApiError::InvalidResponse)?;
+        serde_json::from_str(text).map_err(|_| ClientApiError::InvalidResponse)?;
     Ok(PutServerDraftOutcome::Saved(saved))
 }
 
@@ -1519,7 +1562,8 @@ pub struct KeepaliveDraftPut {
 impl KeepaliveDraftPut {
     pub async fn outcome(self) -> Result<PutServerDraftOutcome, ClientApiError> {
         let response = await_response(self.response).await?;
-        read_put_server_draft_outcome(&response).await
+        let text = read_text(&response).await?;
+        read_put_server_draft_outcome(response.status(), response.ok(), &text)
     }
 }
 
@@ -1530,6 +1574,7 @@ pub fn start_server_draft_keepalive_put(
     let url = server_draft_base_url(project_id, payload.scope_kind)
         .ok_or(ClientApiError::RequestBuild)?;
     let encoded = serde_json::to_string(payload).map_err(|_| ClientApiError::RequestBuild)?;
+    let window = web_sys::window().ok_or(ClientApiError::NoWindow)?;
     let init = RequestInit::new();
     if encoded.len() <= KEEPALIVE_MAX_BODY_BYTES
         && let Err(err) = js_sys::Reflect::set(
@@ -1541,7 +1586,7 @@ pub fn start_server_draft_keepalive_put(
         web_sys::console::warn_2(&"keepalive flag failed".into(), &err);
     }
     Ok(KeepaliveDraftPut {
-        response: start_request(&init, "PUT", &url, Some(&encoded))?,
+        response: start_request(&window, &init, "PUT", &url, Some(&encoded))?,
     })
 }
 

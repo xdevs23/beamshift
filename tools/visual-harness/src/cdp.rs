@@ -1064,6 +1064,32 @@ impl PageSession {
         Ok(())
     }
 
+    pub async fn touch_start(&self, x: f64, y: f64) -> HarnessResult<()> {
+        self.dispatch_touch("touchStart", json!([{ "x": x, "y": y }]))
+            .await
+    }
+
+    pub async fn touch_move(&self, x: f64, y: f64) -> HarnessResult<()> {
+        self.dispatch_touch("touchMove", json!([{ "x": x, "y": y }]))
+            .await
+    }
+
+    pub async fn touch_end(&self) -> HarnessResult<()> {
+        self.dispatch_touch("touchEnd", json!([])).await
+    }
+
+    async fn dispatch_touch(&self, event_type: &str, points: Value) -> HarnessResult<()> {
+        self.client
+            .call_unit(
+                Some(&self.session_id),
+                "Input.dispatchTouchEvent",
+                json!({ "type": event_type, "touchPoints": points }),
+            )
+            .await?;
+        self.wait_next_real_frame().await?;
+        Ok(())
+    }
+
     pub async fn eval_json(&self, expression: &str) -> HarnessResult<Value> {
         let resp = self
             .client
@@ -1187,7 +1213,7 @@ impl PageSession {
         }
     }
 
-    async fn wait_next_real_frame(&self) -> HarnessResult<()> {
+    pub async fn wait_next_real_frame(&self) -> HarnessResult<()> {
         let val = self
             .eval_json(
                 r"(new Promise((resolve) => {

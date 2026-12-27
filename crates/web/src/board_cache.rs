@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use beamshift_contracts::{
     BoardSnapshot, MilestoneLane, MilestoneRecord, StatusBuckets, TaskCheckoutDto, TaskClaimDto,
@@ -116,63 +116,110 @@ pub struct BoardRefreshSignals {
     pub projects: ReadSignal<u64>,
 }
 
+#[derive(Clone, Copy)]
+pub struct BoardDemand {
+    pub active_project_id: Memo<Option<String>>,
+    pub is_board_visible: Memo<bool>,
+    pub sidepane_projects: Memo<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SessionRevs {
+    tabs: u64,
+    ledger: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BoardRevs {
+    board: u64,
+    projects: u64,
+    sessions: Option<SessionRevs>,
+}
+
+impl BoardRevs {
+    fn satisfies(self, needed: Self) -> bool {
+        self.board == needed.board
+            && self.projects == needed.projects
+            && (needed.sessions.is_none() || self.sessions == needed.sessions)
+    }
+}
+
+fn boards_to_keep_fresh(
+    active_project: Option<&str>,
+    is_board_visible: bool,
+    sidepane_projects: Vec<String>,
+    current: BoardRevs,
+) -> BTreeMap<String, BoardRevs> {
+    let without_sessions = BoardRevs {
+        sessions: None,
+        ..current
+    };
+    let mut wanted: BTreeMap<String, BoardRevs> = sidepane_projects
+        .into_iter()
+        .map(|project_id| (project_id, without_sessions))
+        .collect();
+    let active_revs = if is_board_visible {
+        current
+    } else {
+        without_sessions
+    };
+    wanted.extend(active_project.map(|project_id| (project_id.to_owned(), active_revs)));
+    wanted
+}
+
 pub fn setup_board_cache_loader(
     cache: BoardCache,
     access: AccessCtx,
     signals: BoardRefreshSignals,
-    active_project_id: Memo<Option<String>>,
-    open_tab_projects: Memo<Vec<String>>,
+    demand: BoardDemand,
     show_toast: Callback<(String, bool)>,
 ) {
-    let last_fetched = StoredValue::new(HashMap::<String, (u64, u64, u64, u64)>::new());
+    let last_fetched = StoredValue::new(HashMap::<String, BoardRevs>::new());
     let req_seqs = StoredValue::new(HashMap::<String, u64>::new());
 
     let loader = Effect::new(move |_| {
-        let current_rev = (
-            signals.board.get(),
-            signals.tabs.get(),
-            signals.ledger.get(),
-            signals.projects.get(),
-        );
-        let active = active_project_id.get();
-        let tab_projects = open_tab_projects.get();
+        let is_board_visible = demand.is_board_visible.get();
+        let current_revs = BoardRevs {
+            board: signals.board.get(),
+            projects: signals.projects.get(),
+            sessions: is_board_visible.then(|| SessionRevs {
+                tabs: signals.tabs.get(),
+                ledger: signals.ledger.get(),
+            }),
+        };
+        let active = demand.active_project_id.get();
+        let sidepane_projects = demand.sidepane_projects.get();
         if !access.is_loaded() {
             return;
         }
 
-        let mut targets = BTreeSet::<String>::new();
-        if let Some(pid) = active.as_ref()
-            && access.can_project_board_read(pid)
-        {
-            targets.extend(std::iter::once(pid.clone()));
-        }
-        for pid in tab_projects {
-            if access.can_project_board_read(&pid) {
-                targets.extend(std::iter::once(pid));
-            }
-        }
-
-        cache.boards.update(|map| {
+        cache.boards.maybe_update(|map| {
+            let count_before = map.len();
             map.retain(|pid, _| access.can_project_board_read(pid));
+            map.len() != count_before
         });
         last_fetched.update_value(|map| {
             map.retain(|pid, _| access.can_project_board_read(pid));
         });
 
-        for pid in targets {
-            let target_rev = if active.as_deref() == Some(pid.as_str()) {
-                current_rev
-            } else {
-                (current_rev.0, 0, 0, current_rev.3)
-            };
+        let wanted = boards_to_keep_fresh(
+            active.as_deref(),
+            is_board_visible,
+            sidepane_projects,
+            current_revs,
+        );
+        for (pid, needed_revs) in wanted {
             let already_fetched = last_fetched
-                .try_with_value(|map| map.get(&pid).copied() == Some(target_rev))
+                .try_with_value(|map| {
+                    map.get(&pid)
+                        .is_some_and(|revs| revs.satisfies(needed_revs))
+                })
                 .unwrap_or(false);
-            if already_fetched {
+            if already_fetched || !access.can_project_board_read(&pid) {
                 continue;
             }
             last_fetched.update_value(|map| {
-                *map.entry(pid.clone()).or_insert((0, 0, 0, 0)) = target_rev;
+                *map.entry(pid.clone()).or_insert(needed_revs) = needed_revs;
             });
             let report_error = active.as_deref() == Some(pid.as_str());
             spawn_board_fetch(
@@ -180,7 +227,7 @@ pub fn setup_board_cache_loader(
                 req_seqs,
                 last_fetched,
                 pid,
-                target_rev,
+                needed_revs,
                 report_error,
                 show_toast,
             );
@@ -192,9 +239,9 @@ pub fn setup_board_cache_loader(
 fn spawn_board_fetch(
     cache: BoardCache,
     req_seqs: StoredValue<HashMap<String, u64>>,
-    last_fetched: StoredValue<HashMap<String, (u64, u64, u64, u64)>>,
+    last_fetched: StoredValue<HashMap<String, BoardRevs>>,
     project_id: String,
-    fetch_rev: (u64, u64, u64, u64),
+    fetch_rev: BoardRevs,
     report_error: bool,
     show_toast: Callback<(String, bool)>,
 ) {
@@ -482,7 +529,7 @@ mod tests {
         TaskStatusWire, TaskTrackWire, TaskTypeWire,
     };
 
-    use super::upsert_task_in_snapshot;
+    use super::{BoardRevs, SessionRevs, boards_to_keep_fresh, upsert_task_in_snapshot};
 
     fn sample_task(
         id: i64,
@@ -608,5 +655,61 @@ mod tests {
             vec![1]
         );
         assert_eq!(snapshot.milestones[0].buckets.ready[0].title, "One ready");
+    }
+
+    fn revs(board: u64, ledger: u64) -> BoardRevs {
+        BoardRevs {
+            board,
+            projects: 1,
+            sessions: Some(SessionRevs { tabs: 1, ledger }),
+        }
+    }
+
+    fn needed_revs(is_board_visible: bool, current: BoardRevs) -> Option<BoardRevs> {
+        boards_to_keep_fresh(Some("p1"), is_board_visible, Vec::new(), current)
+            .get("p1")
+            .copied()
+    }
+
+    #[test]
+    fn hidden_board_refetches_for_board_changes_but_not_for_session_activity() {
+        let fetched = needed_revs(false, revs(1, 1));
+        let is_fresh = |visible, current| {
+            fetched
+                .zip(needed_revs(visible, current))
+                .map(|(have, needed)| have.satisfies(needed))
+        };
+        assert_eq!(is_fresh(false, revs(1, 9)), Some(true));
+        assert_eq!(is_fresh(false, revs(2, 1)), Some(false));
+        assert_eq!(is_fresh(true, revs(1, 1)), Some(false));
+    }
+
+    #[test]
+    fn leaving_a_fresh_visible_board_does_not_refetch_it() {
+        let fetched = needed_revs(true, revs(1, 1));
+        let needed = needed_revs(false, revs(1, 2));
+        assert_eq!(
+            fetched
+                .zip(needed)
+                .map(|(have, needed)| have.satisfies(needed)),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn only_the_active_project_and_projects_shown_in_the_sidepane_are_wanted() {
+        let current = revs(1, 1);
+        let ids = |sidepane_projects| {
+            boards_to_keep_fresh(Some("p1"), true, sidepane_projects, current)
+                .into_keys()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(Vec::new()), ["p1"]);
+        assert_eq!(
+            ids(vec![String::from("p1"), String::from("p2")]),
+            ["p1", "p2"]
+        );
+        assert_eq!(needed_revs(true, current), Some(current));
+        assert!(boards_to_keep_fresh(None, false, Vec::new(), current).is_empty());
     }
 }

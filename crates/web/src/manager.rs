@@ -23,6 +23,7 @@ mod slash_commands;
 mod spine;
 mod spine_chains;
 mod subagents;
+mod thread_drag;
 mod thread_scroll;
 mod time_format;
 mod tool_view;
@@ -121,8 +122,9 @@ use crate::manager::spine::{
 };
 pub(crate) use crate::manager::subagents::subagent_role_label;
 use crate::manager::subagents::{SubagentDrawerCtx, SubagentInspectDrawer, SubagentSpineContext};
+use crate::manager::thread_drag::ThreadDrag;
 use crate::manager::thread_scroll::{
-    PrependHold, SentMessageReveal, ThreadAtSend, ThreadPaneSize, is_element_pinned_to_bottom,
+    BottomFollowTracker, PrependHold, SentMessageReveal, ThreadAtSend, ThreadViewport,
     observe_thread_resize, scroll_element_to_bottom, scrolls_thread_with_key,
 };
 pub(crate) use crate::manager::time_format::format_elapsed_ms;
@@ -394,7 +396,7 @@ struct ResetTargets {
     inspected_subagent_detail: RwSignal<Option<ManagerSubagentDetailResponse>>,
     stopping_subagent_ids: RwSignal<HashSet<i64>>,
     quote_popover: RwSignal<Option<QuoteSelection>>,
-    pinned_to_bottom: RwSignal<bool>,
+    at_bottom_follow: RwSignal<bool>,
     thread_target: RwSignal<ThreadTarget>,
     thread_epoch: RwSignal<u64>,
     spine_ui: SpineUiState,
@@ -437,7 +439,7 @@ struct ActionCtx {
     stopping_subagent_ids: RwSignal<HashSet<i64>>,
     stopping_vm_ids: RwSignal<HashSet<String>>,
     quote_popover: RwSignal<Option<QuoteSelection>>,
-    pinned_to_bottom: RwSignal<bool>,
+    at_bottom_follow: RwSignal<bool>,
     sent_message_reveal: RwSignal<SentMessageReveal>,
     direct_scroll_seq: StoredValue<u64>,
     sending_targets: RwSignal<HashMap<(ChatScope, ThreadTarget), MessageDeliveryMode>>,
@@ -892,7 +894,7 @@ impl ActionCtx {
             stopping_subagent_ids: RwSignal::new(HashSet::new()),
             stopping_vm_ids: RwSignal::new(HashSet::new()),
             quote_popover: RwSignal::new(None),
-            pinned_to_bottom: RwSignal::new(true),
+            at_bottom_follow: RwSignal::new(true),
             sent_message_reveal: RwSignal::new(SentMessageReveal::Idle),
             direct_scroll_seq: StoredValue::new(0_u64),
             sending_targets: parts.sending_targets,
@@ -947,7 +949,7 @@ impl ActionCtx {
             inspected_subagent_detail: self.inspected_subagent_detail,
             stopping_subagent_ids: self.stopping_subagent_ids,
             quote_popover: self.quote_popover,
-            pinned_to_bottom: self.pinned_to_bottom,
+            at_bottom_follow: self.at_bottom_follow,
             thread_target: self.thread_target,
             thread_epoch: self.thread_epoch,
             spine_ui: self.spine_ui,
@@ -2177,7 +2179,7 @@ fn ChatSessionView(
                 thread_epoch=ctx.thread_epoch
                 project_root=ctx.project_root
                 worktree_id=ctx.worktree_id
-                pinned_to_bottom=ctx.pinned_to_bottom
+                at_bottom_follow=ctx.at_bottom_follow
                 sent_message_reveal=ctx.sent_message_reveal
                 direct_scroll_seq=ctx.direct_scroll_seq
                 quotes=ctx.composer.quotes
@@ -3012,7 +3014,7 @@ fn setup_project_reset_and_launch(
                 had
             });
             targets.quote_popover.set(None);
-            targets.pinned_to_bottom.set(true);
+            targets.at_bottom_follow.set(true);
             targets.spine_ui.reset();
             ctx.model.pending_select_harness.set(None);
             if let Some(req) = pending_launch {
@@ -4507,7 +4509,7 @@ impl ActionCtx {
         let spine_ui = self.spine_ui;
         let thread_target = self.thread_target;
         let thread_epoch = self.thread_epoch;
-        let pinned_to_bottom = self.pinned_to_bottom;
+        let at_bottom_follow = self.at_bottom_follow;
         let awaiting_run_snapshot = self.awaiting_run_snapshot;
         let consent = self.consent;
         let set_local_refresh = self.set_local_refresh;
@@ -4567,7 +4569,7 @@ impl ActionCtx {
                             thread_target,
                             thread_epoch,
                             ThreadTarget::Selected(resp.conversation.id),
-                        ) || pinned_to_bottom.try_set(true).is_some()
+                        ) || at_bottom_follow.try_set(true).is_some()
                         {
                             return;
                         }
@@ -5114,7 +5116,7 @@ fn apply_transferred_conversation(
                     ctx.thread_epoch,
                     ThreadTarget::Selected(target_conv_id),
                 );
-                ctx.pinned_to_bottom.set(true);
+                ctx.at_bottom_follow.set(true);
             }
             if !ctx.set_local_refresh.is_disposed() {
                 ctx.set_local_refresh
@@ -5178,7 +5180,7 @@ fn reset_deleted_active_conversation_ui(ctx: &ActionCtx, dictation: ManagerDicta
     ctx.composer.open_popover.set(ComposerPopover::None);
     ctx.composer.command_error.set(None);
     ctx.quote_popover.set(None);
-    ctx.pinned_to_bottom.set(true);
+    ctx.at_bottom_follow.set(true);
     ctx.set_stopping.set(false);
     ctx.spine_ui.reset();
     ctx.inspected_subagent_id.set(None);
@@ -7047,7 +7049,7 @@ fn ScrollableThreadPane(
     thread_epoch: RwSignal<u64>,
     project_root: Memo<String>,
     worktree_id: Memo<Option<String>>,
-    pinned_to_bottom: RwSignal<bool>,
+    at_bottom_follow: RwSignal<bool>,
     sent_message_reveal: RwSignal<SentMessageReveal>,
     direct_scroll_seq: StoredValue<u64>,
     quotes: RwSignal<Vec<String>>,
@@ -7076,6 +7078,16 @@ fn ScrollableThreadPane(
             && thread.has_messages.get()
     });
     let loaded_block_count = Memo::new(move |_| thread.blocks.with(Vec::len));
+    let is_far_from_bottom = RwSignal::new(false);
+    let sync_follow_to_position = Callback::new(move |()| {
+        if let Some(el) = scroll_ref.try_get_untracked().flatten()
+            && !at_bottom_follow.is_disposed()
+        {
+            let viewport = ThreadViewport::measure(el.as_ref());
+            at_bottom_follow.set(viewport.is_at_bottom());
+            is_far_from_bottom.set(viewport.needs_jump_button());
+        }
+    });
 
     let scroll_restore = setup_paginated_scroll_restore(
         Callback::new(move |()| {
@@ -7092,14 +7104,11 @@ fn ScrollableThreadPane(
         ScrollRestoreAxis::BottomAnchored,
         Some(Callback::new(move |outcome: ScrollRestoreOutcome| {
             match outcome {
-                ScrollRestoreOutcome::Restored(_) => {
-                    if !pinned_to_bottom.is_disposed() {
-                        pinned_to_bottom.set(false);
-                    }
-                }
+                ScrollRestoreOutcome::Restored(_) => sync_follow_to_position.run(()),
                 ScrollRestoreOutcome::SettledAtDefault => {
-                    if !pinned_to_bottom.is_disposed() {
-                        pinned_to_bottom.set(true);
+                    if !at_bottom_follow.is_disposed() {
+                        at_bottom_follow.set(true);
+                        is_far_from_bottom.set(false);
                     }
                 }
             }
@@ -7120,12 +7129,13 @@ fn ScrollableThreadPane(
         scroll_restore.on_user_interact();
         older_blocks.on_reset_motion.run(());
         scroll_element_to_bottom(el.as_ref());
-        pinned_to_bottom.set(true);
+        at_bottom_follow.set(true);
+        is_far_from_bottom.set(false);
         scroll_restore.flush();
         older_blocks.on_seed_restored_viewport.run(());
     };
 
-    let pane_size = StoredValue::new(ThreadPaneSize::default());
+    let follow_tracker = StoredValue::new(BottomFollowTracker::default());
     let reset_on_thread_switch = Effect::new(move |prev: Option<(u64, Option<i64>, bool)>| {
         let current = (
             thread_epoch.get(),
@@ -7139,18 +7149,59 @@ fn ScrollableThreadPane(
             let switched = prev_epoch != current.0 || prev_cid != current.1 || entered_loading;
             if switched {
                 scroll_restore.cancel_pending_save();
-                pane_size.set_value(ThreadPaneSize::default());
+                follow_tracker.set_value(BottomFollowTracker::default());
                 older_blocks.on_thread_switch.run(());
                 if let Some(el) = scroll_ref.get_untracked() {
                     scroll_element_to_bottom(el.as_ref());
                 }
-                if !pinned_to_bottom.get_untracked() {
-                    pinned_to_bottom.set(true);
+                if !at_bottom_follow.get_untracked() {
+                    at_bottom_follow.set(true);
                 }
+                is_far_from_bottom.set(false);
             }
         }
         current
     });
+
+    let sync_follow = Callback::new(move |is_dragging: bool| {
+        let Some(el) = scroll_ref.try_get_untracked().flatten() else {
+            return;
+        };
+        let viewport = ThreadViewport::measure(el.as_ref());
+        if scroll_restore.is_restoring() || !scroll_ready.try_get_untracked().unwrap_or(false) {
+            follow_tracker
+                .try_update_value(|tracker| tracker.record_without_following(viewport))
+                .unwrap_or_default();
+            return;
+        }
+        let was_following = at_bottom_follow.try_get_untracked() == Some(true);
+        let Some(step) = follow_tracker
+            .try_update_value(|tracker| tracker.observe(viewport, was_following, is_dragging))
+        else {
+            return;
+        };
+        if step.scroll_to_bottom {
+            scroll_element_to_bottom(el.as_ref());
+        }
+        if step.is_following != was_following {
+            at_bottom_follow.set(step.is_following);
+        }
+        let is_far = !step.scroll_to_bottom && viewport.needs_jump_button();
+        if is_far_from_bottom.try_get_untracked() == Some(!is_far) {
+            is_far_from_bottom.set(is_far);
+        }
+        if !step.is_following && step.content_resized {
+            scroll_restore.on_content_resized();
+        }
+    });
+    let drag = ThreadDrag::new(Callback::new(move |()| {
+        request_animation_frame(move || {
+            if !follow_tracker.is_disposed() {
+                sync_follow.run(false);
+            }
+        });
+    }));
+    observe_thread_resize(scroll_ref, move || sync_follow.run(drag.is_active()));
 
     let reveal_sent_message = Effect::new(move |_| {
         let reveal = sent_message_reveal.get();
@@ -7169,42 +7220,24 @@ fn ScrollableThreadPane(
             sent_message_reveal.set(step.next);
         }
         if step.scroll_to_bottom {
-            request_animation_frame(scroll_to_bottom);
+            request_animation_frame(move || {
+                if !drag.is_active() {
+                    scroll_to_bottom();
+                }
+            });
         }
     });
 
     let on_direct_scroll_input = move || {
+        if scroll_restore.is_restoring() {
+            sync_follow_to_position.run(());
+        }
         scroll_restore.on_user_interact();
         direct_scroll_seq.update_value(|seq| *seq = seq.wrapping_add(1));
         if sent_message_reveal.get_untracked() != SentMessageReveal::Idle {
             sent_message_reveal.set(SentMessageReveal::Idle);
         }
     };
-
-    let sync_pinned = move || {
-        let Some(el) = scroll_ref.try_get_untracked().flatten() else {
-            return;
-        };
-        let Some(change) =
-            pane_size.try_update_value(|size| size.record(el.client_height(), el.scroll_height()))
-        else {
-            return;
-        };
-        if scroll_restore.is_restoring() || !scroll_ready.try_get_untracked().unwrap_or(false) {
-            return;
-        }
-        if change.viewport_shrank && pinned_to_bottom.try_get_untracked() == Some(true) {
-            scroll_element_to_bottom(el.as_ref());
-        }
-        let is_pinned = is_element_pinned_to_bottom(el.as_ref());
-        if pinned_to_bottom.try_get_untracked() == Some(!is_pinned) {
-            pinned_to_bottom.set(is_pinned);
-        }
-        if !is_pinned && change.content_resized {
-            scroll_restore.on_content_resized();
-        }
-    };
-    observe_thread_resize(scroll_ref, sync_pinned);
 
     on_cleanup(move || {
         reset_on_thread_switch.stop();
@@ -7251,8 +7284,14 @@ fn ScrollableThreadPane(
                     on_direct_scroll_input();
                     older_blocks.on_wheel_delta_y.run(event.delta_y());
                 }
-                on:touchstart=move |_| on_direct_scroll_input()
-                on:pointerdown=move |_| on_direct_scroll_input()
+                on:touchstart=move |event| {
+                    drag.begin_touch(&event);
+                    on_direct_scroll_input();
+                }
+                on:pointerdown=move |event| {
+                    drag.begin_pointer(&event);
+                    on_direct_scroll_input();
+                }
                 on:keydown=move |event| {
                     if scrolls_thread_with_key(&event) {
                         on_direct_scroll_input();
@@ -7264,7 +7303,7 @@ fn ScrollableThreadPane(
                         return;
                     }
                     scroll_restore.on_scroll();
-                    sync_pinned();
+                    sync_follow.run(drag.is_active());
                     older_blocks.on_scroll.run(());
                 }
                 on:mouseup=move |_| update_quote_selection.run(())
@@ -7439,7 +7478,8 @@ fn ScrollableThreadPane(
                     !thread.is_loading_active_chat.get()
                         && thread.active_chat_load_error.with(Option::is_none)
                         && thread.has_messages.get()
-                        && !pinned_to_bottom.get()
+                        && is_far_from_bottom.get()
+                        && !at_bottom_follow.get()
                 })
                 on_click=Callback::new(move |()| scroll_to_bottom())
             />

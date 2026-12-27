@@ -398,6 +398,12 @@ fn ImageUploadOverlay(
 
     move || {
         live_state.with(|state| match state.as_ref().map(|(_, status)| status) {
+            Some(StagedAttachmentStatus::Queued { .. }) => view! {
+                <div class="absolute inset-0 rounded-[inherit] bg-canvas/60 backdrop-blur-[3px] flex items-center justify-center px-2 pointer-events-none">
+                    <span class="text-[11px] font-semibold text-text-strong">"Queued"</span>
+                </div>
+            }
+            .into_any(),
             Some(StagedAttachmentStatus::Uploading {
                 health: UploadProgressHealth::Stalled,
                 ..
@@ -574,6 +580,7 @@ fn file_status_label(state: Option<&(u64, StagedAttachmentStatus)>, initial_size
                 UploadProgressHealth::Stalled => format!("Stalled · {percent}%"),
             }
         }
+        Some((_, StagedAttachmentStatus::Queued { .. })) => String::from("Queued"),
         Some((_, StagedAttachmentStatus::Failed { message })) => message.clone(),
         Some((bytes, StagedAttachmentStatus::Ready { .. })) => format_file_size(*bytes),
         None => format_file_size(initial_size),
@@ -599,7 +606,7 @@ const fn image_card_class(status: Option<&StagedAttachmentStatus>) -> &'static s
         }) => {
             "group relative w-[82px] h-[82px] rounded-[11px] overflow-hidden bg-surface-hi shadow-[inset_0_0_0_1.5px_var(--warn-ring),0_6px_18px_-10px_var(--shade)] flex-none select-none transition-shadow"
         }
-        Some(StagedAttachmentStatus::Uploading { .. }) => {
+        Some(StagedAttachmentStatus::Queued { .. } | StagedAttachmentStatus::Uploading { .. }) => {
             "group relative w-[82px] h-[82px] rounded-[11px] overflow-hidden bg-surface-hi shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--border-strong),0_6px_18px_-10px_var(--shade)] flex-none select-none transition-shadow"
         }
         _ => {

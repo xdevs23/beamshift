@@ -116,12 +116,12 @@ impl SidepaneCtx {
         }
     }
 
-    pub fn open_tab_projects(self) -> Memo<Vec<String>> {
+    pub fn visible_projects(self) -> Memo<Vec<String>> {
         Memo::new(move |_| {
             let mut ids = BTreeSet::<String>::new();
             self.state.with(|state| {
-                for tab in &state.tabs {
-                    ids.extend(std::iter::once(tab.project_id().to_owned()));
+                if state.open {
+                    ids.extend(state.tabs.iter().map(|tab| tab.project_id().to_owned()));
                 }
             });
             self.active_draft.with(|draft| {

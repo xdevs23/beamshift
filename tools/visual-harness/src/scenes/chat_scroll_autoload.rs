@@ -26,7 +26,7 @@ use crate::server::{FixturePolicy, FixtureSet, ResponseFixture};
 
 pub const SCENE: SceneDefinition = SceneDefinition {
     name: "chat-scroll-autoload",
-    purpose: "Verify chat threads start anchored at the bottom, resist rapid-switch sessionStorage debounce bleed, autoload older pages with <=1.5px viewport jump including at-ceiling loader unmount, return cleanly via Latest, auto-page deep scroll restore across reload, keep visible text still while a response streams below it, and reveal a sent message and the start of its response once without following the rest.",
+    purpose: "Verify chat threads start anchored at the bottom, resist rapid-switch sessionStorage debounce bleed, autoload older pages with <=1.5px viewport jump including at-ceiling loader unmount, return cleanly via Latest, auto-page deep scroll restore across reload, keep visible text still while a response streams below it, follow new content only while resting at the very end, leave a finger scroll near the copy icon alone, and reveal a sent message and follow its response.",
     projection_version: PROJECTION_VERSION,
     source_files: &[
         "tools/visual-harness/src/scenes/chat_scroll_autoload.rs",
@@ -35,6 +35,7 @@ pub const SCENE: SceneDefinition = SceneDefinition {
         "crates/web/src/manager.rs",
         "crates/web/src/manager/prefetch.rs",
         "crates/web/src/manager/spine.rs",
+        "crates/web/src/manager/thread_drag.rs",
         "crates/web/src/manager/thread_scroll.rs",
         "crates/web/src/manager/subagents/drawer.rs",
     ],
@@ -58,9 +59,12 @@ const CONV_B_SCROLL_KEY: &str = "chat:manager:proj-1:202";
 const JUMP_TOLERANCE_PX: f64 = 1.5;
 const STREAM_SHIFT_TOLERANCE_PX: f64 = 0.01;
 const STREAM_CHUNKS: usize = 8;
+const PINNED_TOLERANCE_PX: f64 = 1.0;
+const COPY_ICON_DISTANCE_PX: f64 = 40.0;
 const FIRST_REPLY_MARKER: &str = "First streamed reply";
 const SECOND_REPLY_MARKER: &str = "Second streamed reply";
 const THIRD_REPLY_MARKER: &str = "Third streamed reply";
+const FOURTH_REPLY_MARKER: &str = "Fourth streamed reply";
 const SENT_MESSAGE: &str = "Sent while scrolled up";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1602,28 +1606,187 @@ async fn step7_verify_mid_thread_text_is_still_while_streaming(
     ctx.capture("conv-b-mid-thread-streaming", None).await
 }
 
-async fn step8_verify_growing_response_is_still_while_streaming(
-    ctx: &mut SceneRunContext<'_>,
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PaintedDistance {
+    max_px: f64,
+    resized_frames: u32,
+}
+
+struct FollowedGrowth {
+    painted: PaintedDistance,
+    height_growth_px: f64,
+    after: ScrollContainerMetrics,
+}
+
+impl FollowedGrowth {
+    fn into_measurement(self, predicate: &str) -> MeasurementRecord {
+        MeasurementRecord {
+            predicate: predicate.to_owned(),
+            passed: self.painted.max_px <= PINNED_TOLERANCE_PX
+                && self.painted.resized_frames > 0
+                && self.after.distance_from_bottom.abs() <= PINNED_TOLERANCE_PX
+                && self.height_growth_px > 200.0
+                && !self.after.latest_button_visible,
+            actual: json!({
+                "paintedDistanceFromBottom": self.painted,
+                "heightGrowthPx": self.height_growth_px,
+                "metrics": self.after,
+            }),
+            diagnostic: false,
+        }
+    }
+}
+
+async fn start_painted_distance_probe(ctx: &SceneRunContext<'_>) -> HarnessResult<()> {
+    let started = ctx
+        .page
+        .eval_json(
+            r"(() => {
+                const scroller = document.querySelector('main div.absolute.inset-0.flex-col.overflow-y-auto.overscroll-contain');
+                if (!scroller || !scroller.firstElementChild) return false;
+                if (window.__vhPainted) window.__vhPainted.observer.disconnect();
+                const probe = { maxPx: 0, resizedFrames: 0 };
+                probe.observer = new ResizeObserver(() => {
+                    const distance = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop;
+                    probe.maxPx = Math.max(probe.maxPx, Math.abs(distance));
+                    probe.resizedFrames += 1;
+                });
+                probe.observer.observe(scroller);
+                probe.observer.observe(scroller.firstElementChild);
+                window.__vhPainted = probe;
+                return true;
+            })()",
+        )
+        .await?;
+    if started.as_bool() != Some(true) {
+        return Err(HarnessError::assertion(
+            "painted distance probe found no thread",
+        ));
+    }
+    ctx.page.wait_next_real_frame().await
+}
+
+async fn finish_painted_distance_probe(
+    ctx: &SceneRunContext<'_>,
+) -> HarnessResult<PaintedDistance> {
+    ctx.page.wait_next_real_frame().await?;
+    ctx.page.wait_next_real_frame().await?;
+    let raw = ctx
+        .page
+        .eval_json(
+            r"(() => {
+                const { maxPx, resizedFrames, observer } = window.__vhPainted;
+                observer.disconnect();
+                return { maxPx, resizedFrames };
+            })()",
+        )
+        .await?;
+    serde_json::from_value(raw).map_err(|err| HarnessError::json("decode PaintedDistance", err))
+}
+
+async fn stream_reply(
+    ctx: &SceneRunContext<'_>,
     thread: &StreamedThread,
+    marker: &str,
+    first_chunk: usize,
 ) -> HarnessResult<()> {
-    let first_label = chunk_label(SECOND_REPLY_MARKER, 1);
-    deliver_stream_update(
-        ctx,
-        &thread.streaming(streamed_reply(SECOND_REPLY_MARKER, 1)),
-        &first_label,
-    )
-    .await?;
+    for chunk in first_chunk..=STREAM_CHUNKS {
+        let update = thread.streaming(streamed_reply(marker, chunk));
+        deliver_stream_update(ctx, &update, &chunk_label(marker, chunk)).await?;
+        ctx.page.wait_next_real_frame().await?;
+    }
+    Ok(())
+}
+
+async fn step8_verify_thread_at_the_end_follows_new_content(
+    ctx: &mut SceneRunContext<'_>,
+    thread: &mut StreamedThread,
+) -> HarnessResult<()> {
     ctx.page
         .click_selector(r#"button[aria-label="Scroll to bottom"]"#)
         .await?;
     pump_frames(ctx, 4).await?;
 
-    let stability =
-        stream_and_track_text(ctx, thread, SECOND_REPLY_MARKER, 2, &first_label).await?;
-    ctx.check(stability.into_measurement(
-        "Text of a growing response stays at 0.0px shift while the rest of it streams downward",
+    let before = read_scroll_metrics(ctx).await?;
+    start_painted_distance_probe(ctx).await?;
+    stream_reply(ctx, thread, SECOND_REPLY_MARKER, 1).await?;
+    let final_text = chunk_label("Next question", 1);
+    thread.append_text(
+        ManagerRole::Assistant,
+        streamed_reply(SECOND_REPLY_MARKER, STREAM_CHUNKS),
+    );
+    thread.append_text(ManagerRole::User, final_text.clone());
+    deliver_stream_update(ctx, &thread.base, &final_text).await?;
+    let painted = finish_painted_distance_probe(ctx).await?;
+    let after = read_scroll_metrics(ctx).await?;
+    let followed = FollowedGrowth {
+        painted,
+        height_growth_px: after.scroll_height - before.scroll_height,
+        after,
+    };
+
+    ctx.check(followed.into_measurement(
+        "A thread resting at its very end stays at 0px from the bottom while a reply starts, streams and turns into blocks",
     ));
-    ctx.capture("conv-b-growing-response", None).await
+    ctx.capture("conv-b-following-at-end", None).await
+}
+
+async fn scroll_up_near_copy_icon(ctx: &SceneRunContext<'_>) -> HarnessResult<()> {
+    let start = read_scroll_metrics(ctx).await?;
+    if ctx.variant.width >= 768 {
+        ctx.page
+            .wheel_at(start.center_x, start.center_y, 0.0, -COPY_ICON_DISTANCE_PX)
+            .await?;
+        return pump_frames(ctx, 4).await;
+    }
+    ctx.page.touch_start(start.center_x, start.center_y).await?;
+    let mut finger_y = start.center_y;
+    for _ in 0..30 {
+        finger_y += 4.0;
+        ctx.page.touch_move(start.center_x, finger_y).await?;
+        pump_frames(ctx, 1).await?;
+        let metrics = read_scroll_metrics(ctx).await?;
+        if metrics.distance_from_bottom >= COPY_ICON_DISTANCE_PX {
+            break;
+        }
+    }
+    ctx.page.touch_end().await?;
+    pump_frames(ctx, 4).await
+}
+
+async fn step9_verify_scroll_near_copy_icon_is_left_alone(
+    ctx: &mut SceneRunContext<'_>,
+    thread: &mut StreamedThread,
+) -> HarnessResult<()> {
+    scroll_up_near_copy_icon(ctx).await?;
+    let released = read_scroll_metrics(ctx).await?;
+    pump_frames(ctx, 20).await?;
+    let settled = read_scroll_metrics(ctx).await?;
+    let is_near_copy_icon = (COPY_ICON_DISTANCE_PX - 8.0..=COPY_ICON_DISTANCE_PX + 8.0)
+        .contains(&settled.distance_from_bottom);
+    ctx.check(MeasurementRecord {
+        predicate: String::from(
+            "Scrolling up to about 40px from the bottom stays there without a jump to the bottom or a jump button",
+        ),
+        passed: is_near_copy_icon
+            && (settled.scroll_top - released.scroll_top).abs() <= STREAM_SHIFT_TOLERANCE_PX
+            && !settled.latest_button_visible,
+        actual: json!({ "released": released, "settled": settled }),
+        diagnostic: false,
+    });
+
+    let tracked_text = chunk_label("Next question", 1);
+    let stability =
+        stream_and_track_text(ctx, thread, THIRD_REPLY_MARKER, 1, &tracked_text).await?;
+    ctx.check(stability.into_measurement(
+        "Text about 40px above the bottom stays at 0.0px shift while a reply streams below it",
+    ));
+    thread.append_text(
+        ManagerRole::Assistant,
+        streamed_reply(THIRD_REPLY_MARKER, STREAM_CHUNKS),
+    );
+    ctx.capture("conv-b-near-copy-icon", None).await
 }
 
 async fn send_composer_message(ctx: &SceneRunContext<'_>, message: &str) -> HarnessResult<()> {
@@ -1666,18 +1829,14 @@ async fn send_composer_message(ctx: &SceneRunContext<'_>, message: &str) -> Harn
     pump_frames(ctx, 4).await
 }
 
-async fn step9_verify_sent_message_is_revealed_once(
+async fn step10_verify_sent_message_is_revealed_and_followed(
     ctx: &mut SceneRunContext<'_>,
     thread: &mut StreamedThread,
 ) -> HarnessResult<()> {
-    thread.append_text(
-        ManagerRole::Assistant,
-        streamed_reply(SECOND_REPLY_MARKER, STREAM_CHUNKS),
-    );
     deliver_stream_update(
         ctx,
         &thread.base,
-        &chunk_label(SECOND_REPLY_MARKER, STREAM_CHUNKS),
+        &chunk_label(THIRD_REPLY_MARKER, STREAM_CHUNKS),
     )
     .await?;
     let start = read_scroll_metrics(ctx).await?;
@@ -1700,10 +1859,10 @@ async fn step9_verify_sent_message_is_revealed_once(
     thread.append_text(ManagerRole::User, String::from(SENT_MESSAGE));
     deliver_stream_update(ctx, &thread.base, SENT_MESSAGE).await?;
     let after_message = read_scroll_metrics(ctx).await?;
-    let first_label = chunk_label(THIRD_REPLY_MARKER, 1);
+    let first_label = chunk_label(FOURTH_REPLY_MARKER, 1);
     deliver_stream_update(
         ctx,
-        &thread.streaming(streamed_reply(THIRD_REPLY_MARKER, 1)),
+        &thread.streaming(streamed_reply(FOURTH_REPLY_MARKER, 1)),
         &first_label,
     )
     .await?;
@@ -1725,9 +1884,17 @@ async fn step9_verify_sent_message_is_revealed_once(
         diagnostic: false,
     });
 
-    let stability = stream_and_track_text(ctx, thread, THIRD_REPLY_MARKER, 2, &first_label).await?;
-    ctx.check(stability.into_measurement(
-        "After the response start is revealed the rest of it streams downward without being followed",
+    start_painted_distance_probe(ctx).await?;
+    stream_reply(ctx, thread, FOURTH_REPLY_MARKER, 2).await?;
+    let painted = finish_painted_distance_probe(ctx).await?;
+    let after = read_scroll_metrics(ctx).await?;
+    let followed = FollowedGrowth {
+        painted,
+        height_growth_px: after.scroll_height - after_response_start.scroll_height,
+        after,
+    };
+    ctx.check(followed.into_measurement(
+        "After a sent message is revealed its response is followed at 0px from the bottom",
     ));
     ctx.capture("conv-b-sent-message-revealed", None).await
 }
@@ -1742,8 +1909,9 @@ fn run_scene<'b>(ctx: &'b mut SceneRunContext<'_>) -> SceneFuture<'b> {
         step6_verify_deep_scroll_restore_on_reload(ctx, conv_b_initial.max_scroll).await?;
         let mut streamed = StreamedThread::for_conv_b()?;
         step7_verify_mid_thread_text_is_still_while_streaming(ctx, &mut streamed).await?;
-        step8_verify_growing_response_is_still_while_streaming(ctx, &streamed).await?;
-        step9_verify_sent_message_is_revealed_once(ctx, &mut streamed).await?;
+        step8_verify_thread_at_the_end_follows_new_content(ctx, &mut streamed).await?;
+        step9_verify_scroll_near_copy_icon_is_left_alone(ctx, &mut streamed).await?;
+        step10_verify_sent_message_is_revealed_and_followed(ctx, &mut streamed).await?;
         Ok(())
     })
 }

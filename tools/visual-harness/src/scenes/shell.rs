@@ -517,13 +517,15 @@ pub fn base_shell_fixtures(
             &tls,
         )?,
         ResponseFixture::get_json("shell.tabs", "/api/tabs", FixturePolicy::Repeat, &tabs)?,
-        ResponseFixture::get_json("shell.vms", "/api/vms", FixturePolicy::Repeat, &vms)?,
+        ResponseFixture::get_json("shell.vms", "/api/vms", FixturePolicy::Repeat, &vms)?
+            .with_optional(),
         ResponseFixture::get_json(
             "shell.headless_sessions",
             "/api/sessions/headless",
             FixturePolicy::Repeat,
             &headless_sessions,
-        )?,
+        )?
+        .with_optional(),
     ])
 }
 

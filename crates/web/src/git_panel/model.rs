@@ -533,3 +533,12 @@ pub fn format_changed_files_summary(count: usize) -> String {
         format!("{count} changed files")
     }
 }
+
+#[must_use]
+pub const fn agent_activity_needs_status_refresh(
+    turn_finished: bool,
+    ledger_changed_while_idle: bool,
+    drawer_open: bool,
+) -> bool {
+    turn_finished || (ledger_changed_while_idle && drawer_open)
+}

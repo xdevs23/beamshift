@@ -15,60 +15,93 @@ use web_sys::{Element, KeyboardEvent, MutationObserver, MutationObserverInit, Re
 use crate::dom_events::is_editable_target;
 use crate::scroll_restore::max_scroll_top;
 
-const SCROLL_PIN_THRESHOLD_PX: i32 = 48;
+const AT_BOTTOM_FOLLOW_PX: i32 = 8;
+const JUMP_BUTTON_THRESHOLD_PX: i32 = 64;
+const SCROLL_ROUNDING_PX: i32 = 1;
 const THREAD_TURNS_SELECTOR: &str = "[data-thread-turns]";
 
-#[must_use]
-pub(in crate::manager) const fn is_scroll_pinned_to_bottom(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::manager) struct ThreadViewport {
     scroll_top: i32,
     scroll_height: i32,
     client_height: i32,
-) -> bool {
-    max_scroll_top(scroll_height, client_height).saturating_sub(scroll_top)
-        <= SCROLL_PIN_THRESHOLD_PX
 }
 
-#[must_use]
-pub(in crate::manager) fn is_element_pinned_to_bottom(el: &Element) -> bool {
-    is_scroll_pinned_to_bottom(el.scroll_top(), el.scroll_height(), el.client_height())
+impl ThreadViewport {
+    #[must_use]
+    pub(in crate::manager) fn measure(el: &Element) -> Self {
+        Self {
+            scroll_top: el.scroll_top(),
+            scroll_height: el.scroll_height(),
+            client_height: el.client_height(),
+        }
+    }
+
+    const fn distance_from_bottom(self) -> i32 {
+        max_scroll_top(self.scroll_height, self.client_height).saturating_sub(self.scroll_top)
+    }
+
+    fn scroll_top_without_overscroll(self) -> i32 {
+        self.scroll_top
+            .min(max_scroll_top(self.scroll_height, self.client_height))
+    }
+
+    #[must_use]
+    pub(in crate::manager) const fn is_at_bottom(self) -> bool {
+        self.distance_from_bottom() <= AT_BOTTOM_FOLLOW_PX
+    }
+
+    #[must_use]
+    pub(in crate::manager) const fn needs_jump_button(self) -> bool {
+        self.distance_from_bottom() > JUMP_BUTTON_THRESHOLD_PX
+    }
 }
 
 pub(in crate::manager) fn scroll_element_to_bottom(el: &Element) {
     el.set_scroll_top(max_scroll_top(el.scroll_height(), el.client_height()));
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(in crate::manager) struct ThreadPaneSize {
-    client_height: Option<i32>,
-    scroll_height: Option<i32>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::manager) struct ThreadPaneSizeChange {
-    pub(in crate::manager) viewport_shrank: bool,
+pub(in crate::manager) struct FollowStep {
+    pub(in crate::manager) is_following: bool,
+    pub(in crate::manager) scroll_to_bottom: bool,
     pub(in crate::manager) content_resized: bool,
 }
 
-impl ThreadPaneSize {
-    pub(in crate::manager) fn record(
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::manager) struct BottomFollowTracker {
+    last_seen: Option<ThreadViewport>,
+}
+
+impl BottomFollowTracker {
+    pub(in crate::manager) const fn record_without_following(&mut self, now: ThreadViewport) {
+        self.last_seen = Some(now);
+    }
+
+    pub(in crate::manager) fn observe(
         &mut self,
-        client_height: i32,
-        scroll_height: i32,
-    ) -> ThreadPaneSizeChange {
-        let previous = std::mem::replace(
-            self,
-            Self {
-                client_height: Some(client_height),
-                scroll_height: Some(scroll_height),
-            },
-        );
-        ThreadPaneSizeChange {
-            viewport_shrank: previous
-                .client_height
-                .is_some_and(|prev| client_height < prev),
-            content_resized: previous
-                .scroll_height
-                .is_some_and(|prev| scroll_height != prev),
+        now: ThreadViewport,
+        was_following: bool,
+        is_dragging: bool,
+    ) -> FollowStep {
+        let previous = self.last_seen.replace(now);
+        let moved_up = previous.is_some_and(|before| {
+            now.scroll_top_without_overscroll() + SCROLL_ROUNDING_PX
+                < before.scroll_top_without_overscroll()
+        });
+        let content_resized =
+            previous.is_some_and(|before| before.scroll_height != now.scroll_height);
+        let viewport_resized =
+            previous.is_some_and(|before| before.client_height != now.client_height);
+        let keeps_following = was_following && !moved_up;
+        let was_left_behind = content_resized || viewport_resized || !now.is_at_bottom();
+        FollowStep {
+            is_following: keeps_following || now.is_at_bottom(),
+            scroll_to_bottom: keeps_following
+                && !is_dragging
+                && was_left_behind
+                && now.distance_from_bottom() > 0,
+            content_resized,
         }
     }
 }
@@ -446,8 +479,8 @@ mod tests {
     };
 
     use super::{
-        RevealStep, SCROLL_PIN_THRESHOLD_PX, SentMessageReveal, ThreadAtSend, ThreadPaneSize,
-        ThreadPaneSizeChange, is_scroll_key, is_scroll_pinned_to_bottom,
+        BottomFollowTracker, FollowStep, RevealStep, SentMessageReveal, ThreadAtSend,
+        ThreadViewport, is_scroll_key,
     };
 
     fn text(id: i64, role: ManagerRole) -> ManagerBlockDto {
@@ -509,17 +542,145 @@ mod tests {
         }
     }
 
+    const CLIENT_HEIGHT: i32 = 1_000;
+
+    fn viewport(scroll_height: i32, distance_from_bottom: i32) -> ThreadViewport {
+        ThreadViewport {
+            scroll_top: scroll_height - CLIENT_HEIGHT - distance_from_bottom,
+            scroll_height,
+            client_height: CLIENT_HEIGHT,
+        }
+    }
+
+    fn tracker_at(now: ThreadViewport) -> BottomFollowTracker {
+        let mut tracker = BottomFollowTracker::default();
+        tracker.record_without_following(now);
+        tracker
+    }
+
+    const FOLLOWED_GROWTH: FollowStep = FollowStep {
+        is_following: true,
+        scroll_to_bottom: true,
+        content_resized: true,
+    };
+
     #[test]
-    fn pinned_state_uses_distance_from_bottom() {
-        let (scroll_height, client_height) = (5000, 1000);
-        let bottom = scroll_height - client_height;
-        let pinned = |top| is_scroll_pinned_to_bottom(top, scroll_height, client_height);
-        assert!(pinned(bottom));
-        assert!(pinned(bottom - SCROLL_PIN_THRESHOLD_PX));
-        assert!(!pinned(bottom - SCROLL_PIN_THRESHOLD_PX - 1));
-        assert!(!pinned(0));
-        assert!(pinned(bottom + 40));
-        assert!(is_scroll_pinned_to_bottom(0, 600, 1000));
+    fn copy_icon_distance_neither_follows_nor_shows_the_jump_button() {
+        let end = viewport(5_000, 0);
+        assert!(end.is_at_bottom() && !end.needs_jump_button());
+        let near_copy_icon = viewport(5_000, 40);
+        assert!(!near_copy_icon.is_at_bottom() && !near_copy_icon.needs_jump_button());
+        let reading_history = viewport(5_000, 400);
+        assert!(!reading_history.is_at_bottom() && reading_history.needs_jump_button());
+        let overscrolled = viewport(5_000, -30);
+        assert!(overscrolled.is_at_bottom() && !overscrolled.needs_jump_button());
+        let short_thread = ThreadViewport {
+            scroll_top: 0,
+            scroll_height: 600,
+            client_height: CLIENT_HEIGHT,
+        };
+        assert!(short_thread.is_at_bottom() && !short_thread.needs_jump_button());
+    }
+
+    #[test]
+    fn thread_resting_at_its_end_follows_every_growth() {
+        let mut tracker = tracker_at(viewport(5_000, 0));
+        for (scroll_height, growth) in [(5_024, 24), (5_030, 6), (5_430, 400)] {
+            assert_eq!(
+                tracker.observe(viewport(scroll_height, growth), true, false),
+                FOLLOWED_GROWTH
+            );
+            assert_eq!(
+                tracker.observe(viewport(scroll_height, 0), true, false),
+                FollowStep {
+                    is_following: true,
+                    scroll_to_bottom: false,
+                    content_resized: false,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn shrinking_viewport_keeps_only_a_following_thread_at_its_end() {
+        let keyboard_opened = |distance: i32| ThreadViewport {
+            client_height: CLIENT_HEIGHT - 300,
+            ..viewport(5_000, distance)
+        };
+        let at_end = tracker_at(viewport(5_000, 0)).observe(keyboard_opened(0), true, false);
+        assert!(at_end.scroll_to_bottom);
+        let near_copy_icon =
+            tracker_at(viewport(5_000, 40)).observe(keyboard_opened(40), false, false);
+        assert!(!near_copy_icon.scroll_to_bottom && !near_copy_icon.is_following);
+    }
+
+    #[test]
+    fn scrolled_up_thread_is_never_moved_by_growth() {
+        for distance in [9, 40, 2_000] {
+            let mut tracker = tracker_at(viewport(5_000, distance));
+            let step = tracker.observe(viewport(5_300, distance + 300), false, false);
+            assert!(
+                !step.scroll_to_bottom && !step.is_following,
+                "{distance} px from the end"
+            );
+        }
+    }
+
+    #[test]
+    fn scrolling_up_wins_over_growth_in_the_same_frame() {
+        let mut tracker = tracker_at(viewport(5_000, 0));
+        let step = tracker.observe(viewport(5_100, 130), true, false);
+        assert_eq!(
+            step,
+            FollowStep {
+                is_following: false,
+                scroll_to_bottom: false,
+                content_resized: true,
+            }
+        );
+    }
+
+    #[test]
+    fn scroll_without_resize_near_the_end_is_not_pulled_back() {
+        let mut tracker = tracker_at(viewport(5_000, 0));
+        for distance in [3, 6, 40] {
+            assert!(
+                !tracker
+                    .observe(viewport(5_000, distance), true, false)
+                    .scroll_to_bottom
+            );
+        }
+        assert!(
+            !tracker
+                .observe(viewport(5_000, 40), false, false)
+                .is_following
+        );
+        assert!(
+            tracker
+                .observe(viewport(5_000, 5), false, false)
+                .is_following
+        );
+    }
+
+    #[test]
+    fn growth_during_a_drag_is_followed_after_the_release() {
+        let mut tracker = tracker_at(viewport(5_000, 0));
+        let held = tracker.observe(viewport(5_200, 200), true, true);
+        assert!(held.is_following && !held.scroll_to_bottom);
+        assert!(
+            tracker
+                .observe(viewport(5_200, 200), true, false)
+                .scroll_to_bottom
+        );
+    }
+
+    #[test]
+    fn overscroll_bounce_at_the_end_keeps_following_growth() {
+        let mut tracker = tracker_at(viewport(5_000, -40));
+        assert_eq!(
+            tracker.observe(viewport(5_060, 60), true, false),
+            FOLLOWED_GROWTH
+        );
     }
 
     #[test]
@@ -627,28 +788,6 @@ mod tests {
             stay(SentMessageReveal::Idle)
         );
         assert_eq!(armed.clone().advance(None, &[], &[]), stay(armed));
-    }
-
-    #[test]
-    fn pane_size_reports_changes_only_against_the_same_thread() {
-        let unchanged = ThreadPaneSizeChange {
-            viewport_shrank: false,
-            content_resized: false,
-        };
-        let mut size = ThreadPaneSize::default();
-        assert_eq!(size.record(900, 5_000), unchanged);
-        assert_eq!(size.record(900, 5_000), unchanged);
-        assert_eq!(
-            size.record(600, 5_200),
-            ThreadPaneSizeChange {
-                viewport_shrank: true,
-                content_resized: true,
-            }
-        );
-        assert_eq!(size.record(900, 5_200), unchanged);
-
-        size = ThreadPaneSize::default();
-        assert_eq!(size.record(500, 3_000), unchanged);
     }
 
     #[test]

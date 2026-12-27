@@ -806,9 +806,14 @@ fn wire_panel_effects(
             && in_sessions_stage.get_untracked()
         {
             let turn_finished = prev_running && !running;
-            let idle_ledger_bump = !running && rev != prev_rev;
-            if turn_finished || idle_ledger_bump {
-                load_status.run(signals.drawer_open.get_untracked());
+            let ledger_changed_while_idle = !running && rev != prev_rev;
+            let drawer_open = signals.drawer_open.get_untracked();
+            if model::agent_activity_needs_status_refresh(
+                turn_finished,
+                ledger_changed_while_idle,
+                drawer_open,
+            ) {
+                load_status.run(drawer_open);
             }
         }
         (rev, running)

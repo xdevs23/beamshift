@@ -50,6 +50,7 @@ mod host_command_card;
 mod host_commands;
 mod host_tls;
 mod hotbar;
+mod http_health;
 mod icons;
 mod links;
 mod live_clock;
@@ -82,6 +83,7 @@ mod theme;
 mod tiles;
 mod timer;
 mod url_state;
+mod vm_catalog_loader;
 mod voice;
 mod voice_capture;
 mod voice_hotkey;
@@ -106,7 +108,7 @@ use web_sys::KeyboardEvent;
 use access::{AccessCtx, ResolvedAccess, setup_access_loader, setup_access_redirect};
 use attachments::AttachmentController;
 use board::BoardStage;
-use board_cache::{BoardCache, setup_board_cache_loader};
+use board_cache::{BoardCache, BoardDemand, setup_board_cache_loader};
 use browser::ProjectFormSheet;
 use client_state::{SessionsMode, setup_project_ui_tracking};
 use dashboard::{DashboardDeps, DashboardStage};
@@ -116,6 +118,7 @@ use harness_consent::{HarnessConsentCtx, HarnessUnlockDialog, setup_harness_cons
 use host_commands::{HostCommandsCtx, setup_host_commands_loader};
 use host_tls::{HostTlsBanner, HostTlsCtx, setup_host_tls_loader};
 use hotbar::{HotbarDeps, HotbarDragGhost, setup_hotbar};
+use http_health::{HttpHealth, HttpHealthCtx, install_http_health};
 use manager::{CodingSessionViewProps, HeadlessChatLaunchCtx, ManagerMaterializerCtx};
 use session_actions::{
     SessionActionDeps, build_close_tab_callback, build_open_session_callback,
@@ -147,6 +150,7 @@ use url_state::{
     ChatRouteTarget, SheetView, Stage, UrlState, WorkspaceTarget, order_projects_by_recent,
     promote_recent_project, recall_recent_projects, remember_recent_projects, sync_signal_with_url,
 };
+use vm_catalog_loader::{VmCatalogLoaderDeps, setup_vm_catalog_loader};
 use voice::VoiceController;
 use voice_hotkey::install_voice_hotkey;
 use worktree_launcher::WorktreeLauncherCtx;
@@ -174,6 +178,9 @@ fn App() -> impl IntoView {
     let (connection, set_connection) = signal(ConnectionState::Connecting {
         url: String::from("/ws"),
     });
+    let (http_health, set_http_health) = signal(HttpHealth::default());
+    install_http_health(set_http_health);
+    provide_context(HttpHealthCtx(http_health));
     let (projects_rev, set_projects_rev) = signal(1_u64);
     let (tabs_rev, set_tabs_rev) = signal(1_u64);
     let (board_rev, set_board_rev) = signal(1_u64);
@@ -201,7 +208,8 @@ fn App() -> impl IntoView {
     let project_form_submitting = RwSignal::new(false);
     let recent_project_ids = RwSignal::new(recall_recent_projects());
     let (all_tabs, set_all_tabs) = signal(Vec::<TabSummary>::new());
-    let (headless_sessions, set_headless_sessions) = signal(Vec::<HeadlessSessionSummary>::new());
+    let (headless_sessions, set_headless_sessions) =
+        signal(Option::<Vec<HeadlessSessionSummary>>::None);
     let tabs_fresh = RwSignal::new(false);
     let vms_fresh = RwSignal::new(false);
     let (open_popover, set_open_popover) = signal(PopoverKind::None);
@@ -379,10 +387,10 @@ fn App() -> impl IntoView {
         show_toast,
     });
     let current_stage = Memo::new(move |_| url_state.with(UrlState::stage));
-    setup_vms_loader(VmsLoaderDeps {
+    setup_vm_catalog_loader(VmCatalogLoaderDeps {
         access,
         tabs_rev,
-        current_stage,
+        url_state,
         open_popover,
         set_all_vms,
         vms_fresh,
@@ -481,8 +489,13 @@ fn App() -> impl IntoView {
             ledger: ledger_rev,
             projects: projects_rev,
         },
-        active_project_id,
-        sidepane.open_tab_projects(),
+        BoardDemand {
+            active_project_id,
+            is_board_visible: Memo::new(move |_| {
+                current_stage.get() == Stage::Board || sidepane.is_open()
+            }),
+            sidepane_projects: sidepane.visible_projects(),
+        },
         show_toast,
     );
     setup_sidepane_url_sync(sidepane);
@@ -630,7 +643,7 @@ fn App() -> impl IntoView {
                             collect_sessions(
                                 tab_list,
                                 running,
-                                headless_list,
+                                headless_list.as_deref().unwrap_or_default(),
                                 project_list,
                                 wt_map,
                                 current_unix_secs(),
@@ -736,7 +749,11 @@ fn App() -> impl IntoView {
     let open_switcher = Callback::new(move |()| switcher.open_at(SwitcherPane::Main));
     let on_open_sessions = Callback::new(move |()| {
         set_open_popover.set(PopoverKind::None);
-        if sessions.with_untracked(Vec::is_empty) {
+        let may_have_headless = headless_sessions.with_untracked(Option::is_none)
+            && access
+                .with_resolved_untracked(ResolvedAccess::can_read_headless_sessions)
+                .unwrap_or(false);
+        if sessions.with_untracked(Vec::is_empty) && !may_have_headless {
             switcher.open_at(SwitcherPane::Main);
         } else {
             switcher_dialog.set(Some(SwitcherDialog::AllSessions));
@@ -1594,85 +1611,6 @@ fn setup_tabs_loader(deps: &TabsLoaderDeps) {
     });
 }
 
-#[derive(Clone, Copy)]
-struct VmsLoaderDeps {
-    access: AccessCtx,
-    tabs_rev: ReadSignal<u64>,
-    current_stage: Memo<Stage>,
-    open_popover: ReadSignal<PopoverKind>,
-    set_all_vms: WriteSignal<Option<VmCatalogResponse>>,
-    vms_fresh: RwSignal<bool>,
-    set_vm_loading: WriteSignal<bool>,
-    show_toast: Callback<(String, bool)>,
-}
-
-fn setup_vms_loader(deps: VmsLoaderDeps) {
-    let VmsLoaderDeps {
-        access,
-        tabs_rev,
-        current_stage,
-        open_popover,
-        set_all_vms,
-        vms_fresh,
-        set_vm_loading,
-        show_toast,
-    } = deps;
-    let latest_request = StoredValue::new(0_u64);
-    let load = move |report_errors: bool| {
-        if !access.is_loaded() || !access.can_read_vms() {
-            set_all_vms.set(None);
-            vms_fresh.set(false);
-            set_vm_loading.set(false);
-            return;
-        }
-        let request = latest_request.get_value().wrapping_add(1);
-        latest_request.set_value(request);
-        set_vm_loading.set(true);
-        spawn_local(async move {
-            let fetched = api::fetch_vms(None).await;
-            if latest_request.get_value() != request {
-                return;
-            }
-            set_vm_loading.set(false);
-            match fetched {
-                Ok(catalog) => {
-                    set_all_vms.set(Some(catalog));
-                    vms_fresh.set(true);
-                }
-                Err(err) => {
-                    vms_fresh.set(false);
-                    if report_errors {
-                        show_toast.run((err.to_string(), true));
-                    } else {
-                        leptos::logging::warn!("could not refresh running VMs: {err}");
-                    }
-                }
-            }
-        });
-    };
-
-    let in_sessions = Memo::new(move |_| current_stage.get() == Stage::Sessions);
-    let _loader = Effect::new(move |_| {
-        tabs_rev.track();
-        in_sessions.track();
-        load(false);
-    });
-
-    let lists_vms = Memo::new(move |_| {
-        matches!(
-            open_popover.get(),
-            PopoverKind::Projects | PopoverKind::NewTab
-        )
-    });
-    let _refresh_on_open = Effect::new(move |previous: Option<bool>| {
-        let open = lists_vms.get();
-        if open && previous == Some(false) {
-            load(true);
-        }
-        open
-    });
-}
-
 fn setup_headless_sessions_loader(
     access: AccessCtx,
     ledger_rev: ReadSignal<u64>,
@@ -1680,12 +1618,12 @@ fn setup_headless_sessions_loader(
     projects_rev: ReadSignal<u64>,
     open_popover: ReadSignal<PopoverKind>,
     switcher_dialog: RwSignal<Option<SwitcherDialog>>,
-    set_headless_sessions: WriteSignal<Vec<HeadlessSessionSummary>>,
+    set_headless_sessions: WriteSignal<Option<Vec<HeadlessSessionSummary>>>,
 ) {
     let latest_request = StoredValue::new(0_u64);
     let load = move || {
         if !access.is_loaded() || !access.can_read_headless_sessions() {
-            set_headless_sessions.set(Vec::new());
+            set_headless_sessions.set(None);
             return;
         }
         let request = latest_request.get_value().wrapping_add(1);
@@ -1696,7 +1634,7 @@ fn setup_headless_sessions_loader(
                 return;
             }
             match fetched {
-                Ok(list) => set_headless_sessions.set(list),
+                Ok(list) => set_headless_sessions.set(Some(list)),
                 Err(err) => {
                     leptos::logging::warn!("could not refresh headless sessions: {err}");
                 }
@@ -1709,15 +1647,10 @@ fn setup_headless_sessions_loader(
             || switcher_dialog.get() == Some(SwitcherDialog::AllSessions)
     });
 
-    let rev_loader = Effect::new(move |_| {
-        tabs_rev.track();
-        projects_rev.track();
-        load();
-    });
-    on_cleanup(move || rev_loader.stop());
-
     let visible_loader = Effect::new(move |_| {
         if is_visible.get() {
+            tabs_rev.track();
+            projects_rev.track();
             ledger_rev.track();
             load();
         }

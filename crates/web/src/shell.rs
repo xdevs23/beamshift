@@ -16,6 +16,7 @@ use crate::harness_consent::{HarnessConsentCtx, NonFreeChip};
 use crate::horizontal_pill_strip::HorizontalPillStrip;
 use crate::host_commands::{HostCommandRail, HostCommandsCtx};
 use crate::hotbar::{HotbarCtx, ProjectHotbar};
+use crate::http_health::{HttpHealth, HttpHealthCtx};
 use crate::icons::{
     IconChevronDown, IconChevronRight, IconClose, IconColumns, IconCornerUpLeft, IconHome,
     IconLock, IconMessageSquare, IconMonitor, IconMoon, IconPlus, IconRadar, IconShield,
@@ -1300,6 +1301,8 @@ fn render_detached_vm(
     }
 }
 
+const API_DEGRADED_TITLE: &str = "API requests timing out — check network";
+
 #[component]
 fn ConnectionTrigger(
     connection: ReadSignal<ConnectionState>,
@@ -1307,8 +1310,15 @@ fn ConnectionTrigger(
     set_open_popover: WriteSignal<PopoverKind>,
     compact: bool,
 ) -> impl IntoView {
+    let HttpHealthCtx(http_health) = expect_context::<HttpHealthCtx>();
     move || {
         let (dot_cls, title, label, is_warn) = match connection.get() {
+            ConnectionState::Connected { .. } if http_health.get() == HttpHealth::Degraded => (
+                DOT_WARN,
+                String::from(API_DEGRADED_TITLE),
+                String::from("Degraded"),
+                true,
+            ),
             ConnectionState::Connected {
                 server_version,
                 schema_version,
@@ -1463,14 +1473,52 @@ fn ThemeToggleButton(
 }
 
 #[component]
+fn ReconnectButton(
+    socket: StoredValue<Result<SocketHandle, SocketInitError>, LocalStorage>,
+    label: &'static str,
+) -> impl IntoView {
+    view! {
+        <button
+            type="button"
+            class=BTN_PRIMARY
+            on:click=move |_| {
+                socket.with_value(|handle| {
+                    if let Ok(live) = handle {
+                        live.reconnect_now();
+                    }
+                });
+            }
+        >
+            {label}
+        </button>
+    }
+}
+
+#[component]
 fn ConnectionPopover(
     connection: ReadSignal<ConnectionState>,
     socket: StoredValue<Result<SocketHandle, SocketInitError>, LocalStorage>,
     placement: &'static str,
 ) -> impl IntoView {
+    let HttpHealthCtx(http_health) = expect_context::<HttpHealthCtx>();
     view! {
         <section class=format!("{POP_SHEET} {placement} p-4 flex flex-col gap-1.5") aria-label="Server connection">
             {move || match connection.get() {
+                ConnectionState::Connected { url, .. }
+                    if http_health.get() == HttpHealth::Degraded =>
+                {
+                    view! {
+                        <>
+                            <h3 class="font-display text-sm font-semibold text-text-strong">{API_DEGRADED_TITLE}</h3>
+                            <p class="font-mono text-xs text-text-muted truncate">{url}</p>
+                            <p class="text-xs text-text-muted leading-relaxed">"Live updates still arrive, but requests to the server get no answer."</p>
+                            <div class="flex justify-end gap-2 pt-2">
+                                <ReconnectButton socket=socket label="Reconnect" />
+                            </div>
+                        </>
+                    }
+                    .into_any()
+                }
                 ConnectionState::Connected {
                     url,
                     server_version,
@@ -1509,19 +1557,7 @@ fn ConnectionPopover(
                             >
                                 "Pause"
                             </button>
-                            <button
-                                type="button"
-                                class=BTN_PRIMARY
-                                on:click=move |_| {
-                                    socket.with_value(|handle| {
-                                        if let Ok(live) = handle {
-                                            live.reconnect_now();
-                                        }
-                                    });
-                                }
-                            >
-                                "Retry now"
-                            </button>
+                            <ReconnectButton socket=socket label="Retry now" />
                         </div>
                     </>
                 }
@@ -1531,19 +1567,7 @@ fn ConnectionPopover(
                         <h3 class="font-display text-sm font-semibold text-text-strong">"Reconnect paused"</h3>
                         <p class="font-mono text-xs text-text-muted truncate">{format!("{url} · prior attempts: {attempts}")}</p>
                         <div class="flex justify-end gap-2 pt-2">
-                            <button
-                                type="button"
-                                class=BTN_PRIMARY
-                                on:click=move |_| {
-                                    socket.with_value(|handle| {
-                                        if let Ok(live) = handle {
-                                            live.reconnect_now();
-                                        }
-                                    });
-                                }
-                            >
-                                "Reconnect"
-                            </button>
+                            <ReconnectButton socket=socket label="Reconnect" />
                         </div>
                     </>
                 }

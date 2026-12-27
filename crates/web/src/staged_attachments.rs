@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod buckets;
+mod upload_queue;
 
 use std::collections::{HashMap, HashSet};
 
@@ -10,7 +11,7 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{ClipboardEvent, DataTransfer, DragEvent, File, Url};
 
-use crate::api;
+use crate::api::{self, ClientApiError};
 use crate::attachment_drop::{DragDropState, DroppedItems};
 use crate::attachments::{StreamingFileUpload, UploadError, UploadProgressHealth, whole_percent};
 use crate::attachments_ui::file_list_items;
@@ -60,6 +61,9 @@ impl AttachmentPreviewUrl {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum StagedAttachmentStatus {
+    Queued {
+        bytes_total: f64,
+    },
     Uploading {
         bytes_sent: f64,
         bytes_total: f64,
@@ -78,12 +82,13 @@ pub enum StagedAttachmentStatus {
 impl StagedAttachmentStatus {
     #[must_use]
     pub const fn is_uploading(&self) -> bool {
-        matches!(self, Self::Uploading { .. })
+        matches!(self, Self::Queued { .. } | Self::Uploading { .. })
     }
 
     #[must_use]
     pub const fn upload_health(&self) -> Option<UploadProgressHealth> {
         match self {
+            Self::Queued { .. } => Some(UploadProgressHealth::Active),
             Self::Uploading { health, .. } => Some(*health),
             Self::Ready { .. } | Self::Failed { .. } => None,
         }
@@ -113,7 +118,7 @@ impl StagedAttachmentStatus {
                 ..
             } => whole_percent(*bytes_sent, *bytes_total),
             Self::Ready { .. } => 100,
-            Self::Failed { .. } => 0,
+            Self::Queued { .. } | Self::Failed { .. } => 0,
         }
     }
 
@@ -121,7 +126,7 @@ impl StagedAttachmentStatus {
     pub fn server_id(&self) -> Option<&str> {
         match self {
             Self::Ready { server_id, .. } => Some(server_id.as_str()),
-            Self::Uploading { .. } | Self::Failed { .. } => None,
+            Self::Queued { .. } | Self::Uploading { .. } | Self::Failed { .. } => None,
         }
     }
 
@@ -133,7 +138,7 @@ impl StagedAttachmentStatus {
                 server_id,
                 ..
             } => Some((scope_id.as_deref(), server_id.as_str())),
-            Self::Uploading { .. } | Self::Failed { .. } => None,
+            Self::Queued { .. } | Self::Uploading { .. } | Self::Failed { .. } => None,
         }
     }
 }
@@ -165,6 +170,7 @@ impl PendingStagedAttachment {
                 is_image: self.is_image,
             }),
             StagedAttachmentStatus::Ready { .. }
+            | StagedAttachmentStatus::Queued { .. }
             | StagedAttachmentStatus::Uploading { .. }
             | StagedAttachmentStatus::Failed { .. } => None,
         }
@@ -220,6 +226,11 @@ struct StagedUploadSource {
     file: File,
 }
 
+struct ActiveUploadRequest {
+    local_id: u64,
+    _request: StreamingFileUpload,
+}
+
 #[derive(Clone, Copy)]
 pub struct StagedAttachmentController {
     pub items: RwSignal<Vec<PendingStagedAttachment>>,
@@ -227,7 +238,7 @@ pub struct StagedAttachmentController {
     scope: Memo<Option<ChatScope>>,
     endpoint: StagedAttachmentEndpoint,
     store: StoredValue<StagedAttachmentBucketStore, LocalStorage>,
-    in_flight: StoredValue<HashMap<u64, StreamingFileUpload>, LocalStorage>,
+    active_request: StoredValue<Option<ActiveUploadRequest>, LocalStorage>,
     upload_sources: StoredValue<HashMap<u64, StagedUploadSource>, LocalStorage>,
     show_toast: Callback<(String, bool)>,
 }
@@ -273,7 +284,7 @@ impl StagedAttachmentController {
             scope,
             endpoint,
             store: StoredValue::new_local(bucket_store),
-            in_flight: StoredValue::new_local(HashMap::new()),
+            active_request: StoredValue::new_local(None),
             upload_sources: StoredValue::new_local(HashMap::new()),
             show_toast,
         };
@@ -435,8 +446,9 @@ impl StagedAttachmentController {
             return;
         }
         for file in files {
-            self.start_file_upload(scope.project_id(), file);
+            self.queue_file_upload(scope.project_id(), file);
         }
+        self.start_next_upload();
     }
 
     #[must_use]
@@ -456,7 +468,7 @@ impl StagedAttachmentController {
         };
         let Some(effects) = self
             .store
-            .try_update_value(|store| store.restart_upload(local_id, source.file.size().max(0.0)))
+            .try_update_value(|store| store.requeue_upload(local_id, source.file.size().max(0.0)))
             .flatten()
         else {
             return;
@@ -467,13 +479,13 @@ impl StagedAttachmentController {
             self.last_announcement
                 .set(format!("Retrying upload of {}", source.file_name));
         }
-        self.send_upload(local_id, source);
+        self.start_next_upload();
     }
 
     fn close_upload_request(self, local_id: u64) {
         drop(
-            self.in_flight
-                .try_update_value(|map| map.remove(&local_id))
+            self.active_request
+                .try_update_value(|slot| slot.take_if(|active| active.local_id == local_id))
                 .flatten(),
         );
     }
@@ -717,23 +729,14 @@ impl StagedAttachmentController {
         {
             self.apply_effects(effects);
         } else {
-            drop(self.in_flight.try_update_value(std::mem::take));
+            drop(self.active_request.try_update_value(Option::take));
             drop(self.upload_sources.try_update_value(std::mem::take));
         }
     }
 
     fn apply_effects(self, effects: BucketMutationEffects) {
-        if !effects.abort_local_ids.is_empty()
-            && self
-                .in_flight
-                .try_update_value(|map| {
-                    for local_id in &effects.abort_local_ids {
-                        drop(map.remove(local_id));
-                    }
-                })
-                .is_none()
-        {
-            web_sys::console::debug_1(&"staged attachment store disposed".into());
+        for local_id in &effects.abort_local_ids {
+            self.close_upload_request(*local_id);
         }
         self.upload_sources.update_value(|sources| {
             for local_id in &effects.release_source_ids {
@@ -755,6 +758,9 @@ impl StagedAttachmentController {
         }
         if !effects.verify_server_items.is_empty() {
             self.spawn_server_checks(effects.verify_server_items);
+        }
+        if !effects.abort_local_ids.is_empty() {
+            self.start_next_upload();
         }
     }
 
@@ -785,7 +791,7 @@ impl StagedAttachmentController {
         }
     }
 
-    fn start_file_upload(self, scope_id: Option<&str>, file: File) {
+    fn queue_file_upload(self, scope_id: Option<&str>, file: File) {
         let mime = file.type_();
         let file_name = resolve_display_name(&file.name(), &mime);
         let raw_size = file.size().max(0.0);
@@ -796,10 +802,10 @@ impl StagedAttachmentController {
             .flatten()
             .map(AttachmentPreviewUrl::ObjectBlob);
 
-        let Some((local_id, begin_effects)) = self
+        let Some((local_id, queue_effects)) = self
             .store
             .try_update_value(|store| {
-                store.begin_upload(
+                store.queue_upload(
                     file_name.clone(),
                     size_bytes,
                     raw_size,
@@ -823,9 +829,33 @@ impl StagedAttachmentController {
             file,
         };
         self.upload_sources
-            .update_value(|sources| drop(sources.insert(local_id, source.clone())));
-        self.apply_effects(begin_effects);
-        self.send_upload(local_id, source);
+            .update_value(|sources| drop(sources.insert(local_id, source)));
+        self.apply_effects(queue_effects);
+    }
+
+    fn start_next_upload(self) {
+        let Some((local_id, effects)) = self
+            .store
+            .try_update_value(StagedAttachmentBucketStore::start_next_upload)
+            .flatten()
+        else {
+            return;
+        };
+        self.apply_effects(effects);
+        let source = self
+            .upload_sources
+            .try_with_value(|sources| sources.get(&local_id).cloned())
+            .flatten();
+        if let Some(source) = source {
+            self.send_upload(local_id, source);
+        } else {
+            self.handle_finished(
+                local_id,
+                None,
+                "Attachment",
+                Err(ClientApiError::RequestBuild.into()),
+            );
+        }
     }
 
     fn send_upload(self, local_id: u64, source: StagedUploadSource) {
@@ -848,10 +878,14 @@ impl StagedAttachmentController {
                 self.handle_finished(local_id, upload_scope_id.as_deref(), &toast_name, outcome);
             },
         ) {
-            Ok(upload) => {
+            Ok(request) => {
+                let active = ActiveUploadRequest {
+                    local_id,
+                    _request: request,
+                };
                 if self
-                    .in_flight
-                    .try_update_value(|map| drop(map.insert(local_id, upload)))
+                    .active_request
+                    .try_update_value(|slot| *slot = Some(active))
                     .is_none()
                 {
                     web_sys::console::debug_1(&"staged attachment store disposed".into());
@@ -935,6 +969,7 @@ impl StagedAttachmentController {
                     .run((format!("{file_name}: {message}"), true));
             }
         }
+        self.start_next_upload();
     }
 }
 
@@ -1614,6 +1649,13 @@ mod tests {
         assert!(uploading.is_uploading());
         assert!(!uploading.is_stalled());
         assert_eq!(uploading.uploaded_percent(), 64);
+
+        let queued = StagedAttachmentStatus::Queued {
+            bytes_total: 1000.0,
+        };
+        assert!(queued.is_uploading());
+        assert!(!queued.is_stalled());
+        assert_eq!(queued.uploaded_percent(), 0);
 
         let ready = StagedAttachmentStatus::Ready {
             scope_id: Some(String::from("proj-1")),

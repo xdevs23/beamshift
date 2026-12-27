@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::error::Error;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Router;
+use axum::http::HeaderValue;
+use axum::http::header::ALT_SVC;
+use axum::response::Response;
+use axum::{Router, middleware};
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
-use hyper::server::conn::http1;
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
 use rustls::ServerConfig;
 use rustls::server::Acceptor;
@@ -25,12 +29,73 @@ use crate::control::{
     HANDOFF_DRAIN_GRACE, TcpListenerHandoffReceiver, TcpPauseOutcome, handle_tcp_pause_request,
 };
 
+use super::h3_server::{Http3Listener, Http3Server};
 use super::tailscale::{ResolveOutcome, TailscaleTlsResolver, normalize_tailscale_domain};
 
-const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub async fn serve_with_handoff(
+    listener: TcpListener,
+    fallback_config: Arc<ServerConfig>,
+    tailscale: TailscaleTlsResolver,
+    router: Router,
+    shutdown: CancellationToken,
+    handoff_rx: TcpListenerHandoffReceiver,
+    http3: Option<Http3Listener>,
+) {
+    let http3 = http3.and_then(|listener| {
+        Http3Server::start(listener, &fallback_config, tailscale.clone())
+            .inspect_err(|err| {
+                warn!(
+                    error = err as &dyn Error,
+                    "failed to start HTTP/3; serving HTTPS over TCP only"
+                );
+            })
+            .ok()
+    });
+    if let Some(http3) = http3 {
+        let router = advertise_http3(router, http3.alt_svc().clone());
+        tokio::join!(
+            http3.serve(router.clone(), &shutdown),
+            serve_tcp(
+                listener,
+                fallback_config,
+                tailscale.clone(),
+                router,
+                shutdown.clone(),
+                handoff_rx
+            )
+        );
+    } else {
+        serve_tcp(
+            listener,
+            fallback_config,
+            tailscale.clone(),
+            router,
+            shutdown,
+            handoff_rx,
+        )
+        .await;
+    }
+    tailscale.shutdown().await;
+}
+
+fn advertise_http3(router: Router, alt_svc: HeaderValue) -> Router {
+    router.layer(middleware::map_response(move |mut response: Response| {
+        let alt_svc = alt_svc.clone();
+        async move {
+            if !response.headers().contains_key(ALT_SVC) {
+                drop(response.headers_mut().insert(ALT_SVC, alt_svc));
+            }
+            response
+        }
+    }))
+}
+
+async fn serve_tcp(
     mut listener: TcpListener,
     fallback_config: Arc<ServerConfig>,
     tailscale: TailscaleTlsResolver,
@@ -122,7 +187,6 @@ pub async fn serve_with_handoff(
             report_connection_task_end(finished);
         }
     }
-    tailscale.shutdown().await;
 }
 
 async fn serve_connection(
@@ -179,10 +243,19 @@ async fn serve_connection(
     };
 
     let mut connection = pin!(
-        http1::Builder::new()
+        auto::Builder::new(TokioExecutor::new())
+            .http2()
             .timer(TokioTimer::new())
-            .serve_connection(TokioIo::new(tls_stream), TowerToHyperService::new(router))
-            .with_upgrades()
+            .keep_alive_interval(Some(HTTP2_KEEP_ALIVE_INTERVAL))
+            .keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
+            .enable_connect_protocol()
+            .http1()
+            .timer(TokioTimer::new())
+            .serve_connection_with_upgrades(
+                TokioIo::new(tls_stream),
+                TowerToHyperService::new(router)
+            )
+            .into_owned()
     );
     let served = tokio::select! {
         served = connection.as_mut() => served,

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::middleware;
-use axum::routing::{delete, get, patch, post, put};
+use axum::routing::{any, delete, get, patch, post, put};
 use axum::{Json, Router};
 use beamshift_contracts::{HealthStatus, PROTOCOL_VERSION};
 use beamshift_core::store::Database;
@@ -126,11 +126,11 @@ pub struct ServerContext {
 pub fn build_router(context: Arc<ServerContext>) -> Router {
     browser_page_routes()
         .merge(asset_routes())
-        .route("/ws", get(ws::upgrade))
-        .route("/ws/dashboard", get(dashboard::upgrade_ws))
-        .route("/ws/terminal/{tab_id}", get(term_ws::upgrade))
-        .route("/ws/manager/dictate", get(voice_ws::upgrade_dictate))
-        .route("/ws/voice/{tab_id}", get(voice_ws::upgrade))
+        .route("/ws", any(ws::upgrade))
+        .route("/ws/dashboard", any(dashboard::upgrade_ws))
+        .route("/ws/terminal/{tab_id}", any(term_ws::upgrade))
+        .route("/ws/manager/dictate", any(voice_ws::upgrade_dictate))
+        .route("/ws/voice/{tab_id}", any(voice_ws::upgrade))
         .route(
             "/api/clipboard/stream/{request_id}",
             post(clipboard::browser_upload_stream).get(clipboard::browser_download_stream),
@@ -313,7 +313,7 @@ fn vm_bridge_routes() -> Router<Arc<ServerContext>> {
             &format!("{VM_FILES_API_PREFIX}{VM_FILES_TELEMETRY_SUBPATH}/{{request_id}}"),
             post(vm_files::receive_telemetry_results),
         )
-        .route("/api/agentd/connect", get(agentd_bridge::connect_ws))
+        .route("/api/agentd/connect", any(agentd_bridge::connect_ws))
         .route(
             MCP_API_PATH,
             post(mcp_server::handle_post).get(mcp_server::method_not_allowed),

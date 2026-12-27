@@ -7,7 +7,7 @@ use std::fs::{self, File, Permissions};
 use std::future::Future;
 use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
-use std::net::{SocketAddr, TcpListener as StdTcpListener};
+use std::net::{SocketAddr, TcpListener as StdTcpListener, UdpSocket as StdUdpSocket};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener as StdUnixListener;
@@ -45,7 +45,7 @@ pub const HANDOFF_TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
 pub const HANDOFF_ACTIVE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const HANDOFF_DRAIN_GRACE: Duration = Duration::from_secs(5);
 
-const MAX_HANDOFF_FDS: usize = 4;
+const MAX_HANDOFF_FDS: usize = 6;
 const HANDOFF_FD_SENTINEL: u8 = b'F';
 const OWNER_ONLY_SOCKET_MODE: u32 = 0o600;
 const EXECUTABLE_MODE_BITS: u32 = 0o111;
@@ -90,32 +90,32 @@ pub enum ListenerHandoffDecision {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TcpPauseMode {
+pub enum SocketPauseMode {
     CloneForTransfer,
     ReleaseForRebind,
 }
 
-pub enum TcpPausedListener {
-    Cloned(StdTcpListener),
+pub enum PausedSocket<S> {
+    Cloned(S),
     Released,
 }
 
-pub struct TcpPauseRequest {
-    pub mode: TcpPauseMode,
-    pub reply: oneshot::Sender<io::Result<TcpPausedListener>>,
+pub struct SocketPauseRequest<S> {
+    pub mode: SocketPauseMode,
+    pub reply: oneshot::Sender<io::Result<PausedSocket<S>>>,
     pub decision_rx: oneshot::Receiver<ListenerHandoffDecision>,
 }
 
-pub struct TcpListenerLease {
+pub struct SocketLease {
     decision_tx: Option<oneshot::Sender<ListenerHandoffDecision>>,
 }
 
-impl TcpListenerLease {
+impl SocketLease {
     pub fn commit(mut self) {
         if let Some(tx) = self.decision_tx.take()
             && tx.send(ListenerHandoffDecision::Commit).is_err()
         {
-            warn!("TCP listener task stopped before handoff commit");
+            warn!("socket task stopped before handoff commit");
         }
     }
 
@@ -123,81 +123,100 @@ impl TcpListenerLease {
         if let Some(tx) = self.decision_tx.take()
             && tx.send(ListenerHandoffDecision::Resume).is_err()
         {
-            warn!("TCP listener task stopped before handoff resume");
+            warn!("socket task stopped before handoff resume");
         }
     }
 }
 
-impl Drop for TcpListenerLease {
+impl Drop for SocketLease {
     fn drop(&mut self) {
         if let Some(tx) = self.decision_tx.take()
             && tx.send(ListenerHandoffDecision::Resume).is_err()
         {
-            debug!("TCP listener task stopped before handoff lease drop");
+            debug!("socket task stopped before handoff lease drop");
         }
     }
 }
 
-pub struct TcpListenerHandoff {
-    tx: mpsc::UnboundedSender<TcpPauseRequest>,
+pub struct SocketHandoff<S> {
+    tx: mpsc::UnboundedSender<SocketPauseRequest<S>>,
 }
 
-pub struct TcpListenerHandoffReceiver {
-    rx: mpsc::UnboundedReceiver<TcpPauseRequest>,
+pub struct SocketHandoffReceiver<S> {
+    rx: mpsc::UnboundedReceiver<SocketPauseRequest<S>>,
 }
 
-impl TcpListenerHandoff {
+pub type TcpListenerHandoff = SocketHandoff<StdTcpListener>;
+pub type TcpListenerHandoffReceiver = SocketHandoffReceiver<StdTcpListener>;
+pub type UdpSocketHandoff = SocketHandoff<StdUdpSocket>;
+pub type UdpSocketHandoffReceiver = SocketHandoffReceiver<StdUdpSocket>;
+
+impl<S> SocketHandoff<S> {
     #[must_use]
-    pub fn pair() -> (Self, TcpListenerHandoffReceiver) {
+    pub fn pair() -> (Self, SocketHandoffReceiver<S>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        (Self { tx }, TcpListenerHandoffReceiver { rx })
+        (Self { tx }, SocketHandoffReceiver { rx })
     }
 
-    pub async fn pause_and_clone(&self) -> io::Result<(StdTcpListener, TcpListenerLease)> {
-        let (paused, lease) = self.pause(TcpPauseMode::CloneForTransfer).await?;
+    pub async fn pause_and_clone(&self) -> io::Result<(S, SocketLease)> {
+        let (paused, lease) = self.pause(SocketPauseMode::CloneForTransfer).await?;
         match paused {
-            TcpPausedListener::Cloned(listener) => Ok((listener, lease)),
-            TcpPausedListener::Released => Err(io::Error::other(
-                "TCP listener task released socket instead of cloning for transfer",
+            PausedSocket::Cloned(socket) => Ok((socket, lease)),
+            PausedSocket::Released => Err(io::Error::other(
+                "socket task released socket instead of cloning for transfer",
             )),
         }
     }
 
-    pub async fn release_for_rebind(&self) -> io::Result<TcpListenerLease> {
-        let (paused, lease) = self.pause(TcpPauseMode::ReleaseForRebind).await?;
+    pub async fn release_for_rebind(&self) -> io::Result<SocketLease> {
+        let (paused, lease) = self.pause(SocketPauseMode::ReleaseForRebind).await?;
         match paused {
-            TcpPausedListener::Released => Ok(lease),
-            TcpPausedListener::Cloned(_) => Err(io::Error::other(
-                "TCP listener task cloned socket instead of releasing for rebind",
+            PausedSocket::Released => Ok(lease),
+            PausedSocket::Cloned(_) => Err(io::Error::other(
+                "socket task cloned socket instead of releasing for rebind",
             )),
         }
     }
 
-    async fn pause(&self, mode: TcpPauseMode) -> io::Result<(TcpPausedListener, TcpListenerLease)> {
+    async fn pause(&self, mode: SocketPauseMode) -> io::Result<(PausedSocket<S>, SocketLease)> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let (decision_tx, decision_rx) = oneshot::channel();
         self.tx
-            .send(TcpPauseRequest {
+            .send(SocketPauseRequest {
                 mode,
                 reply: reply_tx,
                 decision_rx,
             })
-            .map_err(|_| io::Error::other("TCP listener task stopped before handoff pause"))?;
+            .map_err(|_| io::Error::other("socket task stopped before handoff pause"))?;
         let paused = reply_rx
             .await
-            .map_err(|_| io::Error::other("TCP listener task dropped handoff pause reply"))??;
+            .map_err(|_| io::Error::other("socket task dropped handoff pause reply"))??;
         Ok((
             paused,
-            TcpListenerLease {
+            SocketLease {
                 decision_tx: Some(decision_tx),
             },
         ))
     }
 }
 
-impl TcpListenerHandoffReceiver {
-    pub async fn recv(&mut self) -> Option<TcpPauseRequest> {
+impl<S> SocketHandoffReceiver<S> {
+    pub async fn recv(&mut self) -> Option<SocketPauseRequest<S>> {
         self.rx.recv().await
+    }
+}
+
+pub async fn await_handoff_decision(
+    mut decision_rx: oneshot::Receiver<ListenerHandoffDecision>,
+    shutdown: &CancellationToken,
+) -> Option<ListenerHandoffDecision> {
+    tokio::select! {
+        biased;
+        decision = &mut decision_rx => Some(decision.unwrap_or(ListenerHandoffDecision::Resume)),
+        () = shutdown.cancelled() => decision_rx
+            .try_recv()
+            .ok()
+            .filter(|decision| *decision == ListenerHandoffDecision::Commit),
     }
 }
 
@@ -209,13 +228,13 @@ pub enum TcpPauseOutcome {
 
 pub async fn handle_tcp_pause_request(
     listener: tokio::net::TcpListener,
-    request: TcpPauseRequest,
+    request: SocketPauseRequest<StdTcpListener>,
     shutdown: &CancellationToken,
     label: &'static str,
 ) -> TcpPauseOutcome {
     let bound_addr = listener.local_addr().ok();
     match request.mode {
-        TcpPauseMode::CloneForTransfer => {
+        SocketPauseMode::CloneForTransfer => {
             let std_listener = match listener.into_std() {
                 Ok(std_listener) => std_listener,
                 Err(err) => {
@@ -242,7 +261,7 @@ pub async fn handle_tcp_pause_request(
             };
             if request
                 .reply
-                .send(Ok(TcpPausedListener::Cloned(cloned)))
+                .send(Ok(PausedSocket::Cloned(cloned)))
                 .is_err()
             {
                 warn!(
@@ -251,51 +270,29 @@ pub async fn handle_tcp_pause_request(
                 );
                 return resume_std_tcp_listener(std_listener, label);
             }
-            let mut decision_rx = request.decision_rx;
-            let decision = tokio::select! {
-                biased;
-                decision = &mut decision_rx => decision.unwrap_or(ListenerHandoffDecision::Resume),
-                () = shutdown.cancelled() => {
-                    drop(std_listener);
-                    return if matches!(decision_rx.try_recv(), Ok(ListenerHandoffDecision::Commit)) {
-                        TcpPauseOutcome::Committed
-                    } else {
-                        TcpPauseOutcome::Stopped
-                    };
+            match await_handoff_decision(request.decision_rx, shutdown).await {
+                Some(ListenerHandoffDecision::Commit) => TcpPauseOutcome::Committed,
+                Some(ListenerHandoffDecision::Resume) => {
+                    resume_std_tcp_listener(std_listener, label)
                 }
-            };
-            match decision {
-                ListenerHandoffDecision::Commit => {
-                    drop(std_listener);
-                    TcpPauseOutcome::Committed
-                }
-                ListenerHandoffDecision::Resume => resume_std_tcp_listener(std_listener, label),
+                None => TcpPauseOutcome::Stopped,
             }
         }
-        TcpPauseMode::ReleaseForRebind => {
+        SocketPauseMode::ReleaseForRebind => {
             drop(listener);
-            if request.reply.send(Ok(TcpPausedListener::Released)).is_err() {
+            if request.reply.send(Ok(PausedSocket::Released)).is_err() {
                 warn!(
                     server = label,
                     "TCP handoff requester dropped after listener release"
                 );
                 return rebind_tcp_listener(bound_addr, label).await;
             }
-            let mut decision_rx = request.decision_rx;
-            let decision = tokio::select! {
-                biased;
-                decision = &mut decision_rx => decision.unwrap_or(ListenerHandoffDecision::Resume),
-                () = shutdown.cancelled() => {
-                    return if matches!(decision_rx.try_recv(), Ok(ListenerHandoffDecision::Commit)) {
-                        TcpPauseOutcome::Committed
-                    } else {
-                        TcpPauseOutcome::Stopped
-                    };
+            match await_handoff_decision(request.decision_rx, shutdown).await {
+                Some(ListenerHandoffDecision::Commit) => TcpPauseOutcome::Committed,
+                Some(ListenerHandoffDecision::Resume) => {
+                    rebind_tcp_listener(bound_addr, label).await
                 }
-            };
-            match decision {
-                ListenerHandoffDecision::Commit => TcpPauseOutcome::Committed,
-                ListenerHandoffDecision::Resume => rebind_tcp_listener(bound_addr, label).await,
+                None => TcpPauseOutcome::Stopped,
             }
         }
     }
@@ -370,6 +367,8 @@ pub struct HandoffTransferMetadata {
     pub tls_enabled: bool,
     pub fd_kinds: Vec<HandoffFdKind>,
     #[serde(default)]
+    pub http_udp_fd_index: Option<usize>,
+    #[serde(default)]
     pub opening_tab_ids: Vec<String>,
     #[serde(default)]
     pub opening_scratch_dirs: Vec<PathBuf>,
@@ -383,6 +382,8 @@ pub enum ChildToParent {
     SealedReady {
         pid: u32,
         http_action: HandoffHttpAction,
+        #[serde(default)]
+        accepts_http_udp: bool,
     },
     HttpRebindReady,
     ReadyForFds,
@@ -409,6 +410,7 @@ pub struct HandoffTransferredFds {
     pub vm_bridge_listener: Option<StdTcpListener>,
     pub control_listener: Option<StdUnixListener>,
     pub server_lock: Option<File>,
+    pub http_udp_socket: Option<StdUdpSocket>,
 }
 
 impl HandoffTransferredFds {
@@ -430,6 +432,11 @@ impl HandoffTransferredFds {
         kinds
     }
 
+    #[must_use]
+    pub fn http_udp_fd_index(&self) -> Option<usize> {
+        self.http_udp_socket.as_ref().map(|_| self.fd_kinds().len())
+    }
+
     fn borrowed_fds(&self) -> Vec<BorrowedFd<'_>> {
         let mut fds = Vec::with_capacity(MAX_HANDOFF_FDS);
         if let Some(listener) = &self.http_listener {
@@ -444,20 +451,37 @@ impl HandoffTransferredFds {
         if let Some(file) = &self.server_lock {
             fds.push(file.as_fd());
         }
+        if let Some(socket) = &self.http_udp_socket {
+            fds.push(socket.as_fd());
+        }
         fds
     }
 
     pub fn from_kinds_and_fds(
         kinds: &[HandoffFdKind],
-        fds: Vec<OwnedFd>,
+        http_udp_fd_index: Option<usize>,
+        mut fds: Vec<OwnedFd>,
     ) -> Result<Self, HandoffError> {
+        let http_udp_socket = match http_udp_fd_index {
+            Some(index) if index < fds.len() => Some(StdUdpSocket::from(fds.remove(index))),
+            Some(index) => {
+                return Err(HandoffError::HttpUdpFdOutOfRange {
+                    index,
+                    received: fds.len(),
+                });
+            }
+            None => None,
+        };
         if kinds.len() != fds.len() {
             return Err(HandoffError::FdCountMismatch {
                 expected: kinds.len(),
                 received: fds.len(),
             });
         }
-        let mut bundle = Self::default();
+        let mut bundle = Self {
+            http_udp_socket,
+            ..Self::default()
+        };
         for (&kind, fd) in kinds.iter().zip(fds) {
             match kind {
                 HandoffFdKind::HttpListener => {
@@ -543,6 +567,10 @@ pub enum HandoffError {
         received: usize,
     },
     DuplicateFdKind(HandoffFdKind),
+    HttpUdpFdOutOfRange {
+        index: usize,
+        received: usize,
+    },
     UnexpectedMessage,
     ConnectionClosed,
     Aborted {
@@ -618,6 +646,12 @@ impl fmt::Display for HandoffError {
             Self::DuplicateFdKind(kind) => {
                 write!(formatter, "duplicate handed-off descriptor kind {kind:?}")
             }
+            Self::HttpUdpFdOutOfRange { index, received } => {
+                write!(
+                    formatter,
+                    "HTTP/3 socket position {index} is outside the {received} received file descriptors"
+                )
+            }
             Self::UnexpectedMessage => formatter.write_str("unexpected handoff protocol message"),
             Self::ConnectionClosed => formatter.write_str("handoff peer closed the connection"),
             Self::Aborted { reason } => write!(formatter, "handoff aborted by peer: {reason}"),
@@ -651,6 +685,7 @@ impl Error for HandoffError {
             | Self::InvalidFdSentinel { .. }
             | Self::FdCountMismatch { .. }
             | Self::DuplicateFdKind(_)
+            | Self::HttpUdpFdOutOfRange { .. }
             | Self::UnexpectedMessage
             | Self::ConnectionClosed
             | Self::Aborted { .. }
@@ -989,10 +1024,15 @@ impl HandoffChildSession {
         &mut self,
         pid: u32,
         http_action: HandoffHttpAction,
+        accepts_http_udp: bool,
     ) -> Result<(), HandoffError> {
         within_stage("send sealed ready", HANDOFF_TRANSFER_TIMEOUT, async {
             ControlFrameWriter::new(&mut self.stream)
-                .write(&ChildToParent::SealedReady { pid, http_action })
+                .write(&ChildToParent::SealedReady {
+                    pid,
+                    http_action,
+                    accepts_http_udp,
+                })
                 .await
                 .map_err(HandoffError::Frame)
         })
@@ -1052,12 +1092,17 @@ impl HandoffChildSession {
                 .map_err(HandoffError::Frame)
         })
         .await?;
-        let expected_fds = metadata.fd_kinds.len();
+        let expected_fds =
+            metadata.fd_kinds.len() + usize::from(metadata.http_udp_fd_index.is_some());
         let raw_fds = within_stage("receive descriptors", HANDOFF_TRANSFER_TIMEOUT, async {
             recv_fds(&self.stream, expected_fds).await
         })
         .await?;
-        let transferred = HandoffTransferredFds::from_kinds_and_fds(&metadata.fd_kinds, raw_fds)?;
+        let transferred = HandoffTransferredFds::from_kinds_and_fds(
+            &metadata.fd_kinds,
+            metadata.http_udp_fd_index,
+            raw_fds,
+        )?;
         Ok((metadata, transferred))
     }
 
@@ -1164,6 +1209,39 @@ pub fn spawn_handoff_child(
     Ok(HandoffChildGuard { child, armed: true })
 }
 
+pub struct SealedChild {
+    pub stream: UnixStream,
+    pub pid: u32,
+    pub http_action: HandoffHttpAction,
+    pub accepts_http_udp: bool,
+}
+
+fn sealed_child_from_message(
+    stream: UnixStream,
+    message: ChildToParent,
+) -> Result<SealedChild, ControlErrorWire> {
+    match message {
+        ChildToParent::SealedReady {
+            pid,
+            http_action,
+            accepts_http_udp,
+        } => Ok(SealedChild {
+            stream,
+            pid,
+            http_action,
+            accepts_http_udp,
+        }),
+        ChildToParent::Failed { message } => Err(ControlErrorWire::HandoffFailed {
+            message: format!("replacement server failed during sealed boot: {message}"),
+        }),
+        ChildToParent::HttpRebindReady
+        | ChildToParent::ReadyForFds
+        | ChildToParent::Active { .. } => Err(ControlErrorWire::HandoffFailed {
+            message: String::from("replacement server sent unexpected handoff message"),
+        }),
+    }
+}
+
 pub async fn await_child_sealed_ready(
     listener: &HandoffParentListener,
     child: &mut HandoffChildGuard,
@@ -1171,7 +1249,7 @@ pub async fn await_child_sealed_ready(
     log_path: &Path,
     ready_timeout: Duration,
     shutdown: &CancellationToken,
-) -> Result<(UnixStream, u32, HandoffHttpAction), ControlErrorWire> {
+) -> Result<SealedChild, ControlErrorWire> {
     if shutdown.is_cancelled() {
         child.kill_and_reap().await;
         return Err(ControlErrorWire::ShuttingDown);
@@ -1240,17 +1318,7 @@ pub async fn await_child_sealed_ready(
                 }
             }
         };
-        match message {
-            ChildToParent::SealedReady { pid, http_action } => Ok((stream, pid, http_action)),
-            ChildToParent::Failed { message } => Err(ControlErrorWire::HandoffFailed {
-                message: format!("replacement server failed during sealed boot: {message}"),
-            }),
-            ChildToParent::HttpRebindReady
-            | ChildToParent::ReadyForFds
-            | ChildToParent::Active { .. } => Err(ControlErrorWire::HandoffFailed {
-                message: String::from("replacement server sent unexpected handoff message"),
-            }),
-        }
+        sealed_child_from_message(stream, message)
     })
     .await;
 

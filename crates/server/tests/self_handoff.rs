@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![forbid(unsafe_code)]
 
+mod support;
+
 use std::env;
 use std::error::Error;
 use std::fs::{self, Permissions};
@@ -37,6 +39,8 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+use support::{ALPN_HTTP_1_1, ALPN_HTTP_2, Http3Client, TrustingClient};
 
 struct TempDataDir {
     path: PathBuf,
@@ -598,6 +602,123 @@ async fn end_to_end_self_handoff_preserves_listener_env_keepalive_and_recovers_f
 
     client.stop().await?;
     assert!(wait_for_pid_exit(status_after.pid, Duration::from_secs(10)).await);
+    fake_daemon.stop().await;
+    Ok(())
+}
+
+async fn wait_until_listening(address: SocketAddr, limit: Duration) -> bool {
+    timeout(limit, async {
+        while TcpStream::connect(address).await.is_err() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+async fn http3_boot_id(client: &mut Http3Client) -> Result<Option<String>, Box<dyn Error>> {
+    let (_response, body) = client.get("/health").await?;
+    let health: HealthStatus = serde_json::from_slice(&body)?;
+    Ok(health.boot_id)
+}
+
+async fn verify_https_transports(
+    client: &TrustingClient,
+    address: SocketAddr,
+    boot_id: &str,
+) -> Result<Http3Client, Box<dyn Error>> {
+    let tls = client
+        .connect_tls(address, &[ALPN_HTTP_2, ALPN_HTTP_1_1])
+        .await?;
+    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(ALPN_HTTP_2));
+    let mut http3 = client.connect_http3(address).await?;
+    assert_eq!(http3_boot_id(&mut http3).await?.as_deref(), Some(boot_id));
+    Ok(http3)
+}
+
+fn tls_handoff_request(server_bin: &Path, data_dir: &Path, bind: SocketAddr) -> HandoffRequest {
+    HandoffRequest {
+        binary_path: server_bin.to_path_buf(),
+        args: vec![
+            String::from("--tls"),
+            String::from("--bind"),
+            bind.to_string(),
+            String::from("--nix-bin"),
+            String::from("/bin/false"),
+            String::from("--data-dir"),
+            data_dir.display().to_string(),
+        ],
+        working_dir: data_dir.to_path_buf(),
+        env: env::vars().collect(),
+    }
+}
+
+#[tokio::test]
+async fn tls_self_handoff_keeps_http3_across_failure_transfer_and_rebind()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDataDir::new("tls")?;
+    let fake_daemon = FakeDaemon::start(&temp.path)?;
+    let server_bin = PathBuf::from(env!("CARGO_BIN_EXE_beamshift-server"));
+    let started = timeout(
+        Duration::from_secs(30),
+        Command::new(&server_bin)
+            .args(["--tls", "--bind", "127.0.0.1:0", "--nix-bin", "/bin/false"])
+            .arg("--data-dir")
+            .arg(&temp.path)
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await??;
+    assert!(
+        started.status.success(),
+        "TLS server launch failed: {}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let control = ControlClient::for_data_dir(&temp.path);
+    let first = control.status().await?;
+    let address = first.bound_addr;
+    let client = TrustingClient::for_data_dir(&temp.path)?;
+    drop(verify_https_transports(&client, address, &first.boot_id).await?);
+
+    let unassignable = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), address.port());
+    let failed = control
+        .handoff(tls_handoff_request(&server_bin, &temp.path, unassignable))
+        .await;
+    assert!(matches!(
+        failed,
+        Err(ControlClientError::Server(
+            ControlErrorWire::HandoffFailed { .. }
+        ))
+    ));
+    assert!(wait_until_listening(address, Duration::from_secs(10)).await);
+    let open_http3 = verify_https_transports(&client, address, &first.boot_id).await?;
+
+    let second_pid = control
+        .handoff(tls_handoff_request(&server_bin, &temp.path, address))
+        .await?;
+    let second = control.status().await?;
+    assert_eq!((second.pid, second.bound_addr), (second_pid, address));
+    assert_ne!(second.boot_id, first.boot_id);
+    let closed = open_http3.closed_by_server().await?;
+    assert!(matches!(
+        closed,
+        quinn::ConnectionError::ApplicationClosed(_)
+    ));
+    let client = TrustingClient::for_data_dir(&temp.path)?;
+    drop(verify_https_transports(&client, address, &second.boot_id).await?);
+    assert!(wait_for_pid_exit(first.pid, Duration::from_secs(20)).await);
+
+    let wildcard = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), address.port());
+    let third_pid = control
+        .handoff(tls_handoff_request(&server_bin, &temp.path, wildcard))
+        .await?;
+    let third = control.status().await?;
+    assert_eq!((third.pid, third.bound_addr), (third_pid, wildcard));
+    let client = TrustingClient::for_data_dir(&temp.path)?;
+    drop(verify_https_transports(&client, address, &third.boot_id).await?);
+
+    control.stop().await?;
+    assert!(wait_for_pid_exit(third.pid, Duration::from_secs(20)).await);
     fake_daemon.stop().await;
     Ok(())
 }

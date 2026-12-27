@@ -14,8 +14,9 @@ name = "beamshift-ctl"
 path = "src/bin/beamshift_ctl.rs"
 
 [dependencies]
-axum = { workspace = true, features = ["ws"] }
+axum = { workspace = true, features = ["http2", "ws"] }
 base64.workspace = true
+bytes.workspace = true
 clap = { workspace = true, features = ["derive"] }
 beamshift-actor.workspace = true
 beamshift-agent-protocol.workspace = true
@@ -35,11 +36,15 @@ beamshift-voice.workspace = true
 flate2.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
+http-body-util.workspace = true
 httpdate.workspace = true
-hyper = { workspace = true, features = ["client", "http1", "server"] }
-hyper-util = { workspace = true, features = ["service", "tokio"] }
+hyper = { workspace = true, features = ["client", "http1", "http2", "server"] }
+hyper-util = { workspace = true, features = ["http1", "http2", "server-auto", "service", "tokio"] }
 jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
 nix = { workspace = true, features = ["feature", "fs", "hostname", "net", "user"] }
+quinn.workspace = true
 rcgen = { workspace = true, features = ["crypto", "pem", "ring"] }
 rustix = { workspace = true, features = ["std", "net", "fs", "process"] }
 rustls = { workspace = true, features = ["ring", "std", "tls12", "logging"] }

@@ -21,13 +21,14 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    AuthorizeRequest, ControlClient, ControlClientError, ControlErrorWire, ControlFrameError,
-    ControlFrameReader, ControlFrameWriter, ControlListenerHandoff, ControlResponse,
-    ControlRuntime, ControlRuntimeConfig, ControlServer, ControlSocketError, HandoffFdKind,
-    HandoffFuture, HandoffHandler, HandoffRequest, HandoffTransferredFds, MAX_CONTROL_FRAME_BYTES,
-    ServerLock, ServerReady, ServerRunDirectory, TlsMode, UnauthorizedPeerError,
-    format_error_chain, format_startup_summary, recv_fds, resolve_handoff_args_paths,
-    sanitize_handoff_args, send_fds, validate_handoff_working_dir, verify_peer_uid,
+    AuthorizeRequest, ChildToParent, ControlClient, ControlClientError, ControlErrorWire,
+    ControlFrameError, ControlFrameReader, ControlFrameWriter, ControlListenerHandoff,
+    ControlResponse, ControlRuntime, ControlRuntimeConfig, ControlServer, ControlSocketError,
+    HandoffFdKind, HandoffFuture, HandoffHandler, HandoffHttpAction, HandoffRequest,
+    HandoffTransferredFds, MAX_CONTROL_FRAME_BYTES, ParentToChild, ServerLock, ServerReady,
+    ServerRunDirectory, TlsMode, UnauthorizedPeerError, format_error_chain, format_startup_summary,
+    recv_fds, resolve_handoff_args_paths, sanitize_handoff_args, send_fds,
+    validate_handoff_working_dir, verify_peer_uid,
 };
 
 struct TempDataDir {
@@ -686,7 +687,7 @@ async fn scm_rights_transfers_tcp_listener_and_server_lock_without_refusal()
     let (send_res, recv_res) = tokio::join!(send_fut, recv_fut);
     send_res?;
     let received_fds = recv_res?;
-    let transferred = HandoffTransferredFds::from_kinds_and_fds(&kinds, received_fds)?;
+    let transferred = HandoffTransferredFds::from_kinds_and_fds(&kinds, None, received_fds)?;
 
     drop(listener);
     drop(lock_file);
@@ -733,6 +734,69 @@ async fn scm_rights_transfers_tcp_listener_and_server_lock_without_refusal()
 
     let reacquired = ServerLock::acquire(&run_dir)?;
     drop(reacquired);
+    Ok(())
+}
+
+#[tokio::test]
+async fn scm_rights_transfers_http_udp_socket_beside_listed_kinds() -> Result<(), Box<dyn Error>> {
+    let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let bundle = HandoffTransferredFds {
+        http_listener: Some(StdTcpListener::bind(loopback)?),
+        http_udp_socket: Some(std::net::UdpSocket::bind(loopback)?),
+        ..HandoffTransferredFds::default()
+    };
+    let tcp_fd = bundle.http_listener.as_ref().ok_or("missing listener")?;
+    let udp_fd = bundle.http_udp_socket.as_ref().ok_or("missing socket")?;
+    let tcp_address = tcp_fd.local_addr()?;
+    let udp_address = udp_fd.local_addr()?;
+    let kinds = bundle.fd_kinds();
+    let udp_index = bundle.http_udp_fd_index();
+
+    let (parent, child) = UnixStream::pair()?;
+    let borrowed = [tcp_fd.as_fd(), udp_fd.as_fd()];
+    let (sent, received) = tokio::join!(
+        send_fds(&parent, &borrowed),
+        recv_fds(&child, borrowed.len())
+    );
+    sent?;
+    let received = HandoffTransferredFds::from_kinds_and_fds(&kinds, udp_index, received?)?;
+
+    let received_tcp = received.http_listener.ok_or("missing received listener")?;
+    let received_udp = received.http_udp_socket.ok_or("missing received socket")?;
+    assert_eq!(received_tcp.local_addr()?, tcp_address);
+    assert_eq!(received_udp.local_addr()?, udp_address);
+    assert!(HandoffTransferredFds::from_kinds_and_fds(&[], Some(0), Vec::new()).is_err());
+    Ok(())
+}
+
+#[test]
+fn handoff_messages_from_servers_without_http3_still_parse() -> Result<(), Box<dyn Error>> {
+    let ready: ChildToParent = serde_json::from_value(serde_json::json!({
+        "type": "sealed_ready",
+        "pid": 7,
+        "http_action": "reuse_inherited",
+    }))?;
+    assert_eq!(
+        ready,
+        ChildToParent::SealedReady {
+            pid: 7,
+            http_action: HandoffHttpAction::ReuseInherited,
+            accepts_http_udp: false,
+        }
+    );
+    let transfer: ParentToChild = serde_json::from_value(serde_json::json!({
+        "type": "transfer",
+        "old_pid": 7,
+        "bind_addr": "127.0.0.1:0",
+        "bound_addr": "127.0.0.1:8787",
+        "vm_bridge_addr": null,
+        "tls_enabled": true,
+        "fd_kinds": ["http_listener"],
+    }))?;
+    let ParentToChild::Transfer(metadata) = transfer else {
+        return Err("expected transfer metadata".into());
+    };
+    assert_eq!(metadata.http_udp_fd_index, None);
     Ok(())
 }
 

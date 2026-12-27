@@ -103,7 +103,7 @@ use std::fmt;
 use std::fs;
 use std::future::Future;
 use std::io::{self, IsTerminal};
-use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener};
+use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener, UdpSocket as StdUdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{self, ExitCode};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -128,8 +128,9 @@ use beamshift_server::control::{
     ControlRuntimeConfig, ControlServer, ControlSocket, ControlSocketError, HANDOFF_DRAIN_GRACE,
     HandoffChildSession, HandoffError, HandoffHandler, HandoffHttpAction, HandoffRequest,
     ServerLock, ServerRunDirectory, TcpListenerHandoff, TcpListenerHandoffReceiver,
-    format_error_chain, format_handoff_summary, format_startup_summary, resolve_handoff_args_paths,
-    sanitize_handoff_args, spawn_detached_server, write_readiness_announcement,
+    UdpSocketHandoff, format_error_chain, format_handoff_summary, format_startup_summary,
+    resolve_handoff_args_paths, sanitize_handoff_args, spawn_detached_server,
+    write_readiness_announcement,
 };
 use beamshift_server::{private_files, tls};
 use beamshift_store::SqliteStore;
@@ -595,6 +596,7 @@ async fn run(args: Args, launch_mode: LaunchMode) -> Result<(), ServerError> {
         .map_err(ServerError::ControlSocket)?;
     let tailscale_socket = tls::resolve_tailscale_socket(args.tailscale_socket.as_deref());
     let (listener, local_addr) = bind_tcp_listener(bind_addr).await?;
+    let http3_socket = open_http3_socket(args.tls, local_addr, None);
     let sealed = prepare_sealed_resources(&paths, args.tls, bind_addr.ip()).await?;
     let (store, status) = match open_store_with_status(&paths.data_dir) {
         Ok(opened) => opened,
@@ -619,6 +621,7 @@ async fn run(args: Args, launch_mode: LaunchMode) -> Result<(), ServerError> {
         bind_addr,
         listener,
         local_addr,
+        http3_socket,
         prepared_vm_bridge: PreparedVmBridge::None,
         tailscale_socket,
         server_lock,
@@ -692,6 +695,7 @@ async fn run_handoff_child(args: Args, handoff_socket: PathBuf) -> Result<(), Se
     let received = match complete_handoff_transfer(
         &mut session,
         http_plan,
+        args.tls,
         args.bind,
         &run_dir,
         prebound_vm_bridge,
@@ -723,6 +727,7 @@ async fn run_handoff_child(args: Args, handoff_socket: PathBuf) -> Result<(), Se
         bind_addr: received.bind_addr,
         listener: received.listener,
         local_addr: received.local_addr,
+        http3_socket: received.http3_socket,
         prepared_vm_bridge: received.prepared_vm_bridge,
         tailscale_socket,
         server_lock: received.server_lock,
@@ -741,10 +746,28 @@ async fn run_handoff_child(args: Args, handoff_socket: PathBuf) -> Result<(), Se
     .await
 }
 
+fn open_http3_socket(
+    tls_enabled: bool,
+    local_addr: SocketAddr,
+    inherited: Option<StdUdpSocket>,
+) -> Option<StdUdpSocket> {
+    if !tls_enabled {
+        return None;
+    }
+    inherited.or_else(|| {
+        StdUdpSocket::bind(local_addr)
+            .inspect_err(|err| {
+                warn!(%local_addr, %err, "failed to bind HTTP/3 socket; serving HTTPS over TCP only");
+            })
+            .ok()
+    })
+}
+
 struct ReceivedHandoffResources {
     bind_addr: SocketAddr,
     listener: TcpListener,
     local_addr: SocketAddr,
+    http3_socket: Option<StdUdpSocket>,
     prepared_vm_bridge: PreparedVmBridge,
     server_lock: ServerLock,
     control_socket: ControlSocket,
@@ -806,12 +829,13 @@ async fn receive_handoff_hello(
 async fn complete_handoff_transfer(
     session: &mut HandoffChildSession,
     http_plan: HandoffHttpPlan,
+    tls_enabled: bool,
     requested_bind: Option<SocketAddr>,
     run_dir: &ServerRunDirectory,
     prebound_vm_bridge: Option<VmBridgeListener>,
 ) -> Result<ReceivedHandoffResources, ServerError> {
     session
-        .send_sealed_ready(process::id(), http_plan.action())
+        .send_sealed_ready(process::id(), http_plan.action(), true)
         .await
         .map_err(ServerError::Handoff)?;
 
@@ -890,6 +914,7 @@ async fn complete_handoff_transfer(
         bind_addr,
         listener,
         local_addr,
+        http3_socket: open_http3_socket(tls_enabled, local_addr, transferred.http_udp_socket),
         prepared_vm_bridge,
         server_lock,
         control_socket,
@@ -960,6 +985,7 @@ struct UnsealInputs {
     bind_addr: SocketAddr,
     listener: TcpListener,
     local_addr: SocketAddr,
+    http3_socket: Option<StdUdpSocket>,
     prepared_vm_bridge: PreparedVmBridge,
     tailscale_socket: tls::TailscaleSocketConfig,
     server_lock: ServerLock,
@@ -1072,6 +1098,7 @@ async fn unseal_and_serve(inputs: UnsealInputs) -> Result<(), ServerError> {
     }) else {
         return Ok(());
     };
+    let (http3, http3_handoff) = inputs.http3_socket.map(prepare_http3_listener).unzip();
     let lifecycle = build_serve_lifecycle(BuildServeLifecycleInputs {
         launch_mode: inputs.launch_mode,
         run_dir: inputs.run_dir,
@@ -1087,6 +1114,8 @@ async fn unseal_and_serve(inputs: UnsealInputs) -> Result<(), ServerError> {
         control_socket: inputs.control_socket,
         server_lock: inputs.server_lock,
         vm_bridge_handoff,
+        http3,
+        http3_handoff,
         hostdo_deny_handle,
         handoff_session,
         tasks,
@@ -1101,6 +1130,11 @@ async fn unseal_and_serve(inputs: UnsealInputs) -> Result<(), ServerError> {
         lifecycle,
     )
     .await
+}
+
+fn prepare_http3_listener(socket: StdUdpSocket) -> (tls::Http3Listener, UdpSocketHandoff) {
+    let (handoff, handoff_rx) = UdpSocketHandoff::pair();
+    (tls::Http3Listener { socket, handoff_rx }, handoff)
 }
 
 struct BuildServeLifecycleInputs<'a> {
@@ -1118,6 +1152,8 @@ struct BuildServeLifecycleInputs<'a> {
     control_socket: ControlSocket,
     server_lock: ServerLock,
     vm_bridge_handoff: Option<TcpListenerHandoff>,
+    http3: Option<tls::Http3Listener>,
+    http3_handoff: Option<UdpSocketHandoff>,
     hostdo_deny_handle: Arc<Mutex<Option<task::JoinHandle<()>>>>,
     handoff_session: Option<HandoffChildSession>,
     tasks: BackgroundTasks,
@@ -1138,6 +1174,7 @@ fn build_serve_lifecycle(inputs: BuildServeLifecycleInputs<'_>) -> ServeLifecycl
             context: Arc::clone(inputs.context),
             background_stop: inputs.background_stop,
             http_handoff,
+            http3_handoff: inputs.http3_handoff,
             vm_bridge_handoff: inputs.vm_bridge_handoff,
             control_handoff,
             server_lock: Arc::clone(&server_lock),
@@ -1169,6 +1206,7 @@ fn build_serve_lifecycle(inputs: BuildServeLifecycleInputs<'_>) -> ServeLifecycl
         control_server,
         server_lock,
         http_handoff_rx,
+        http3: inputs.http3,
         hostdo_deny_handle: inputs.hostdo_deny_handle,
         detached_for_handoff,
         handoff_session: inputs.handoff_session,
@@ -2040,6 +2078,7 @@ struct ServeLifecycle {
     control_server: task::JoinHandle<()>,
     server_lock: Arc<StdMutex<Option<ServerLock>>>,
     http_handoff_rx: TcpListenerHandoffReceiver,
+    http3: Option<tls::Http3Listener>,
     hostdo_deny_handle: Arc<Mutex<Option<task::JoinHandle<()>>>>,
     detached_for_handoff: Arc<StdMutex<bool>>,
     handoff_session: Option<HandoffChildSession>,
@@ -2061,6 +2100,7 @@ async fn serve_and_shutdown(
         control_server,
         server_lock,
         http_handoff_rx,
+        http3,
         hostdo_deny_handle,
         detached_for_handoff,
         mut handoff_session,
@@ -2068,11 +2108,18 @@ async fn serve_and_shutdown(
     } = lifecycle;
     let router = build_router(Arc::clone(context));
     log_server_listening(local_addr, tls_config.is_some(), &context.store, status);
+    let tls = tls_config.map(|config| TlsServing {
+        config,
+        tailscale: tls::TailscaleTlsResolver::new(
+            tailscale_socket,
+            Arc::clone(&context.host_tls),
+            context.shutdown.clone(),
+        ),
+        http3,
+    });
     let serve_task = tokio::spawn(serve_router(
         listener,
-        tls_config,
-        tailscale_socket,
-        Arc::clone(&context.host_tls),
+        tls,
         router,
         context.shutdown.clone(),
         http_handoff_rx,
@@ -2337,21 +2384,29 @@ fn spawn_change_bridge(
     })
 }
 
+struct TlsServing {
+    config: Arc<ServerConfig>,
+    tailscale: tls::TailscaleTlsResolver,
+    http3: Option<tls::Http3Listener>,
+}
+
 async fn serve_router(
     listener: TcpListener,
-    tls_config: Option<Arc<ServerConfig>>,
-    tailscale_socket: tls::TailscaleSocketConfig,
-    host_tls: Arc<tls::TailscaleTlsState>,
+    tls: Option<TlsServing>,
     router: Router,
     shutdown: CancellationToken,
     handoff_rx: TcpListenerHandoffReceiver,
 ) {
-    match tls_config {
-        Some(config) => {
-            let tailscale =
-                tls::TailscaleTlsResolver::new(tailscale_socket, host_tls, shutdown.clone());
-            tls::serve_with_handoff(listener, config, tailscale, router, shutdown, handoff_rx)
-                .await;
+    match tls {
+        Some(TlsServing {
+            config,
+            tailscale,
+            http3,
+        }) => {
+            tls::serve_with_handoff(
+                listener, config, tailscale, router, shutdown, handoff_rx, http3,
+            )
+            .await;
         }
         None => {
             serve_http_with_handoff(listener, router, shutdown, handoff_rx, "http").await;

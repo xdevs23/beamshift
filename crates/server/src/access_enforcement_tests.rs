@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Body;
 use axum::http::StatusCode;
 use beamshift_contracts::{
     ATTACHMENT_FILENAME_HEADER, ApiErrorResponse, ChangeTopic as WireTopic, ClientMessage,
@@ -41,6 +42,7 @@ use beamshift_guest_wire::{
 };
 use beamshift_store::SqliteStore;
 use futures_util::{SinkExt, StreamExt};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
@@ -1478,6 +1480,63 @@ async fn assert_ws_closes(
 }
 
 #[tokio::test]
+async fn authenticated_websockets_open_over_http2_and_check_origin() -> Result<(), Box<dyn Error>> {
+    let server = LiveTestServer::start("beamshift-ws-http2").await?;
+    let role = server.store().create_role("http2-dashboard-viewer")?;
+    server.grant(
+        role.id,
+        Permission::HostDashboardRead,
+        PermissionScope::Global,
+    )?;
+    let (_link_id, cookie) = server.redeem_role_cookie(role.id).await?;
+    let (mut sender, connection) = hyper::client::conn::http2::handshake(
+        TokioExecutor::new(),
+        TokioIo::new(TcpStream::connect(server.addr).await?),
+    )
+    .await?;
+    let connection = tokio::spawn(connection);
+    let base = format!("http://{}", server.addr);
+    let settled = sender
+        .send_request(axum::http::Request::get(format!("{base}/health")).body(Body::empty())?)
+        .await?;
+    assert_eq!(settled.status(), StatusCode::OK);
+
+    let open_socket = |path: &str, origin: &str| {
+        axum::http::Request::connect(format!("{base}{path}"))
+            .header("cookie", &cookie)
+            .header("origin", origin)
+            .header("sec-websocket-version", "13")
+            .extension(hyper::ext::Protocol::from_static("websocket"))
+            .body(Body::empty())
+    };
+    let foreign = sender
+        .send_request(open_socket("/ws/dashboard", "http://elsewhere.example")?)
+        .await?;
+    assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
+    let dashboard = sender
+        .send_request(open_socket("/ws/dashboard", &base)?)
+        .await?;
+    assert_eq!(dashboard.status(), StatusCode::OK);
+    let events = sender.send_request(open_socket("/ws", &base)?).await?;
+    assert_eq!(events.status(), StatusCode::OK);
+    let mut events = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        TokioIo::new(hyper::upgrade::on(events).await?),
+        tokio_tungstenite::tungstenite::protocol::Role::Client,
+        None,
+    )
+    .await;
+    let hello = events.next().await.ok_or("events socket closed early")??;
+    assert!(matches!(
+        serde_json::from_str(hello.to_text()?)?,
+        ServerMessage::Hello { .. }
+    ));
+
+    drop((events, dashboard, foreign, settled, sender));
+    connection.await??;
+    server.finish().await
+}
+
+#[tokio::test]
 async fn websocket_revokes_on_role_permission_change_and_rejects_race_after_revoke()
 -> Result<(), Box<dyn Error>> {
     let server = LiveTestServer::start("beamshift-ws-role-revoke").await?;
@@ -2061,6 +2120,7 @@ async fn probe_tailscale_tls_handshake(
         axum::Router::new(),
         tls_shutdown.clone(),
         handoff_rx,
+        None,
     ));
     drop(handoff_tx);
 

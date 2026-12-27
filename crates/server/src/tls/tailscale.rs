@@ -681,22 +681,8 @@ impl TailscaleTlsResolver {
     }
 
     pub(super) async fn resolve_for_domain(&self, domain: &str) -> ResolveOutcome {
-        match self.lookup_cached_domain(domain) {
-            CachedLookup::ServeFresh(config) => {
-                self.state.clear_issue_for_domain(domain);
-                return ResolveOutcome::Cert(config);
-            }
-            CachedLookup::ServeExisting(config) => return ResolveOutcome::Cert(config),
-            CachedLookup::ServeAndRenew {
-                config,
-                sender,
-                guard,
-                attempt_started,
-            } => {
-                self.spawn_proactive_renewal(domain.to_owned(), sender, guard, attempt_started);
-                return ResolveOutcome::Cert(config);
-            }
-            CachedLookup::Miss => {}
+        if let Some(config) = self.cached_server_config(domain) {
+            return ResolveOutcome::Cert(config);
         }
 
         let authorized_domains = match self.ensure_authorized_domains().await {
@@ -765,6 +751,26 @@ impl TailscaleTlsResolver {
                     issue_changed,
                 },
             },
+        }
+    }
+
+    pub(super) fn cached_server_config(&self, domain: &str) -> Option<Arc<ServerConfig>> {
+        match self.lookup_cached_domain(domain) {
+            CachedLookup::ServeFresh(config) => {
+                self.state.clear_issue_for_domain(domain);
+                Some(config)
+            }
+            CachedLookup::ServeExisting(config) => Some(config),
+            CachedLookup::ServeAndRenew {
+                config,
+                sender,
+                guard,
+                attempt_started,
+            } => {
+                self.spawn_proactive_renewal(domain.to_owned(), sender, guard, attempt_started);
+                Some(config)
+            }
+            CachedLookup::Miss => None,
         }
     }
 
@@ -2738,6 +2744,108 @@ mod tests {
         Ok(TlsConnector::from(Arc::new(client)))
     }
 
+    async fn quic_handshake(
+        trusted_ca: &CertificateDer<'static>,
+        address: std::net::SocketAddr,
+        server_name: &str,
+    ) -> Result<Result<quinn::Connection, quinn::ConnectionError>, Box<dyn Error>> {
+        let mut roots = RootCertStore::empty();
+        roots.add(trusted_ca.clone())?;
+        let mut tls =
+            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
+        let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+        let config = quinn::ClientConfig::new(Arc::new(crypto));
+        Ok(endpoint.connect_with(config, address, server_name)?.await)
+    }
+
+    #[tokio::test]
+    async fn quic_serves_cached_tailscale_cert_and_falls_back_for_other_names()
+    -> Result<(), Box<dyn Error>> {
+        const DOMAIN: &str = "box.tailnet.ts.net";
+        let mock = MockLocalApiServer::start(vec![DOMAIN])?;
+        let now = OffsetDateTime::now_utc();
+        let not_before = now - TimeDuration::hours(1);
+        let not_after = now + TimeDuration::days(60);
+        let tailscale_chain = make_cert_chain(DOMAIN, not_before, not_after)?;
+        mock.state
+            .cert_responses
+            .lock()
+            .await
+            .push((StatusCode::OK, tailscale_chain.bundle_pem));
+        let fallback_chain = make_cert_chain("localhost", not_before, not_after)?;
+        let fallback = parse_cert_pair_bundle(fallback_chain.bundle_pem.as_bytes(), "localhost")?;
+
+        let shutdown = CancellationToken::new();
+        let resolver = TailscaleTlsResolver::new(
+            explicit_socket(mock.socket_path.clone()),
+            Arc::new(TailscaleTlsState::new(Arc::new(RecordingBus::default()))),
+            shutdown.clone(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let tcp_address = listener.local_addr()?;
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let quic_address = socket.local_addr()?;
+        let (tcp_handoff, tcp_handoff_rx) = crate::control::TcpListenerHandoff::pair();
+        let (udp_handoff, udp_handoff_rx) = crate::control::UdpSocketHandoff::pair();
+        let server_task = tokio::spawn(crate::tls::serve_with_handoff(
+            listener,
+            fallback.config,
+            resolver,
+            Router::new(),
+            shutdown.clone(),
+            tcp_handoff_rx,
+            Some(crate::tls::Http3Listener {
+                socket,
+                handoff_rx: udp_handoff_rx,
+            }),
+        ));
+
+        let fallback_ca = &fallback_chain.ca_der;
+        let tailscale_ca = &tailscale_chain.ca_der;
+        drop(quic_handshake(fallback_ca, quic_address, "localhost").await??);
+        assert!(
+            quic_handshake(tailscale_ca, quic_address, DOMAIN)
+                .await?
+                .is_err()
+        );
+        assert_eq!(mock.state.cert_request_count(), 0);
+
+        let over_tcp = build_test_tls_connector(tailscale_ca.clone())?
+            .connect(
+                ServerName::try_from(DOMAIN)?,
+                TcpStream::connect(tcp_address).await?,
+            )
+            .await?;
+        drop(over_tcp);
+
+        let connection = quic_handshake(tailscale_ca, quic_address, DOMAIN).await??;
+        let peer_certificates = connection
+            .peer_identity()
+            .and_then(|identity| identity.downcast::<Vec<CertificateDer<'static>>>().ok())
+            .ok_or("expected peer certificates")?;
+        assert_eq!(peer_certificates.len(), 2);
+        assert_eq!(mock.state.cert_request_count(), 1);
+        drop(connection);
+        drop(quic_handshake(fallback_ca, quic_address, "localhost").await??);
+        assert!(
+            quic_handshake(tailscale_ca, quic_address, "unknown.tailnet.ts.net")
+                .await?
+                .is_err()
+        );
+        assert_eq!(mock.state.cert_request_count(), 1);
+
+        shutdown.cancel();
+        server_task.await?;
+        drop((tcp_handoff, udp_handoff));
+        mock.stop().await;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn lazy_acceptor_serves_tailscale_cert_for_ts_net_and_self_signed_for_localhost()
     -> Result<(), Box<dyn Error>> {
@@ -2782,6 +2890,7 @@ mod tests {
             router,
             shutdown.clone(),
             handoff_rx,
+            None,
         ));
         drop(handoff_tx);
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod h3_server;
 mod server;
 mod subject_names;
 mod tailscale;
@@ -32,6 +33,7 @@ use crate::private_files::{
     PreviousAccess, create_private_dir, read_private_file, write_private_file,
 };
 
+pub use h3_server::Http3Listener;
 pub use server::serve_with_handoff;
 pub use subject_names::{
     LocalHostAddresses, SubjectNameLookupError, discover_local_host_addresses,
@@ -56,6 +58,7 @@ const CLOCK_SKEW_ALLOWANCE: Duration = Duration::days(1);
 // Product choice: renew a month ahead so browsers never see an expired certificate between
 // restarts.
 const RENEWAL_MARGIN: Duration = Duration::days(30);
+const HTTP_2_ALPN_ID: &[u8] = b"h2";
 // ALPN protocol ID for HTTP/1.1, from the IANA "TLS Application-Layer Protocol Negotiation
 // (ALPN) Protocol IDs" registry: https://www.iana.org/assignments/tls-extensiontype-values
 const HTTP_1_1_ALPN_ID: &[u8] = b"http/1.1";
@@ -301,7 +304,7 @@ fn build_server_config_with_chain(
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certificates, private_key)?;
-    config.alpn_protocols = vec![HTTP_1_1_ALPN_ID.to_vec()];
+    config.alpn_protocols = vec![HTTP_2_ALPN_ID.to_vec(), HTTP_1_1_ALPN_ID.to_vec()];
     Ok(config)
 }
 

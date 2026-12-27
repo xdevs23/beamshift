@@ -64,6 +64,7 @@ beamshift-voice = { path = "crates/voice" }
 alacritty_terminal = "=0.26.0"
 axum = "=0.8.9"
 base64 = "=0.22.1"
+bytes = "=1.12.2"
 bzip2 = "=0.6.1"
 clap = "=4.6.10"
 console_error_panic_hook = "=0.1.7"
@@ -71,7 +72,10 @@ croner = { version = "=5.0.2", default-features = false, features = ["std", "jif
 flate2 = "=1.1.11"
 futures-util = "=0.3.34"
 getrandom = "=0.3.4"
+h3 = "=0.0.9"
+h3-quinn = "=0.0.12"
 http = "=1.5.0"
+http-body-util = "=0.1.5"
 httpdate = "=1.0.3"
 hyper = "=1.13.0"
 hyper-util = "=0.1.21"
@@ -85,6 +89,7 @@ percent-encoding = "=2.3.2"
 portable-pty = "=0.9.0"
 pulldown-cmark = { version = "=0.13.6", default-features = false }
 quick-xml = "=0.42.0"
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
 rcgen = { version = "=0.14.11", default-features = false }
 regex = "=1.13.2"
 roxmltree = "=0.21.2"

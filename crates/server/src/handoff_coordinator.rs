@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::net::SocketAddr;
+use std::error::Error;
+use std::fmt;
+use std::io;
+use std::net::{SocketAddr, TcpListener as StdTcpListener, UdpSocket as StdUdpSocket};
+use std::path::Path;
 use std::process;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
@@ -9,12 +13,13 @@ use beamshift_actor::lock_unpoison;
 use beamshift_server::control::{
     ControlErrorWire, ControlFrameWriter, ControlListenerHandoff, ControlListenerLease,
     HANDOFF_ACTIVE_TIMEOUT, HANDOFF_DETACH_TIMEOUT, HANDOFF_SEALED_READY_TIMEOUT,
-    HANDOFF_TRANSFER_TIMEOUT, HandoffFuture, HandoffHandler, HandoffHello, HandoffHttpAction,
-    HandoffParentListener, HandoffRequest, HandoffTransferMetadata, HandoffTransferredFds,
-    ParentToChild, ServerLock, ServerRunDirectory, TcpListenerHandoff, TcpListenerLease,
-    await_child_sealed_ready, exchange_same_port_rebind, format_error_chain, spawn_handoff_child,
-    transfer_fds_and_await_active,
+    HANDOFF_TRANSFER_TIMEOUT, HandoffChildGuard, HandoffFuture, HandoffHandler, HandoffHello,
+    HandoffHttpAction, HandoffParentListener, HandoffRequest, HandoffTransferMetadata,
+    HandoffTransferredFds, ParentToChild, SealedChild, ServerLock, ServerRunDirectory, SocketLease,
+    TcpListenerHandoff, UdpSocketHandoff, await_child_sealed_ready, exchange_same_port_rebind,
+    format_error_chain, spawn_handoff_child, transfer_fds_and_await_active,
 };
+use tokio::net::UnixStream;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task;
 use tokio::time::timeout;
@@ -33,6 +38,7 @@ pub struct ServerHandoffCoordinatorConfig {
     pub context: Arc<ServerContext>,
     pub background_stop: CancellationToken,
     pub http_handoff: TcpListenerHandoff,
+    pub http3_handoff: Option<UdpSocketHandoff>,
     pub vm_bridge_handoff: Option<TcpListenerHandoff>,
     pub control_handoff: ControlListenerHandoff,
     pub server_lock: Arc<StdMutex<Option<ServerLock>>>,
@@ -49,6 +55,7 @@ pub struct ServerHandoffCoordinator {
     context: Arc<ServerContext>,
     background_stop: CancellationToken,
     http_handoff: TcpListenerHandoff,
+    http3_handoff: Option<UdpSocketHandoff>,
     vm_bridge_handoff: Option<TcpListenerHandoff>,
     control_handoff: ControlListenerHandoff,
     server_lock: Arc<StdMutex<Option<ServerLock>>>,
@@ -57,27 +64,77 @@ pub struct ServerHandoffCoordinator {
 }
 
 struct PausedHandoffLeases {
-    http: TcpListenerLease,
-    vm_bridge: Option<TcpListenerLease>,
-    control: ControlListenerLease,
+    http: SocketLease,
+    http3: Option<SocketLease>,
+    vm_bridge: Option<SocketLease>,
+    control: Option<ControlListenerLease>,
 }
 
 impl PausedHandoffLeases {
     fn commit(self) {
         self.http.commit();
+        if let Some(lease) = self.http3 {
+            lease.commit();
+        }
         if let Some(lease) = self.vm_bridge {
             lease.commit();
         }
-        self.control.commit();
+        if let Some(lease) = self.control {
+            lease.commit();
+        }
     }
 
     fn resume(self) {
         self.http.resume();
+        if let Some(lease) = self.http3 {
+            lease.resume();
+        }
         if let Some(lease) = self.vm_bridge {
             lease.resume();
         }
-        self.control.resume();
+        if let Some(lease) = self.control {
+            lease.resume();
+        }
     }
+}
+
+#[derive(Debug)]
+enum PauseError {
+    VmBridgeListener(io::Error),
+    ControlListener(io::Error),
+    ServerLock(io::Error),
+}
+
+impl fmt::Display for PauseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::VmBridgeListener(_) => "failed to pause VM bridge listener for handoff",
+            Self::ControlListener(_) => "failed to pause control listener for handoff",
+            Self::ServerLock(_) => "failed to clone server lock for handoff",
+        })
+    }
+}
+
+impl Error for PauseError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::VmBridgeListener(source)
+            | Self::ControlListener(source)
+            | Self::ServerLock(source) => Some(source),
+        }
+    }
+}
+
+#[derive(Default)]
+struct PausedHttp3 {
+    socket: Option<StdUdpSocket>,
+    lease: Option<SocketLease>,
+}
+
+struct PausedHttp {
+    listener: Option<StdTcpListener>,
+    lease: SocketLease,
+    http3: PausedHttp3,
 }
 
 impl ServerHandoffCoordinator {
@@ -92,6 +149,7 @@ impl ServerHandoffCoordinator {
             context: config.context,
             background_stop: config.background_stop,
             http_handoff: config.http_handoff,
+            http3_handoff: config.http3_handoff,
             vm_bridge_handoff: config.vm_bridge_handoff,
             control_handoff: config.control_handoff,
             server_lock: config.server_lock,
@@ -123,7 +181,12 @@ impl ServerHandoffCoordinator {
             vm_bridge_addr: self.vm_bridge_addr,
             tls_enabled: self.tls_enabled,
         };
-        let (mut stream, child_pid, http_action) = await_child_sealed_ready(
+        let SealedChild {
+            mut stream,
+            pid: child_pid,
+            http_action,
+            accepts_http_udp,
+        } = await_child_sealed_ready(
             &handoff_listener,
             &mut child,
             &hello,
@@ -144,20 +207,27 @@ impl ServerHandoffCoordinator {
             return Err(ControlErrorWire::ShuttingDown);
         }
 
-        let (http_listener, http_lease) = self
+        let http3 = self.pause_http3(http_action, accepts_http_udp).await;
+        let http = match self
             .prepare_http_handoff(http_action, &mut stream, &mut child, &log_path)
-            .await?;
-
-        let (transferred, leases) = match self
-            .pause_remaining_fds(&mut stream, http_listener, http_lease)
             .await
         {
-            Ok(bundle) => bundle,
+            Ok((listener, lease)) => PausedHttp {
+                listener,
+                lease,
+                http3,
+            },
             Err(err) => {
-                child.kill_and_reap().await;
+                if let Some(lease) = http3.lease {
+                    lease.resume();
+                }
                 return Err(err);
             }
         };
+
+        let (transferred, leases) = self
+            .pause_remaining_fds(&mut stream, &mut child, http)
+            .await?;
 
         if self.context.shutdown.is_cancelled() {
             abort_child(&mut stream, "parent server is shutting down").await;
@@ -172,11 +242,11 @@ impl ServerHandoffCoordinator {
 
     async fn commit_handoff_transfer(
         &self,
-        stream: &mut tokio::net::UnixStream,
+        stream: &mut UnixStream,
         transferred: HandoffTransferredFds,
         leases: PausedHandoffLeases,
-        child: &mut beamshift_server::control::HandoffChildGuard,
-        log_path: &std::path::Path,
+        child: &mut HandoffChildGuard,
+        log_path: &Path,
     ) -> Result<u32, ControlErrorWire> {
         let handoff_started_at_ms = clock::current_unix_millis();
         let (opening_tab_ids, opening_scratch_dirs) = self.context.opening_tabs.snapshot_active();
@@ -190,6 +260,7 @@ impl ServerHandoffCoordinator {
             vm_bridge_addr: self.vm_bridge_addr,
             tls_enabled: self.tls_enabled,
             fd_kinds: transferred.fd_kinds(),
+            http_udp_fd_index: transferred.http_udp_fd_index(),
             opening_tab_ids,
             opening_scratch_dirs,
             handoff_started_at_ms: Some(handoff_started_at_ms),
@@ -229,13 +300,45 @@ impl ServerHandoffCoordinator {
         }
     }
 
+    async fn pause_http3(
+        &self,
+        http_action: HandoffHttpAction,
+        accepts_http_udp: bool,
+    ) -> PausedHttp3 {
+        let Some(handoff) = &self.http3_handoff else {
+            return PausedHttp3::default();
+        };
+        let paused = match http_action {
+            HandoffHttpAction::ReuseInherited | HandoffHttpAction::PreboundNewPort => {
+                handoff.pause_and_clone().await.map(|(socket, lease)| {
+                    let transferable =
+                        accepts_http_udp && http_action == HandoffHttpAction::ReuseInherited;
+                    PausedHttp3 {
+                        socket: transferable.then_some(socket),
+                        lease: Some(lease),
+                    }
+                })
+            }
+            HandoffHttpAction::NeedsSamePortRebind => {
+                handoff.release_for_rebind().await.map(|lease| PausedHttp3 {
+                    socket: None,
+                    lease: Some(lease),
+                })
+            }
+        };
+        paused.unwrap_or_else(|err| {
+            warn!(%err, "HTTP/3 socket is unavailable for handoff; continuing without it");
+            PausedHttp3::default()
+        })
+    }
+
     async fn prepare_http_handoff(
         &self,
         http_action: HandoffHttpAction,
-        stream: &mut tokio::net::UnixStream,
-        child: &mut beamshift_server::control::HandoffChildGuard,
-        log_path: &std::path::Path,
-    ) -> Result<(Option<std::net::TcpListener>, TcpListenerLease), ControlErrorWire> {
+        stream: &mut UnixStream,
+        child: &mut HandoffChildGuard,
+        log_path: &Path,
+    ) -> Result<(Option<StdTcpListener>, SocketLease), ControlErrorWire> {
         match http_action {
             HandoffHttpAction::ReuseInherited => match self.http_handoff.pause_and_clone().await {
                 Ok((listener, lease)) => Ok((Some(listener), lease)),
@@ -296,78 +399,70 @@ impl ServerHandoffCoordinator {
 
     async fn pause_remaining_fds(
         &self,
-        stream: &mut tokio::net::UnixStream,
-        http_listener: Option<std::net::TcpListener>,
-        http_lease: TcpListenerLease,
+        stream: &mut UnixStream,
+        child: &mut HandoffChildGuard,
+        http: PausedHttp,
     ) -> Result<(HandoffTransferredFds, PausedHandoffLeases), ControlErrorWire> {
-        let (vm_bridge_listener, vm_bridge_lease) = match &self.vm_bridge_handoff {
-            Some(handoff) => match handoff.pause_and_clone().await {
-                Ok((listener, lease)) => (Some(listener), Some(lease)),
-                Err(err) => {
-                    let message = format!(
-                        "failed to pause VM bridge listener for handoff: {}",
-                        format_error_chain(&err)
-                    );
-                    abort_child(stream, &message).await;
-                    http_lease.resume();
-                    return Err(ControlErrorWire::HandoffFailed { message });
-                }
-            },
-            None => (None, None),
+        let mut transferred = HandoffTransferredFds {
+            http_listener: http.listener,
+            http_udp_socket: http.http3.socket,
+            ..HandoffTransferredFds::default()
         };
-        let (control_listener, control_lease) = match self.control_handoff.pause_and_clone().await {
-            Ok(paused) => paused,
+        let mut leases = PausedHandoffLeases {
+            http: http.lease,
+            http3: http.http3.lease,
+            vm_bridge: None,
+            control: None,
+        };
+        match self
+            .collect_remaining_fds(&mut transferred, &mut leases)
+            .await
+        {
+            Ok(()) => Ok((transferred, leases)),
             Err(err) => {
-                let message = format!(
-                    "failed to pause control listener for handoff: {}",
-                    format_error_chain(&err)
-                );
+                let message = format_error_chain(&err);
                 abort_child(stream, &message).await;
-                if let Some(lease) = vm_bridge_lease {
-                    lease.resume();
-                }
-                http_lease.resume();
-                return Err(ControlErrorWire::HandoffFailed { message });
+                child.kill_and_reap().await;
+                drop(transferred);
+                leases.resume();
+                Err(ControlErrorWire::HandoffFailed { message })
             }
-        };
-        let server_lock = {
-            let guard = lock_unpoison(&self.server_lock);
-            match guard.as_ref() {
-                Some(lock) => lock.try_clone_file(),
-                None => Err(std::io::Error::other(
-                    "server lock was already released before handoff",
-                )),
-            }
-        };
-        let server_lock = match server_lock {
-            Ok(file) => file,
-            Err(err) => {
-                let message = format!(
-                    "failed to clone server lock for handoff: {}",
-                    format_error_chain(&err)
-                );
-                abort_child(stream, &message).await;
-                control_lease.resume();
-                if let Some(lease) = vm_bridge_lease {
-                    lease.resume();
-                }
-                http_lease.resume();
-                return Err(ControlErrorWire::HandoffFailed { message });
-            }
-        };
-        Ok((
-            HandoffTransferredFds {
-                http_listener,
-                vm_bridge_listener,
-                control_listener: Some(control_listener),
-                server_lock: Some(server_lock),
-            },
-            PausedHandoffLeases {
-                http: http_lease,
-                vm_bridge: vm_bridge_lease,
-                control: control_lease,
-            },
-        ))
+        }
+    }
+
+    async fn collect_remaining_fds(
+        &self,
+        transferred: &mut HandoffTransferredFds,
+        leases: &mut PausedHandoffLeases,
+    ) -> Result<(), PauseError> {
+        if let Some(handoff) = &self.vm_bridge_handoff {
+            let (listener, lease) = handoff
+                .pause_and_clone()
+                .await
+                .map_err(PauseError::VmBridgeListener)?;
+            transferred.vm_bridge_listener = Some(listener);
+            leases.vm_bridge = Some(lease);
+        }
+        let (control_listener, control_lease) = self
+            .control_handoff
+            .pause_and_clone()
+            .await
+            .map_err(PauseError::ControlListener)?;
+        transferred.control_listener = Some(control_listener);
+        leases.control = Some(control_lease);
+        let server_lock = lock_unpoison(&self.server_lock)
+            .as_ref()
+            .map_or_else(
+                || {
+                    Err(io::Error::other(
+                        "server lock was already released before handoff",
+                    ))
+                },
+                ServerLock::try_clone_file,
+            )
+            .map_err(PauseError::ServerLock)?;
+        transferred.server_lock = Some(server_lock);
+        Ok(())
     }
 
     async fn detach_stateful_subsystems(&self) {
@@ -406,7 +501,7 @@ impl HandoffHandler for ServerHandoffCoordinator {
     }
 }
 
-async fn abort_child(stream: &mut tokio::net::UnixStream, reason: &str) {
+async fn abort_child(stream: &mut UnixStream, reason: &str) {
     if let Err(err) = ControlFrameWriter::new(stream)
         .write(&ParentToChild::Abort {
             reason: reason.to_owned(),

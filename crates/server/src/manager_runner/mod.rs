@@ -14,10 +14,11 @@ pub(crate) use liveness::BackgroundWorkFuture;
 pub use liveness::{BackgroundWorkController, WakeEligibility, WakeEligibilityError};
 pub(crate) use prompt::{format_subagent_notification, resolve_vm_launch_mode};
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::future::Future;
 use std::io;
+use std::mem;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -119,6 +120,7 @@ struct ActiveTurnHandle {
     turn_start_block_id: Option<BlockId>,
     dispatched_notification_through_block_id: Option<BlockId>,
     steered_queued_record_ids: HashSet<BlockId>,
+    steer_on_accept: BTreeSet<BlockId>,
     peer_id: Option<Uuid>,
     dispatch_kind: Option<TurnDispatchKind>,
     turn_accepted: bool,
@@ -1123,6 +1125,128 @@ impl ManagerRunner {
             .is_some_and(|handle| handle.can_steer_waiting_for_background(&self.harnesses))
     }
 
+    pub fn steer_queued_on_accept(self: &Arc<Self>, conv_id: ConversationId, block_id: BlockId) {
+        let accepted_turn_id = {
+            let mut turns = lock_unpoison(&self.active_turns);
+            match turns.get_mut(&conv_id) {
+                Some(handle) if handle.turn_accepted => Some(handle.turn_id.clone()),
+                Some(handle) => {
+                    let newly_recorded = handle.steer_on_accept.insert(block_id);
+                    debug!(
+                        conversation_id = conv_id.as_i64(),
+                        block_id = block_id.as_i64(),
+                        newly_recorded,
+                        "queued message will be steered once the turn is accepted"
+                    );
+                    return;
+                }
+                None => None,
+            }
+        };
+        match accepted_turn_id {
+            Some(turn_id) => {
+                self.spawn_early_steer(conv_id, turn_id, BTreeSet::from([block_id]));
+            }
+            None => self.wake(conv_id),
+        }
+    }
+
+    fn take_steer_on_accept(&self, conv_id: ConversationId, turn_id: &TurnId) -> BTreeSet<BlockId> {
+        lock_unpoison(&self.active_turns)
+            .get_mut(&conv_id)
+            .filter(|handle| handle.turn_id == *turn_id)
+            .map(|handle| mem::take(&mut handle.steer_on_accept))
+            .unwrap_or_default()
+    }
+
+    fn spawn_early_steer(
+        self: &Arc<Self>,
+        conv_id: ConversationId,
+        turn_id: TurnId,
+        block_ids: BTreeSet<BlockId>,
+    ) {
+        let runner = Arc::clone(self);
+        let handle = self.tasks.spawn(async move {
+            runner
+                .steer_queued_records(conv_id, &turn_id, block_ids)
+                .await;
+        });
+        debug!(
+            conversation_id = conv_id.as_i64(),
+            task_id = %handle.id(),
+            "spawned steer of messages sent while the turn was starting"
+        );
+    }
+
+    async fn steer_queued_records(
+        &self,
+        conv_id: ConversationId,
+        turn_id: &TurnId,
+        block_ids: BTreeSet<BlockId>,
+    ) {
+        let mut claimed_ids = HashSet::with_capacity(block_ids.len());
+        let mut queued_guards = Vec::with_capacity(block_ids.len());
+        for block_id in block_ids {
+            if let Some(guard) = self.try_begin_queued_steer(conv_id, block_id) {
+                queued_guards.push(guard);
+                claimed_ids.extend([block_id]);
+            }
+        }
+        let Some(pending) = self
+            .run_store_op(
+                conv_id,
+                "load messages sent while the turn was starting",
+                move |store| {
+                    let Some(conversation) = store.get_conversation(conv_id)? else {
+                        return Ok(None);
+                    };
+                    let blocks = store.list_blocks(conv_id)?;
+                    Ok(Some(collect_queued_records(
+                        &conversation,
+                        &blocks,
+                        &claimed_ids,
+                    )))
+                },
+            )
+            .await
+            .flatten()
+            .filter(|pending| !pending.is_empty())
+        else {
+            return;
+        };
+        match self
+            .steer_active_turn(
+                conv_id,
+                &pending.prompt,
+                &pending.attachments,
+                SteerAttemptMode::AnyRunningTurn,
+            )
+            .await
+        {
+            Ok(commit_lease) => {
+                self.commit_steered_waiting_work(
+                    conv_id,
+                    turn_id,
+                    &pending,
+                    commit_lease,
+                    queued_guards,
+                )
+                .await;
+            }
+            Err(err) => {
+                debug!(
+                    conversation_id = conv_id.as_i64(),
+                    ?err,
+                    "messages sent while the turn was starting stay queued"
+                );
+                drop(queued_guards);
+            }
+        }
+        if !self.has_in_flight_turn(conv_id) {
+            self.wake(conv_id);
+        }
+    }
+
     pub async fn steer_active_turn(
         &self,
         conv_id: ConversationId,
@@ -1736,6 +1860,7 @@ impl ManagerRunner {
                         turn_start_block_id: None,
                         dispatched_notification_through_block_id: None,
                         steered_queued_record_ids: HashSet::new(),
+                        steer_on_accept: BTreeSet::new(),
                         peer_id: None,
                         dispatch_kind: None,
                         turn_accepted: false,
@@ -1798,6 +1923,7 @@ impl ManagerRunner {
                         turn_start_block_id: None,
                         dispatched_notification_through_block_id: None,
                         steered_queued_record_ids: HashSet::new(),
+                        steer_on_accept: BTreeSet::new(),
                         peer_id: Some(peer_id),
                         dispatch_kind: None,
                         turn_accepted: true,
@@ -3472,7 +3598,7 @@ impl ManagerRunner {
     }
 
     async fn execute_turn(
-        &self,
+        self: &Arc<Self>,
         conv_id: ConversationId,
         turn_id: &TurnId,
         turn_cancel: &CancellationToken,
@@ -3499,6 +3625,10 @@ impl ManagerRunner {
         let harness = started.harness.clone();
         let status_changed =
             mark_turn_accepted(&self.active_turns, conv_id, turn_id, started.dispatch_kind);
+        let early_steers = self.take_steer_on_accept(conv_id, turn_id);
+        if !early_steers.is_empty() {
+            self.spawn_early_steer(conv_id, turn_id.clone(), early_steers);
+        }
         if status_changed {
             push_conversation_ledger(&self.store, &self.bus, conv_id).await;
         }
@@ -5049,6 +5179,37 @@ fn collect_pending_waiting_work(
     }
 }
 
+fn collect_queued_records(
+    conversation: &Conversation,
+    blocks: &[Block],
+    record_ids: &HashSet<BlockId>,
+) -> PendingWaitingWork {
+    let records = match queued_state(conversation, blocks) {
+        QueuedState::Deliverable(records) => records,
+        QueuedState::Parked { .. } => Vec::new(),
+    };
+    let selected: Vec<QueuedRecord> = records
+        .into_iter()
+        .filter(|record| record_ids.contains(&record.block_id))
+        .collect();
+    let prompt = selected
+        .iter()
+        .map(|record| record.content.trim())
+        .filter(|content| !content.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    PendingWaitingWork {
+        prompt,
+        notification_prompt: String::new(),
+        queued_record_ids: selected.iter().map(|record| record.block_id).collect(),
+        attachments: selected
+            .into_iter()
+            .flat_map(|record| record.attachments)
+            .collect(),
+        max_notification_block_id: None,
+    }
+}
+
 fn materialize_steered_queued_records_cas(
     store: &SqliteStore,
     conv_id: ConversationId,
@@ -5190,6 +5351,7 @@ mod tests {
                 turn_start_block_id: None,
                 dispatched_notification_through_block_id: None,
                 steered_queued_record_ids: std::collections::HashSet::new(),
+                steer_on_accept: std::collections::BTreeSet::new(),
                 peer_id: None,
                 dispatch_kind: None,
                 turn_accepted: false,
@@ -6320,6 +6482,7 @@ mod tests {
                     turn_start_block_id: None,
                     dispatched_notification_through_block_id: None,
                     steered_queued_record_ids: std::collections::HashSet::new(),
+                    steer_on_accept: std::collections::BTreeSet::new(),
                     peer_id: Some(uuid::Uuid::new_v4()),
                     dispatch_kind: Some(super::TurnDispatchKind::SlashCommand),
                     turn_accepted: true,
@@ -6662,6 +6825,7 @@ mod tests {
                     turn_start_block_id: None,
                     dispatched_notification_through_block_id: None,
                     steered_queued_record_ids: std::collections::HashSet::new(),
+                    steer_on_accept: std::collections::BTreeSet::new(),
                     peer_id: Some(uuid::Uuid::new_v4()),
                     dispatch_kind: Some(super::TurnDispatchKind::Prompt),
                     turn_accepted: true,
@@ -6868,6 +7032,7 @@ mod tests {
                     turn_start_block_id: None,
                     dispatched_notification_through_block_id: None,
                     steered_queued_record_ids: std::collections::HashSet::new(),
+                    steer_on_accept: std::collections::BTreeSet::new(),
                     peer_id: Some(uuid::Uuid::new_v4()),
                     dispatch_kind: Some(super::TurnDispatchKind::Prompt),
                     turn_accepted: true,

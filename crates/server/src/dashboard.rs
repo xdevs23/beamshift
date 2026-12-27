@@ -11,9 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axum::Json;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::http::header::{HOST, ORIGIN};
-use axum::http::uri::Authority;
-use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use beamshift_actor::lock_unpoison;
 use beamshift_contracts::{
@@ -500,16 +498,11 @@ pub async fn get_dashboard(
 
 pub async fn upgrade_ws(
     session: AuthenticatedSession,
-    uri: Uri,
-    headers: HeaderMap,
     upgrade: WebSocketUpgrade,
     State(context): State<Arc<ServerContext>>,
 ) -> Response {
     if let Err(err) = session.require_untargeted(Permission::HostDashboardRead) {
         return err.into_response();
-    }
-    if !is_allowed_ws_origin(&uri, &headers) {
-        return StatusCode::FORBIDDEN.into_response();
     }
     let socket_guard = match register_and_verify_socket(
         &context,
@@ -525,60 +518,6 @@ pub async fn upgrade_ws(
     let expires_at = session.session.effective_expires_at();
     upgrade
         .on_upgrade(move |socket| serve_dashboard_socket(socket, expires_at, socket_guard, context))
-}
-
-fn is_allowed_ws_origin(uri: &Uri, headers: &HeaderMap) -> bool {
-    let mut origins = headers.get_all(ORIGIN).iter();
-    let Some(origin_header) = origins.next() else {
-        return true;
-    };
-    if origins.next().is_some() {
-        return false;
-    }
-    let Ok(origin_raw) = origin_header.to_str() else {
-        return false;
-    };
-    let Ok(origin_uri) = origin_raw.trim().parse::<Uri>() else {
-        return false;
-    };
-    let default_port: u16 = match origin_uri.scheme_str() {
-        Some("http") => 80,
-        Some("https") => 443,
-        _ => return false,
-    };
-    let Some(origin_auth) = origin_uri.authority() else {
-        return false;
-    };
-    if origin_auth.as_str().contains('@') {
-        return false;
-    }
-    if origin_uri
-        .path_and_query()
-        .is_some_and(|pq| pq.as_str() != "/")
-    {
-        return false;
-    }
-    let Some(host_auth) = request_authority(uri, headers) else {
-        return false;
-    };
-    if host_auth.as_str().contains('@') {
-        return false;
-    }
-    if !origin_auth.host().eq_ignore_ascii_case(host_auth.host()) {
-        return false;
-    }
-    let origin_port = origin_auth.port_u16().unwrap_or(default_port);
-    let host_port = host_auth.port_u16().unwrap_or(default_port);
-    origin_port == host_port
-}
-
-fn request_authority(uri: &Uri, headers: &HeaderMap) -> Option<Authority> {
-    uri.authority().cloned().or_else(|| {
-        headers
-            .get(HOST)
-            .and_then(|val| val.to_str().ok())
-            .and_then(|val| val.trim().parse().ok())
-    })
 }
 
 async fn serve_dashboard_socket(
@@ -757,30 +696,7 @@ mod tests {
     use tokio::sync::Notify;
     use tokio_util::sync::CancellationToken;
 
-    use axum::http::header::{HOST, ORIGIN};
-    use axum::http::{HeaderMap, HeaderValue, Uri};
-
-    use super::{DashboardHub, is_allowed_ws_origin};
-
-    #[test]
-    fn socket_origin_is_checked_against_authority_or_host() {
-        let same_origin = HeaderValue::from_static("https://box.example:8787");
-        let mut headers = HeaderMap::from_iter([(ORIGIN, same_origin)]);
-        let http2_uri = Uri::from_static("https://box.example:8787/ws/dashboard");
-        let other_uri = Uri::from_static("https://other.example:8787/ws/dashboard");
-        assert!(is_allowed_ws_origin(&http2_uri, &headers));
-        assert!(!is_allowed_ws_origin(&other_uri, &headers));
-
-        let http1_uri = Uri::from_static("/ws/dashboard");
-        assert!(!is_allowed_ws_origin(&http1_uri, &headers));
-        assert!(
-            headers
-                .insert(HOST, HeaderValue::from_static("box.example:8787"))
-                .is_none()
-        );
-        assert!(is_allowed_ws_origin(&http1_uri, &headers));
-        assert!(!is_allowed_ws_origin(&other_uri, &headers));
-    }
+    use super::DashboardHub;
 
     fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
         let mut cx = Context::from_waker(Waker::noop());

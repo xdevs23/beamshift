@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
+use std::fmt;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -21,6 +22,7 @@ use beamshift_core::access::Permission;
 use beamshift_core::terminal::{TabId, TabMeta, TabOwner};
 use beamshift_guest_wire::ClipboardBridgeConfig;
 use futures_util::{StreamExt, stream};
+use http_body_util::{BodyExt, LengthLimitError, Limited};
 use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
@@ -36,6 +38,7 @@ use crate::routes::ServerContext;
 
 const STREAM_PIPE_CAPACITY: usize = 32;
 const RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(12);
+const MAX_STAGED_ENTRY_BYTES: usize = 64 * 1024 * 1024;
 const HEADER_CLIPBOARD_STATUS: &str = "x-beamshift-clipboard-status";
 const HEADER_CLIPBOARD_ERROR: &str = "x-beamshift-clipboard-error";
 
@@ -924,6 +927,52 @@ async fn authorize_clipboard_stream(
     None
 }
 
+#[derive(Debug)]
+enum StagedEntryError {
+    TooLarge(Box<LengthLimitError>),
+    Receive(Box<dyn Error + Send + Sync>),
+}
+
+impl fmt::Display for StagedEntryError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::TooLarge(_) => "clipboard content is larger than 64 MiB",
+            Self::Receive(_) => "clipboard content was not received completely",
+        })
+    }
+}
+
+impl Error for StagedEntryError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::TooLarge(source) => Some(source.as_ref()),
+            Self::Receive(source) => Some(source.as_ref()),
+        }
+    }
+}
+
+impl IntoResponse for StagedEntryError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::TooLarge(_) => text_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Clipboard content is larger than 64 MiB",
+            ),
+            Self::Receive(_) => StatusCode::BAD_REQUEST.into_response(),
+        }
+    }
+}
+
+async fn read_staged_entry(body: Body) -> Result<Bytes, StagedEntryError> {
+    match Limited::new(body, MAX_STAGED_ENTRY_BYTES).collect().await {
+        Ok(collected) => Ok(collected.to_bytes()),
+        Err(err) => Err(match err.downcast::<LengthLimitError>() {
+            Ok(too_large) => StagedEntryError::TooLarge(too_large),
+            Err(other) => StagedEntryError::Receive(other),
+        }),
+    }
+}
+
 pub async fn stage_browser_clipboard(
     session: AuthenticatedSession,
     AxumPath(tab_id): AxumPath<String>,
@@ -953,11 +1002,15 @@ pub async fn stage_browser_clipboard(
         .map(str::trim)
         .filter(|val| !val.is_empty())
         .map_or_else(|| String::from("application/octet-stream"), str::to_owned);
-    let body = match axum::body::to_bytes(request.into_body(), usize::MAX).await {
-        Ok(bytes) => bytes,
+    let body = match read_staged_entry(request.into_body()).await {
+        Ok(body) => body,
         Err(err) => {
-            warn!(tab = %tab_id, %err, "failed to read staged clipboard payload");
-            return StatusCode::BAD_REQUEST.into_response();
+            warn!(
+                tab = %tab_id,
+                error = &err as &dyn Error,
+                "failed to read staged clipboard payload"
+            );
+            return err.into_response();
         }
     };
     match context
@@ -1401,9 +1454,46 @@ fn decode_clipboard_token(bytes: &[u8]) -> Result<Option<String>, serde_json::Er
 
 #[cfg(test)]
 mod tests {
-    use beamshift_core::terminal::TabId;
+    use std::error::Error;
+    use std::io;
 
-    use super::TokenRegistry;
+    use axum::body::{Body, Bytes};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use beamshift_core::terminal::TabId;
+    use futures_util::stream;
+
+    use super::{MAX_STAGED_ENTRY_BYTES, TokenRegistry, read_staged_entry};
+
+    #[tokio::test]
+    async fn staged_entry_is_limited_and_interrupted_uploads_are_rejected()
+    -> Result<(), Box<dyn Error>> {
+        const CHUNK: Bytes = Bytes::from_static(&[7; 1024 * 1024]);
+        let chunks =
+            |count: usize| stream::iter(std::iter::repeat_n(CHUNK, count).map(Ok::<_, io::Error>));
+        let largest = MAX_STAGED_ENTRY_BYTES / CHUNK.len();
+
+        let accepted = read_staged_entry(Body::from_stream(chunks(largest))).await?;
+        assert_eq!(accepted.len(), MAX_STAGED_ENTRY_BYTES);
+        let oversized = read_staged_entry(Body::from_stream(chunks(largest + 1)))
+            .await
+            .err()
+            .ok_or("oversized clipboard entry was accepted")?;
+        assert_eq!(
+            oversized.into_response().status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        let interrupted = stream::iter([Ok(CHUNK), Err(io::Error::other("client left"))]);
+        let interrupted = read_staged_entry(Body::from_stream(interrupted))
+            .await
+            .err()
+            .ok_or("interrupted clipboard entry was accepted")?;
+        assert_eq!(
+            interrupted.into_response().status(),
+            StatusCode::BAD_REQUEST
+        );
+        Ok(())
+    }
 
     #[test]
     fn stale_write_seq_does_not_clobber_newer_clipboard_token() {

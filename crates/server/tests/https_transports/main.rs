@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![forbid(unsafe_code)]
 
+mod alt_svc;
+mod handoff;
+mod http3_requests;
+#[path = "../support/mod.rs"]
 mod support;
+mod test_routes;
 
 use std::env;
 use std::error::Error;
@@ -12,10 +17,8 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::ws::{WebSocket, WebSocketUpgrade};
 use axum::http::header::{ALT_SVC, CONNECTION, DATE, SEC_WEBSOCKET_VERSION};
 use axum::http::{Method, Request, Response, StatusCode, Version};
-use axum::routing::{any, get, post};
 use beamshift_core::change::{ChangeBus, ChangeSignal};
 use beamshift_server::control::{TcpListenerHandoff, UdpSocketHandoff};
 use beamshift_server::tls::{
@@ -23,12 +26,13 @@ use beamshift_server::tls::{
     prepare_server_config, serve_with_handoff,
 };
 use bytes::{Buf, Bytes};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, stream};
 use http_body_util::{BodyExt, Empty};
 use hyper::client::conn::{http1, http2};
 use hyper::ext::Protocol;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -70,11 +74,11 @@ impl HttpsServer {
     fn start(
         data_dir: &TempDataDir,
         tcp: StdTcpListener,
-        udp: StdUdpSocket,
+        udp: Option<StdUdpSocket>,
+        router: Router,
     ) -> Result<Self, Box<dyn Error>> {
         tcp.set_nonblocking(true)?;
         let address = tcp.local_addr()?;
-        assert_eq!(udp.local_addr()?, address);
         let config = prepare_server_config(&data_dir.path, address.ip())?;
         let shutdown = CancellationToken::new();
         let tailscale = TailscaleTlsResolver::new(
@@ -91,11 +95,11 @@ impl HttpsServer {
             TcpListener::from_std(tcp)?,
             config,
             tailscale,
-            test_router(),
+            router,
             shutdown.clone(),
             tcp_handoff_rx,
-            Some(Http3Listener {
-                socket: udp,
+            udp.map(|socket| Http3Listener {
+                socket,
                 handoff_rx: udp_handoff_rx,
             }),
         ));
@@ -130,40 +134,18 @@ fn bind_same_port_sockets() -> Result<(StdTcpListener, StdUdpSocket), Box<dyn Er
     }
 }
 
-fn start_server() -> Result<(TempDataDir, HttpsServer, TrustingClient), Box<dyn Error>> {
+fn create_data_dir() -> Result<TempDataDir, Box<dyn Error>> {
     let path = env::temp_dir().join(format!("bs-https-{}", Uuid::new_v4().simple()));
     fs::create_dir_all(&path)?;
-    let data_dir = TempDataDir { path };
+    Ok(TempDataDir { path })
+}
+
+fn start_server() -> Result<(TempDataDir, HttpsServer, TrustingClient), Box<dyn Error>> {
+    let data_dir = create_data_dir()?;
     let (tcp, udp) = bind_same_port_sockets()?;
-    let server = HttpsServer::start(&data_dir, tcp, udp)?;
+    let server = HttpsServer::start(&data_dir, tcp, Some(udp), test_routes::router())?;
     let client = TrustingClient::for_data_dir(&data_dir.path)?;
     Ok((data_dir, server, client))
-}
-
-fn test_router() -> Router {
-    Router::new()
-        .route("/api/health", get(|| async { "healthy" }))
-        .route("/echo", post(|body: Body| async { body }))
-        .route(
-            "/connection-header",
-            get(|| async { ([(CONNECTION, "keep-alive")], "stripped") }),
-        )
-        .route(
-            "/reject-upload",
-            post(|| async { (StatusCode::PAYLOAD_TOO_LARGE, "too large") }),
-        )
-        .route(
-            "/echo-socket",
-            any(|upgrade: WebSocketUpgrade| async { upgrade.on_upgrade(echo_socket) }),
-        )
-}
-
-async fn echo_socket(mut socket: WebSocket) {
-    while let Some(Ok(message)) = socket.recv().await {
-        if socket.send(message).await.is_err() {
-            break;
-        }
-    }
 }
 
 fn alt_svc_of<B>(response: &Response<B>) -> Result<&str, Box<dyn Error>> {
@@ -313,6 +295,65 @@ async fn websockets_run_over_http2_extended_connect() -> Result<(), Box<dyn Erro
 }
 
 #[tokio::test]
+async fn stalled_http2_upload_leaves_websockets_on_the_connection_working()
+-> Result<(), Box<dyn Error>> {
+    const STREAM_WINDOW: usize = 1024 * 1024;
+    const CHUNK: Bytes = Bytes::from_static(&[7; 16 * 1024]);
+
+    let (_data_dir, server, client) = start_server()?;
+    let tls = client.connect_tls(server.address, &[ALPN_HTTP_2]).await?;
+    let (mut sender, connection) =
+        http2::handshake::<_, _, Body>(TokioExecutor::new(), TokioIo::new(tls)).await?;
+    let connection = tokio::spawn(connection);
+    let settled = sender
+        .send_request(
+            Request::get(format!("https://{SERVER_NAME}/api/health")).body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(settled.status(), StatusCode::OK);
+
+    let (window_filled_tx, window_filled) = oneshot::channel();
+    let mut window_filled_tx = Some(window_filled_tx);
+    let mut uploaded = 0;
+    let endless_upload = Body::from_stream(stream::repeat_with(move || {
+        uploaded += CHUNK.len();
+        if uploaded > STREAM_WINDOW
+            && let Some(filled) = window_filled_tx.take()
+        {
+            assert!(filled.send(()).is_ok());
+        }
+        Ok::<_, std::io::Error>(CHUNK)
+    }));
+    let stalled = tokio::spawn(sender.send_request(
+        Request::post(format!("https://{SERVER_NAME}/never-reads-body")).body(endless_upload)?,
+    ));
+    window_filled.await?;
+
+    let response = sender
+        .send_request(
+            Request::builder()
+                .method(Method::CONNECT)
+                .uri(format!("https://{SERVER_NAME}/echo-socket"))
+                .header(SEC_WEBSOCKET_VERSION, "13")
+                .extension(Protocol::from_static("websocket"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let upgraded = hyper::upgrade::on(response).await?;
+    let mut socket =
+        WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Client, None).await;
+    socket.send(Message::text("still responsive")).await?;
+    let echoed = socket.next().await.ok_or("socket closed before echo")??;
+    assert_eq!(echoed, Message::text("still responsive"));
+
+    stalled.abort();
+    drop((socket, sender));
+    connection.abort();
+    server.stop().await
+}
+
+#[tokio::test]
 async fn http1_only_clients_are_still_served() -> Result<(), Box<dyn Error>> {
     let (_data_dir, server, client) = start_server()?;
     let tls = client.connect_tls(server.address, &[ALPN_HTTP_1_1]).await?;
@@ -335,107 +376,4 @@ async fn http1_only_clients_are_still_served() -> Result<(), Box<dyn Error>> {
     drop(sender);
     connection.await??;
     server.stop().await
-}
-
-#[tokio::test]
-async fn aborted_transfer_keeps_open_and_new_http3_connections_working()
--> Result<(), Box<dyn Error>> {
-    let (_data_dir, server, client) = start_server()?;
-    let mut existing = client.connect_http3(server.address).await?;
-    let mut stream = open_echo(&mut existing).await?;
-    stream.send_data(Bytes::from_static(b"before")).await?;
-    assert_eq!(stream.recv_response().await?.status(), StatusCode::OK);
-    let mut received = stream.recv_data().await?.ok_or("missing echo")?;
-    assert_eq!(received.copy_to_bytes(received.remaining()), "before");
-
-    let (cloned, lease) = server.udp_handoff.pause_and_clone().await?;
-    assert_eq!(cloned.local_addr()?, server.address);
-    echo_chunk(&mut stream, b"while paused").await?;
-    drop(cloned);
-    lease.resume();
-
-    echo_chunk(&mut stream, b"after resume").await?;
-    stream.finish().await?;
-    let mut fresh = client.connect_http3(server.address).await?;
-    assert_eq!(fresh.get("/api/health").await?.1, "healthy");
-
-    drop((stream, existing, fresh));
-    server.stop().await
-}
-
-#[tokio::test]
-async fn released_port_is_free_and_aborting_the_rebind_restores_http3() -> Result<(), Box<dyn Error>>
-{
-    let (_data_dir, server, client) = start_server()?;
-    let mut before = client.connect_http3(server.address).await?;
-    assert_eq!(before.get("/api/health").await?.1, "healthy");
-    let connection = before.connection.clone();
-    let closing_client = tokio::spawn(async move {
-        let reason = connection.closed().await;
-        drop(before);
-        reason
-    });
-
-    let lease = server.udp_handoff.release_for_rebind().await?;
-    let reason = closing_client.await?;
-    assert!(
-        matches!(reason, quinn::ConnectionError::ApplicationClosed(_)),
-        "unexpected close reason: {reason}"
-    );
-    let taken = StdUdpSocket::bind(server.address)?;
-    drop(taken);
-    lease.resume();
-
-    let mut after = client.connect_http3(server.address).await?;
-    assert_eq!(after.get("/api/health").await?.1, "healthy");
-    drop(after);
-    server.stop().await
-}
-
-#[tokio::test]
-async fn committed_transfer_finishes_open_requests_before_closing() -> Result<(), Box<dyn Error>> {
-    let (_data_dir, server, client) = start_server()?;
-    let mut http3 = client.connect_http3(server.address).await?;
-    let mut stream = open_echo(&mut http3).await?;
-    stream.send_data(Bytes::from_static(b"before")).await?;
-    assert_eq!(stream.recv_response().await?.status(), StatusCode::OK);
-    let mut received = stream.recv_data().await?.ok_or("missing echo")?;
-    assert_eq!(received.copy_to_bytes(received.remaining()), "before");
-
-    let (cloned, lease) = server.udp_handoff.pause_and_clone().await?;
-    lease.commit();
-    echo_chunk(&mut stream, b"after commit").await?;
-    stream.finish().await?;
-    assert!(stream.recv_data().await?.is_none());
-
-    drop(stream);
-    let reason = http3.closed_by_server().await?;
-    assert!(
-        matches!(reason, quinn::ConnectionError::ApplicationClosed(_))
-            || matches!(reason, quinn::ConnectionError::LocallyClosed),
-        "unexpected close reason: {reason}"
-    );
-    drop(cloned);
-    server.stop().await
-}
-
-#[tokio::test]
-async fn transferred_sockets_serve_from_the_replacement_server() -> Result<(), Box<dyn Error>> {
-    let (data_dir, old, client) = start_server()?;
-    let (tcp, tcp_lease) = old.tcp_handoff.pause_and_clone().await?;
-    let (udp, udp_lease) = old.udp_handoff.pause_and_clone().await?;
-    let new = HttpsServer::start(&data_dir, tcp, udp)?;
-    tcp_lease.commit();
-    udp_lease.commit();
-    old.stop().await?;
-
-    let mut http3 = client.connect_http3(new.address).await?;
-    let (response, body) = http3.get("/api/health").await?;
-    assert_eq!(body, "healthy");
-    assert_eq!(alt_svc_of(&response)?, new.expected_alt_svc());
-    let tls = client.connect_tls(new.address, &[ALPN_HTTP_2]).await?;
-    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(ALPN_HTTP_2));
-
-    drop((http3, tls));
-    new.stop().await
 }

@@ -5321,8 +5321,25 @@ pub(crate) mod test_support {
 
     use beamshift_core::ledger::ConversationId;
     use beamshift_core::manager_session::VmId;
+    use beamshift_core::project::ProjectId;
 
-    use super::{ManagedVmEntry, ManagedVmPhase, ManagerVmPool};
+    use super::{ManagedVmEntry, ManagedVmPhase, ManagerVmLeaseError, ManagerVmPool, VmLaunchMode};
+
+    pub(crate) async fn insert_warm_vm(
+        pool: &ManagerVmPool,
+        conv_id: ConversationId,
+        project_id: &ProjectId,
+        launch_mode: &VmLaunchMode,
+    ) -> Result<(), ManagerVmLeaseError> {
+        let (validated, _) = pool
+            .validate_launch_mode(Some(conv_id), Some(project_id), launch_mode)
+            .await?;
+        insert_tracked_vm(pool, conv_id, false).await;
+        if let Some(entry) = pool.vms.lock().await.get_mut(&conv_id) {
+            entry.launch_mode = Some(validated);
+        }
+        Ok(())
+    }
 
     pub(crate) async fn insert_booting_vm(pool: &ManagerVmPool, conv_id: ConversationId) {
         insert_tracked_vm_entry(pool, conv_id, None, ManagedVmPhase::Booting, true, false).await;

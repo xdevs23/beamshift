@@ -16,6 +16,7 @@ use beamshift_contracts::{
     HostTlsStatusDto, TailscaleTlsIssueDto, TailscaleTlsIssueKindWire, TailscaleTlsServingModeWire,
 };
 use beamshift_core::change::{ChangeBus, ChangeScope, ChangeSignal, ChangeTopic};
+use futures_util::future::join_all;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use rustls::ServerConfig;
@@ -548,6 +549,26 @@ struct ResolverInner {
     cache: HashMap<String, CachedDomainCert>,
     in_flight: HashMap<String, watch::Receiver<InFlightState<FetchOutcome>>>,
     recent_failures: HashMap<String, FailedAttempt>,
+    background_refresh_running: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefreshTrigger {
+    ServerStart,
+    ClientRequest,
+}
+
+struct BackgroundRefreshGuard {
+    inner: Arc<StdMutex<ResolverInner>>,
+}
+
+impl Drop for BackgroundRefreshGuard {
+    fn drop(&mut self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .background_refresh_running = false;
+    }
 }
 
 struct CertDomainsInFlightGuard {
@@ -772,6 +793,97 @@ impl TailscaleTlsResolver {
             }
             CachedLookup::Miss => None,
         }
+    }
+
+    pub(super) fn warm_certificates(&self) {
+        self.refresh_in_background(RefreshTrigger::ServerStart);
+    }
+
+    pub(super) fn cached_or_refreshing_server_config(
+        &self,
+        domain: &str,
+    ) -> Option<Arc<ServerConfig>> {
+        let cached = self.cached_server_config(domain);
+        if cached.is_none() {
+            self.refresh_in_background(RefreshTrigger::ClientRequest);
+        }
+        cached
+    }
+
+    fn refresh_in_background(&self, trigger: RefreshTrigger) {
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if inner.background_refresh_running {
+                return;
+            }
+            inner.background_refresh_running = true;
+        }
+        let guard = BackgroundRefreshGuard {
+            inner: Arc::clone(&self.inner),
+        };
+        let resolver = self.clone();
+        let shutdown = self.shutdown.clone();
+        let handle = self.refresh_tasks.spawn(async move {
+            tokio::select! {
+                () = shutdown.cancelled() => {}
+                () = resolver.refresh_node_certificates(trigger) => {}
+            }
+            drop(guard);
+        });
+        debug!(task_id = %handle.id(), ?trigger, "started Tailscale TLS certificate refresh");
+    }
+
+    async fn refresh_node_certificates(&self, trigger: RefreshTrigger) {
+        let domains = match trigger {
+            RefreshTrigger::ServerStart => self.load_cert_domains_without_reporting().await,
+            RefreshTrigger::ClientRequest => match self.ensure_authorized_domains().await {
+                CertDomainsFetchOutcome::Authorized(domains) => Some(domains),
+                CertDomainsFetchOutcome::Silent | CertDomainsFetchOutcome::Failed { .. } => None,
+            },
+        };
+        let Some(domains) = domains else {
+            return;
+        };
+        let outcomes = join_all(
+            domains
+                .iter()
+                .map(|domain| async move { (domain, self.resolve_for_domain(domain).await) }),
+        )
+        .await;
+        for (domain, outcome) in outcomes {
+            if let ResolveOutcome::FallbackWithIssue { issue, .. } = outcome {
+                debug!(%domain, kind = ?issue.kind(), "Tailscale TLS certificate is not available");
+            }
+        }
+    }
+
+    async fn load_cert_domains_without_reporting(&self) -> Option<BTreeSet<String>> {
+        let status = match tokio::time::timeout(
+            TAILSCALE_STATUS_TIMEOUT,
+            query_tailscale_status(&self.socket_path),
+        )
+        .await
+        {
+            Ok(Ok(status)) => status,
+            Ok(Err(err)) => {
+                debug!(%err, "skipping Tailscale TLS certificate warmup");
+                return None;
+            }
+            Err(elapsed) => {
+                debug!(%elapsed, "skipping Tailscale TLS certificate warmup");
+                return None;
+            }
+        };
+        let CertDomainsWatchResult::Authorized(domains) = classify_node_status(status) else {
+            debug!("Tailscale offers no TLS certificates to warm up");
+            return None;
+        };
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.cert_domains = Some(CertDomainsCache::Loaded {
+            domains: domains.clone(),
+            refreshed_at: Instant::now(),
+        });
+        Some(domains)
     }
 
     pub async fn shutdown(&self) {
@@ -2752,10 +2864,101 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn quic_serves_cached_tailscale_cert_and_falls_back_for_other_names()
+    async fn warmup_caches_node_certificates_without_reporting_unused_tailscale()
     -> Result<(), Box<dyn Error>> {
         const DOMAIN: &str = "box.tailnet.ts.net";
         let mock = MockLocalApiServer::start(vec![DOMAIN])?;
+        let now = OffsetDateTime::now_utc();
+        let chain = make_cert_chain(
+            DOMAIN,
+            now - TimeDuration::hours(1),
+            now + TimeDuration::days(60),
+        )?;
+        mock.state
+            .cert_responses
+            .lock()
+            .await
+            .push((StatusCode::OK, chain.bundle_pem));
+        let state = Arc::new(TailscaleTlsState::new(Arc::new(RecordingBus::default())));
+        let resolver = TailscaleTlsResolver::new(
+            explicit_socket(mock.socket_path.clone()),
+            Arc::clone(&state),
+            CancellationToken::new(),
+        );
+
+        *mock.state.backend_state.lock().await = Some(String::from("Stopped"));
+        resolver.warm_certificates();
+        resolver.shutdown().await;
+        assert!(resolver.cached_server_config(DOMAIN).is_none());
+        assert_eq!(state.snapshot(true).tailscale_issue, None);
+
+        *mock.state.backend_state.lock().await = Some(String::from(BACKEND_STATE_RUNNING));
+        resolver.warm_certificates();
+        resolver.shutdown().await;
+        assert!(resolver.cached_server_config(DOMAIN).is_some());
+        assert_eq!(mock.state.cert_request_count(), 1);
+
+        mock.stop().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_certificate_is_refetched_once_in_the_background() -> Result<(), Box<dyn Error>>
+    {
+        const DOMAIN: &str = "box.tailnet.ts.net";
+        let mock = MockLocalApiServer::start(vec![DOMAIN])?;
+        let now = OffsetDateTime::now_utc();
+        let chain = make_cert_chain(
+            DOMAIN,
+            now - TimeDuration::hours(1),
+            now + TimeDuration::days(60),
+        )?;
+        let mut expired = parse_cert_pair_bundle(chain.bundle_pem.as_bytes(), DOMAIN)?;
+        expired.not_after = now - TimeDuration::minutes(1);
+        mock.state
+            .cert_responses
+            .lock()
+            .await
+            .push((StatusCode::OK, chain.bundle_pem));
+        let resolver = TailscaleTlsResolver::new(
+            explicit_socket(mock.socket_path.clone()),
+            Arc::new(TailscaleTlsState::new(Arc::new(RecordingBus::default()))),
+            CancellationToken::new(),
+        );
+        let previous = resolver
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .cache
+            .insert(DOMAIN.to_owned(), expired);
+        assert!(previous.is_none());
+
+        for _ in 0..5 {
+            assert!(
+                resolver
+                    .cached_or_refreshing_server_config(DOMAIN)
+                    .is_none()
+            );
+        }
+        assert_eq!(resolver.refresh_tasks.len(), 1);
+        resolver.shutdown().await;
+        assert!(
+            resolver
+                .cached_or_refreshing_server_config(DOMAIN)
+                .is_some()
+        );
+        assert_eq!(mock.state.cert_request_count(), 1);
+
+        mock.stop().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn quic_fetches_missing_tailscale_cert_and_falls_back_for_other_names()
+    -> Result<(), Box<dyn Error>> {
+        const DOMAIN: &str = "box.tailnet.ts.net";
+        let mock = MockLocalApiServer::start(vec![DOMAIN])?;
+        *mock.state.backend_state.lock().await = Some(String::from("Stopped"));
         let now = OffsetDateTime::now_utc();
         let not_before = now - TimeDuration::hours(1);
         let not_after = now + TimeDuration::days(60);
@@ -2775,7 +2978,6 @@ mod tests {
             shutdown.clone(),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let tcp_address = listener.local_addr()?;
         let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
         let quic_address = socket.local_addr()?;
         let (tcp_handoff, tcp_handoff_rx) = crate::control::TcpListenerHandoff::pair();
@@ -2783,7 +2985,7 @@ mod tests {
         let server_task = tokio::spawn(crate::tls::serve_with_handoff(
             listener,
             fallback.config,
-            resolver,
+            resolver.clone(),
             Router::new(),
             shutdown.clone(),
             tcp_handoff_rx,
@@ -2796,20 +2998,16 @@ mod tests {
         let fallback_ca = &fallback_chain.ca_der;
         let tailscale_ca = &tailscale_chain.ca_der;
         drop(quic_handshake(fallback_ca, quic_address, "localhost").await??);
+        resolver.shutdown().await;
+        assert_eq!(mock.state.cert_request_count(), 0);
+        *mock.state.backend_state.lock().await = Some(String::from(BACKEND_STATE_RUNNING));
         assert!(
             quic_handshake(tailscale_ca, quic_address, DOMAIN)
                 .await?
                 .is_err()
         );
-        assert_eq!(mock.state.cert_request_count(), 0);
-
-        let over_tcp = build_test_tls_connector(tailscale_ca.clone())?
-            .connect(
-                ServerName::try_from(DOMAIN)?,
-                TcpStream::connect(tcp_address).await?,
-            )
-            .await?;
-        drop(over_tcp);
+        resolver.shutdown().await;
+        assert_eq!(mock.state.cert_request_count(), 1);
 
         let connection = quic_handshake(tailscale_ca, quic_address, DOMAIN).await??;
         let peer_certificates = connection

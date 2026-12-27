@@ -2155,28 +2155,25 @@ impl ActiveAgyTurn {
             Some(AcpSessionState::Idle) => {
                 self.flush_stream(events);
                 self.last_step_produced_text = false;
-                match update.background {
-                    AcpBackgroundItems::Present(1..) => {
-                        if !self.is_waiting_for_background() && !self.cancel_requested {
-                            self.resumed_from_waiting_pending_output = false;
-                            self.background_wait = BackgroundWaitState::Waiting;
-                            emit_turn_event(
-                                events,
-                                &self.turn_id,
-                                HarnessTurnEvent::TurnWaitingForBackground,
-                            );
-                        }
+                let has_background_work =
+                    matches!(update.background, AcpBackgroundItems::Present(1..))
+                        || !self.open_tool_calls.is_empty();
+                if has_background_work {
+                    if !self.is_waiting_for_background() && !self.cancel_requested {
+                        self.resumed_from_waiting_pending_output = false;
+                        self.background_wait = BackgroundWaitState::Waiting;
+                        emit_turn_event(
+                            events,
+                            &self.turn_id,
+                            HarnessTurnEvent::TurnWaitingForBackground,
+                        );
                     }
-                    AcpBackgroundItems::Absent | AcpBackgroundItems::Present(0) => {
-                        if self.is_out_of_turn()
-                            && self.in_flight_prompt_rpc_ids.is_empty()
-                            && self.open_tool_calls.is_empty()
-                            && !self.cancel_requested
-                        {
-                            return SessionUpdateOutcome::CompleteOutOfTurn;
-                        }
-                    }
-                    AcpBackgroundItems::Malformed => {}
+                } else if !matches!(update.background, AcpBackgroundItems::Malformed)
+                    && self.is_out_of_turn()
+                    && self.in_flight_prompt_rpc_ids.is_empty()
+                    && !self.cancel_requested
+                {
+                    return SessionUpdateOutcome::CompleteOutOfTurn;
                 }
             }
             Some(AcpSessionState::Running) => {
@@ -6258,6 +6255,78 @@ done
         assert!(super::should_cancel_transcript_check(&completed_tool));
 
         fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn idle_state_with_open_tool_call_waits_for_background_without_listed_items()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use beamshift_agent_protocol::HarnessTurnEvent;
+        use tokio::sync::mpsc;
+
+        let idle_updates = [
+            json!({"sessionUpdate": "state_update", "state": "idle", "background": []}),
+            json!({"sessionUpdate": "state_update", "state": "idle"}),
+        ];
+        for idle_update in idle_updates {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let sink = RecordingSink(tx);
+            let mut turn = super::ActiveAgyTurn::new(String::from("agy-open-tool"), 7);
+            for update in [
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "shell-1",
+                    "title": "sleep",
+                    "status": "in_progress"
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Started it."}
+                }),
+                idle_update.clone(),
+                idle_update,
+            ] {
+                assert_eq!(
+                    turn.apply_session_update(serde_json::from_value(update)?, &sink),
+                    super::SessionUpdateOutcome::Continue
+                );
+            }
+            assert!(turn.is_waiting_for_background());
+            assert_eq!(turn.open_tool_calls, vec![String::from("shell-1")]);
+
+            let mut waiting_events = 0;
+            let mut last_event = None;
+            while let Ok(recorded) = rx.try_recv() {
+                if recorded.event == HarnessTurnEvent::TurnWaitingForBackground {
+                    waiting_events += 1;
+                }
+                last_event = Some(recorded.event);
+            }
+            assert_eq!(waiting_events, 1);
+            assert_eq!(last_event, Some(HarnessTurnEvent::TurnWaitingForBackground));
+
+            let finished = serde_json::from_value(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "shell-1",
+                "status": "completed"
+            }))?;
+            assert_eq!(
+                turn.apply_session_update(finished, &sink),
+                super::SessionUpdateOutcome::Continue
+            );
+            assert!(!turn.is_waiting_for_background());
+            assert_eq!(
+                turn.apply_session_update(
+                    serde_json::from_value(json!({
+                        "sessionUpdate": "state_update",
+                        "state": "idle"
+                    }))?,
+                    &sink
+                ),
+                super::SessionUpdateOutcome::Continue
+            );
+            assert!(!turn.is_waiting_for_background());
+        }
         Ok(())
     }
 

@@ -2,7 +2,9 @@
 
 mod certificates;
 mod connection;
+mod request;
 mod runtime;
+mod transport;
 
 use std::error::Error;
 use std::fmt;
@@ -13,11 +15,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::http::HeaderValue;
 use axum::http::header::InvalidHeaderValue;
 use quinn::crypto::rustls::{NoInitialCipherSuite, QuicServerConfig};
-use quinn::{Endpoint, EndpointConfig, IdleTimeout, TransportConfig, VarInt, VarIntBoundsExceeded};
+use quinn::{
+    Endpoint, EndpointConfig, IdleTimeout, Incoming, TransportConfig, VarInt, VarIntBoundsExceeded,
+};
 use rustls::crypto::ring;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -28,6 +32,7 @@ use crate::control::{
     SocketPauseRequest, UdpSocketHandoffReceiver, await_handoff_decision,
 };
 
+use super::alt_svc::Http3Availability;
 use super::tailscale::TailscaleTlsResolver;
 use certificates::CachedCertificateResolver;
 use connection::serve_connection;
@@ -37,7 +42,9 @@ const HTTP_3_ALPN_ID: &[u8] = b"h3";
 const HTTP_3_NO_ERROR: VarInt = VarInt::from_u32(0x100);
 const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-const ALT_SVC_MAX_AGE: Duration = Duration::from_hours(24);
+const CONNECTION_RECEIVE_WINDOW: VarInt = VarInt::from_u32(16 * 1024 * 1024);
+const STREAM_RECEIVE_WINDOW: VarInt = VarInt::from_u32(2 * 1024 * 1024);
+const MAX_UNVALIDATED_HANDSHAKES: usize = 8;
 
 pub struct Http3Listener {
     pub socket: StdUdpSocket,
@@ -47,13 +54,15 @@ pub struct Http3Listener {
 pub(super) struct Http3Server {
     endpoint: ActiveEndpoint,
     address: SocketAddr,
-    alt_svc: HeaderValue,
+    serving: Http3Availability,
+    availability: watch::Sender<Http3Availability>,
     config: quinn::ServerConfig,
     handoff_rx: UdpSocketHandoffReceiver,
 }
 
 enum Interruption {
-    Stopped,
+    ShutdownRequested,
+    EndpointFailed,
     PauseRequested(SocketPauseRequest<StdUdpSocket>),
 }
 
@@ -62,110 +71,111 @@ impl Http3Server {
         listener: Http3Listener,
         fallback_config: &rustls::ServerConfig,
         tailscale: TailscaleTlsResolver,
+        availability: watch::Sender<Http3Availability>,
     ) -> Result<Self, Http3SetupError> {
         let config = build_quic_config(CachedCertificateResolver::new(fallback_config, tailscale))?;
         let address = listener
             .socket
             .local_addr()
             .map_err(Http3SetupError::OpenSocket)?;
-        let alt_svc = HeaderValue::try_from(format!(
-            "h3=\":{}\"; ma={}",
-            address.port(),
-            ALT_SVC_MAX_AGE.as_secs()
-        ))
-        .map_err(Http3SetupError::EncodeAltSvc)?;
+        let serving =
+            Http3Availability::serving_on(address.port()).map_err(Http3SetupError::EncodeAltSvc)?;
         let endpoint = ActiveEndpoint::start(listener.socket, config.clone())
             .map_err(Http3SetupError::OpenSocket)?;
         info!(%address, "HTTP/3 listening");
+        drop(availability.send_replace(serving.clone()));
         Ok(Self {
             endpoint,
             address,
-            alt_svc,
+            serving,
+            availability,
             config,
             handoff_rx: listener.handoff_rx,
         })
-    }
-
-    pub(super) const fn alt_svc(&self) -> &HeaderValue {
-        &self.alt_svc
     }
 
     pub(super) async fn serve(self, router: Router, shutdown: &CancellationToken) {
         let Self {
             mut endpoint,
             address,
+            serving,
+            availability,
             config,
             mut handoff_rx,
-            ..
         } = self;
         loop {
-            match endpoint
+            let interruption = endpoint
                 .accept_connections(&router, shutdown, &mut handoff_rx)
-                .await
-            {
-                Interruption::Stopped => {
-                    endpoint.close().await;
+                .await;
+            let request = match interruption {
+                Interruption::ShutdownRequested => {
+                    drop(availability.send_replace(Http3Availability::Suspended));
+                    drop(endpoint.close().await);
                     return;
                 }
-                Interruption::PauseRequested(request) => {
-                    let resumed = match request.mode {
-                        SocketPauseMode::CloneForTransfer => {
-                            pause_for_transfer(endpoint, request, shutdown).await
-                        }
-                        SocketPauseMode::ReleaseForRebind => {
-                            release_for_rebind(endpoint, request, shutdown, address, &config).await
-                        }
-                    };
-                    let Some(resumed) = resumed else {
-                        return;
-                    };
-                    endpoint = resumed;
+                Interruption::EndpointFailed => {
+                    drop(availability.send_replace(Http3Availability::Unavailable));
+                    drop(endpoint.close().await);
+                    return;
+                }
+                Interruption::PauseRequested(request) => request,
+            };
+            drop(availability.send_replace(Http3Availability::Suspended));
+            let socket = endpoint.close().await;
+            let reopened = match request.mode {
+                SocketPauseMode::CloneForTransfer => {
+                    lend_for_transfer(socket, request, shutdown).await
+                }
+                SocketPauseMode::ReleaseForRebind => {
+                    drop(socket);
+                    release_for_rebind(request, shutdown, address).await
+                }
+            };
+            let restarted = match reopened {
+                Ok(Some(socket)) => ActiveEndpoint::start(socket, config.clone()),
+                Ok(None) => return,
+                Err(err) => Err(err),
+            };
+            match restarted {
+                Ok(restarted) => endpoint = restarted,
+                Err(err) => {
+                    error!(%address, %err, "failed to reopen HTTP/3 after aborted handoff");
+                    drop(availability.send_replace(Http3Availability::Unavailable));
+                    return;
                 }
             }
+            drop(availability.send_replace(serving.clone()));
         }
     }
 }
 
-async fn pause_for_transfer(
-    endpoint: ActiveEndpoint,
+async fn lend_for_transfer(
+    socket: StdUdpSocket,
     request: SocketPauseRequest<StdUdpSocket>,
     shutdown: &CancellationToken,
-) -> Option<ActiveEndpoint> {
-    let cloned = endpoint.socket.try_clone().map(PausedSocket::Cloned);
+) -> io::Result<Option<StdUdpSocket>> {
+    let cloned = socket.try_clone().map(PausedSocket::Cloned);
     if request.reply.send(cloned).is_err() {
         warn!("HTTP/3 handoff requester dropped before receiving cloned socket");
-        return Some(endpoint);
+        return Ok(Some(socket));
     }
-    match await_handoff_decision(request.decision_rx, shutdown).await {
-        Some(ListenerHandoffDecision::Resume) => Some(endpoint),
-        Some(ListenerHandoffDecision::Commit) | None => {
-            endpoint.close().await;
-            None
-        }
-    }
+    let decision = await_handoff_decision(request.decision_rx, shutdown).await;
+    Ok((decision == Some(ListenerHandoffDecision::Resume)).then_some(socket))
 }
 
 async fn release_for_rebind(
-    endpoint: ActiveEndpoint,
     request: SocketPauseRequest<StdUdpSocket>,
     shutdown: &CancellationToken,
     address: SocketAddr,
-    config: &quinn::ServerConfig,
-) -> Option<ActiveEndpoint> {
-    endpoint.close().await;
+) -> io::Result<Option<StdUdpSocket>> {
     if request.reply.send(Ok(PausedSocket::Released)).is_err() {
         warn!("HTTP/3 handoff requester dropped after socket release");
     } else if await_handoff_decision(request.decision_rx, shutdown).await
         != Some(ListenerHandoffDecision::Resume)
     {
-        return None;
+        return Ok(None);
     }
-    StdUdpSocket::bind(address)
-        .and_then(|socket| ActiveEndpoint::start(socket, config.clone()))
-        .inspect_err(|err| {
-            error!(%address, %err, "failed to rebind HTTP/3 socket after aborted handoff");
-        })
-        .ok()
+    StdUdpSocket::bind(address).map(Some)
 }
 
 struct ActiveEndpoint {
@@ -173,6 +183,7 @@ struct ActiveEndpoint {
     socket: StdUdpSocket,
     runtime: Arc<EndpointRuntime>,
     connections: JoinSet<()>,
+    unvalidated_handshakes: Arc<Semaphore>,
     drain: CancellationToken,
 }
 
@@ -190,6 +201,7 @@ impl ActiveEndpoint {
             socket,
             runtime,
             connections: JoinSet::new(),
+            unvalidated_handshakes: Arc::new(Semaphore::new(MAX_UNVALIDATED_HANDSHAKES)),
             drain: CancellationToken::new(),
         })
     }
@@ -203,7 +215,7 @@ impl ActiveEndpoint {
         let mut handoff_open = true;
         loop {
             tokio::select! {
-                () = shutdown.cancelled() => return Interruption::Stopped,
+                () = shutdown.cancelled() => return Interruption::ShutdownRequested,
                 request = handoff_rx.recv(), if handoff_open => match request {
                     Some(request) => return Interruption::PauseRequested(request),
                     None => handoff_open = false,
@@ -212,19 +224,39 @@ impl ActiveEndpoint {
                 incoming = self.endpoint.accept() => {
                     let Some(incoming) = incoming else {
                         error!("QUIC endpoint stopped unexpectedly; HTTP/3 is unavailable");
-                        return Interruption::Stopped;
+                        return Interruption::EndpointFailed;
                     };
-                    drop(self.connections.spawn(serve_connection(
-                        incoming,
-                        router.clone(),
-                        self.drain.clone(),
-                    )));
+                    self.admit(incoming, router);
                 }
             }
         }
     }
 
-    async fn close(mut self) {
+    fn admit(&mut self, incoming: Incoming, router: &Router) {
+        let handshake_permit = if incoming.remote_address_validated() {
+            None
+        } else if let Ok(permit) = Arc::clone(&self.unvalidated_handshakes).try_acquire_owned() {
+            Some(permit)
+        } else {
+            let peer = incoming.remote_address();
+            match incoming.retry() {
+                Ok(()) => debug!(%peer, "asked QUIC client to prove its address"),
+                Err(err) => {
+                    debug!(%peer, %err, "refusing QUIC client that cannot prove its address");
+                    err.into_incoming().refuse();
+                }
+            }
+            return;
+        };
+        drop(self.connections.spawn(serve_connection(
+            incoming,
+            handshake_permit,
+            router.clone(),
+            self.drain.clone(),
+        )));
+    }
+
+    async fn close(mut self) -> StdUdpSocket {
         self.endpoint.set_server_config(None);
         self.drain.cancel();
         if timeout(HANDOFF_DRAIN_GRACE, self.join_connections())
@@ -246,6 +278,7 @@ impl ActiveEndpoint {
             debug!("QUIC connections did not finish closing in time");
         }
         self.runtime.stop().await;
+        self.socket
     }
 
     async fn join_connections(&mut self) {
@@ -270,7 +303,9 @@ fn build_quic_config(
     let transport = mem::take(
         TransportConfig::default()
             .keep_alive_interval(Some(QUIC_KEEP_ALIVE_INTERVAL))
-            .max_idle_timeout(Some(idle_timeout)),
+            .max_idle_timeout(Some(idle_timeout))
+            .receive_window(CONNECTION_RECEIVE_WINDOW)
+            .stream_receive_window(STREAM_RECEIVE_WINDOW),
     );
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     config.transport = Arc::new(transport);

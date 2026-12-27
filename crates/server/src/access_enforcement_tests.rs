@@ -1511,10 +1511,26 @@ async fn authenticated_websockets_open_over_http2_and_check_origin() -> Result<(
             .extension(hyper::ext::Protocol::from_static("websocket"))
             .body(Body::empty())
     };
-    let foreign = sender
-        .send_request(open_socket("/ws/dashboard", "http://elsewhere.example")?)
-        .await?;
-    assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
+    let other_origins = [
+        String::from("http://elsewhere.example"),
+        format!("https://{}", server.addr),
+        format!("http://{}", server.bridge_addr),
+        format!("http://{}", server.addr.ip()),
+    ];
+    for path in [
+        "/ws",
+        "/ws/dashboard",
+        "/ws/terminal/tab-1",
+        "/ws/voice/tab-1",
+        "/ws/manager/dictate?project_id=p1&scope_kind=manager_chat&target_id=1",
+    ] {
+        for origin in &other_origins {
+            let foreign = sender.send_request(open_socket(path, origin)?).await?;
+            assert_eq!(foreign.status(), StatusCode::FORBIDDEN, "{path} {origin}");
+        }
+        let same_origin = sender.send_request(open_socket(path, &base)?).await?;
+        assert_ne!(same_origin.status(), StatusCode::FORBIDDEN, "{path}");
+    }
     let dashboard = sender
         .send_request(open_socket("/ws/dashboard", &base)?)
         .await?;
@@ -1533,7 +1549,7 @@ async fn authenticated_websockets_open_over_http2_and_check_origin() -> Result<(
         ServerMessage::Hello { .. }
     ));
 
-    drop((events, dashboard, foreign, settled, sender));
+    drop((events, dashboard, settled, sender));
     connection.await??;
     server.finish().await
 }

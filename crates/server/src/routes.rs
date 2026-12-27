@@ -83,6 +83,7 @@ use crate::voice_api;
 use crate::voice_ws;
 use crate::worktrees_api;
 use crate::ws;
+use crate::ws_origin;
 
 pub struct ServerContext {
     pub data_dir: PathBuf,
@@ -123,14 +124,23 @@ pub struct ServerContext {
     pub shutdown: CancellationToken,
 }
 
-pub fn build_router(context: Arc<ServerContext>) -> Router {
-    browser_page_routes()
-        .merge(asset_routes())
+fn browser_socket_routes(context: &Arc<ServerContext>) -> Router<Arc<ServerContext>> {
+    Router::new()
         .route("/ws", any(ws::upgrade))
         .route("/ws/dashboard", any(dashboard::upgrade_ws))
         .route("/ws/terminal/{tab_id}", any(term_ws::upgrade))
         .route("/ws/manager/dictate", any(voice_ws::upgrade_dictate))
         .route("/ws/voice/{tab_id}", any(voice_ws::upgrade))
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(context),
+            ws_origin::require_same_origin,
+        ))
+}
+
+pub fn build_router(context: Arc<ServerContext>) -> Router {
+    browser_page_routes()
+        .merge(asset_routes())
+        .merge(browser_socket_routes(&context))
         .route(
             "/api/clipboard/stream/{request_id}",
             post(clipboard::browser_upload_stream).get(clipboard::browser_download_stream),

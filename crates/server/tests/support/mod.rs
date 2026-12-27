@@ -67,16 +67,23 @@ impl TrustingClient {
             .await?)
     }
 
-    pub async fn connect_http3(&self, address: SocketAddr) -> Result<Http3Client, Box<dyn Error>> {
+    pub async fn connect_quic(
+        &self,
+        address: SocketAddr,
+    ) -> Result<quinn::Connection, Box<dyn Error>> {
         let crypto = QuicClientConfig::try_from(self.tls_config(&[ALPN_HTTP_3])?)?;
         let endpoint = quinn::Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
-        let connection = endpoint
+        Ok(endpoint
             .connect_with(
                 quinn::ClientConfig::new(Arc::new(crypto)),
                 address,
                 SERVER_NAME,
             )?
-            .await?;
+            .await?)
+    }
+
+    pub async fn connect_http3(&self, address: SocketAddr) -> Result<Http3Client, Box<dyn Error>> {
+        let connection = self.connect_quic(address).await?;
         let (mut driver, sender) =
             h3::client::new(h3_quinn::Connection::new(connection.clone())).await?;
         let driver = tokio::spawn(async move {

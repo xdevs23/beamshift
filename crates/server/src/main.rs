@@ -95,6 +95,7 @@ mod voice_api;
 mod voice_ws;
 mod worktrees_api;
 mod ws;
+mod ws_origin;
 
 use std::env;
 use std::error::Error;

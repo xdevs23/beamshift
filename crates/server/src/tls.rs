@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod alt_svc;
 mod h3_server;
+mod protocol_deadline;
 mod server;
 mod subject_names;
 mod tailscale;

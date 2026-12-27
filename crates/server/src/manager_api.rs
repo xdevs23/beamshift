@@ -1709,7 +1709,7 @@ fn validate_send_draft_fields(
 struct DirectSteerAttempt<'a> {
     project_id: Option<&'a ProjectId>,
     kind: ConversationKind,
-    conversation_id: i64,
+    conversation_id: Option<i64>,
     delivery_mode: MessageDeliveryMode,
     message_text: &'a str,
     attachment_ids: &'a [String],
@@ -1722,17 +1722,19 @@ async fn maybe_direct_steer_message(
     session: &AuthenticatedSession,
     context: &Arc<ServerContext>,
     attempt: DirectSteerAttempt<'_>,
-) -> Result<Option<SendManagerMessageResponse>, ManagerApiError> {
-    let conv_id = ConversationId::new(attempt.conversation_id);
+) -> Result<DirectSteerOutcome, ManagerApiError> {
+    let Some(conv_id) = attempt.conversation_id.map(ConversationId::new) else {
+        return Ok(DirectSteerOutcome::SendAsNewMessage);
+    };
     let steer_state = context.manager_runner.active_steer_state(conv_id);
     let should_direct_steer = match attempt.delivery_mode {
         MessageDeliveryMode::Steer => steer_state != ActiveSteerState::Idle,
         MessageDeliveryMode::Queue => steer_state == ActiveSteerState::WaitingForBackground,
     };
     if !should_direct_steer {
-        return Ok(None);
+        return Ok(DirectSteerOutcome::SendAsNewMessage);
     }
-    let Some(mut steered_response) = try_send_direct_steer(
+    let outcome = try_send_direct_steer(
         session,
         context,
         DirectSteerInput {
@@ -1747,9 +1749,9 @@ async fn maybe_direct_steer_message(
             selection: attempt.selection,
         },
     )
-    .await?
-    else {
-        return Ok(None);
+    .await?;
+    let DirectSteerOutcome::Steered(mut steered_response) = outcome else {
+        return Ok(outcome);
     };
     steered_response.cleared_draft_revision = clear_sent_conversation_draft_best_effort(
         &context.store,
@@ -1765,7 +1767,7 @@ async fn maybe_direct_steer_message(
         },
     )
     .await;
-    Ok(Some(steered_response))
+    Ok(DirectSteerOutcome::Steered(steered_response))
 }
 
 async fn send_message_for_kind(
@@ -1789,26 +1791,25 @@ async fn send_message_for_kind(
         reasoning_effort: payload.reasoning_effort,
     };
 
-    if let Some(raw_conv_id) = conversation_id
-        && let Some(steered_response) = maybe_direct_steer_message(
-            &session,
-            &context,
-            DirectSteerAttempt {
-                project_id: project_id.as_ref(),
-                kind,
-                conversation_id: raw_conv_id,
-                delivery_mode,
-                message_text: &message_text,
-                attachment_ids: &attachment_ids,
-                selection: &selection,
-                draft_target_id: draft_target_id.as_deref(),
-                draft_revision,
-            },
-        )
-        .await?
-    {
-        return Ok((StatusCode::CREATED, Json(steered_response)));
-    }
+    let steer_attempt = DirectSteerAttempt {
+        project_id: project_id.as_ref(),
+        kind,
+        conversation_id,
+        delivery_mode,
+        message_text: &message_text,
+        attachment_ids: &attachment_ids,
+        selection: &selection,
+        draft_target_id: draft_target_id.as_deref(),
+        draft_revision,
+    };
+    let steer_on_accept =
+        match maybe_direct_steer_message(&session, &context, steer_attempt).await? {
+            DirectSteerOutcome::Steered(response) => {
+                return Ok((StatusCode::CREATED, Json(response)));
+            }
+            DirectSteerOutcome::QueueUntilTurnAccepted => true,
+            DirectSteerOutcome::SendAsNewMessage => false,
+        };
 
     if message_text.trim().is_empty() && attachment_ids.is_empty() {
         return Err(ManagerApiError::EmptyMessage);
@@ -1871,14 +1872,13 @@ async fn send_message_for_kind(
     )
     .await;
 
-    record_auth_binding_and_wake(
-        &context,
-        &session,
-        ConversationId::new(response.conversation_id),
-        BlockId::new(response.block_id),
-        verified_auth,
-    )
-    .await;
+    if steer_on_accept && response.queued {
+        context.manager_runner.steer_queued_on_accept(
+            ConversationId::new(response.conversation_id),
+            BlockId::new(response.block_id),
+        );
+    }
+    record_auth_binding_and_wake(&context, &session, &response, verified_auth).await;
     drop(coding_lifecycle_guard);
 
     Ok((StatusCode::CREATED, Json(response)))
@@ -1927,14 +1927,15 @@ async fn enforce_coding_conversation_mutex_for_target(
 async fn record_auth_binding_and_wake(
     context: &ServerContext,
     session: &AuthenticatedSession,
-    conv_id: ConversationId,
-    block_id: BlockId,
+    response: &SendManagerMessageResponse,
     verified_auth: Option<ResolvedSendAuthTarget>,
 ) {
+    let conv_id = ConversationId::new(response.conversation_id);
     if let Some(verified) = verified_auth {
-        context
-            .manager_runner
-            .record_preverified_auth(conv_id, verified.into_turn_auth(block_id));
+        context.manager_runner.record_preverified_auth(
+            conv_id,
+            verified.into_turn_auth(BlockId::new(response.block_id)),
+        );
     }
     context
         .manager_vms
@@ -1962,6 +1963,13 @@ struct DirectSteerInput<'a> {
 enum PreparedDirectSteer {
     Ready(Option<MaterializedBatch>),
     FallbackToQueue,
+    QueueUntilTurnAccepted,
+}
+
+enum DirectSteerOutcome {
+    Steered(SendManagerMessageResponse),
+    SendAsNewMessage,
+    QueueUntilTurnAccepted,
 }
 
 fn should_fallback_steer_error_to_queue(
@@ -2033,7 +2041,7 @@ async fn try_send_direct_steer(
     session: &AuthenticatedSession,
     context: &Arc<ServerContext>,
     input: DirectSteerInput<'_>,
-) -> Result<Option<SendManagerMessageResponse>, ManagerApiError> {
+) -> Result<DirectSteerOutcome, ManagerApiError> {
     let harnesses = Arc::clone(&context.harnesses);
     let manager_attachments = Arc::clone(&context.manager_attachments);
     let manager_vms = Arc::clone(&context.manager_vms);
@@ -2074,7 +2082,10 @@ async fn try_send_direct_steer(
     .await?
     {
         PreparedDirectSteer::Ready(prepared) => prepared,
-        PreparedDirectSteer::FallbackToQueue => return Ok(None),
+        PreparedDirectSteer::FallbackToQueue => return Ok(DirectSteerOutcome::SendAsNewMessage),
+        PreparedDirectSteer::QueueUntilTurnAccepted => {
+            return Ok(DirectSteerOutcome::QueueUntilTurnAccepted);
+        }
     };
 
     let stored_attachments = prepared
@@ -2109,13 +2120,15 @@ async fn try_send_direct_steer(
                 },
             )
             .await
-            .map(Some),
+            .map(DirectSteerOutcome::Steered),
             Err(err) => {
                 if let Some(materialized) = prepared {
                     materialized.rollback();
                 }
                 if should_fallback_steer_error_to_queue(delivery_mode, &err) {
-                    Ok(None)
+                    Ok(DirectSteerOutcome::SendAsNewMessage)
+                } else if err == SteerActiveTurnError::TurnStarting {
+                    Ok(DirectSteerOutcome::QueueUntilTurnAccepted)
                 } else {
                     Err(map_steer_active_turn_error(err))
                 }
@@ -3115,6 +3128,13 @@ async fn steer_queued_message_for_kind(
                 drop(steer_guard);
                 context.manager_runner.wake(conv_id);
                 Err(ManagerApiError::NoActiveTurn)
+            }
+            Err(SteerActiveTurnError::TurnStarting) => {
+                drop(steer_guard);
+                context
+                    .manager_runner
+                    .steer_queued_on_accept(conv_id, target_block_id);
+                Ok(StatusCode::NO_CONTENT)
             }
             Err(other) => {
                 drop(steer_guard);
@@ -4758,7 +4778,7 @@ fn prepare_direct_steer(
         if input.delivery_mode == MessageDeliveryMode::Queue {
             return Ok(PreparedDirectSteer::FallbackToQueue);
         }
-        return Err(ManagerApiError::TurnStarting);
+        return Ok(PreparedDirectSteer::QueueUntilTurnAccepted);
     }
     let owner = StagedAttachmentOwner::from_project_id(input.project_id);
     let claimed = attachments
@@ -6086,7 +6106,7 @@ mod send_message_attachment_tests {
             super::PreparedDirectSteer::Ready(None)
         ));
 
-        let starting_err = prepare_direct_steer(
+        let prepared_while_starting = prepare_direct_steer(
             &env.store,
             &env.harnesses,
             &env.attachments,
@@ -6103,7 +6123,10 @@ mod send_message_attachment_tests {
                 selection: &same_selection,
             },
         );
-        assert!(matches!(starting_err, Err(ManagerApiError::TurnStarting)));
+        assert!(matches!(
+            prepared_while_starting,
+            Ok(super::PreparedDirectSteer::QueueUntilTurnAccepted)
+        ));
 
         let changed_effort = SelectionOverride {
             harness: Some(pi.clone()),
@@ -8793,6 +8816,8 @@ mod create_conversation_tests {
 
 #[cfg(test)]
 mod session_routes_tests {
+    mod early_steer;
+
     use std::error::Error;
     use std::fmt;
     use std::fs;

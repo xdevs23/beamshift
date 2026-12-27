@@ -7,10 +7,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::http::HeaderValue;
-use axum::http::header::ALT_SVC;
-use axum::response::Response;
-use axum::{Router, middleware};
+use axum::Router;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -19,6 +16,7 @@ use hyper_util::service::TowerToHyperService;
 use rustls::ServerConfig;
 use rustls::server::Acceptor;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio::task::JoinError;
 use tokio::time::{sleep, timeout};
 use tokio_rustls::LazyConfigAcceptor;
@@ -29,13 +27,18 @@ use crate::control::{
     HANDOFF_DRAIN_GRACE, TcpListenerHandoffReceiver, TcpPauseOutcome, handle_tcp_pause_request,
 };
 
+use super::alt_svc::{Http3Availability, advertise_http3};
 use super::h3_server::{Http3Listener, Http3Server};
+use super::protocol_deadline::ProtocolDeadline;
 use super::tailscale::{ResolveOutcome, TailscaleTlsResolver, normalize_tailscale_domain};
 
 pub(super) const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP2_CONNECTION_RECEIVE_WINDOW: u32 = 16 * 1024 * 1024;
+const HTTP2_STREAM_RECEIVE_WINDOW: u32 = 1024 * 1024;
+const FIRST_REQUEST_BYTES_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub async fn serve_with_handoff(
     listener: TcpListener,
@@ -46,8 +49,11 @@ pub async fn serve_with_handoff(
     handoff_rx: TcpListenerHandoffReceiver,
     http3: Option<Http3Listener>,
 ) {
+    tailscale.warm_certificates();
+    let (availability, availability_rx) = watch::channel(Http3Availability::Unavailable);
+    let router = advertise_http3(router, availability_rx);
     let http3 = http3.and_then(|listener| {
-        Http3Server::start(listener, &fallback_config, tailscale.clone())
+        Http3Server::start(listener, &fallback_config, tailscale.clone(), availability)
             .inspect_err(|err| {
                 warn!(
                     error = err as &dyn Error,
@@ -56,43 +62,24 @@ pub async fn serve_with_handoff(
             })
             .ok()
     });
-    if let Some(http3) = http3 {
-        let router = advertise_http3(router, http3.alt_svc().clone());
-        tokio::join!(
-            http3.serve(router.clone(), &shutdown),
-            serve_tcp(
-                listener,
-                fallback_config,
-                tailscale.clone(),
-                router,
-                shutdown.clone(),
-                handoff_rx
-            )
-        );
-    } else {
+    let http3_router = router.clone();
+    let serve_http3 = async {
+        if let Some(http3) = http3 {
+            http3.serve(http3_router, &shutdown).await;
+        }
+    };
+    tokio::join!(
+        serve_http3,
         serve_tcp(
             listener,
             fallback_config,
             tailscale.clone(),
             router,
-            shutdown,
+            shutdown.clone(),
             handoff_rx,
         )
-        .await;
-    }
+    );
     tailscale.shutdown().await;
-}
-
-fn advertise_http3(router: Router, alt_svc: HeaderValue) -> Router {
-    router.layer(middleware::map_response(move |mut response: Response| {
-        let alt_svc = alt_svc.clone();
-        async move {
-            if !response.headers().contains_key(ALT_SVC) {
-                drop(response.headers_mut().insert(ALT_SVC, alt_svc));
-            }
-            response
-        }
-    }))
 }
 
 async fn serve_tcp(
@@ -248,11 +235,16 @@ async fn serve_connection(
             .timer(TokioTimer::new())
             .keep_alive_interval(Some(HTTP2_KEEP_ALIVE_INTERVAL))
             .keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
+            .initial_connection_window_size(HTTP2_CONNECTION_RECEIVE_WINDOW)
+            .initial_stream_window_size(HTTP2_STREAM_RECEIVE_WINDOW)
             .enable_connect_protocol()
             .http1()
             .timer(TokioTimer::new())
             .serve_connection_with_upgrades(
-                TokioIo::new(tls_stream),
+                TokioIo::new(ProtocolDeadline::new(
+                    tls_stream,
+                    FIRST_REQUEST_BYTES_TIMEOUT
+                )),
                 TowerToHyperService::new(router)
             )
             .into_owned()

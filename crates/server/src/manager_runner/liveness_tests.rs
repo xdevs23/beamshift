@@ -418,6 +418,7 @@ fn active_turn_handle(turn_id: &TurnId) -> (ActiveTurnHandle, watch::Sender<bool
             turn_start_block_id: None,
             dispatched_notification_through_block_id: None,
             steered_queued_record_ids: std::collections::HashSet::new(),
+            steer_on_accept: std::collections::BTreeSet::new(),
             peer_id: None,
             dispatch_kind: None,
             turn_accepted: false,

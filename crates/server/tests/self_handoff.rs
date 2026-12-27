@@ -705,7 +705,9 @@ async fn tls_self_handoff_keeps_http3_across_failure_transfer_and_rebind()
         quinn::ConnectionError::ApplicationClosed(_)
     ));
     let client = TrustingClient::for_data_dir(&temp.path)?;
-    drop(verify_https_transports(&client, address, &second.boot_id).await?);
+    for _ in 0..10 {
+        drop(verify_https_transports(&client, address, &second.boot_id).await?);
+    }
     assert!(wait_for_pid_exit(first.pid, Duration::from_secs(20)).await);
 
     let wildcard = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), address.port());

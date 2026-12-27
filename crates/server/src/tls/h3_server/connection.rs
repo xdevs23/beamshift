@@ -2,127 +2,52 @@
 
 use std::error::Error;
 use std::fmt;
-use std::pin::Pin;
-use std::task::{Context, Poll, ready};
-use std::time::SystemTime;
 
 use axum::Router;
-use axum::body::Body;
-use axum::http::header::{
-    CONNECTION, DATE, HeaderMap, HeaderName, HeaderValue, TRANSFER_ENCODING, UPGRADE,
-};
-use axum::response::Response;
-use bytes::{Buf, Bytes};
-use futures_util::Stream;
-use h3::error::{Code, StreamError};
-use h3::server::{RequestResolver, RequestStream};
-use http_body_util::BodyExt;
-use hyper::service::Service;
-use hyper_util::service::TowerToHyperService;
-use quinn::Incoming;
+use bytes::Bytes;
+use h3::error::{Code, ConnectionError as HttpConnectionError};
+use quinn::{ConnectionError, Incoming};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error};
 
+use super::request::{reset_request, serve_request};
+use super::transport::ClientConnection;
 use crate::tls::server::TLS_HANDSHAKE_TIMEOUT;
 
-const HOP_BY_HOP_HEADERS: [HeaderName; 5] = [
-    CONNECTION,
-    HeaderName::from_static("keep-alive"),
-    HeaderName::from_static("proxy-connection"),
-    TRANSFER_ENCODING,
-    UPGRADE,
-];
+const MAX_DECODED_HEADER_BYTES: u64 = 64 * 1024;
 
-#[derive(Debug)]
-enum RequestError {
-    Stream(StreamError),
-    ResponseBody(axum::Error),
-}
+type HttpConnection = h3::server::Connection<ClientConnection, Bytes>;
 
-impl fmt::Display for RequestError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Stream(_) => "HTTP/3 request stream failed",
-            Self::ResponseBody(_) => "HTTP/3 response body failed",
-        })
-    }
-}
-
-impl Error for RequestError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Stream(source) => Some(source),
-            Self::ResponseBody(source) => Some(source),
-        }
-    }
-}
-
-impl From<StreamError> for RequestError {
-    fn from(source: StreamError) -> Self {
-        Self::Stream(source)
-    }
-}
-
-struct RequestBody {
-    stream: RequestStream<h3_quinn::RecvStream, Bytes>,
-    ended: bool,
-}
-
-impl Stream for RequestBody {
-    type Item = Result<Bytes, StreamError>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if self.ended {
-            return Poll::Ready(None);
-        }
-        let received = match ready!(self.stream.poll_recv_data(cx)) {
-            Ok(Some(mut data)) => Some(Ok(data.copy_to_bytes(data.remaining()))),
-            Ok(None) => None,
-            Err(err) => Some(Err(err)),
-        };
-        self.ended = !matches!(received, Some(Ok(_)));
-        Poll::Ready(received)
-    }
-}
-
-impl Drop for RequestBody {
-    fn drop(&mut self) {
-        if !self.ended {
-            self.stream.stop_sending(Code::H3_NO_ERROR);
-        }
-    }
-}
-
-pub(super) async fn serve_connection(incoming: Incoming, router: Router, drain: CancellationToken) {
+pub(super) async fn serve_connection(
+    incoming: Incoming,
+    handshake_permit: Option<OwnedSemaphorePermit>,
+    router: Router,
+    drain: CancellationToken,
+) {
     let peer = incoming.remote_address();
-    let handshake = tokio::select! {
+    let established = tokio::select! {
         () = drain.cancelled() => return,
-        completed = timeout(TLS_HANDSHAKE_TIMEOUT, incoming) => completed,
+        established = timeout(TLS_HANDSHAKE_TIMEOUT, establish_connection(incoming)) => established,
     };
-    let connection = match handshake {
-        Ok(Ok(connection)) => connection,
+    drop(handshake_permit);
+    let (connection, mut http) = match established {
+        Ok(Ok(established)) => established,
         Ok(Err(err)) => {
-            debug!(%peer, %err, "QUIC handshake failed");
+            debug!(%peer, error = &err as &dyn Error, "HTTP/3 connection setup failed");
             return;
         }
         Err(elapsed) => {
-            debug!(%peer, %elapsed, "QUIC handshake timed out");
-            return;
-        }
-    };
-    let transport = h3_quinn::Connection::new(connection.clone());
-    let mut http = match h3::server::Connection::<_, Bytes>::new(transport).await {
-        Ok(http) => http,
-        Err(err) => {
-            debug!(%peer, %err, "HTTP/3 connection setup failed");
+            debug!(%peer, %elapsed, "HTTP/3 connection setup timed out");
             return;
         }
     };
     let mut requests = JoinSet::new();
     let mut draining = false;
-    loop {
+    let mut client_finished = false;
+    while !(draining && requests.is_empty()) {
         tokio::select! {
             Some(finished) = requests.join_next() => report_request_end(finished),
             () = drain.cancelled(), if !draining => {
@@ -132,16 +57,22 @@ pub(super) async fn serve_connection(incoming: Incoming, router: Router, drain: 
                     break;
                 }
             }
-            accepted = http.accept() => match accepted {
-                Ok(Some(resolver)) if !draining => {
-                    drop(requests.spawn(serve_request(resolver, router.clone())));
-                }
-                Ok(Some(rejected)) => drop(rejected),
-                Ok(None) => {
-                    let reason = connection.closed().await;
-                    debug!(%peer, %reason, "HTTP/3 client finished the connection");
-                    break;
-                }
+            reason = connection.closed(), if client_finished => {
+                debug!(%peer, %reason, "HTTP/3 client finished the connection");
+                break;
+            }
+            accepted = http.accept(), if !client_finished => match accepted {
+                Ok(Some(mut request)) => match http.inner.conn.take_last_accepted_stop() {
+                    Some(response_stop) if !draining => {
+                        drop(requests.spawn(serve_request(
+                            request,
+                            response_stop,
+                            router.clone(),
+                        )));
+                    }
+                    Some(_) | None => reset_request(&mut request, Code::H3_REQUEST_REJECTED),
+                },
+                Ok(None) => client_finished = true,
                 Err(err) => {
                     debug!(%peer, %err, "HTTP/3 connection ended");
                     break;
@@ -152,65 +83,39 @@ pub(super) async fn serve_connection(incoming: Incoming, router: Router, drain: 
     requests.shutdown().await;
 }
 
-async fn serve_request(resolver: RequestResolver<h3_quinn::Connection, Bytes>, router: Router) {
-    if let Err(err) = exchange_request(resolver, router).await {
-        debug!(
-            error = &err as &dyn Error,
-            "HTTP/3 request ended with an error"
-        );
-    }
+async fn establish_connection(
+    incoming: Incoming,
+) -> Result<(quinn::Connection, HttpConnection), EstablishError> {
+    let connection = incoming.await.map_err(EstablishError::Handshake)?;
+    let http = h3::server::builder()
+        .max_field_section_size(MAX_DECODED_HEADER_BYTES)
+        .build(ClientConnection::new(connection.clone()))
+        .await
+        .map_err(EstablishError::OpenHttpStreams)?;
+    Ok((connection, http))
 }
 
-async fn exchange_request(
-    resolver: RequestResolver<h3_quinn::Connection, Bytes>,
-    router: Router,
-) -> Result<(), RequestError> {
-    let (request, stream) = resolver.resolve_request().await?;
-    let (mut sender, receiver) = stream.split();
-    let request = request.map(|()| {
-        Body::from_stream(RequestBody {
-            stream: receiver,
-            ended: false,
+#[derive(Debug)]
+enum EstablishError {
+    Handshake(ConnectionError),
+    OpenHttpStreams(HttpConnectionError),
+}
+
+impl fmt::Display for EstablishError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Handshake(_) => "QUIC handshake failed",
+            Self::OpenHttpStreams(_) => "failed to open the HTTP/3 control streams",
         })
-    });
-    let response: Response = match TowerToHyperService::new(router).call(request).await {
-        Ok(response) => response,
-        Err(never) => match never {},
-    };
-    let (mut parts, mut body) = response.into_parts();
-    prepare_response_headers(&mut parts.headers);
-    sender
-        .send_response(Response::from_parts(parts, ()))
-        .await?;
-    while let Some(frame) = body.frame().await {
-        let frame = match frame {
-            Ok(frame) => frame,
-            Err(err) => {
-                sender.stop_stream(Code::H3_INTERNAL_ERROR);
-                return Err(RequestError::ResponseBody(err));
-            }
-        };
-        match frame.into_data() {
-            Ok(data) => sender.send_data(data).await?,
-            Err(frame) => {
-                if let Ok(trailers) = frame.into_trailers() {
-                    sender.send_trailers(trailers).await?;
-                }
-            }
-        }
     }
-    sender.finish().await?;
-    Ok(())
 }
 
-fn prepare_response_headers(headers: &mut HeaderMap) {
-    for name in &HOP_BY_HOP_HEADERS {
-        drop(headers.remove(name));
-    }
-    if !headers.contains_key(DATE)
-        && let Ok(date) = HeaderValue::try_from(httpdate::fmt_http_date(SystemTime::now()))
-    {
-        drop(headers.insert(DATE, date));
+impl Error for EstablishError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Handshake(source) => Some(source),
+            Self::OpenHttpStreams(source) => Some(source),
+        }
     }
 }
 

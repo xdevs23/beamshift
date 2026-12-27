@@ -281,6 +281,14 @@ fn extract_session_cookie(headers: &HeaderMap) -> Option<SecretToken> {
 }
 
 fn is_https_request(headers: &HeaderMap) -> bool {
+    is_forwarded_https(headers)
+        || headers
+            .get("origin")
+            .and_then(|val| val.to_str().ok())
+            .is_some_and(|origin| origin.starts_with("https://"))
+}
+
+pub(crate) fn is_forwarded_https(headers: &HeaderMap) -> bool {
     if headers
         .get("x-forwarded-proto")
         .and_then(|val| val.to_str().ok())
@@ -293,17 +301,10 @@ fn is_https_request(headers: &HeaderMap) -> bool {
     {
         return true;
     }
-    if headers
+    headers
         .get("forwarded")
         .and_then(|val| val.to_str().ok())
         .is_some_and(|fwd| fwd.to_ascii_lowercase().contains("proto=https"))
-    {
-        return true;
-    }
-    headers
-        .get("origin")
-        .and_then(|val| val.to_str().ok())
-        .is_some_and(|origin| origin.starts_with("https://"))
 }
 
 pub(crate) fn unauthorized_json_response() -> Response {

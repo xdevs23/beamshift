@@ -37,7 +37,7 @@ impl ResolvesServerCert for CachedCertificateResolver {
         let tailscale_config = client_hello
             .server_name()
             .and_then(normalize_tailscale_domain)
-            .and_then(|domain| self.tailscale.cached_server_config(&domain));
+            .and_then(|domain| self.tailscale.cached_or_refreshing_server_config(&domain));
         match tailscale_config {
             Some(config) => config.cert_resolver.resolve(client_hello),
             None => self.fallback.resolve(client_hello),

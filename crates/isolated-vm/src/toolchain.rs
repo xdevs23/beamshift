@@ -202,7 +202,7 @@ mod tests {
         assert!(command.is_some());
         if let Some(cmd) = command {
             assert_eq!(cmd.program, PathBuf::from("/bin/launcher"));
-            assert_eq!(cmd.args, [] as [std::string::String; 0]);
+            assert!(cmd.args.is_empty());
             assert!(!cmd.allow_unfree);
             assert!(!cmd.uses_nix);
         }

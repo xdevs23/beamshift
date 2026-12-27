@@ -779,7 +779,7 @@ mod tests {
             notices: Vec::new(),
         };
         let single_out = format_authorize_text(&single_one_time);
-        assert_eq!(single_out.stderr, "");
+        assert!(single_out.stderr.is_empty());
         assert_eq!(
             single_out.stdout,
             "Open this one-time link in your browser (role: owner, label: Laptop, expires in 1 minute):\nhttp://127.0.0.1:8787/auth/redeem?token=tok-1\n"
@@ -1018,7 +1018,7 @@ mod tests {
             None,
         )
         .await?;
-        assert_eq!(status_out.stderr, "");
+        assert!(status_out.stderr.is_empty());
         assert!(
             status_out
                 .stdout
@@ -1122,7 +1122,7 @@ mod tests {
             None,
         )
         .await?;
-        assert_eq!(auth_out.stderr, "");
+        assert!(auth_out.stderr.is_empty());
         assert!(
             auth_out
                 .stdout

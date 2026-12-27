@@ -85,7 +85,10 @@ fn AttachFilesButton(
         let Some(picker) = picker_ref.get_untracked() else {
             return;
         };
-        let files = picker.files().map_or_default(|list| file_list_items(&list));
+        let files = picker
+            .files()
+            .map(|list| file_list_items(&list))
+            .unwrap_or_default();
         picker.set_value("");
         if let Some(tab_id) = active_tab_id.get_untracked() {
             attachments.attach_files(&tab_id, files);

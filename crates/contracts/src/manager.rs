@@ -1242,7 +1242,7 @@ mod tests {
         assert!(!parsed.is_running);
         assert!(!parsed.has_background_work);
         assert!(parsed.latest_project_settings.is_none());
-        assert_eq!(parsed.subagents, Vec::new());
+        assert!(parsed.subagents.is_empty());
         assert_eq!(parsed.recovery, None);
         assert!(parsed.owning_vm.is_none());
 
@@ -1262,7 +1262,7 @@ mod tests {
         assert!(!round_tripped.is_running);
         assert!(round_tripped.has_background_work);
         assert!(round_tripped.latest_project_settings.is_none());
-        assert_eq!(round_tripped.subagents, Vec::new());
+        assert!(round_tripped.subagents.is_empty());
         assert_eq!(round_tripped.recovery, active.recovery);
         assert_eq!(
             round_tripped.owning_vm,
@@ -1336,7 +1336,7 @@ mod tests {
         assert_eq!(parsed.id, 7);
         assert!(!parsed.board_notifications_enabled);
         assert_eq!(parsed.title, None);
-        assert_eq!(parsed.preview, "");
+        assert!(parsed.preview.is_empty());
         assert_eq!(parsed.last_activity_at, None);
         assert!(!parsed.is_running);
 

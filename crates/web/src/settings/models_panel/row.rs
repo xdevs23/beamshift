@@ -52,7 +52,8 @@ pub(super) fn ModelEntryRow(
         live_entry.with(|entry| {
             entry
                 .as_ref()
-                .map_or_default(|item| format_model_metadata(&harness_label, item))
+                .map(|item| format_model_metadata(&harness_label, item))
+                .unwrap_or_default()
         })
     });
 
@@ -120,7 +121,8 @@ fn ModelRowSummary(
                         live_entry.with(|entry| {
                             entry
                                 .as_ref()
-                                .map_or_default(|item| item.name.clone())
+                                .map(|item| item.name.clone())
+                                .unwrap_or_default()
                         })
                     }}
                 </span>

@@ -2203,10 +2203,7 @@ mod tests {
                 ..
             } if content == "Resumed answer after restart."
         )));
-        assert_eq!(
-            fixture.store.list_streaming_tails(conv.id)?,
-            [] as [beamshift_core::ledger::StreamingTail; 0]
-        );
+        assert!(fixture.store.list_streaming_tails(conv.id)?.is_empty());
 
         fixture.finish().await;
         Ok(())
@@ -2299,10 +2296,7 @@ mod tests {
         drop(event_tx);
         fixture.agentd.shutdown();
         assert!(!peer_task.await?);
-        assert_ne!(
-            fixture.store.list_streaming_tails(conv.id)?,
-            [] as [beamshift_core::ledger::StreamingTail; 0]
-        );
+        assert!(!fixture.store.list_streaming_tails(conv.id)?.is_empty());
         assert!(
             !fixture
                 .store

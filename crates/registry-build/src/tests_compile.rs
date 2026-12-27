@@ -48,7 +48,7 @@ fn compile_rlib(
         },
     );
     let stdout = run_checked("rustc", configured.arg(src))?;
-    assert_eq!(stdout, "");
+    assert!(stdout.is_empty());
     Ok(())
 }
 
@@ -79,7 +79,7 @@ fn compile_and_run_driver(
             .arg(format!("{name}={}", path.display()))
     });
     let stdout = run_checked("rustc", configured.arg(src))?;
-    assert_eq!(stdout, "");
+    assert!(stdout.is_empty());
     run_checked("driver", &mut Command::new(out_bin))
 }
 
@@ -245,7 +245,7 @@ fn empty_generated_registry_compiles_warning_free_with_rustc() -> Result<(), Tes
             .output_file_name("empty_registry.rs"),
         &out_dir,
     )?;
-    assert_eq!(empty_meta.registrations, Vec::new());
+    assert!(empty_meta.registrations.is_empty());
 
     let empty_driver_src = ws.path("empty_driver.rs");
     ws.write(
@@ -261,6 +261,6 @@ fn empty_generated_registry_compiles_warning_free_with_rustc() -> Result<(), Tes
         &[("beamshift_registry", &registry_rlib)],
         &[],
     )?;
-    assert_eq!(out_empty, "");
+    assert!(out_empty.is_empty());
     Ok(())
 }

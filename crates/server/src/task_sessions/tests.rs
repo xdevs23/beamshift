@@ -144,7 +144,9 @@ async fn send_http(
 ) -> Result<TestHttpResponse, Box<dyn Error>> {
     let mut stream = TcpStream::connect(addr).await?;
     let payload = body.unwrap_or("");
-    let cookie_header = cookie.map_or_default(|value| format!("Cookie: {value}\r\n"));
+    let cookie_header = cookie
+        .map(|value| format!("Cookie: {value}\r\n"))
+        .unwrap_or_default();
     let content_type = if body.is_some() {
         "Content-Type: application/json\r\n"
     } else {
@@ -387,7 +389,7 @@ async fn assert_plain_folder_rejects_checkouts(
         .await
         .map_err(|err| map_api_err(&err))?;
     assert!(!plain_branches.git_backed);
-    assert_eq!(plain_branches.branches, [] as [std::string::String; 0]);
+    assert!(plain_branches.branches.is_empty());
 
     let plain_task = create_ready_task(&fixture.context.store, &plain_proj.id, "Plain task", None)?;
     let probe = Arc::new(ControlledLivenessProbe::new(SubjectLiveness::Alive));
@@ -1187,10 +1189,7 @@ async fn real_probe_start_task_wakes_blocks_duplicates_and_preserves_conversatio
             &McpSubject::CodingConversation(conv_id),
             Some(task_id),
         )?;
-    assert_eq!(
-        revocations,
-        [] as [beamshift_core::task_claim::TaskClaimRevocation; 0]
-    );
+    assert!(revocations.is_empty());
 
     fixture.shutdown_context().await;
     Ok(())

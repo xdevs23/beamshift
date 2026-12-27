@@ -679,10 +679,7 @@ async fn wake_busy_conversation_with_skip_if_busy_records_skipped_busy()
     fx.advance_and_notify(fire_at + 500);
     fx.recv_expected_topic(ChangeTopic::Schedules).await?;
 
-    assert_eq!(
-        fx.store.list_blocks(conv_id)?,
-        [] as [beamshift_core::ledger::Block; 0]
-    );
+    assert!(fx.store.list_blocks(conv_id)?.is_empty());
     let updated = fx
         .store
         .get_schedule(sched.id)?
@@ -743,10 +740,7 @@ async fn wake_busy_conversation_with_coalesce_drains_once_and_records_coalesced(
         .get_schedule(sched.id)?
         .ok_or(SchedulerTestError::MissingSchedule)?;
     assert_eq!(after_second.fire_count, 2);
-    assert_eq!(
-        fx.store.list_blocks(conv_id)?,
-        [] as [beamshift_core::ledger::Block; 0]
-    );
+    assert!(fx.store.list_blocks(conv_id)?.is_empty());
 
     fx.mark_idle_from_stream(conv_id)?;
     fx.schedule_notify.notify_one();
@@ -815,10 +809,7 @@ async fn wake_busy_conversation_with_queue_drains_in_fifo_order_one_per_turn()
     fx.advance_and_notify(second_fire);
     fx.recv_expected_topic(ChangeTopic::Schedules).await?;
 
-    assert_eq!(
-        fx.store.list_blocks(conv_id)?,
-        [] as [beamshift_core::ledger::Block; 0]
-    );
+    assert!(fx.store.list_blocks(conv_id)?.is_empty());
 
     fx.mark_idle_from_stream(conv_id)?;
     fx.schedule_notify.notify_one();
@@ -1043,10 +1034,7 @@ async fn downtime_misfire_skip_publishes_schedules_topic_without_burst_replay()
 
     fx.recv_expected_topic(ChangeTopic::Schedules).await?;
 
-    assert_eq!(
-        fx.store.list_blocks(conv_id)?,
-        [] as [beamshift_core::ledger::Block; 0]
-    );
+    assert!(fx.store.list_blocks(conv_id)?.is_empty());
     assert!(fx.has_no_wake()?);
 
     let updated = fx
@@ -1205,10 +1193,7 @@ async fn start_manager_conversation_failure_auto_pauses_after_threshold_without_
     let cc = HarnessId::parse("cc")?;
     let (newly_allowed, grant_consents) = fx.harnesses.set_consent(&fx.store, &cc, true)?;
     assert!(newly_allowed);
-    assert_ne!(
-        grant_consents,
-        [] as [beamshift_contracts::HarnessConsentEntryDto; 0]
-    );
+    assert!(!grant_consents.is_empty());
     let replaced = fx.store.replace_harness_models_if_allowed(
         &cc,
         CatalogWriteGate::RequireStoredConsent,
@@ -1245,10 +1230,7 @@ async fn start_manager_conversation_failure_auto_pauses_after_threshold_without_
 
     let (revoked_flag, revoke_consents) = fx.harnesses.set_consent(&fx.store, &cc, false)?;
     assert!(!revoked_flag);
-    assert_ne!(
-        revoke_consents,
-        [] as [beamshift_contracts::HarnessConsentEntryDto; 0]
-    );
+    assert!(!revoke_consents.is_empty());
 
     fx.start_scheduler();
 
@@ -1284,10 +1266,7 @@ async fn start_manager_conversation_failure_auto_pauses_after_threshold_without_
         }
     }
 
-    assert_eq!(
-        fx.store.list_conversations(&fx.project_id)?,
-        [] as [beamshift_core::ledger::Conversation; 0]
-    );
+    assert!(fx.store.list_conversations(&fx.project_id)?.is_empty());
     assert!(fx.has_no_wake()?);
 
     fx.finish().await
@@ -1323,10 +1302,7 @@ async fn pending_wake_delivers_updated_prompt_and_label_after_schedule_edit()
         .get_schedule(sched.id)?
         .ok_or(SchedulerTestError::MissingSchedule)?;
     assert_eq!(after_claim.fire_count, 1);
-    assert_eq!(
-        fx.store.list_blocks(conv_id)?,
-        [] as [beamshift_core::ledger::Block; 0]
-    );
+    assert!(fx.store.list_blocks(conv_id)?.is_empty());
 
     let edited = fx
         .store
@@ -1393,10 +1369,7 @@ async fn manager_runner_tick_notifies_scheduler_to_drain_pending_wake()
         .get_schedule(sched.id)?
         .ok_or(SchedulerTestError::MissingSchedule)?;
     assert_eq!(after_claim.fire_count, 1);
-    assert_eq!(
-        fx.store.list_blocks(conv_id)?,
-        [] as [beamshift_core::ledger::Block; 0]
-    );
+    assert!(fx.store.list_blocks(conv_id)?.is_empty());
 
     fx.start_runner_loop()?;
     fx.recv_expected_topic(ChangeTopic::Schedules).await?;
@@ -1502,10 +1475,7 @@ async fn latched_runner_skips_scheduled_wake_without_incrementing_failures()
     fx.advance_and_notify(fire_at + 1_000);
     fx.recv_expected_topic(ChangeTopic::Schedules).await?;
 
-    assert_eq!(
-        fx.store.list_blocks(conv_id)?,
-        [] as [beamshift_core::ledger::Block; 0]
-    );
+    assert!(fx.store.list_blocks(conv_id)?.is_empty());
     let final_state = fx
         .store
         .get_schedule(sched.id)?

@@ -484,12 +484,12 @@ fn parent_deletion_hides_children_without_tombstones_and_restore_preserves_numbe
             deleted: true,
         }],
     )?)?;
-    assert_eq!(fold.visible_tasks(), Vec::new());
-    assert_eq!(fold.visible_task_snippets(), Vec::new());
-    assert_eq!(fold.visible_comments(), Vec::new());
-    assert_eq!(fold.visible_drafts(), Vec::new());
-    assert_eq!(fold.visible_all_evidence(), Vec::new());
-    assert_eq!(fold.visible_requests(), Vec::new());
+    assert!(fold.visible_tasks().is_empty());
+    assert!(fold.visible_task_snippets().is_empty());
+    assert!(fold.visible_comments().is_empty());
+    assert!(fold.visible_drafts().is_empty());
+    assert!(fold.visible_all_evidence().is_empty());
+    assert!(fold.visible_requests().is_empty());
 
     fold.apply_entry(&entry(
         8,
@@ -519,10 +519,7 @@ fn parent_deletion_hides_children_without_tombstones_and_restore_preserves_numbe
             deleted: true,
         }],
     )?)?;
-    assert_eq!(
-        fold.visible_comments(),
-        [] as [crate::board_comment::TaskComment; 0]
-    );
+    assert!(fold.visible_comments().is_empty());
     fold.apply_entry(&entry(
         10,
         &proj,
@@ -599,10 +596,7 @@ fn milestone_deletion_clears_projected_task_link_and_hides_milestone_drafts()
         fold.visible_task(task).and_then(|item| item.milestone_id),
         None
     );
-    assert_eq!(
-        fold.visible_drafts(),
-        [] as [crate::board_draft::BoardDraft; 0]
-    );
+    assert!(fold.visible_drafts().is_empty());
 
     fold.apply_entry(&entry(
         3,

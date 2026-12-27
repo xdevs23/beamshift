@@ -1509,23 +1509,14 @@ mod tests {
             state.push_thinking_delta(String::from("stream-empty"), String::from("  \n\t ")),
             None
         );
-        assert_eq!(
-            store.list_streaming_tails(conv_id)?,
-            [] as [beamshift_core::ledger::StreamingTail; 0]
-        );
+        assert!(store.list_streaming_tails(conv_id)?.is_empty());
 
         let finish = state.finish_thinking(String::from("stream-empty"), String::from("  \n\t "));
         assert!(matches!(finish, ThinkingFinishAction::Ignore));
         apply_thinking_finish(&store, conv_id, finish)?;
 
-        assert_eq!(
-            store.list_streaming_tails(conv_id)?,
-            [] as [beamshift_core::ledger::StreamingTail; 0]
-        );
-        assert_eq!(
-            store.list_blocks(conv_id)?,
-            [] as [beamshift_core::ledger::Block; 0]
-        );
+        assert!(store.list_streaming_tails(conv_id)?.is_empty());
+        assert!(store.list_blocks(conv_id)?.is_empty());
         drop(store);
         drop(temp_dir);
         Ok(())
@@ -1559,10 +1550,7 @@ mod tests {
 
         let finish = state.finish_thinking(String::from("stream-1"), String::from("  Plan step"));
         apply_thinking_finish(&store, conv_id, finish)?;
-        assert_eq!(
-            store.list_streaming_tails(conv_id)?,
-            [] as [beamshift_core::ledger::StreamingTail; 0]
-        );
+        assert!(store.list_streaming_tails(conv_id)?.is_empty());
         let blocks = store.list_blocks(conv_id)?;
         assert_eq!(blocks.len(), 1);
         assert_eq!(
@@ -1585,10 +1573,7 @@ mod tests {
         let clear = state.finish_thinking(String::from("stream-2"), String::new());
         assert!(matches!(clear, ThinkingFinishAction::DeleteTail(_)));
         apply_thinking_finish(&store, conv_id, clear)?;
-        assert_eq!(
-            store.list_streaming_tails(conv_id)?,
-            [] as [beamshift_core::ledger::StreamingTail; 0]
-        );
+        assert!(store.list_streaming_tails(conv_id)?.is_empty());
         assert_eq!(store.list_blocks(conv_id)?.len(), 1);
         drop(store);
         drop(temp_dir);

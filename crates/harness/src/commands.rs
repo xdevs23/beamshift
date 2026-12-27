@@ -187,16 +187,10 @@ mod tests {
         assert_eq!(without_instructions[0].argument_hint, None);
 
         let handoff_only = normalize_slash_commands(Vec::new(), CompactSupport::HandoffOnly);
-        assert_eq!(
-            handoff_only,
-            [] as [beamshift_contracts::SlashCommandDescriptor; 0]
-        );
+        assert!(handoff_only.is_empty());
 
         let unsupported = normalize_slash_commands(Vec::new(), CompactSupport::Unsupported);
-        assert_eq!(
-            unsupported,
-            [] as [beamshift_contracts::SlashCommandDescriptor; 0]
-        );
+        assert!(unsupported.is_empty());
 
         assert_eq!(format_slash_command_prompt("review", ""), "/review");
         assert_eq!(format_slash_command_prompt("review", "   "), "/review");

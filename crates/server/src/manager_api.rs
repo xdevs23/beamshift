@@ -5540,11 +5540,11 @@ mod send_message_attachment_tests {
             env.send(None, "hello", &[String::from("../etc/passwd")]),
             Err(ManagerApiError::InvalidAttachmentId { .. })
         ));
-        assert_eq!(
+        assert!(
             env.store
                 .list_conversations(&env.project_id)
-                .map_err(|err| err.to_string())?,
-            [] as [beamshift_core::ledger::Conversation; 0]
+                .map_err(|err| err.to_string())?
+                .is_empty()
         );
 
         let existing = env
@@ -5746,11 +5746,11 @@ mod send_message_attachment_tests {
             failed,
             Err(ManagerApiError::AttachmentMaterialize)
         ));
-        assert_eq!(
+        assert!(
             env.store
                 .list_conversations(&env.project_id)
-                .map_err(|err| err.to_string())?,
-            [] as [beamshift_core::ledger::Conversation; 0]
+                .map_err(|err| err.to_string())?
+                .is_empty()
         );
         let outside_mode = fs::metadata(&outside)
             .map_err(|err| err.to_string())?
@@ -7105,10 +7105,7 @@ mod create_conversation_tests {
             created.last_processed_block_id,
             initial_blocks[0].id.as_i64()
         );
-        assert_eq!(
-            blocks_to_dtos(initial_blocks.clone(), &[], &[], false),
-            [] as [beamshift_contracts::ManagerBlockDto; 0]
-        );
+        assert!(blocks_to_dtos(initial_blocks.clone(), &[], &[], false).is_empty());
         let cfg = active_conversation_config(&initial_blocks);
         assert!(cfg.is_some_and(|item| {
             item.harness == pi
@@ -7195,10 +7192,7 @@ mod create_conversation_tests {
             created.last_processed_block_id,
             initial_blocks[0].id.as_i64()
         );
-        assert_eq!(
-            blocks_to_dtos(initial_blocks.clone(), &[], &[], false),
-            [] as [beamshift_contracts::ManagerBlockDto; 0]
-        );
+        assert!(blocks_to_dtos(initial_blocks.clone(), &[], &[], false).is_empty());
         let cfg = active_conversation_config(&initial_blocks);
         assert!(cfg.is_some_and(|item| {
             item.harness == pi
@@ -7287,10 +7281,7 @@ mod create_conversation_tests {
             Err(ManagerApiError::HarnessConsentRequired { ref harness, ref display_name })
                 if harness == &cc && display_name == fixture.harnesses.display_name(&cc)
         ));
-        assert_eq!(
-            fixture.store.list_conversations(&project_id)?,
-            [] as [beamshift_core::ledger::Conversation; 0]
-        );
+        assert!(fixture.store.list_conversations(&project_id)?.is_empty());
         assert!(bus_rx.try_recv().is_err());
 
         fixture.finish().await;
@@ -7365,10 +7356,7 @@ mod create_conversation_tests {
                 CatalogSelectionError::CatalogUnavailable
             ))
         ));
-        assert_eq!(
-            fixture.store.list_conversations(&project_id)?,
-            [] as [beamshift_core::ledger::Conversation; 0]
-        );
+        assert!(fixture.store.list_conversations(&project_id)?.is_empty());
         assert!(bus_rx.try_recv().is_err());
 
         fixture.finish().await;
@@ -8383,10 +8371,7 @@ mod create_conversation_tests {
         )
         .await?;
         assert_eq!(after_stop.owning_vm, None);
-        assert_eq!(
-            after_stop.blocks,
-            [] as [beamshift_contracts::ManagerBlockDto; 0]
-        );
+        assert!(after_stop.blocks.is_empty());
         assert!(
             fixture
                 .store
@@ -8650,10 +8635,7 @@ mod create_conversation_tests {
         assert_eq!(outcome, StopOwningVmOutcome::NotOwned);
         assert!(fixture.runner.is_turn_running(conv.id));
         assert!(fixture.runner.has_background_work(conv.id));
-        assert_eq!(
-            background.stopped_conversations(),
-            [] as [beamshift_core::ledger::ConversationId; 0]
-        );
+        assert!(background.stopped_conversations().is_empty());
         assert_eq!(
             fixture.pool.owning_vm(conv.id).await,
             Some(ManagerOwningVmDto {
@@ -9824,10 +9806,7 @@ mod session_routes_tests {
             .await?;
         assert_eq!(sess_snap_status, StatusCode::OK);
         let sess_snap: ManagerConversationResponse = serde_json::from_str(&sess_snap_body)?;
-        assert_eq!(
-            sess_snap.conversations,
-            [] as [beamshift_contracts::ManagerConversationDto; 0]
-        );
+        assert!(sess_snap.conversations.is_empty());
 
         let (mgr_snap_status, mgr_snap_body) = fx
             .request(
@@ -10634,10 +10613,7 @@ mod session_routes_tests {
         peer_task.await??;
         wait_for_turn_idle(&fx.manager_runner, &mut bus_rx, conv_id).await?;
 
-        assert_eq!(
-            fx.store.list_streaming_tails(conv_id)?,
-            [] as [beamshift_core::ledger::StreamingTail; 0]
-        );
+        assert!(fx.store.list_streaming_tails(conv_id)?.is_empty());
         assert_eq!(
             visible_text_blocks(&fx.store, conv_id)?,
             vec![
@@ -11142,10 +11118,7 @@ mod session_routes_tests {
             }
         }
         wait_for_turn_idle(&fx.manager_runner, &mut bus_rx, conv.id).await?;
-        assert_eq!(
-            fx.store.list_streaming_tails(conv.id)?,
-            [] as [beamshift_core::ledger::StreamingTail; 0]
-        );
+        assert!(fx.store.list_streaming_tails(conv.id)?.is_empty());
         assert_eq!(
             visible_text_blocks(&fx.store, conv.id)?,
             vec![(Role::Assistant, String::from("Background job completed!"))]
@@ -12867,14 +12840,8 @@ mod session_routes_tests {
             .map_err(|err| io::Error::other(err.to_string()))??;
         assert_eq!(stop_status, StatusCode::OK);
 
-        assert_eq!(
-            background.stopped_conversations(),
-            [] as [beamshift_core::ledger::ConversationId; 0]
-        );
-        assert_eq!(
-            background.discarded_notifications(),
-            [] as [beamshift_core::ledger::ConversationId; 0]
-        );
+        assert!(background.stopped_conversations().is_empty());
+        assert!(background.discarded_notifications().is_empty());
         assert!(!fx.manager_runner.is_turn_running(conv.id));
         assert!(fx.manager_runner.has_background_work(conv.id));
         assert!(fx.manager_runner.is_busy(conv.id));

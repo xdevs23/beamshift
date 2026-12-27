@@ -305,7 +305,7 @@ fn SupervisionErrorBanner(
                 </p>
                 <p class="text-[12.5px] text-danger-text break-words">
                     {move || {
-                        error.with(|opt| opt.as_ref().map_or_default(ToString::to_string))
+                        error.with(|opt| opt.as_ref().map(ToString::to_string).unwrap_or_default())
                     }}
                 </p>
             </div>

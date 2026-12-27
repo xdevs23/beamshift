@@ -402,10 +402,7 @@ async fn client_handles_future_daemon_events_and_capability_gating() -> Result<(
             DaemonCapability::HostCommands
         ))
     ));
-    assert_eq!(
-        client.list_tabs(None).await?,
-        [] as [beamshift_core::terminal::TabMeta; 0]
-    );
+    assert!(client.list_tabs(None).await?.is_empty());
 
     let Some(mut sub) = client.subscribe_tab(&TabId::new("tab-gen")).await? else {
         return Err("expected tab subscription".into());

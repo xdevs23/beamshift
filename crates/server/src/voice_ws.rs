@@ -1059,7 +1059,8 @@ mod tests {
                 .flush_deltas
                 .lock()
                 .ok()
-                .map_or_default(|mut slot| std::mem::take(&mut *slot));
+                .map(|mut slot| std::mem::take(&mut *slot))
+                .unwrap_or_default();
             if let Ok(mut guard) = self.deltas_tx.lock() {
                 if let Some(tx) = guard.as_ref() {
                     for delta in final_deltas {
@@ -1242,7 +1243,9 @@ mod tests {
         cookie: Option<&str>,
     ) -> Result<(StatusCode, Option<String>), Box<dyn Error>> {
         let mut stream = TcpStream::connect(addr).await?;
-        let cookie_header = cookie.map_or_default(|value| format!("Cookie: {value}\r\n"));
+        let cookie_header = cookie
+            .map(|value| format!("Cookie: {value}\r\n"))
+            .unwrap_or_default();
         let raw_request = format!(
             "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{cookie_header}Connection: close\r\n\r\n"
         );

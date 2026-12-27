@@ -2255,7 +2255,10 @@ pub fn merge_and_persist_server_draft_bg(
         .await
         {
             Ok(resp) => (
-                resp.draft.as_ref().map_or_default(DraftSnapshot::from_dto),
+                resp.draft
+                    .as_ref()
+                    .map(DraftSnapshot::from_dto)
+                    .unwrap_or_default(),
                 Some(resp.revision.unwrap_or(0)),
             ),
             Err(_) => (DraftSnapshot::default(), None),
@@ -2276,7 +2279,8 @@ pub fn merge_and_persist_server_draft_bg(
                     let current = conflict
                         .draft
                         .as_ref()
-                        .map_or_default(DraftSnapshot::from_dto);
+                        .map(DraftSnapshot::from_dto)
+                        .unwrap_or_default();
                     merged = merge_draft_snapshots(&current, &incoming, prepend_body);
                     expected_rev = Some(conflict.revision.unwrap_or(0));
                 }
@@ -2310,7 +2314,10 @@ pub fn merge_source_into_target_server_draft_bg(
             .await
             {
                 Ok(resp) => (
-                    resp.draft.as_ref().map_or_default(DraftSnapshot::from_dto),
+                    resp.draft
+                        .as_ref()
+                        .map(DraftSnapshot::from_dto)
+                        .unwrap_or_default(),
                     resp.revision,
                 ),
                 Err(_) => (DraftSnapshot::default(), None),
@@ -2328,7 +2335,10 @@ pub fn merge_source_into_target_server_draft_bg(
             .await
             {
                 Ok(resp) => (
-                    resp.draft.as_ref().map_or_default(DraftSnapshot::from_dto),
+                    resp.draft
+                        .as_ref()
+                        .map(DraftSnapshot::from_dto)
+                        .unwrap_or_default(),
                     Some(resp.revision.unwrap_or(0)),
                 ),
                 Err(_) => (DraftSnapshot::default(), None),
@@ -2352,7 +2362,8 @@ pub fn merge_source_into_target_server_draft_bg(
                         let current = conflict
                             .draft
                             .as_ref()
-                            .map_or_default(DraftSnapshot::from_dto);
+                            .map(DraftSnapshot::from_dto)
+                            .unwrap_or_default();
                         merged = merge_draft_snapshots(&current, &combined_incoming, prepend_body);
                         expected_rev = Some(conflict.revision.unwrap_or(0));
                     }

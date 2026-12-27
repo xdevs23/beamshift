@@ -221,10 +221,7 @@ fn delete_conversation_removes_rows_blocks_queue_streams_and_session() -> Result
 
     assert!(store.delete_conversation(&project_id, conv.id)?);
     assert!(store.get_conversation(conv.id)?.is_none());
-    assert_eq!(
-        store.list_conversations(&project_id)?,
-        [] as [beamshift_core::ledger::Conversation; 0]
-    );
+    assert!(store.list_conversations(&project_id)?.is_empty());
     assert!(store.get_manager_session(conv.id)?.is_none());
 
     let db = Connection::open(store.path())?;
@@ -498,7 +495,7 @@ fn move_conversation_updates_project_detaches_lineage_and_clears_runtime_state()
     let before_blocks = store.list_blocks(middle.id)?;
     let moved_outcome = store.move_conversation(&source, middle.id, &target)?;
     let moved = moved_outcome.conversation;
-    assert_eq!(moved_outcome.demoted_messages, Vec::new());
+    assert!(moved_outcome.demoted_messages.is_empty());
 
     let after_blocks = store.list_blocks(middle.id)?;
     assert_eq!(after_blocks.len(), before_blocks.len() + 1);
@@ -525,7 +522,7 @@ fn move_conversation_updates_project_detaches_lineage_and_clears_runtime_state()
         middle.last_processed_block_id
     );
     assert_eq!(moved.created_at, middle.created_at);
-    assert_eq!(store.list_streaming_tails(middle.id)?, Vec::new());
+    assert!(store.list_streaming_tails(middle.id)?.is_empty());
     assert!(store.get_manager_session(middle.id)?.is_none());
 
     assert_detached_child_preserved(
@@ -646,9 +643,10 @@ fn move_conversation_demotes_queued_messages_atomically_and_preserves_source_on_
         moved.conversation.inherited_block_count,
         last_block.id.as_i64()
     );
-    assert_eq!(
-        queued_state(&moved.conversation, &moved_blocks).records(),
-        []
+    assert!(
+        queued_state(&moved.conversation, &moved_blocks)
+            .records()
+            .is_empty()
     );
     Ok(())
 }
@@ -710,10 +708,7 @@ fn fork_conversation_to_project_shares_blocks_and_preserves_source() -> Result<(
     let empty_fork = store.fork_conversation_to_project(&source, empty.id, &target)?;
     assert_eq!(empty_fork.project_id, Some(target.clone()));
     assert_eq!(empty_fork.inherited_block_count, 0);
-    assert_eq!(
-        store.list_blocks(empty_fork.id)?,
-        [] as [beamshift_core::ledger::Block; 0]
-    );
+    assert!(store.list_blocks(empty_fork.id)?.is_empty());
     Ok(())
 }
 
@@ -758,10 +753,7 @@ fn fork_conversation_to_project_rejects_same_project_unsettled_and_missing_targe
         Err(StoreError::Ledger(LedgerError::ConversationNotFound { id }))
             if id == unsettled_conv.id.as_i64()
     ));
-    assert_eq!(
-        store.list_conversations(&target)?,
-        [] as [beamshift_core::ledger::Conversation; 0]
-    );
+    assert!(store.list_conversations(&target)?.is_empty());
     Ok(())
 }
 
@@ -826,10 +818,7 @@ fn fork_conversation_to_project_rejects_busy_queued_and_streaming_conversations(
             if conversation_id == streaming_conv.id.as_i64()
     ));
 
-    assert_eq!(
-        store.list_conversations(&target)?,
-        [] as [beamshift_core::ledger::Conversation; 0]
-    );
+    assert!(store.list_conversations(&target)?.is_empty());
     Ok(())
 }
 
@@ -935,7 +924,7 @@ fn create_conversation_with_settled_blocks_advances_cursor_atomically()
 
     let (empty_conv, empty_ids) =
         store.create_conversation_with_settled_blocks(&project_id, &[])?;
-    assert_eq!(empty_ids, [] as [beamshift_core::ledger::BlockId; 0]);
+    assert!(empty_ids.is_empty());
     assert_eq!(empty_conv.last_processed_block_id, 0);
     let loaded_empty = store
         .get_conversation(empty_conv.id)?
@@ -1737,7 +1726,7 @@ fn latest_project_conversation_config_returns_most_recent_block_per_project()
         },
     )?;
     assert_ne!(forked_older.id, alpha_second.id);
-    assert_eq!(forked_new_ids, [] as [beamshift_core::ledger::BlockId; 0]);
+    assert!(forked_new_ids.is_empty());
     assert_eq!(store.list_blocks(forked_older.id)?.len(), 1);
     assert_eq!(
         store.latest_project_conversation_config(&proj_a)?,
@@ -1922,10 +1911,7 @@ fn list_recent_blocks_returns_latest_blocks_in_ascending_order() -> Result<(), L
     assert_eq!(created.id, project_id);
 
     let conv = store.create_conversation(&project_id)?;
-    assert_eq!(
-        store.list_recent_blocks(conv.id, 4)?,
-        [] as [beamshift_core::ledger::Block; 0]
-    );
+    assert!(store.list_recent_blocks(conv.id, 4)?.is_empty());
 
     let ids = store.append_blocks(
         conv.id,
@@ -1959,10 +1945,7 @@ fn list_recent_blocks_returns_latest_blocks_in_ascending_order() -> Result<(), L
     )?;
     assert_eq!(ids.len(), 5);
 
-    assert_eq!(
-        store.list_recent_blocks(conv.id, 0)?,
-        [] as [beamshift_core::ledger::Block; 0]
-    );
+    assert!(store.list_recent_blocks(conv.id, 0)?.is_empty());
 
     let recent_two = store.list_recent_blocks(conv.id, 2)?;
     assert_eq!(recent_two.len(), 2);
@@ -2041,7 +2024,7 @@ fn list_conversation_summaries_extracts_title_preview_fork_title_and_activity()
         .get(&empty_conv.id)
         .ok_or(LedgerTestError::MissingConversation(empty_conv.id))?;
     assert_eq!(empty_sum.title, None);
-    assert_eq!(empty_sum.preview, "");
+    assert!(empty_sum.preview.is_empty());
     assert_eq!(empty_sum.last_activity_at, empty_conv.created_at);
 
     let parent_sum = by_id
@@ -2245,7 +2228,7 @@ fn list_conversation_summaries_excludes_other_projects_subagents_and_non_chat_bl
     let summary = &summaries[0];
     assert_eq!(summary.conversation_id, non_chat_conv.id);
     assert_eq!(summary.title, None);
-    assert_eq!(summary.preview, "");
+    assert!(summary.preview.is_empty());
     assert!(summary.has_streaming_tails);
     Ok(())
 }
@@ -2536,9 +2519,10 @@ fn append_title_block_enforces_cas_guards_keeps_idle_chat_settled_and_movable()
         )?,
         "first auto title write to succeed",
     )?;
-    assert_eq!(
-        store.list_untitled_conversations_ready_for_title()?,
-        [] as [beamshift_core::ledger::Conversation; 0]
+    assert!(
+        store
+            .list_untitled_conversations_ready_for_title()?
+            .is_empty()
     );
 
     let second_auto = store.append_title_block(
@@ -2599,7 +2583,7 @@ fn append_title_block_enforces_cas_guards_keeps_idle_chat_settled_and_movable()
     assert!(send_admissible(&after_manual, &store.list_blocks(conv.id)?));
 
     let moved = store.move_conversation(&proj_a, conv.id, &proj_b)?;
-    assert_eq!(moved.demoted_messages, Vec::new());
+    assert!(moved.demoted_messages.is_empty());
     let blocks_after_move = store.list_blocks(conv.id)?;
     assert!(!blocks_after_move.iter().any(|block| matches!(
         block.payload,
@@ -2727,9 +2711,10 @@ fn migration_v34_preserves_conversations_sequence_and_draft_clear_trigger()
         1
     );
     assert!(store.delete_conversation(&ProjectId::new("proj-m34"), ConversationId::new(5))?);
-    assert_eq!(
-        store.list_pending_draft_rejections_for_conversation(ConversationId::new(5))?,
-        [] as [beamshift_core::board_draft::PendingDraftRejection; 0]
+    assert!(
+        store
+            .list_pending_draft_rejections_for_conversation(ConversationId::new(5))?
+            .is_empty()
     );
     let draft = store
         .get_board_draft(beamshift_core::board_draft::DraftId::new(1))?
@@ -3061,9 +3046,10 @@ fn coding_conversation_fork_and_title_generation_cover_coding_kind() -> Result<(
     )?;
     let title_block_id = expect_title_written(title_outcome, "coding auto title write")?;
     assert!(title_block_id.as_i64() > parent_ids[1].as_i64());
-    assert_eq!(
-        store.list_untitled_conversations_ready_for_title()?,
-        [] as [beamshift_core::ledger::Conversation; 0]
+    assert!(
+        store
+            .list_untitled_conversations_ready_for_title()?
+            .is_empty()
     );
 
     let summaries =
@@ -3371,7 +3357,7 @@ fn paginated_queries_walk_multi_fork_history_and_detect_fork_reset() -> Result<(
     while has_more {
         let before = cursor.ok_or(LedgerTestError::MissingConversation(fork_2.id))?;
         let page = store.list_blocks_before(fork_2.id, before, 3)?;
-        assert_ne!(page.blocks, [] as [beamshift_core::ledger::Block; 0]);
+        assert!(!page.blocks.is_empty());
         let mut next = page.blocks;
         next.extend(walked);
         walked = next;
@@ -3412,19 +3398,13 @@ fn paginated_queries_walk_multi_fork_history_and_detect_fork_reset() -> Result<(
         .read_ledger_snapshot(move |view| view.list_blocks_after_bounded(fork_2.id, after_id, 1))?;
     assert!(bounded_overflow.anchor_present);
     assert!(bounded_overflow.exceeded_limit);
-    assert_eq!(
-        bounded_overflow.blocks,
-        [] as [beamshift_core::ledger::Block; 0]
-    );
+    assert!(bounded_overflow.blocks.is_empty());
     assert_eq!(bounded_overflow.newest_block_id, Some(fork_2_ids[3]));
 
     let inc_missing_on_fork = store.list_blocks_after(fork_2.id, root_ids[4])?;
     assert!(!inc_missing_on_fork.anchor_present);
     assert!(!inc_missing_on_fork.exceeded_limit);
-    assert_eq!(
-        inc_missing_on_fork.blocks,
-        [] as [beamshift_core::ledger::Block; 0]
-    );
+    assert!(inc_missing_on_fork.blocks.is_empty());
     assert_eq!(inc_missing_on_fork.newest_block_id, Some(fork_2_ids[3]));
     Ok(())
 }

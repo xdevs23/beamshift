@@ -296,7 +296,7 @@ fn read_task<T>(
 where
     T: Default + Clone + Send + Sync + 'static,
 {
-    Signal::derive(move || task.with(|current| current.as_ref().map_or_default(&field)))
+    Signal::derive(move || task.with(|current| current.as_ref().map(&field).unwrap_or_default()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1498,7 +1498,9 @@ fn read_milestone<T>(
 where
     T: Default + Clone + Send + Sync + 'static,
 {
-    Signal::derive(move || milestone.with(|current| current.as_ref().map_or_default(&field)))
+    Signal::derive(move || {
+        milestone.with(|current| current.as_ref().map(&field).unwrap_or_default())
+    })
 }
 
 #[component]

@@ -91,7 +91,8 @@ fn truncate_keeping_extension(mut name: String) -> String {
     let extension = name
         .rfind('.')
         .filter(|&dot| dot > 0 && name.len() - dot <= MAX_KEPT_EXTENSION_BYTES)
-        .map_or_default(|dot| name.split_off(dot));
+        .map(|dot| name.split_off(dot))
+        .unwrap_or_default();
     name.truncate(MAX_BASENAME_BYTES - extension.len());
     name.push_str(&extension);
     name

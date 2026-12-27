@@ -1013,10 +1013,7 @@ mod tests {
                 None,
             )
             .await?;
-            assert_ne!(
-                older.blocks,
-                [] as [beamshift_contracts::ManagerBlockDto; 0]
-            );
+            assert!(!older.blocks.is_empty());
             pages_loaded += 1;
             let mut next = older.blocks;
             next.extend(assembled);
@@ -1723,10 +1720,7 @@ mod tests {
         )
         .await?;
         assert!(stale_tail.delta.reset_required);
-        assert_eq!(
-            stale_tail.delta.blocks,
-            [] as [beamshift_contracts::ManagerBlockDto; 0]
-        );
+        assert!(stale_tail.delta.blocks.is_empty());
 
         fixture.finish().await;
         Ok(())
@@ -1754,10 +1748,7 @@ mod tests {
         let flood_ids = fixture.store.append_blocks(conv_id, &flood)?;
         let overflow_tail = fetch_tail(&fixture, &project_id, conv_id, Some(anchor)).await?;
         assert!(overflow_tail.delta.reset_required);
-        assert_eq!(
-            overflow_tail.delta.blocks,
-            [] as [beamshift_contracts::ManagerBlockDto; 0]
-        );
+        assert!(overflow_tail.delta.blocks.is_empty());
         assert_eq!(
             overflow_tail.delta.newest_loaded_block_id,
             flood_ids.last().map(|id| id.as_i64())

@@ -143,7 +143,7 @@ fn FormIdentityFields(
                     disabled=move || disabled.get()
                     prop:value=move || {
                         state.form().with(|form| {
-                            form.as_ref().map_or_default(|d| d.model_id.clone())
+                            form.as_ref().map(|d| d.model_id.clone()).unwrap_or_default()
                         })
                     }
                     on:input=move |event| {
@@ -192,7 +192,8 @@ fn FormMetadataFields(
                     prop:value=move || {
                         state.form().with(|form| {
                             form.as_ref()
-                                .map_or_default(|d| d.display_name.clone())
+                                .map(|d| d.display_name.clone())
+                                .unwrap_or_default()
                         })
                     }
                     on:input=move |event| {
@@ -220,7 +221,7 @@ fn FormMetadataFields(
                     disabled=move || disabled.get()
                     prop:value=move || {
                         state.form().with(|form| {
-                            form.as_ref().map_or_default(|d| d.provider.clone())
+                            form.as_ref().map(|d| d.provider.clone()).unwrap_or_default()
                         })
                     }
                     on:input=move |event| {
@@ -248,7 +249,7 @@ fn FormMetadataFields(
                     disabled=move || disabled.get()
                     prop:value=move || {
                         state.form().with(|form| {
-                            form.as_ref().map_or_default(|d| d.context.clone())
+                            form.as_ref().map(|d| d.context.clone()).unwrap_or_default()
                         })
                     }
                     on:input=move |event| {

@@ -125,7 +125,11 @@ impl SessionImportState {
                 .as_ref()
                 .and_then(|cfg| cfg.harness_filter.clone()),
         );
-        let search_query = RwSignal::new(initial_import.map_or_default(|cfg| cfg.search_query));
+        let search_query = RwSignal::new(
+            initial_import
+                .map(|cfg| cfg.search_query)
+                .unwrap_or_default(),
+        );
         let selected = RwSignal::new(Option::<SessionKey>::None);
         let import_mode = RwSignal::new(TerminalSessionImportModeWire::Resume);
         let preview = RwSignal::new(Option::<TerminalSessionPreviewResponse>::None);

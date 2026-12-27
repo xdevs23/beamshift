@@ -282,7 +282,9 @@ async fn http_request(
 ) -> Result<TestHttpResponse, Box<dyn Error>> {
     let mut stream = TcpStream::connect(addr).await?;
     let payload = body.unwrap_or("");
-    let cookie_header = cookie.map_or_default(|value| format!("Cookie: {value}\r\n"));
+    let cookie_header = cookie
+        .map(|value| format!("Cookie: {value}\r\n"))
+        .unwrap_or_default();
     let content_type = if body.is_some() {
         "Content-Type: application/json\r\n"
     } else {
@@ -379,7 +381,7 @@ async fn get_me_returns_identity_effective_permissions_and_full_schema()
     assert_eq!(me.label.as_deref(), Some("Alex: Review Box"));
     assert_eq!(me.role_id, role.id.as_i64());
     assert_eq!(me.role_name, "Zero Plus Board");
-    assert_eq!(me.effective.global_permission_ids, [] as [i64; 0]);
+    assert!(me.effective.global_permission_ids.is_empty());
     assert_eq!(
         me.effective.project_permission_ids,
         BTreeMap::from([(
@@ -411,7 +413,7 @@ async fn get_me_returns_identity_effective_permissions_and_full_schema()
         .json()?;
     assert_eq!(bare_me.link_id, bare_link_id.as_i64());
     assert_eq!(bare_me.label, None);
-    assert_eq!(bare_me.effective.global_permission_ids, [] as [i64; 0]);
+    assert!(bare_me.effective.global_permission_ids.is_empty());
     assert!(bare_me.effective.project_permission_ids.is_empty());
 
     server.finish().await
@@ -2319,7 +2321,7 @@ async fn health_and_ws_hello_expose_non_empty_component_hashes() -> Result<(), B
         health.web_assets_hash.as_deref(),
         Some(beamshift_server::build_info::WEB_ASSETS_HASH)
     );
-    assert_ne!(beamshift_server::build_info::WEB_ASSETS_HASH, "");
+    assert!(!beamshift_server::build_info::WEB_ASSETS_HASH.is_empty());
     assert_eq!(
         health
             .components
@@ -2344,9 +2346,9 @@ async fn health_and_ws_hello_expose_non_empty_component_hashes() -> Result<(), B
             .get_known(beamshift_contracts::ComponentKind::Agentd),
         Some(beamshift_server::build_info::AGENTD_BUILD_HASH)
     );
-    assert_ne!(beamshift_server::build_info::SERVER_BUILD_HASH, "");
-    assert_ne!(beamshift_server::build_info::DAEMON_BUILD_HASH, "");
-    assert_ne!(beamshift_server::build_info::AGENTD_BUILD_HASH, "");
+    assert!(!beamshift_server::build_info::SERVER_BUILD_HASH.is_empty());
+    assert!(!beamshift_server::build_info::DAEMON_BUILD_HASH.is_empty());
+    assert!(!beamshift_server::build_info::AGENTD_BUILD_HASH.is_empty());
 
     let mut request = format!("ws://{}/ws", server.addr).into_client_request()?;
     let previous = request

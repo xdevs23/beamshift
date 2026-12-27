@@ -289,7 +289,9 @@ fn HarnessGlyph(harness: HarnessId, harness_consent: Option<HarnessConsentCtx>) 
         .and_then(|consent| consent.entry(&harness))
         .map(|entry| entry.accent_css_var)
         .filter(|var| var.starts_with("--"));
-    let style = accent_var.map_or_default(|var| format!("color: var({var});"));
+    let style = accent_var
+        .map(|var| format!("color: var({var});"))
+        .unwrap_or_default();
 
     view! {
         <span

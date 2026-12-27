@@ -214,7 +214,8 @@ impl PtyRuntime {
 
         let prior_vm_ids = watch_workdir
             .as_deref()
-            .map_or_default(live_vm_ids_for_project);
+            .map(live_vm_ids_for_project)
+            .unwrap_or_default();
 
         let pty_system = native_pty_system();
         let pair = pty_system

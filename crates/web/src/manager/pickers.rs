@@ -1086,7 +1086,7 @@ fn CustomModelPickerRow(
                     <span class="font-mono text-[13px] font-semibold text-text-strong leading-[1.3] truncate">
                         {move || {
                             custom_model.with(|m| {
-                                m.as_ref().map_or_default(|item| item.id.clone())
+                                m.as_ref().map(|item| item.id.clone()).unwrap_or_default()
                             })
                         }}
                     </span>
@@ -1215,7 +1215,7 @@ fn ModelPickerRow(
                 <span class="text-[13.5px] font-semibold text-text-strong leading-[1.3] truncate">
                     {move || {
                         live_model
-                            .with(|m| m.as_ref().map_or_default(|item| item.name.clone()))
+                            .with(|m| m.as_ref().map(|item| item.name.clone()).unwrap_or_default())
                     }}
                 </span>
                 <span class="text-[12px] text-text-muted leading-[1.3] truncate">
@@ -1462,12 +1462,14 @@ pub(in crate::manager) fn derive_harness_efforts(
     catalog: Option<&ManagerCatalogResponse>,
     harness: &HarnessId,
 ) -> (ReasoningEffortLevel, Vec<ReasoningEffortLevel>) {
-    let harness_models: Vec<&ManagerModelDto> = catalog.map_or_default(|cat| {
-        cat.models
-            .iter()
-            .filter(|model| model.harness == *harness)
-            .collect()
-    });
+    let harness_models: Vec<&ManagerModelDto> = catalog
+        .map(|cat| {
+            cat.models
+                .iter()
+                .filter(|model| model.harness == *harness)
+                .collect()
+        })
+        .unwrap_or_default();
 
     let mut supported: Vec<ReasoningEffortLevel> = ReasoningEffortLevel::ALL
         .iter()
@@ -1687,38 +1689,40 @@ fn filter_model_sections(
     prefs: &ManagerModelPrefs,
 ) -> ModelSections {
     let q = query.trim().to_lowercase();
-    let mut all: Vec<ManagerModelDto> = catalog.map_or_default(|cat| {
-        cat.models
-            .iter()
-            .filter(|model| match rail {
-                RailFilter::All => true,
-                RailFilter::Starred => prefs.is_starred(&model.harness, &model.id),
-                RailFilter::Harness(id) => model.harness == *id,
-            })
-            .filter(|model| {
-                if q.is_empty() {
-                    return true;
-                }
-                let meta = cat
-                    .harnesses
-                    .iter()
-                    .find(|harness| harness.id == model.harness);
-                model.name.to_lowercase().contains(&q)
-                    || model.id.to_lowercase().contains(&q)
-                    || model.harness.as_str().contains(&q)
-                    || model
-                        .provider
-                        .as_deref()
-                        .is_some_and(|provider| provider.to_lowercase().contains(&q))
-                    || meta.is_some_and(|harness| harness_matches_query(harness, &q))
-                    || model
-                        .context
-                        .as_deref()
-                        .is_some_and(|ctx| ctx.to_lowercase().contains(&q))
-            })
-            .cloned()
-            .collect()
-    });
+    let mut all: Vec<ManagerModelDto> = catalog
+        .map(|cat| {
+            cat.models
+                .iter()
+                .filter(|model| match rail {
+                    RailFilter::All => true,
+                    RailFilter::Starred => prefs.is_starred(&model.harness, &model.id),
+                    RailFilter::Harness(id) => model.harness == *id,
+                })
+                .filter(|model| {
+                    if q.is_empty() {
+                        return true;
+                    }
+                    let meta = cat
+                        .harnesses
+                        .iter()
+                        .find(|harness| harness.id == model.harness);
+                    model.name.to_lowercase().contains(&q)
+                        || model.id.to_lowercase().contains(&q)
+                        || model.harness.as_str().contains(&q)
+                        || model
+                            .provider
+                            .as_deref()
+                            .is_some_and(|provider| provider.to_lowercase().contains(&q))
+                        || meta.is_some_and(|harness| harness_matches_query(harness, &q))
+                        || model
+                            .context
+                            .as_deref()
+                            .is_some_and(|ctx| ctx.to_lowercase().contains(&q))
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
     if let Some(cat) = catalog {
         all.sort_by_key(|model| {
             cat.harnesses

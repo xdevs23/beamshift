@@ -469,10 +469,7 @@ async fn move_conversation_aborts_without_mutating_db_when_vm_eviction_fails()
     assert_eq!(unchanged.project_id, Some(source_project));
     assert_eq!(fx.store.list_blocks(conv.id)?.len(), 2);
     assert!(fx.store.get_manager_session(conv.id)?.is_some());
-    assert_eq!(
-        fx.store.list_conversations(&target_project)?,
-        [] as [beamshift_core::ledger::Conversation; 0]
-    );
+    assert!(fx.store.list_conversations(&target_project)?.is_empty());
 
     fx.finish().await;
     Ok(())
@@ -522,7 +519,7 @@ async fn fork_conversation_copies_top_level_regular_attachments_skips_subdirs_an
     .await?;
 
     assert_eq!(outcome.status, StatusCode::CREATED);
-    assert_eq!(outcome.demoted_messages, [] as [std::string::String; 0]);
+    assert!(outcome.demoted_messages.is_empty());
     let forked = outcome.conversation;
     assert_ne!(forked.id, conv_id);
     assert_eq!(forked.project_id, Some(target_project));
@@ -601,9 +598,11 @@ async fn fork_conversation_rejects_same_project_and_queued_conversations()
         queued_fork,
         Err(ManagerApiError::ConversationBusy { id }) if id == queued_conv.id.as_i64()
     ));
-    assert_eq!(
-        fixture.store.list_conversations(&target_project)?,
-        [] as [beamshift_core::ledger::Conversation; 0]
+    assert!(
+        fixture
+            .store
+            .list_conversations(&target_project)?
+            .is_empty()
     );
 
     fixture.finish().await;
@@ -638,9 +637,11 @@ async fn fork_conversation_rejects_running_conversation() -> Result<(), DeleteTe
         running_fork,
         Err(ManagerApiError::ConversationBusy { id }) if id == running_conv.id.as_i64()
     ));
-    assert_eq!(
-        fixture.store.list_conversations(&target_project)?,
-        [] as [beamshift_core::ledger::Conversation; 0]
+    assert!(
+        fixture
+            .store
+            .list_conversations(&target_project)?
+            .is_empty()
     );
 
     fixture.finish().await;
@@ -689,9 +690,11 @@ async fn fork_conversation_rolls_back_db_and_partial_dir_when_attachment_copy_fa
         outcome,
         Err(ManagerApiError::AttachmentCopyFailed)
     ));
-    assert_eq!(
-        fixture.store.list_conversations(&target_project)?,
-        [] as [beamshift_core::ledger::Conversation; 0]
+    assert!(
+        fixture
+            .store
+            .list_conversations(&target_project)?
+            .is_empty()
     );
     assert!(fixture.store.get_conversation(predicted_fork_id)?.is_none());
     assert!(!fixture.pool.workspace_dir(predicted_fork_id).exists());
@@ -762,9 +765,11 @@ async fn fork_conversation_rejects_background_work_without_active_turn()
         fork_result,
         Err(ManagerApiError::ConversationBusy { id }) if id == conv_id.as_i64()
     ));
-    assert_eq!(
-        fixture.store.list_conversations(&target_project)?,
-        [] as [beamshift_core::ledger::Conversation; 0]
+    assert!(
+        fixture
+            .store
+            .list_conversations(&target_project)?
+            .is_empty()
     );
 
     fixture.finish().await;

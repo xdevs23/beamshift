@@ -1676,7 +1676,8 @@ impl PiSessionActor {
         let (call_id, name, input) = if let Some(tc) = event.tool_call {
             let input = tc
                 .arguments
-                .map_or_default(|val| serde_json::to_string(&val).unwrap_or_default());
+                .map(|val| serde_json::to_string(&val).unwrap_or_default())
+                .unwrap_or_default();
             let call_id = if tc.id.is_empty() {
                 tracked.as_ref().map_or_else(
                     || format!("{}-call-{index}", turn.turn_id),
@@ -1724,7 +1725,9 @@ impl PiSessionActor {
             return;
         }
         let name = tool_name.unwrap_or_else(|| "tool".to_owned());
-        let input = args.map_or_default(|val| serde_json::to_string(&val).unwrap_or_default());
+        let input = args
+            .map(|val| serde_json::to_string(&val).unwrap_or_default())
+            .unwrap_or_default();
         turn.emitted_tool_ends.push(call_id.clone());
         emit_turn_event(
             self.events.as_ref(),
@@ -2104,10 +2107,7 @@ mod tests {
             let incoming: PiIncoming = serde_json::from_str(ignored)?;
             emit_pi_compaction_event(&incoming, active_turn.as_ref(), &sink);
         }
-        assert_eq!(
-            drain_turn_events(&mut rx),
-            [] as [beamshift_agent_protocol::HarnessTurnEvent; 0]
-        );
+        assert!(drain_turn_events(&mut rx).is_empty());
 
         for emitted in [
             r#"{"type":"compaction_end","reason":"threshold","result":{"summary":"Summary of conversation","firstKeptEntryId":"abc123","tokensBefore":150000,"estimatedTokensAfter":32000,"details":{}},"aborted":false,"willRetry":false}"#,
@@ -2147,10 +2147,7 @@ mod tests {
             r#"{"type":"compaction_end","reason":"threshold","result":{"summary":"condensed"},"aborted":false,"willRetry":false}"#,
         )?;
         emit_pi_compaction_event(&incoming, None, &sink);
-        assert_eq!(
-            drain_turn_events(&mut rx),
-            [] as [beamshift_agent_protocol::HarnessTurnEvent; 0]
-        );
+        assert!(drain_turn_events(&mut rx).is_empty());
         Ok(())
     }
 

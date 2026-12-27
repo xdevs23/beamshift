@@ -256,7 +256,9 @@ async fn http_request_with_headers(
 ) -> Result<TestHttpResponse, Box<dyn Error>> {
     let mut stream = TcpStream::connect(addr).await?;
     let payload = body.unwrap_or("");
-    let cookie_header = cookie.map_or_default(|value| format!("Cookie: {value}\r\n"));
+    let cookie_header = cookie
+        .map(|value| format!("Cookie: {value}\r\n"))
+        .unwrap_or_default();
     let has_content_type = extra_headers
         .iter()
         .any(|(name, _)| name.eq_ignore_ascii_case("content-type"));

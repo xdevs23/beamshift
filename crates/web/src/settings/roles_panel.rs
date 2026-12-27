@@ -1132,7 +1132,8 @@ fn ScopedPermissionRow(
                         let implied_tip = entry_stored.with_value(|e| {
                             e.implied_projects_by
                                 .get(&proj_id)
-                                .map_or_default(|srcs| schema.with_value(|s| format_implied_by(s, srcs)))
+                                .map(|srcs| schema.with_value(|s| format_implied_by(s, srcs)))
+                                .unwrap_or_default()
                         });
                         let is_implied_only = !is_direct && !implied_tip.is_empty();
                         let pid_for_name = proj_id.clone();

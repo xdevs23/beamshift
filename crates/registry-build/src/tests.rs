@@ -387,7 +387,7 @@ version = "0.1.0"
     )?;
     let (empty_path, empty) = write_generated_registry(&config, &out_dir)?;
     assert_eq!(empty_path, output_path);
-    assert_eq!(empty.registrations, Vec::new());
+    assert!(empty.registrations.is_empty());
     assert_eq!(
         empty.source_code,
         "\

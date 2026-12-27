@@ -60,12 +60,15 @@ impl LinkTarget {
                 let encoded = js_sys::encode_uri_component(path)
                     .as_string()
                     .unwrap_or_else(|| path.clone());
-                let tab_suffix = tab_id.filter(|id| !id.is_empty()).map_or_default(|id| {
-                    let enc_tab = js_sys::encode_uri_component(id)
-                        .as_string()
-                        .unwrap_or_else(|| id.to_owned());
-                    format!("&tab={enc_tab}")
-                });
+                let tab_suffix = tab_id
+                    .filter(|id| !id.is_empty())
+                    .map(|id| {
+                        let enc_tab = js_sys::encode_uri_component(id)
+                            .as_string()
+                            .unwrap_or_else(|| id.to_owned());
+                        format!("&tab={enc_tab}")
+                    })
+                    .unwrap_or_default();
                 match fragment {
                     Some(frag) => format!("/api/files/open?path={encoded}{tab_suffix}#{frag}"),
                     None => format!("/api/files/open?path={encoded}{tab_suffix}"),

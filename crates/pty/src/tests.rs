@@ -176,18 +176,12 @@ fn capture_history_slice_extracts_scrollback_screen_and_wide_glyphs() -> Result<
 
     let out_of_range = capture_history_slice(&term, 0, 50, 60, TEST_SLICE_BUDGET_BYTES)
         .ok_or("expected out-of-range slice")?;
-    assert_eq!(
-        out_of_range.lines,
-        [] as [beamshift_contracts::TermHistoryRow; 0]
-    );
+    assert!(out_of_range.lines.is_empty());
     assert!(!out_of_range.has_more);
 
     let inverted = capture_history_slice(&term, 0, 4, 2, TEST_SLICE_BUDGET_BYTES)
         .ok_or("expected inverted slice")?;
-    assert_eq!(
-        inverted.lines,
-        [] as [beamshift_contracts::TermHistoryRow; 0]
-    );
+    assert!(inverted.lines.is_empty());
     assert!(!inverted.has_more);
     Ok(())
 }
@@ -244,7 +238,7 @@ fn capture_history_slice_while_scrolled_up_and_paginated_by_byte_budget() -> Res
     loop {
         let page = capture_history_slice(&term, 0, cursor, u64::MAX, 600)
             .ok_or("expected paginated slice")?;
-        assert_ne!(page.lines, [] as [beamshift_contracts::TermHistoryRow; 0]);
+        assert!(!page.lines.is_empty());
         pages += 1;
         for row in &page.lines {
             paged_texts.push(row.spans[0].text.clone());

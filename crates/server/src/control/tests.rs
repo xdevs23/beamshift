@@ -315,7 +315,7 @@ async fn control_authorize_mints_through_server_store_and_validates_inputs()
     assert!(authorized.single_use);
     assert_eq!(authorized.ttl_mins, Some(15));
     assert!(authorized.expires_at.is_some());
-    assert_ne!(authorized.token, "");
+    assert!(!authorized.token.is_empty());
     assert_eq!(
         authorized.base_urls,
         vec![String::from("http://127.0.0.1:18787")]

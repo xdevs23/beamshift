@@ -284,7 +284,7 @@ async fn versioned_query_controls_immutable_cache_and_not_modified() -> Result<(
         not_modified.headers().get(header::VARY),
         Some(&HeaderValue::from_static(VARY_ACCEPT_ENCODING))
     );
-    assert_eq!(read_body_bytes(not_modified).await?, [] as [u8; 0]);
+    assert!(read_body_bytes(not_modified).await?.is_empty());
 
     let route_response = style(
         Query(AssetVersionQuery {
@@ -319,7 +319,7 @@ async fn per_encoding_etags_differentiate_conditional_requests() -> Result<(), a
         br_not_modified.headers().get(header::ETAG),
         Some(&HeaderValue::from_static(TEST_ETAG_BR))
     );
-    assert_eq!(read_body_bytes(br_not_modified).await?, [] as [u8; 0]);
+    assert!(read_body_bytes(br_not_modified).await?.is_empty());
 
     let br_with_identity_etag = embedded_response(
         &TEST_ASSET,
@@ -355,7 +355,7 @@ async fn per_encoding_etags_differentiate_conditional_requests() -> Result<(), a
         gzip_not_modified.headers().get(header::ETAG),
         Some(&HeaderValue::from_static(TEST_ETAG_GZIP))
     );
-    assert_eq!(read_body_bytes(gzip_not_modified).await?, [] as [u8; 0]);
+    assert!(read_body_bytes(gzip_not_modified).await?.is_empty());
     Ok(())
 }
 
@@ -389,7 +389,7 @@ async fn index_rewrites_asset_urls_and_serves_no_cache_with_etag() -> Result<(),
     ))
     .await;
     assert_eq!(cached_response.status(), StatusCode::NOT_MODIFIED);
-    assert_eq!(read_body_bytes(cached_response).await?, [] as [u8; 0]);
+    assert!(read_body_bytes(cached_response).await?.is_empty());
     Ok(())
 }
 
@@ -452,7 +452,7 @@ async fn font_endpoint_serves_woff2_with_cache_etag_handles_io_errors_and_reject
             not_modified.headers().get(header::CACHE_CONTROL),
             Some(&HeaderValue::from_static(CACHE_CONTROL_FONT))
         );
-        assert_eq!(read_body_bytes(not_modified).await?, [] as [u8; 0]);
+        assert!(read_body_bytes(not_modified).await?.is_empty());
     }
 
     let missing_allowed = serve_font(&cache, "Figtree-latin.woff2", &HeaderMap::new()).await;

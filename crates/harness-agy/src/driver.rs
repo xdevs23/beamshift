@@ -1089,22 +1089,28 @@ fn parse_discovered_agy_models(session: &SessionNewResult) -> Vec<HarnessModel> 
     let current_thought = thought_option
         .and_then(|option| option.current_value.as_deref())
         .and_then(parse_effort_token);
-    let mut fallback_efforts: Vec<ReasoningEffortLevel> = thought_option.map_or_default(|option| {
-        option
-            .options
-            .iter()
-            .filter_map(|choice| parse_effort_token(&choice.value))
-            .collect()
-    });
+    let mut fallback_efforts: Vec<ReasoningEffortLevel> = thought_option
+        .map(|option| {
+            option
+                .options
+                .iter()
+                .filter_map(|choice| parse_effort_token(&choice.value))
+                .collect()
+        })
+        .unwrap_or_default();
     sort_and_dedup_efforts(&mut fallback_efforts);
 
-    let available_ids: Vec<&str> = session.models.as_ref().map_or_default(|section| {
-        section
-            .available_models
-            .iter()
-            .map(|entry| entry.model_id.as_str())
-            .collect()
-    });
+    let available_ids: Vec<&str> = session
+        .models
+        .as_ref()
+        .map(|section| {
+            section
+                .available_models
+                .iter()
+                .map(|entry| entry.model_id.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
 
     let Some(model_option) = model_option else {
         return Vec::new();
@@ -4196,7 +4202,7 @@ done
             .map(|server| server.name.as_str())
             .collect();
         assert_eq!(parent_names, vec!["beamshift", "other"]);
-        assert_eq!(parent.scoped_names, [] as [std::string::String; 0]);
+        assert!(parent.scoped_names.is_empty());
 
         let cred_a = "/tmp/subagent-a.json";
         let cred_b = "/tmp/subagent-b.json";
@@ -4533,7 +4539,7 @@ done
             None
         );
         turn.flush_open_tool_calls(Some("Session closed"), &sink);
-        assert_eq!(turn.open_tool_calls, [] as [std::string::String; 0]);
+        assert!(turn.open_tool_calls.is_empty());
 
         let mut events = Vec::new();
         while let Ok(ev) = rx.try_recv() {
@@ -4602,7 +4608,7 @@ done
             turn.apply_session_update(late_call, &sink),
             super::SessionUpdateOutcome::Continue
         );
-        assert_eq!(turn.open_tool_calls, [] as [std::string::String; 0]);
+        assert!(turn.open_tool_calls.is_empty());
 
         let max_tokens_call: super::SessionUpdateBody = serde_json::from_value(json!({
             "sessionUpdate": "tool_call",
@@ -4621,7 +4627,7 @@ done
             return Err("expected flush error for max_tokens".into());
         };
         turn.flush_open_tool_calls(Some(&flush_err), &sink);
-        assert_eq!(turn.open_tool_calls, [] as [std::string::String; 0]);
+        assert!(turn.open_tool_calls.is_empty());
 
         assert_eq!(
             super::tool_flush_error_for_stop_reason(false, Some("end_turn")),

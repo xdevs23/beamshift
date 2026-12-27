@@ -370,10 +370,7 @@ fn persist_managed_project_supports_cloned_empty_remote_and_rolls_back_on_failur
                 && err.error_code() == "duplicate_worktree_path"
     ));
     assert_eq!(store.get_project(&fail_id)?, None);
-    assert_eq!(
-        store.list_worktrees(&fail_id)?,
-        [] as [beamshift_core::worktree::ProjectWorktree; 0]
-    );
+    assert!(store.list_worktrees(&fail_id)?.is_empty());
     assert!(!fail_bare.exists());
     assert!(!dir.path.join("worktrees").join(fail_id.as_str()).exists());
     Ok(())

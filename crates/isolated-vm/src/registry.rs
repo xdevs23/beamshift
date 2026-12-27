@@ -625,7 +625,7 @@ mod tests {
 
         assert_eq!(exact, vec![String::from("vm-real")]);
         assert_eq!(via_symlink, vec![String::from("vm-real")]);
-        assert_eq!(with_trailing_space, [] as [std::string::String; 0]);
+        assert!(with_trailing_space.is_empty());
         Ok(())
     }
 

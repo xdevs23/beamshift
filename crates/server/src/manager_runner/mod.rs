@@ -5777,10 +5777,7 @@ mod tests {
         assert_eq!(first_tick.dispatch, vec![WorkRequest::ModelTurn]);
 
         let duplicate_tick = fixture.runner.session.tick(conv.id).await?;
-        assert_eq!(
-            duplicate_tick.dispatch,
-            [] as [beamshift_ledger::agency::WorkRequest; 0]
-        );
+        assert!(duplicate_tick.dispatch.is_empty());
 
         fixture.runner.forget_conversation(conv.id);
 
@@ -6794,7 +6791,7 @@ mod tests {
         let pending = super::collect_pending_waiting_work(&refreshed, &blocks, &snapshot_after_m1);
         assert_eq!(pending.max_notification_block_id, Some(notif_block_id));
         assert!(pending.prompt.contains("concurrent subagent done"));
-        assert_eq!(pending.queued_record_ids, Vec::new());
+        assert!(pending.queued_record_ids.is_empty());
 
         let m2_ids = fixture.store.append_blocks(
             conv.id,

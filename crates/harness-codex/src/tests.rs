@@ -414,10 +414,7 @@ fn parse_discovered_models_filters_hidden_orders_defaults_and_avoids_fabricating
         ]
     );
     assert_eq!(parsed[2].id, "no-efforts");
-    assert_eq!(
-        parsed[2].supported_efforts,
-        [] as [beamshift_harness::ReasoningEffortLevel; 0]
-    );
+    assert!(parsed[2].supported_efforts.is_empty());
     assert_eq!(parsed[2].default_effort, ReasoningEffortLevel::Unknown);
     assert_eq!(format_effort(ReasoningEffortLevel::Maximum), Some("max"));
     assert_eq!(format_effort(ReasoningEffortLevel::XHigh), Some("xhigh"));
@@ -983,7 +980,7 @@ async fn session_actor_handles_resume_deferred_cancel_fork_both_compactions_and_
     assert_eq!(forked_id, "th-forked");
 
     let native_compact = started.handle.compact_session(None).await?;
-    assert_eq!(native_compact, "");
+    assert!(native_compact.is_empty());
 
     let handoff_summary = started
         .handle

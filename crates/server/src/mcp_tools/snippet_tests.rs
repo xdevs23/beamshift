@@ -991,9 +991,6 @@ async fn add_snippet_validates_content_and_source_limits() -> Result<(), Snippet
         Err(ToolCallError::Snippet(TaskSnippetRejection::SourceTooLong))
     ));
 
-    assert_eq!(
-        fx.store.load_board(&fx.project_a)?.task_snippets,
-        [] as [beamshift_core::task_snippet::TaskSnippet; 0]
-    );
+    assert!(fx.store.load_board(&fx.project_a)?.task_snippets.is_empty());
     Ok(())
 }

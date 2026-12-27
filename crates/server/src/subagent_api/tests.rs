@@ -685,10 +685,7 @@ async fn get_subagent_detail_returns_live_blocks_streaming_tails_and_submitted_r
         done_detail.subagent.status,
         ManagerSubagentStatus::Completed
     );
-    assert_eq!(
-        done_detail.streaming_tails,
-        [] as [beamshift_contracts::ManagerStreamingTailDto; 0]
-    );
+    assert!(done_detail.streaming_tails.is_empty());
     assert_eq!(
         done_detail.result_summary.as_deref(),
         Some("Latency verified")
@@ -714,10 +711,7 @@ async fn stop_subagent_transitions_to_stopped_and_rejects_already_terminal()
         "Long running task",
     )?;
     let initial_topics = server.drain_bus_topics();
-    assert_eq!(
-        initial_topics,
-        [] as [beamshift_core::change::ChangeTopic; 0]
-    );
+    assert!(initial_topics.is_empty());
 
     let stop_path = format!(
         "/api/projects/{}/manager/conversations/{}/subagents/{}/stop",

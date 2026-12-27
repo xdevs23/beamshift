@@ -597,7 +597,7 @@ async fn etag_weakening_and_vary_merging_follow_rfc9110() -> Result<(), Box<dyn 
         Some(&HeaderValue::from_static("Origin, Accept-Encoding"))
     );
     assert_eq!(headers.get_all(header::VARY).iter().count(), 1);
-    assert_ne!(gunzip(&wire_body)?, [] as [u8; 0]);
+    assert!(!gunzip(&wire_body)?.is_empty());
 
     let (status, headers, _) = server.send(Method::GET, "/api/etag-strong", None).await?;
     assert_eq!(status, StatusCode::OK);
@@ -628,7 +628,7 @@ async fn etag_weakening_and_vary_merging_follow_rfc9110() -> Result<(), Box<dyn 
         Some(&HeaderValue::from_static("Origin, Accept-Encoding"))
     );
     assert_eq!(headers.get_all(header::VARY).iter().count(), 1);
-    assert_ne!(gunzip(&wire_body)?, [] as [u8; 0]);
+    assert!(!gunzip(&wire_body)?.is_empty());
 
     let (status, headers, wire_body) = server
         .send(Method::GET, "/api/vary-star", Some("gzip"))
@@ -643,7 +643,7 @@ async fn etag_weakening_and_vary_merging_follow_rfc9110() -> Result<(), Box<dyn 
         Some(&HeaderValue::from_static("*"))
     );
     assert_eq!(headers.get_all(header::VARY).iter().count(), 1);
-    assert_ne!(gunzip(&wire_body)?, [] as [u8; 0]);
+    assert!(!gunzip(&wire_body)?.is_empty());
 
     server.stop().await
 }

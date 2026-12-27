@@ -438,12 +438,13 @@ fn crud_filtering_pause_resume_and_delete() -> Result<(), ScheduleTestError> {
             .len(),
         2
     );
-    assert_eq!(
-        store.list_schedules(&ScheduleFilter {
-            project_id: Some(project_b),
-            ..ScheduleFilter::default()
-        })?,
-        [] as [beamshift_core::schedule::Schedule; 0]
+    assert!(
+        store
+            .list_schedules(&ScheduleFilter {
+                project_id: Some(project_b),
+                ..ScheduleFilter::default()
+            })?
+            .is_empty()
     );
     assert_eq!(
         store.list_schedules(&ScheduleFilter {
@@ -607,10 +608,7 @@ fn claim_due_handles_once_max_fires_and_misfire_policies() -> Result<(), Schedul
     assert_eq!(claimed_once.claimed[0].schedule.fire_count, 1);
 
     let repeat_claim = store.claim_due_schedules(once_at + 1_000, 10)?;
-    assert_eq!(
-        repeat_claim.claimed,
-        [] as [beamshift_core::schedule::ClaimedSchedule; 0]
-    );
+    assert!(repeat_claim.claimed.is_empty());
     assert_eq!(repeat_claim.skipped_misfires, 0);
 
     let skip_sched = store.create_schedule(&wake_schedule_input(
@@ -847,10 +845,7 @@ fn skipped_misfire_prevents_prior_run_failure_replay() -> Result<(), ScheduleTes
 
     let misfire_now = second_due + 2 * 60_000 + 5_000;
     let misfire_claim = store.claim_due_schedules(misfire_now, 10)?;
-    assert_eq!(
-        misfire_claim.claimed,
-        [] as [beamshift_core::schedule::ClaimedSchedule; 0]
-    );
+    assert!(misfire_claim.claimed.is_empty());
     assert_eq!(misfire_claim.skipped_misfires, 1);
 
     let after_misfire = store
@@ -968,22 +963,24 @@ fn move_conversation_updates_schedule_project_and_forks_do_not_copy_schedules()
     })?;
 
     let same_project_fork = store.fork_conversation(conv.id)?;
-    assert_eq!(
-        store.list_schedules(&ScheduleFilter {
-            conversation_id: Some(same_project_fork.id),
-            ..ScheduleFilter::default()
-        })?,
-        [] as [beamshift_core::schedule::Schedule; 0]
+    assert!(
+        store
+            .list_schedules(&ScheduleFilter {
+                conversation_id: Some(same_project_fork.id),
+                ..ScheduleFilter::default()
+            })?
+            .is_empty()
     );
 
     let cross_project_fork =
         store.fork_conversation_to_project(&source_project, conv.id, &target_project)?;
-    assert_eq!(
-        store.list_schedules(&ScheduleFilter {
-            conversation_id: Some(cross_project_fork.id),
-            ..ScheduleFilter::default()
-        })?,
-        [] as [beamshift_core::schedule::Schedule; 0]
+    assert!(
+        store
+            .list_schedules(&ScheduleFilter {
+                conversation_id: Some(cross_project_fork.id),
+                ..ScheduleFilter::default()
+            })?
+            .is_empty()
     );
 
     let moved = store.move_conversation(&source_project, conv.id, &target_project)?;

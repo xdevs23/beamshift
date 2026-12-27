@@ -275,10 +275,7 @@ mod tests {
             .map(|entry| entry.harness.as_str())
             .collect();
         assert_eq!(consent_ids, descriptor_ids);
-        assert_ne!(
-            consents,
-            [] as [beamshift_contracts::HarnessConsentEntryDto; 0]
-        );
+        assert!(!consents.is_empty());
 
         let entrypoints = policy.terminal_entrypoints();
         assert_eq!(

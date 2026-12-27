@@ -272,14 +272,16 @@ fn LinkContextMenuSurface(
                 menu.with(|current| {
                     current
                         .as_ref()
-                        .map_or_default(|item| format!("{:.2}px", item.left_px))
+                        .map(|item| format!("{:.2}px", item.left_px))
+                        .unwrap_or_default()
                 })
             }
             style:--ctx-y=move || {
                 menu.with(|current| {
                     current
                         .as_ref()
-                        .map_or_default(|item| format!("{:.2}px", item.top_px))
+                        .map(|item| format!("{:.2}px", item.top_px))
+                        .unwrap_or_default()
                 })
             }
         >

@@ -1138,7 +1138,9 @@ fn build_milestone_label(ctx: &PresentationContext<'_>) -> String {
 
 fn build_tool_summary(ctx: &PresentationContext<'_>) -> String {
     match ctx.kind {
-        ManagerToolKind::FileRead | ManagerToolKind::Edit => ctx.path.map_or_default(str::to_owned),
+        ManagerToolKind::FileRead | ManagerToolKind::Edit => {
+            ctx.path.map(str::to_owned).unwrap_or_default()
+        }
         ManagerToolKind::Schema => ctx.path.map_or_else(String::new, |p| {
             schema_display_path(p, ctx.mcp_schema_prefixes).to_owned()
         }),
@@ -1148,7 +1150,7 @@ fn build_tool_summary(ctx: &PresentationContext<'_>) -> String {
             (None, Some(path)) => path.to_owned(),
             (None, None) => String::new(),
         },
-        ManagerToolKind::Command => ctx.command.map_or_default(first_line_owned),
+        ManagerToolKind::Command => ctx.command.map(first_line_owned).unwrap_or_default(),
         ManagerToolKind::BoardRead => {
             match (ctx.board_tool, display_task_key(ctx.task_key, ctx.task_id)) {
                 (Some(BoardTool::GetTask), Some(key)) => format!("Task {key}"),
@@ -1191,12 +1193,17 @@ fn build_tool_summary(ctx: &PresentationContext<'_>) -> String {
                 },
             }
         }
-        ManagerToolKind::Web => ctx.query.or(ctx.url).map_or_default(first_line_owned),
+        ManagerToolKind::Web => ctx
+            .query
+            .or(ctx.url)
+            .map(first_line_owned)
+            .unwrap_or_default(),
         ManagerToolKind::BoardWrite => build_milestone_summary(ctx),
         ManagerToolKind::Think => ctx
             .description
             .or(ctx.title)
-            .map_or_default(first_line_owned),
+            .map(first_line_owned)
+            .unwrap_or_default(),
         ManagerToolKind::Other | ManagerToolKind::Unknown => {
             if let Some(title) = ctx.title {
                 first_line_owned(title)

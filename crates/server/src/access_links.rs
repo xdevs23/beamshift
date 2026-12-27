@@ -209,7 +209,7 @@ mod tests {
         assert_eq!(owner_link.label.as_deref(), Some("Laptop"));
         assert!(owner_link.single_use);
         assert!(owner_link.expires_at.is_some());
-        assert_ne!(owner_secret.expose_secret(), "");
+        assert!(!owner_secret.expose_secret().is_empty());
 
         let (by_name, _) = mint_access_link(store, "reviewer", None, LinkLifetime::Permanent)?;
         assert_eq!(by_name.role_id, custom.id);

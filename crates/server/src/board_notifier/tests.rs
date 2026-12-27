@@ -456,10 +456,7 @@ async fn pm_self_comment_advances_cursor_without_wake_or_block()
         .get_conversation(conv.id)?
         .ok_or(BoardNotifierTestError::MissingConversation(conv.id))?;
     assert_eq!(updated.board_notifications_cursor, cursor_after_self);
-    assert_eq!(
-        fx.store.list_blocks(conv.id)?,
-        [] as [beamshift_core::ledger::Block; 0]
-    );
+    assert!(fx.store.list_blocks(conv.id)?.is_empty());
     assert!(fx.wake_rx.try_recv().is_err());
 
     fx.finish().await
@@ -490,10 +487,7 @@ async fn comment_while_running_is_deferred_until_idle_notification()
         .get_conversation(conv.id)?
         .ok_or(BoardNotifierTestError::MissingConversation(conv.id))?;
     assert_eq!(still_running.board_notifications_cursor, initial_cursor);
-    assert_eq!(
-        fx.store.list_blocks(conv.id)?,
-        [] as [beamshift_core::ledger::Block; 0]
-    );
+    assert!(fx.store.list_blocks(conv.id)?.is_empty());
 
     fx.runner.forget_conversation(conv.id);
     assert!(!fx.runner.is_turn_running(conv.id));
@@ -592,10 +586,7 @@ async fn disable_suppresses_delivery_and_reenable_snapshots_cursor_without_repla
     fx.post_user_comment(task_id, "Old comment while disabled")?;
     fx.sync_pass_via_sentinel(sentinel_task, sentinel_conv.id, "sync disabled")
         .await?;
-    assert_eq!(
-        fx.store.list_blocks(conv.id)?,
-        [] as [beamshift_core::ledger::Block; 0]
-    );
+    assert!(fx.store.list_blocks(conv.id)?.is_empty());
 
     let reenabled = fx
         .store
@@ -608,10 +599,7 @@ async fn disable_suppresses_delivery_and_reenable_snapshots_cursor_without_repla
     fx.board_notify.notify_one();
     fx.sync_pass_via_sentinel(sentinel_task, sentinel_conv.id, "sync after reenable")
         .await?;
-    assert_eq!(
-        fx.store.list_blocks(conv.id)?,
-        [] as [beamshift_core::ledger::Block; 0]
-    );
+    assert!(fx.store.list_blocks(conv.id)?.is_empty());
 
     fx.post_user_comment(task_id, "Fresh comment after re-enable")?;
     fx.bus.push(ChangeSignal::new(ChangeTopic::Board));
@@ -750,10 +738,7 @@ async fn latched_runner_skips_board_notification_delivery() -> Result<(), BoardN
         .get_conversation(conv.id)?
         .ok_or(BoardNotifierTestError::MissingConversation(conv.id))?;
     assert_eq!(still_latched.board_notifications_cursor, initial_cursor);
-    assert_eq!(
-        fx.store.list_blocks(conv.id)?,
-        [] as [beamshift_core::ledger::Block; 0]
-    );
+    assert!(fx.store.list_blocks(conv.id)?.is_empty());
     assert!(fx.wake_rx.try_recv().is_err());
 
     fx.runner.unlatch();
@@ -835,10 +820,10 @@ async fn rejecting_draft_wakes_owning_pm_with_full_feedback_when_board_notificat
         refreshed_author.board_notifications_cursor,
         author_initial_cursor
     );
-    assert_eq!(
+    assert!(
         fx.store
-            .list_pending_draft_rejections_for_conversation(pm_author.id)?,
-        [] as [beamshift_core::board_draft::PendingDraftRejection; 0]
+            .list_pending_draft_rejections_for_conversation(pm_author.id)?
+            .is_empty()
     );
 
     let primary_blocks = fx.store.list_blocks(pm_primary.id)?;
@@ -912,10 +897,10 @@ async fn rejecting_draft_for_enabled_pm_emits_single_deduplicated_notification_w
         refreshed.board_notifications_cursor,
         fx.store.latest_board_event_cursor(&project_id)?
     );
-    assert_eq!(
+    assert!(
         fx.store
-            .list_pending_draft_rejections_for_conversation(pm.id)?,
-        [] as [beamshift_core::board_draft::PendingDraftRejection; 0]
+            .list_pending_draft_rejections_for_conversation(pm.id)?
+            .is_empty()
     );
     assert_eq!(
         flush_board_notifications_for_conversation(
@@ -999,10 +984,7 @@ async fn draft_rejection_during_active_turn_is_deferred_until_idle_when_disabled
             fx.runner.forget_conversation(woken);
         }
     }
-    assert_eq!(
-        fx.store.list_blocks(pm.id)?,
-        [] as [beamshift_core::ledger::Block; 0]
-    );
+    assert!(fx.store.list_blocks(pm.id)?.is_empty());
     assert_eq!(
         fx.store
             .list_pending_draft_rejections_for_conversation(pm.id)?
@@ -1099,10 +1081,10 @@ async fn draft_rejection_while_stopped_waits_for_resume_flush_even_when_disabled
         ));
     };
     assert!(markdown.contains(feedback));
-    assert_eq!(
+    assert!(
         fx.store
-            .list_pending_draft_rejections_for_conversation(pm.id)?,
-        [] as [beamshift_core::board_draft::PendingDraftRejection; 0]
+            .list_pending_draft_rejections_for_conversation(pm.id)?
+            .is_empty()
     );
 
     fx.finish().await
@@ -1159,10 +1141,7 @@ async fn approve_dismiss_and_unowned_draft_rejections_do_not_notify_disabled_pm(
     fx.sync_pass_via_sentinel(sentinel_task, sentinel_conv.id, "sync non-notifying drafts")
         .await?;
 
-    assert_eq!(
-        fx.store.list_blocks(pm.id)?,
-        [] as [beamshift_core::ledger::Block; 0]
-    );
+    assert!(fx.store.list_blocks(pm.id)?.is_empty());
     assert!(fx.wake_rx.try_recv().is_err());
 
     fx.finish().await
@@ -1269,10 +1248,10 @@ async fn rejected_draft_beyond_page_limit_keeps_accurate_remaining_count_and_del
         .get_conversation(pm.id)?
         .ok_or(BoardNotifierTestError::MissingConversation(pm.id))?;
     assert_eq!(refreshed.board_notifications_cursor, latest_cursor);
-    assert_eq!(
+    assert!(
         fx.store
-            .list_pending_draft_rejections_for_conversation(pm.id)?,
-        [] as [beamshift_core::board_draft::PendingDraftRejection; 0]
+            .list_pending_draft_rejections_for_conversation(pm.id)?
+            .is_empty()
     );
 
     let blocks = fx.store.list_blocks(pm.id)?;
@@ -1354,10 +1333,10 @@ async fn filtered_empty_board_page_with_pending_rejection_delivers_rejection_and
         .get_conversation(pm.id)?
         .ok_or(BoardNotifierTestError::MissingConversation(pm.id))?;
     assert_eq!(refreshed.board_notifications_cursor, self_event_cursor);
-    assert_eq!(
+    assert!(
         fx.store
-            .list_pending_draft_rejections_for_conversation(pm.id)?,
-        [] as [beamshift_core::board_draft::PendingDraftRejection; 0]
+            .list_pending_draft_rejections_for_conversation(pm.id)?
+            .is_empty()
     );
 
     let blocks = fx.store.list_blocks(pm.id)?;
@@ -1434,10 +1413,10 @@ async fn pre_cursor_pending_rejection_with_newer_board_changes_expands_from_curs
         .get_conversation(pm.id)?
         .ok_or(BoardNotifierTestError::MissingConversation(pm.id))?;
     assert_eq!(refreshed.board_notifications_cursor, latest_cursor);
-    assert_eq!(
+    assert!(
         fx.store
-            .list_pending_draft_rejections_for_conversation(pm.id)?,
-        [] as [beamshift_core::board_draft::PendingDraftRejection; 0]
+            .list_pending_draft_rejections_for_conversation(pm.id)?
+            .is_empty()
     );
 
     let blocks = fx.store.list_blocks(pm.id)?;

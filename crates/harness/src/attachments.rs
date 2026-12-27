@@ -461,7 +461,7 @@ mod tests {
             prepare_turn_attachments(&ws.cwd, std::slice::from_ref(&ws.png_att), true).await;
         assert_eq!(prepared_img.images.len(), 1);
         assert_eq!(prepared_img.images[0].media_type, "image/png");
-        assert_eq!(prepared_img.file_references, [] as [std::string::String; 0]);
+        assert!(prepared_img.file_references.is_empty());
         assert_eq!(compose_turn_text("", &prepared_img), "");
         assert_eq!(
             compose_turn_text("Describe this", &prepared_img),
@@ -470,10 +470,7 @@ mod tests {
 
         let prepared_disabled =
             prepare_turn_attachments(&ws.cwd, std::slice::from_ref(&ws.png_att), false).await;
-        assert_eq!(
-            prepared_disabled.images,
-            [] as [crate::attachments::EncodedImageAttachment; 0]
-        );
+        assert!(prepared_disabled.images.is_empty());
         assert_eq!(prepared_disabled.file_references.len(), 1);
 
         let mixed = vec![
@@ -491,7 +488,7 @@ mod tests {
         let prepared = prepare_turn_attachments(&ws.cwd, &mixed, true).await;
         assert_eq!(prepared.images.len(), 1);
         assert_eq!(prepared.images[0].media_type, "image/png");
-        assert_ne!(prepared.images[0].data_base64, "");
+        assert!(!prepared.images[0].data_base64.is_empty());
         assert_eq!(prepared.file_references.len(), 9);
 
         let text = compose_turn_text("Look at these", &prepared);

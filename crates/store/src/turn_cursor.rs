@@ -323,7 +323,7 @@ mod tests {
     {
         let (dir, store, project_id, conv_id, subagent_id, sub_ledger) =
             setup_fixture("beamshift-turn-cursor-schema")?;
-        assert_ne!(project_id.as_str(), "");
+        assert!(!project_id.as_str().is_empty());
         assert!(sub_ledger.as_i64() > 0);
         let conn = Connection::open(store.path())?;
 
@@ -376,7 +376,7 @@ mod tests {
     -> Result<(), TurnCursorTestError> {
         let (dir, store, project_id, conv_id, subagent_id, sub_ledger) =
             setup_fixture("beamshift-turn-cursor-ops")?;
-        assert_ne!(project_id.as_str(), "");
+        assert!(!project_id.as_str().is_empty());
         assert!(sub_ledger.as_i64() > 0);
 
         assert_eq!(store.get_manager_session_turn_cursor(conv_id)?, None);
@@ -525,7 +525,7 @@ mod tests {
             &cursor_seq_4,
         )?;
         assert!(finalized_id.as_i64() > 0);
-        assert_eq!(store.list_streaming_tails(conv_id)?, Vec::new());
+        assert!(store.list_streaming_tails(conv_id)?.is_empty());
         assert_eq!(store.list_blocks(conv_id)?.len(), 2);
         assert_eq!(
             store.get_manager_session_turn_cursor(conv_id)?,
@@ -575,7 +575,7 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(store.list_blocks(conv_without_session.id)?, Vec::new());
+        assert!(store.list_blocks(conv_without_session.id)?.is_empty());
         drop(store);
         drop(dir);
         Ok(())

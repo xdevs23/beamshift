@@ -244,14 +244,15 @@ fn certified_subject_names(
 ) -> Result<BTreeSet<SubjectName>, X509Error> {
     Ok(certificate
         .subject_alternative_name()?
-        .map_or_default(|extension| {
+        .map(|extension| {
             extension
                 .value
                 .general_names
                 .iter()
                 .filter_map(SubjectName::from_general_name)
                 .collect()
-        }))
+        })
+        .unwrap_or_default())
 }
 
 struct GeneratedCertificate {

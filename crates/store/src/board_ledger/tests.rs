@@ -1883,9 +1883,10 @@ fn migration_v47_migrates_legacy_board_data_cursors_and_drops_legacy_tables()
         .get_conversation(ConversationId::new(40))?
         .ok_or("missing conversation 40")?;
     assert_eq!(conv.board_notifications_cursor, board.latest_cursor);
-    assert_eq!(
-        store.list_board_events_since(&project_id, conv.board_notifications_cursor, 50)?,
-        [] as [beamshift_core::board_event::BoardEvent; 0]
+    assert!(
+        store
+            .list_board_events_since(&project_id, conv.board_notifications_cursor, 50)?
+            .is_empty()
     );
 
     let empty_conv = store
@@ -2011,10 +2012,7 @@ fn migration_v47_preserves_unread_pm_events_real_actors_and_sequence_floor()
     assert_eq!(store.board_legacy_cursor_ceiling()?, 200);
 
     let all_entries = store.read_all_entries(&proj)?;
-    assert_ne!(
-        all_entries,
-        [] as [beamshift_core::board_ledger::BoardEntry; 0]
-    );
+    assert!(!all_entries.is_empty());
     assert!(all_entries.iter().all(|entry| entry.row_id.as_i64() > 200));
 
     let all_events = store.list_board_events_since(&proj, 0, 100)?;
@@ -2063,9 +2061,10 @@ fn migration_v47_preserves_unread_pm_events_real_actors_and_sequence_floor()
         caught_up.board_notifications_cursor,
         store.latest_board_event_cursor(&proj)?
     );
-    assert_eq!(
-        store.list_board_events_since(&proj, caught_up.board_notifications_cursor, 50)?,
-        [] as [beamshift_core::board_event::BoardEvent; 0]
+    assert!(
+        store
+            .list_board_events_since(&proj, caught_up.board_notifications_cursor, 50)?
+            .is_empty()
     );
 
     let behind_early = store
@@ -2427,7 +2426,7 @@ fn assert_cache_external_writes_and_events(
         let page_2 = cache.list_events_since_in_tx(&tx, proj_a, page_1[0].seq, 10)?;
         assert_eq!(page_2, vec![all_events[1].clone()]);
         let empty = cache.list_events_since_in_tx(&tx, proj_a, all_events[1].seq, 10)?;
-        assert_eq!(empty, [] as [beamshift_core::board_event::BoardEvent; 0]);
+        assert!(empty.is_empty());
 
         let entries = store.read_all_entries(proj_a)?;
         let derived = derive_board_events_since(proj_a.clone(), &entries, BoardRowId::ZERO, 10)?;
@@ -2448,10 +2447,7 @@ fn assert_cache_external_writes_and_events(
     {
         let tx = conn_1.transaction()?;
         let beta_deleted = cache.sync_fold_in_tx(&tx, proj_b)?;
-        assert_eq!(
-            beta_deleted.visible_tasks(),
-            [] as [beamshift_core::board::Task; 0]
-        );
+        assert!(beta_deleted.visible_tasks().is_empty());
         assert_eq!(beta_deleted.latest_row_id(), BoardRowId::ZERO);
     }
     Ok(())

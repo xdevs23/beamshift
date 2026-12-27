@@ -45,7 +45,7 @@ pub async fn check_auth(
     let harness = parse_registered_harness(&context, &raw_harness)?;
     ensure_harness_consent_allowed(&context, &harness).await?;
 
-    let request = payload.map_or_default(|Json(body)| body);
+    let request = payload.map(|Json(body)| body).unwrap_or_default();
     let provider = validate_login_provider(request.provider.as_deref())?;
     let model = validate_check_model(request.model.as_deref())?;
     let can_run_host_login = session.allows_untargeted(Permission::HostHarnessesManage);
@@ -756,21 +756,25 @@ mod tests {
                 Some(RpcResponse::OpenedTab(meta))
             }
             Some(ClientHello::Rpc(RpcRequest::ListTabs { project_id })) => {
-                let tabs = live_tabs.lock().ok().map_or_default(|guard| {
-                    guard
-                        .values()
-                        .filter(|meta| {
-                            project_id.as_deref().is_none_or(|pid| {
-                                matches!(
-                                    &meta.owner,
-                                    TabOwnerWire::Project { project_id: owner_pid }
-                                        if owner_pid == pid
-                                )
+                let tabs = live_tabs
+                    .lock()
+                    .ok()
+                    .map(|guard| {
+                        guard
+                            .values()
+                            .filter(|meta| {
+                                project_id.as_deref().is_none_or(|pid| {
+                                    matches!(
+                                        &meta.owner,
+                                        TabOwnerWire::Project { project_id: owner_pid }
+                                            if owner_pid == pid
+                                    )
+                                })
                             })
-                        })
-                        .cloned()
-                        .collect()
-                });
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 Some(RpcResponse::Tabs(tabs))
             }
             Some(ClientHello::Rpc(RpcRequest::GetTab { tab_id })) => {
@@ -975,7 +979,7 @@ mod tests {
         }
         assert_eq!(fixture.auth_checks.load(Ordering::SeqCst), 1);
         let convs = fixture.context.store.list_conversations(&project.id)?;
-        assert_eq!(convs, [] as [beamshift_core::ledger::Conversation; 0]);
+        assert!(convs.is_empty());
         fixture.shutdown().await;
         Ok(())
     }
@@ -1146,7 +1150,7 @@ mod tests {
         .await
         .map_err(|err| format!("{}: {}", err.error_code(), err.message()))?;
         assert_eq!(status, StatusCode::CREATED);
-        assert_ne!(opened.id, "");
+        assert!(!opened.id.is_empty());
 
         let specs = fixture
             .opened_specs

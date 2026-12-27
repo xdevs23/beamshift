@@ -452,10 +452,7 @@ mod tests {
             entries: vec![rename_only],
         };
         assert!(!allowlist.is_discovered_enabled(&cc, "claude-opus-4-6"));
-        assert_eq!(
-            apply_model_curation(&discovered, &allowlist),
-            [] as [crate::manager_catalog::CatalogModel; 0]
-        );
+        assert!(apply_model_curation(&discovered, &allowlist).is_empty());
 
         let display = apply_model_display_metadata(&discovered, &allowlist);
         assert_eq!(display.len(), 1);

@@ -57,6 +57,10 @@ use tracing::{error, warn};
 
 pub use pagination::pagination_routes;
 use pagination::read_consistent_active_tail;
+pub(crate) use pagination::{
+    ConversationReadScope, ConversationTailRequest, PaginationApiState,
+    load_conversation_tail_for_kind,
+};
 use recover::derive_conversation_recovery;
 pub use recover::recover_routes;
 pub use title::title_routes;

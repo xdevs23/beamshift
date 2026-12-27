@@ -6,8 +6,9 @@ use std::rc::Rc;
 use std::task::{Poll, Waker};
 
 use beamshift_contracts::{
-    DraftScopeKindWire, ManagerAttachmentUploadResponse, PutServerDraftRequest,
-    PutServerDraftResponse, ServerDraftConflictResponse, ServerDraftDto, ServerDraftQuoteDto,
+    DraftScopeKindWire, GetServerDraftResponse, ManagerAttachmentUploadResponse,
+    PutServerDraftRequest, PutServerDraftResponse, ServerDraftConflictResponse, ServerDraftDto,
+    ServerDraftQuoteDto,
 };
 use leptos::html::{Div, Textarea};
 use leptos::prelude::*;
@@ -23,11 +24,14 @@ use web_sys::{
 use crate::api::{self, ClientApiError, PutServerDraftOutcome};
 use crate::chat_role::ChatSurfaceRole;
 use crate::client_state::PersistedStagedAttachment;
+use crate::socket::{DraftSubGuard, ServerSocketLifecycle};
 
 mod send_clear;
+mod transport;
 
 use send_clear::{RemoteDraftReview, SendClearLedger};
 pub use send_clear::{SendClearFollowUp, SendClearOutcome, SendClearToken};
+pub use transport::install_draft_socket;
 
 pub const DRAFT_DEBOUNCE_MS: u64 = 250;
 pub const DRAFT_MAX_WAIT_MS: u64 = 1_000;
@@ -1229,6 +1233,8 @@ pub struct DraftSyncController {
     timer: StoredValue<DraftDebounceTimer, LocalStorage>,
     fetch_retry_timer: StoredValue<DraftDebounceTimer, LocalStorage>,
     generation: StoredValue<u64>,
+    subscription: StoredValue<Option<DraftSubGuard>, LocalStorage>,
+    push_during_save: StoredValue<Option<GetServerDraftResponse>, LocalStorage>,
     local_body: RwSignal<String>,
     synced_body: RwSignal<String>,
     local_title: RwSignal<String>,
@@ -1253,6 +1259,8 @@ impl DraftSyncController {
             timer: StoredValue::new_local(DraftDebounceTimer::new()),
             fetch_retry_timer: StoredValue::new_local(DraftDebounceTimer::new()),
             generation: StoredValue::new(0_u64),
+            subscription: StoredValue::new_local(None),
+            push_during_save: StoredValue::new_local(None),
             local_body: RwSignal::new(String::new()),
             synced_body: RwSignal::new(String::new()),
             local_title: RwSignal::new(String::new()),
@@ -1282,18 +1290,100 @@ impl DraftSyncController {
             if let Some((prev_scope, prev_num)) = prev_rev
                 && prev_scope == scope
                 && prev_num != rev
+                && !controller.receives_pushes()
             {
                 controller.fetch_remote_current();
             }
             (scope, rev)
         });
+        let reconnect_effect = use_context::<ServerSocketLifecycle>().map(|lifecycle| {
+            Effect::new(move |previous: Option<u64>| {
+                let rev = lifecycle.reconnected_rev.get();
+                if previous.is_some_and(|seen| seen != rev) {
+                    controller.retry_unsaved();
+                }
+                rev
+            })
+        });
         on_cleanup(move || {
             unregister_dirty_flusher(flusher_id);
             target_effect.stop();
             ws_effect.stop();
+            if let Some(effect) = reconnect_effect {
+                effect.stop();
+            }
             controller.flush_unmount();
         });
         controller
+    }
+
+    fn receives_pushes(self) -> bool {
+        self.subscription
+            .try_with_value(|guard| guard.as_ref().is_some_and(DraftSubGuard::is_live))
+            .unwrap_or(false)
+    }
+
+    fn retry_unsaved(self) {
+        let refused = self
+            .last_put_error
+            .try_with_value(|error| {
+                error
+                    .as_ref()
+                    .is_some_and(ClientApiError::is_permanent_client_error)
+            })
+            .unwrap_or(false);
+        if !refused {
+            self.flush_now();
+        }
+    }
+
+    fn follow_target(self, target: Option<&DraftSyncTarget>) {
+        if self.subscription.is_disposed() || self.push_during_save.is_disposed() {
+            return;
+        }
+        self.push_during_save.set_value(None);
+        self.subscription.set_value(None);
+        self.subscription.set_value(target.and_then(|target| {
+            let followed = target.clone();
+            transport::subscribe(
+                target,
+                Rc::new(move |pushed| self.accept_push(&followed, pushed)),
+            )
+        }));
+    }
+
+    fn accept_push(self, target: &DraftSyncTarget, pushed: GetServerDraftResponse) {
+        let Some(cell) = self.machine.try_with_value(Rc::clone) else {
+            return;
+        };
+        let (is_followed, is_in_flight, synced_revision) = {
+            let machine = cell.borrow();
+            (
+                machine.active_target() == Some(target),
+                machine.is_in_flight(),
+                machine.synced_revision(),
+            )
+        };
+        if !is_followed || is_outdated_push(synced_revision, pushed.revision) {
+            return;
+        }
+        if is_in_flight {
+            if !self.push_during_save.is_disposed() {
+                self.push_during_save.set_value(Some(pushed));
+            }
+            return;
+        }
+        self.apply_remote(target.clone(), &pushed);
+    }
+
+    fn accept_push_held_during_save(self, target: &DraftSyncTarget) {
+        let held = self
+            .push_during_save
+            .try_update_value(Option::take)
+            .flatten();
+        if let Some(pushed) = held {
+            self.accept_push(target, pushed);
+        }
     }
 
     fn active_target(self) -> Option<DraftSyncTarget> {
@@ -1378,7 +1468,7 @@ impl DraftSyncController {
                 .update_value(|controls| controls.retain(|open| !Rc::ptr_eq(open, &control)));
         }
         if self.generation.try_get_value() != Some(epoch) {
-            self.finish_detached_in_flight(target, &control, &payload, outcome.ok().as_ref())
+            self.finish_detached_in_flight(&target, &control, &payload, outcome.ok().as_ref())
                 .await;
             return;
         }
@@ -1700,6 +1790,9 @@ impl DraftSyncController {
             for control in detached_put.into_iter().chain(detached_keepalives) {
                 control.borrow_mut().cleared_by_send = cell.borrow_mut().track_pending_clear();
             }
+            if !self.push_during_save.is_disposed() {
+                self.push_during_save.set_value(None);
+            }
             self.sync_signals_from_machine(&cell.borrow());
         }
         self.wake_flush_waiters();
@@ -1733,6 +1826,7 @@ impl DraftSyncController {
             self.sync_signals_from_machine(&cell.borrow());
         }
         self.wake_flush_waiters();
+        self.follow_target(next.as_ref());
         if let Some(target) = next {
             self.spawn_fetch(target, next_epoch, true);
         }
@@ -1774,6 +1868,7 @@ impl DraftSyncController {
     }
 
     fn spawn_fetch(self, target: DraftSyncTarget, epoch: u64, is_initial: bool) {
+        let revision_at_start = self.synced_revision();
         spawn_local(async move {
             let outcome = api::fetch_server_draft(
                 target.project_id.as_deref(),
@@ -1787,7 +1882,7 @@ impl DraftSyncController {
             let fetched = match outcome {
                 Ok(resp) => resp,
                 Err(err) => {
-                    let awaits_remote = is_initial
+                    let awaits_remote = (is_initial && !self.receives_pushes())
                         || self
                             .machine
                             .try_with_value(|cell| cell.borrow().needs_remote_refetch())
@@ -1801,6 +1896,9 @@ impl DraftSyncController {
             let Some(cell) = self.machine.try_with_value(Rc::clone) else {
                 return;
             };
+            if is_overtaken_fetch(revision_at_start, self.synced_revision(), fetched.revision) {
+                return;
+            }
             if fetched.draft.is_some() {
                 remove_legacy_local_draft(&target);
             } else if is_initial && let Some(legacy) = read_legacy_local_draft(&target) {
@@ -1815,40 +1913,47 @@ impl DraftSyncController {
                 }
             }
 
-            let remote_snapshot = fetched.draft.as_ref().map(DraftSnapshot::from_dto);
-            let update_payload =
-                fetched
-                    .draft
-                    .as_ref()
-                    .zip(remote_snapshot.as_ref())
-                    .map(|(dto, snapshot)| RemoteDraftUpdate {
-                        snapshot: snapshot.clone(),
-                        attachments: dto.attachments.clone(),
-                        updated_at: dto.updated_at,
-                    });
-            let outcome = cell
-                .borrow_mut()
-                .apply_remote_snapshot(remote_snapshot.as_ref(), fetched.revision);
-            match outcome {
-                RemoteDraftOutcome::Applied => {
-                    self.sync_signals_from_machine(&cell.borrow());
-                    if let Some(Some(hook)) = self.on_remote.try_with_value(Clone::clone) {
-                        hook(update_payload);
-                    }
-                }
-                RemoteDraftOutcome::Ignored => {
-                    if !self.is_composing.is_disposed()
-                        && self.is_composing.get_untracked()
-                        && !self.deferred_remote_attachments.is_disposed()
-                    {
-                        self.deferred_remote_attachments.set_value(update_payload);
-                    }
-                }
-                RemoteDraftOutcome::DiscardSentDraft { revision } => {
-                    delete_server_draft_bg(target, Some(revision));
+            self.apply_remote(target, &fetched);
+        });
+    }
+
+    fn apply_remote(self, target: DraftSyncTarget, remote: &GetServerDraftResponse) {
+        let Some(cell) = self.machine.try_with_value(Rc::clone) else {
+            return;
+        };
+        let remote_snapshot = remote.draft.as_ref().map(DraftSnapshot::from_dto);
+        let update_payload =
+            remote
+                .draft
+                .as_ref()
+                .zip(remote_snapshot.as_ref())
+                .map(|(dto, snapshot)| RemoteDraftUpdate {
+                    snapshot: snapshot.clone(),
+                    attachments: dto.attachments.clone(),
+                    updated_at: dto.updated_at,
+                });
+        let outcome = cell
+            .borrow_mut()
+            .apply_remote_snapshot(remote_snapshot.as_ref(), remote.revision);
+        match outcome {
+            RemoteDraftOutcome::Applied => {
+                self.sync_signals_from_machine(&cell.borrow());
+                if let Some(Some(hook)) = self.on_remote.try_with_value(Clone::clone) {
+                    hook(update_payload);
                 }
             }
-        });
+            RemoteDraftOutcome::Ignored => {
+                if !self.is_composing.is_disposed()
+                    && self.is_composing.get_untracked()
+                    && !self.deferred_remote_attachments.is_disposed()
+                {
+                    self.deferred_remote_attachments.set_value(update_payload);
+                }
+            }
+            RemoteDraftOutcome::DiscardSentDraft { revision } => {
+                delete_server_draft_bg(target, Some(revision));
+            }
+        }
     }
 
     fn migrate_legacy_draft_into_controller(
@@ -1952,14 +2057,10 @@ impl DraftSyncController {
                 control.borrow_mut().keepalive_payload = None;
                 outcome
             } else {
-                let expected_revision = self
-                    .machine
-                    .try_with_value(|cell| cell.borrow().expected_revision());
-                let request = build_put_request(&target, &current, expected_revision);
-                api::put_server_draft(target.project_id.as_deref(), &request).await
+                self.save_current(&target, epoch, &current, &control).await
             };
             if self.generation.try_get_value() != Some(epoch) {
-                self.finish_detached_in_flight(target, &control, &current, outcome.ok().as_ref())
+                self.finish_detached_in_flight(&target, &control, &current, outcome.ok().as_ref())
                     .await;
                 break;
             }
@@ -1985,13 +2086,37 @@ impl DraftSyncController {
         }
         if self.generation.try_get_value() == Some(epoch) && !self.in_flight_control.is_disposed() {
             self.in_flight_control.set_value(None);
+            self.accept_push_held_during_save(&target);
         }
         self.wake_flush_waiters();
     }
 
+    async fn save_current(
+        self,
+        target: &DraftSyncTarget,
+        epoch: u64,
+        payload: &DraftSnapshot,
+        control: &SharedInFlightControl,
+    ) -> Result<PutServerDraftOutcome, ClientApiError> {
+        let project_id = target.project_id.as_deref();
+        let expected_revision = self
+            .machine
+            .try_with_value(|cell| cell.borrow().expected_revision());
+        let request = build_put_request(target, payload, expected_revision);
+        let outcome = transport::save_or_fail_fast(project_id, &request).await;
+        let is_last_attempt = self.generation.try_get_value() != Some(epoch) && {
+            let control = control.borrow();
+            control.handoff.is_none() && control.cleared_by_send.is_none()
+        };
+        if is_last_attempt && outcome == Err(ClientApiError::Network) {
+            return transport::save_or_retry_over_http(project_id, &request).await;
+        }
+        outcome
+    }
+
     async fn finish_detached_in_flight(
         self,
-        target: DraftSyncTarget,
+        target: &DraftSyncTarget,
         control: &SharedInFlightControl,
         payload: &DraftSnapshot,
         outcome: Option<&PutServerDraftOutcome>,
@@ -2005,7 +2130,7 @@ impl DraftSyncController {
                 PutServerDraftOutcome::Saved(saved) => saved_revision(saved),
                 PutServerDraftOutcome::Conflict(conflict) => conflict.revision,
             });
-            persist_chained_handoff(&target, latest, server_revision).await;
+            persist_chained_handoff(target, latest, server_revision).await;
         }
         if let Some(token) = cleared_by_send {
             let discard = outcome.and_then(|settled| {
@@ -2020,13 +2145,7 @@ impl DraftSyncController {
                     })
             });
             if let Some(revision) = discard
-                && let Err(err) = api::delete_server_draft(
-                    target.project_id.as_deref(),
-                    target.scope_kind,
-                    &target.target_id,
-                    Some(revision),
-                )
-                .await
+                && let Err(err) = transport::delete_or_retry_over_http(target, Some(revision)).await
             {
                 leptos::logging::warn!("post-clear stale draft cleanup failed: {err}");
             }
@@ -2161,6 +2280,14 @@ impl DraftSyncController {
     }
 }
 
+fn is_outdated_push(synced: Option<i64>, pushed: Option<i64>) -> bool {
+    pushed.is_some() && pushed < synced
+}
+
+fn is_overtaken_fetch(at_start: Option<i64>, now: Option<i64>, fetched: Option<i64>) -> bool {
+    now != at_start && fetched < now
+}
+
 fn saved_revision(saved: &PutServerDraftResponse) -> Option<i64> {
     saved
         .revision
@@ -2182,14 +2309,16 @@ async fn persist_chained_handoff(
         quotes: normalized.quotes,
         expected_revision: saved_revision,
     };
-    match api::put_server_draft(target.project_id.as_deref(), &req).await {
+    match transport::save_or_retry_over_http(target.project_id.as_deref(), &req).await {
         Ok(PutServerDraftOutcome::Saved(_)) => {}
         Ok(PutServerDraftOutcome::Conflict(conflict)) => {
             let retry = PutServerDraftRequest {
                 expected_revision: conflict.revision,
                 ..req
             };
-            if let Err(err) = api::put_server_draft(target.project_id.as_deref(), &retry).await {
+            if let Err(err) =
+                transport::save_or_retry_over_http(target.project_id.as_deref(), &retry).await
+            {
                 leptos::logging::warn!("handoff draft retry failed: {err}");
             }
         }
@@ -2220,14 +2349,15 @@ fn persist_server_draft_bg_with_rev(
             quotes: normalized.quotes,
             expected_revision,
         };
-        match api::put_server_draft(target.project_id.as_deref(), &request).await {
+        match transport::save_or_retry_over_http(target.project_id.as_deref(), &request).await {
             Ok(PutServerDraftOutcome::Saved(_)) => {}
             Ok(PutServerDraftOutcome::Conflict(conflict)) => {
                 let retry = PutServerDraftRequest {
                     expected_revision: conflict.revision,
                     ..request
                 };
-                if let Err(err) = api::put_server_draft(target.project_id.as_deref(), &retry).await
+                if let Err(err) =
+                    transport::save_or_retry_over_http(target.project_id.as_deref(), &retry).await
                 {
                     leptos::logging::warn!("background draft save retry failed: {err}");
                 }
@@ -2274,7 +2404,7 @@ pub fn merge_and_persist_server_draft_bg(
                 quotes: merged.quotes.clone(),
                 expected_revision: expected_rev,
             };
-            match api::put_server_draft(target.project_id.as_deref(), &request).await {
+            match transport::save_or_retry_over_http(target.project_id.as_deref(), &request).await {
                 Ok(PutServerDraftOutcome::Conflict(conflict)) if attempt < MAX_CONFLICT_RETRIES => {
                     let current = conflict
                         .draft
@@ -2355,7 +2485,9 @@ pub fn merge_source_into_target_server_draft_bg(
                     quotes: merged.quotes.clone(),
                     expected_revision: expected_rev,
                 };
-                match api::put_server_draft(target.project_id.as_deref(), &request).await {
+                match transport::save_or_retry_over_http(target.project_id.as_deref(), &request)
+                    .await
+                {
                     Ok(PutServerDraftOutcome::Conflict(conflict))
                         if attempt < MAX_CONFLICT_RETRIES =>
                     {
@@ -2379,13 +2511,7 @@ pub fn merge_source_into_target_server_draft_bg(
         }
         if clear_source
             && source.is_valid()
-            && let Err(err) = api::delete_server_draft(
-                source.project_id.as_deref(),
-                source.scope_kind,
-                &source.target_id,
-                source_rev,
-            )
-            .await
+            && let Err(err) = transport::delete_or_retry_over_http(&source, source_rev).await
         {
             leptos::logging::warn!("background source draft clear failed: {err}");
         }
@@ -2397,14 +2523,7 @@ pub fn delete_server_draft_bg(target: DraftSyncTarget, expected_revision: Option
         return;
     }
     spawn_local(async move {
-        if let Err(err) = api::delete_server_draft(
-            target.project_id.as_deref(),
-            target.scope_kind,
-            &target.target_id,
-            expected_revision,
-        )
-        .await
-        {
+        if let Err(err) = transport::delete_or_retry_over_http(&target, expected_revision).await {
             leptos::logging::warn!("background draft delete failed: {err}");
         }
     });

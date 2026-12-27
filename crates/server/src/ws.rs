@@ -9,21 +9,28 @@ use beamshift_contracts::{
     ChangeTopic as WireTopic, ClientMessage, PROTOCOL_VERSION, ServerMessage,
 };
 use beamshift_core::access::{
-    AccessLinkId, AccessibleProjects, EffectiveRolePermissions, Permission, RoleId,
+    AccessLinkId, AccessibleProjects, AuthSessionId, EffectiveRolePermissions, Permission, RoleId,
 };
 use beamshift_core::change::{ChangeScope, ChangeSignal, ChangeTopic};
+use beamshift_core::project::ProjectId;
 use beamshift_core::store::Database;
-use beamshift_ledger::bus::AttachOutcome;
+use beamshift_ledger::bus::{AttachOutcome, PUSH_REPLAY_CAPACITY, PushEnvelope};
 use beamshift_server::build_info;
 use beamshift_store::SqliteStore;
+use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use tracing::{debug, warn};
 
 use crate::auth::AuthenticatedSession;
+use crate::drafts_api::DraftLocator;
 use crate::routes::ServerContext;
 use crate::session_sockets::{
     SessionSocketGuard, SocketPermissionCheck, register_and_verify_socket, wait_until_unix_millis,
 };
+
+mod realtime;
+
+use realtime::RealtimeSession;
 
 pub async fn upgrade(
     session: AuthenticatedSession,
@@ -45,9 +52,18 @@ pub async fn upgrade(
         role_id: session.session.role_id,
         link_id: session.session.link_id,
     };
+    let session_id = session.session.session_id;
     let expires_at = session.session.effective_expires_at();
-    upgrade
-        .on_upgrade(move |socket| serve_socket(socket, subject, expires_at, socket_guard, context))
+    upgrade.on_upgrade(move |socket| {
+        serve_socket(
+            socket,
+            subject,
+            session_id,
+            expires_at,
+            socket_guard,
+            context,
+        )
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +75,7 @@ pub(crate) struct SocketSubject {
 async fn serve_socket(
     socket: WebSocket,
     subject: SocketSubject,
+    session_id: AuthSessionId,
     expires_at: i64,
     socket_guard: SessionSocketGuard,
     context: Arc<ServerContext>,
@@ -74,83 +91,118 @@ async fn serve_socket(
         return;
     }
 
-    let (mut changes, _fresh_attach_replays_nothing) = context.bus.attach(None);
+    let (mut changes, attached) = context.bus.attach(None);
+    debug!(?attached, "WebSocket attached to the change bus");
     let mut last_seen_seq = None;
+    let mut realtime =
+        RealtimeSession::new(Arc::clone(&context), subject, session_id, stop.clone());
     let expiry = wait_until_unix_millis(expires_at);
     tokio::pin!(expiry);
 
     let handoff_notice = context.handoff_notice.clone();
     loop {
-        tokio::select! {
+        let mut batch = Vec::new();
+        let progress = tokio::select! {
+            biased;
             () = handoff_notice.cancelled() => {
                 send_restart_close(&mut sink).await;
                 break;
             }
-            () = stop.cancelled() => {
-                send_plain_close(&mut sink, "cancellation").await;
-                break;
-            }
+            () = stop.cancelled() => Err(SocketEnd::Revoked),
             () = &mut expiry => {
                 send_plain_close(&mut sink, "session expiry").await;
                 break;
             }
             incoming = stream.next() => {
-                let Some(frame_result) = incoming else {
-                    break;
-                };
-                match frame_result {
-                    Ok(Message::Text(text)) => {
-                        if handle_client_text(&mut sink, text.as_str()).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(Message::Close(_)) => break,
-                    Ok(Message::Ping(payload)) => {
-                        if sink.send(Message::Pong(payload)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(Message::Pong(_) | Message::Binary(_)) => {}
-                    Err(error) => {
-                        debug!(%error, "WebSocket read ended");
-                        break;
-                    }
-                }
+                handle_client_frame(&mut sink, &mut realtime, incoming).await
             }
-            pushed = changes.recv() => {
-                let topic = if let Some(envelope) = pushed {
-                    last_seen_seq = Some(envelope.seq);
-                    match load_live_permissions(&context.store, subject.role_id).await {
-                        LivePermissionLookup::Allowed(perms) => {
-                            if !signal_allowed_for_permissions(&envelope.event, &perms, subject) {
-                                continue;
-                            }
-                        }
-                        LivePermissionLookup::RoleMissing => {
-                            if let Err(err) = sink.send(Message::Close(None)).await {
-                                debug!(%err, "failed to close WebSocket after role removal");
-                            }
-                            break;
-                        }
-                        LivePermissionLookup::Error => continue,
-                    }
-                    map_topic(envelope.event.topic)
+            received = changes.recv_many(&mut batch, PUSH_REPLAY_CAPACITY) => {
+                if received > 0 {
+                    last_seen_seq = batch.last().map(|envelope| envelope.seq);
+                    relay_changes(&context, &mut sink, &mut realtime, &batch).await
                 } else {
                     let (reattached, outcome) = context.bus.attach(last_seen_seq);
                     changes = reattached;
                     if let AttachOutcome::Replayed { .. } = outcome {
                         continue;
                     }
-                    WireTopic::System
-                };
-                let outbound = ServerMessage::Changed { topic };
-                if send_message(&mut sink, &outbound).await.is_err() {
-                    break;
+                    resync_after_gap(&mut sink, &mut realtime).await
                 }
+            }
+        };
+        match progress {
+            Ok(()) => {}
+            Err(SocketEnd::PeerGone) => break,
+            Err(SocketEnd::Revoked) => {
+                send_plain_close(&mut sink, "access revoked").await;
+                break;
             }
         }
     }
     drop(socket_guard);
+}
+
+type SocketSink = SplitSink<WebSocket, Message>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SocketEnd {
+    PeerGone,
+    Revoked,
+}
+
+async fn handle_client_frame(
+    sink: &mut SocketSink,
+    realtime: &mut RealtimeSession,
+    incoming: Option<Result<Message, axum::Error>>,
+) -> Result<(), SocketEnd> {
+    match incoming {
+        Some(Ok(Message::Text(text))) => handle_client_text(sink, realtime, text.as_str()).await,
+        Some(Ok(Message::Ping(payload))) => sink
+            .send(Message::Pong(payload))
+            .await
+            .map_err(|_| SocketEnd::PeerGone),
+        Some(Ok(Message::Pong(_) | Message::Binary(_))) => Ok(()),
+        Some(Ok(Message::Close(_))) | None => Err(SocketEnd::PeerGone),
+        Some(Err(error)) => {
+            debug!(%error, "WebSocket read ended");
+            Err(SocketEnd::PeerGone)
+        }
+    }
+}
+
+async fn relay_changes(
+    context: &ServerContext,
+    sink: &mut SocketSink,
+    realtime: &mut RealtimeSession,
+    batch: &[PushEnvelope<ChangeSignal>],
+) -> Result<(), SocketEnd> {
+    for envelope in batch {
+        realtime.mark_changed(&envelope.event);
+    }
+    let subject = realtime.subject();
+    let permissions = match load_live_permissions(&context.store, subject.role_id).await {
+        LivePermissionLookup::Allowed(permissions) => permissions,
+        LivePermissionLookup::RoleMissing => return Err(SocketEnd::Revoked),
+        LivePermissionLookup::Error => return Ok(()),
+    };
+    for envelope in batch {
+        if signal_allowed_for_permissions(&envelope.event, &permissions, subject) {
+            let topic = map_topic(envelope.event.topic);
+            send_message(sink, &ServerMessage::Changed { topic }).await?;
+        }
+    }
+    realtime.drop_unreadable(&permissions);
+    realtime.push_changed(sink).await
+}
+
+async fn resync_after_gap(
+    sink: &mut SocketSink,
+    realtime: &mut RealtimeSession,
+) -> Result<(), SocketEnd> {
+    realtime.mark_all_changed();
+    let topic = WireTopic::System;
+    send_message(sink, &ServerMessage::Changed { topic }).await?;
+    realtime.push_changed(sink).await
 }
 
 enum LivePermissionLookup {
@@ -269,15 +321,72 @@ pub(crate) fn signal_allowed_for_permissions(
 }
 
 async fn handle_client_text(
-    sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    sink: &mut SocketSink,
+    realtime: &mut RealtimeSession,
     text: &str,
-) -> Result<(), ()> {
+) -> Result<(), SocketEnd> {
     let Ok(message) = serde_json::from_str::<ClientMessage>(text) else {
         debug!("ignoring unrecognized client WebSocket message");
         return Ok(());
     };
     match message {
         ClientMessage::Ping { seq } => send_message(sink, &ServerMessage::Pong { seq }).await,
+        ClientMessage::SubscribeConversation {
+            sub_id,
+            scope,
+            conversation_id,
+            after_block_id,
+        } => {
+            realtime
+                .subscribe_conversation(sink, sub_id, scope, conversation_id, after_block_id)
+                .await
+        }
+        ClientMessage::UnsubscribeConversation { sub_id } => {
+            realtime.unsubscribe_conversation(sub_id);
+            Ok(())
+        }
+        ClientMessage::SubscribeDraft {
+            sub_id,
+            project_id,
+            scope_kind,
+            target_id,
+        } => {
+            let locator = DraftLocator {
+                project_id: project_id.map(ProjectId::new),
+                scope_kind,
+                target_id,
+            };
+            realtime.subscribe_draft(sink, sub_id, locator).await
+        }
+        ClientMessage::UnsubscribeDraft { sub_id } => {
+            realtime.unsubscribe_draft(sub_id);
+            Ok(())
+        }
+        ClientMessage::SaveDraft {
+            req_id,
+            project_id,
+            request,
+        } => {
+            realtime
+                .save_draft(sink, req_id, project_id, request, text.len())
+                .await
+        }
+        ClientMessage::DeleteDraft {
+            req_id,
+            project_id,
+            scope_kind,
+            target_id,
+            expected_revision,
+        } => {
+            let locator = DraftLocator {
+                project_id: project_id.map(ProjectId::new),
+                scope_kind,
+                target_id,
+            };
+            realtime
+                .delete_draft(sink, req_id, locator, expected_revision)
+                .await
+        }
     }
 }
 
@@ -296,10 +405,11 @@ fn build_initial_hello(context: &ServerContext) -> Option<ServerMessage> {
         boot_id: Some(context.boot_id.clone()),
         web_assets_hash: Some(build_info::WEB_ASSETS_HASH.to_owned()),
         components: build_info::component_versions(),
+        realtime_sync: true,
     })
 }
 
-async fn send_restart_close(sink: &mut futures_util::stream::SplitSink<WebSocket, Message>) {
+async fn send_restart_close(sink: &mut SocketSink) {
     if send_message(sink, &ServerMessage::ServerRestarting)
         .await
         .is_err()
@@ -315,25 +425,23 @@ async fn send_restart_close(sink: &mut futures_util::stream::SplitSink<WebSocket
     }
 }
 
-async fn send_plain_close(
-    sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    reason: &'static str,
-) {
+async fn send_plain_close(sink: &mut SocketSink, reason: &'static str) {
     if let Err(err) = sink.send(Message::Close(None)).await {
         debug!(%err, reason, "failed to send WebSocket close frame");
     }
 }
 
-async fn send_message(
-    sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    message: &ServerMessage,
-) -> Result<(), ()> {
-    let Ok(encoded) = serde_json::to_string(message) else {
-        return Err(());
+async fn send_message(sink: &mut SocketSink, message: &ServerMessage) -> Result<(), SocketEnd> {
+    let encoded = match serde_json::to_string(message) {
+        Ok(encoded) => encoded,
+        Err(error) => {
+            warn!(%error, "failed to encode WebSocket message");
+            return Err(SocketEnd::PeerGone);
+        }
     };
     sink.send(Message::Text(encoded.into()))
         .await
-        .map_err(|_| ())
+        .map_err(|_| SocketEnd::PeerGone)
 }
 
 const fn map_topic(topic: ChangeTopic) -> WireTopic {

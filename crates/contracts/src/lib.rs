@@ -14,6 +14,7 @@ mod harness_consent;
 mod host_tls;
 mod manager;
 mod models_settings;
+mod realtime;
 mod schedules;
 mod supervision;
 mod terminal_import;
@@ -101,6 +102,7 @@ pub use models_settings::{
     UpdateCustomModelRequest, UpdateDiscoveredModelRequest, UpdateModelsPolicyRequest,
     UpsertCustomModelRequest,
 };
+pub use realtime::{ChatSubscriptionScope, WsSaveDraftOutcome};
 pub use schedules::{
     CreateScheduleActionRequest, CreateScheduleRequest, CreateScheduleTriggerRequest,
     DEFAULT_VM_TIMEZONE, MIN_RECURRING_INTERVAL_SECS, MisfirePolicyWire, OverlapPolicyWire,
@@ -162,7 +164,43 @@ pub enum ChangeTopic {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum ClientMessage {
-    Ping { seq: u64 },
+    Ping {
+        seq: u64,
+    },
+    SubscribeConversation {
+        sub_id: u64,
+        scope: ChatSubscriptionScope,
+        conversation_id: i64,
+        after_block_id: i64,
+    },
+    UnsubscribeConversation {
+        sub_id: u64,
+    },
+    SubscribeDraft {
+        sub_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        scope_kind: DraftScopeKindWire,
+        target_id: String,
+    },
+    UnsubscribeDraft {
+        sub_id: u64,
+    },
+    SaveDraft {
+        req_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        request: PutServerDraftRequest,
+    },
+    DeleteDraft {
+        req_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        scope_kind: DraftScopeKindWire,
+        target_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<i64>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,6 +216,8 @@ pub enum ServerMessage {
         web_assets_hash: Option<String>,
         #[serde(default, skip_serializing_if = "ComponentVersions::is_empty")]
         components: ComponentVersions,
+        #[serde(default)]
+        realtime_sync: bool,
     },
     Pong {
         seq: u64,
@@ -186,6 +226,28 @@ pub enum ServerMessage {
         topic: ChangeTopic,
     },
     ServerRestarting,
+    ConversationTail {
+        sub_id: u64,
+        tail: Box<ManagerBlocksTailResponse>,
+    },
+    DraftSnapshot {
+        sub_id: u64,
+        response: GetServerDraftResponse,
+    },
+    DraftSaved {
+        req_id: u64,
+        outcome: WsSaveDraftOutcome,
+    },
+    DraftDeleted {
+        req_id: u64,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -1906,6 +1968,7 @@ mod tests {
                 boot_id: Some(String::from("b1")),
                 web_assets_hash: None,
                 components: ComponentVersions::new(),
+                realtime_sync: false,
             }
         );
 
@@ -1920,6 +1983,7 @@ mod tests {
             boot_id: Some(String::from("b2")),
             web_assets_hash: Some(String::from("web123")),
             components: components.clone(),
+            realtime_sync: false,
         };
         let encoded_hello = serde_json::to_string(&hello)?;
         assert_eq!(

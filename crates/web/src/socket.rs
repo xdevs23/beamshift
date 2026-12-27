@@ -1,22 +1,30 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::fmt;
+use std::future::Future;
 use std::rc::Rc;
 
 use beamshift_contracts::{
-    ChangeTopic, ClientMessage, ServerMessage, effective_web_assets_hash, normalize_component_hash,
+    ChangeTopic, ChatSubscriptionScope, ClientMessage, DraftScopeKindWire, PutServerDraftRequest,
+    ServerMessage, effective_web_assets_hash, normalize_component_hash,
 };
 use js_sys::Reflect;
-use leptos::prelude::{ReadSignal, Set, Update, WriteSignal};
+use leptos::prelude::{LocalStorage, ReadSignal, Set, StoredValue, Update, WithValue, WriteSignal};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{CloseEvent, Event, EventTarget, MessageEvent, WebSocket, Window};
 
+use crate::api::{ClientApiError, PutServerDraftOutcome};
 use crate::server_identity::{check_server_identity, requires_frontend_reload};
 use crate::timer::BrowserTimer;
+
+mod realtime;
+
+pub use realtime::{ConversationTailFn, DraftSnapshotFn};
+use realtime::{RealtimeLink, RealtimeRegistry};
 
 // Product decision: interactive browser reconnect waits start at 500 ms and cap at 15 s.
 const INITIAL_RETRY_MS: u32 = 500;
@@ -141,6 +149,7 @@ impl SocketHandle {
                 active: None,
                 retired_sockets: Vec::new(),
                 lifecycle: Vec::new(),
+                realtime: RealtimeRegistry::default(),
             })
         });
         let handle = Self { controller };
@@ -465,6 +474,209 @@ impl SocketHandle {
     }
 }
 
+impl SocketHandle {
+    #[must_use]
+    pub fn supports_realtime_sync(&self) -> bool {
+        self.controller.borrow().realtime.link() == RealtimeLink::Ready
+    }
+
+    #[must_use]
+    pub fn is_realtime_sync_interrupted(&self) -> bool {
+        self.controller.borrow().realtime.link() == RealtimeLink::Interrupted
+    }
+
+    pub fn subscribe_conversation(
+        &self,
+        scope: ChatSubscriptionScope,
+        conversation_id: i64,
+        after_block_id: i64,
+        on_tail: ConversationTailFn,
+    ) -> ConversationSubGuard {
+        let (sub_id, message) = self.controller.borrow_mut().realtime.add_conversation(
+            scope,
+            conversation_id,
+            after_block_id,
+            on_tail,
+        );
+        self.send_all(message);
+        ConversationSubGuard {
+            socket: self.clone(),
+            sub_id: Cell::new(sub_id),
+        }
+    }
+
+    pub fn subscribe_draft(
+        &self,
+        project_id: Option<String>,
+        scope_kind: DraftScopeKindWire,
+        target_id: String,
+        on_snapshot: DraftSnapshotFn,
+    ) -> DraftSubGuard {
+        let (sub_id, message) = self.controller.borrow_mut().realtime.add_draft(
+            project_id,
+            scope_kind,
+            target_id,
+            on_snapshot,
+        );
+        self.send_all(message);
+        DraftSubGuard {
+            socket: self.clone(),
+            sub_id,
+        }
+    }
+
+    pub fn save_draft(
+        &self,
+        project_id: Option<String>,
+        request: PutServerDraftRequest,
+    ) -> impl Future<Output = Result<PutServerDraftOutcome, ClientApiError>> + use<> {
+        let started = self
+            .controller
+            .borrow_mut()
+            .realtime
+            .begin_save(project_id, request);
+        self.await_reply(started)
+    }
+
+    pub fn delete_draft(
+        &self,
+        project_id: Option<String>,
+        scope_kind: DraftScopeKindWire,
+        target_id: String,
+        expected_revision: Option<i64>,
+    ) -> impl Future<Output = Result<(), ClientApiError>> + use<> {
+        let started = self.controller.borrow_mut().realtime.begin_delete(
+            project_id,
+            scope_kind,
+            target_id,
+            expected_revision,
+        );
+        self.await_reply(started)
+    }
+
+    fn await_reply<T, F>(
+        &self,
+        started: Option<(ClientMessage, F)>,
+    ) -> impl Future<Output = Result<T, ClientApiError>> + use<T, F>
+    where
+        F: Future<Output = Result<T, ClientApiError>>,
+    {
+        let reply = started.and_then(|(message, reply)| self.send(&message).then_some(reply));
+        async move {
+            match reply {
+                Some(reply) => reply.await,
+                None => Err(ClientApiError::Network),
+            }
+        }
+    }
+
+    fn send(&self, message: &ClientMessage) -> bool {
+        let socket = self
+            .controller
+            .borrow()
+            .active
+            .as_ref()
+            .map(|live| live.socket.clone());
+        socket.is_some_and(|socket| {
+            socket.ready_state() == WebSocket::OPEN
+                && serde_json::to_string(message)
+                    .is_ok_and(|payload| socket.send_with_str(&payload).is_ok())
+        })
+    }
+
+    fn send_all(&self, messages: impl IntoIterator<Item = ClientMessage>) {
+        for message in messages {
+            if !self.send(&message) {
+                web_sys::console::debug_1(&JsValue::from_str("realtime message was not sent"));
+                return;
+            }
+        }
+    }
+}
+
+#[must_use]
+pub struct ConversationSubGuard {
+    socket: SocketHandle,
+    sub_id: Cell<u64>,
+}
+
+impl ConversationSubGuard {
+    #[must_use]
+    pub fn is_live(&self) -> bool {
+        self.socket
+            .controller
+            .borrow()
+            .realtime
+            .is_conversation_live(self.sub_id.get())
+    }
+
+    pub fn restart_after(&self, after_block_id: i64) {
+        let restarted = self
+            .socket
+            .controller
+            .borrow_mut()
+            .realtime
+            .restart_conversation(self.sub_id.get(), after_block_id);
+        if let Some((sub_id, messages)) = restarted {
+            self.sub_id.set(sub_id);
+            self.socket.send_all(messages);
+        }
+    }
+}
+
+impl Drop for ConversationSubGuard {
+    fn drop(&mut self) {
+        let message = self
+            .socket
+            .controller
+            .borrow_mut()
+            .realtime
+            .remove_conversation(self.sub_id.get());
+        self.socket.send_all(message);
+    }
+}
+
+#[must_use]
+pub struct DraftSubGuard {
+    socket: SocketHandle,
+    sub_id: u64,
+}
+
+impl DraftSubGuard {
+    #[must_use]
+    pub fn is_live(&self) -> bool {
+        self.socket
+            .controller
+            .borrow()
+            .realtime
+            .is_draft_live(self.sub_id)
+    }
+}
+
+impl Drop for DraftSubGuard {
+    fn drop(&mut self) {
+        let message = self
+            .socket
+            .controller
+            .borrow_mut()
+            .realtime
+            .remove_draft(self.sub_id);
+        self.socket.send_all(message);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct SocketCtx(pub StoredValue<Result<SocketHandle, SocketInitError>, LocalStorage>);
+
+impl SocketCtx {
+    #[must_use]
+    pub fn handle(self) -> Option<SocketHandle> {
+        self.0
+            .try_with_value(|socket| socket.as_ref().ok().cloned())
+            .flatten()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ServerGreeting {
     FirstConnection,
@@ -539,10 +751,12 @@ struct SocketController {
     heartbeat_timer: BrowserTimer,
     pong_timer: BrowserTimer,
     lifecycle: Vec<LifecycleListener>,
+    realtime: RealtimeRegistry,
 }
 
 impl SocketController {
     fn retire_active(&mut self) {
+        self.realtime.interrupt();
         if let Some(live) = self.active.take() {
             live.socket.set_onopen(None);
             live.socket.set_onmessage(None);
@@ -660,6 +874,11 @@ fn handle_server_event(handle: &SocketHandle, event: &MessageEvent) {
         return;
     }
     let Ok(message) = parsed else {
+        handle
+            .controller
+            .borrow_mut()
+            .realtime
+            .fail_pending_requests();
         return;
     };
     // Any valid frame proves the socket is alive; cancel pending pong deadline and push heartbeat out.
@@ -674,6 +893,7 @@ fn handle_server_event(handle: &SocketHandle, event: &MessageEvent) {
             boot_id,
             web_assets_hash,
             components,
+            realtime_sync,
         } => {
             let resolved_web_assets_hash =
                 effective_web_assets_hash(web_assets_hash.as_deref(), &components);
@@ -687,6 +907,12 @@ fn handle_server_event(handle: &SocketHandle, event: &MessageEvent) {
                 handle.reload_page();
                 return;
             }
+            let resubscribe = handle
+                .controller
+                .borrow_mut()
+                .realtime
+                .accept_hello(realtime_sync);
+            handle.send_all(resubscribe);
             set_state.set(ConnectionState::Connected {
                 url: current_url,
                 server_version,
@@ -697,6 +923,10 @@ fn handle_server_event(handle: &SocketHandle, event: &MessageEvent) {
         }
         ServerMessage::Changed { topic } => {
             let revs = handle.controller.borrow().revs;
+            if topic == ChangeTopic::Access {
+                let resubscribe = handle.controller.borrow_mut().realtime.resubscribe_all();
+                handle.send_all(resubscribe);
+            }
             revs.bump_topic(topic);
         }
         ServerMessage::ServerRestarting => {
@@ -704,6 +934,55 @@ fn handle_server_event(handle: &SocketHandle, event: &MessageEvent) {
             bump_rev(revs.server_restarting);
         }
         ServerMessage::Pong { .. } | ServerMessage::Unknown => {}
+        realtime_push @ (ServerMessage::ConversationTail { .. }
+        | ServerMessage::DraftSnapshot { .. }
+        | ServerMessage::DraftSaved { .. }
+        | ServerMessage::DraftDeleted { .. }) => handle_realtime_push(handle, realtime_push),
+    }
+}
+
+fn handle_realtime_push(handle: &SocketHandle, message: ServerMessage) {
+    let mut ctrl = handle.controller.borrow_mut();
+    match message {
+        ServerMessage::ConversationTail { sub_id, tail } => {
+            let on_tail = ctrl.realtime.accept_tail(sub_id, &tail);
+            drop(ctrl);
+            if let Some(on_tail) = on_tail {
+                on_tail(*tail);
+            }
+        }
+        ServerMessage::DraftSnapshot { sub_id, response } => {
+            let on_snapshot = ctrl.realtime.accept_draft_snapshot(sub_id);
+            drop(ctrl);
+            if let Some(on_snapshot) = on_snapshot {
+                on_snapshot(response);
+            }
+        }
+        ServerMessage::DraftSaved { req_id, outcome } => ctrl.realtime.finish_save(req_id, outcome),
+        ServerMessage::DraftDeleted {
+            req_id,
+            ok,
+            status,
+            code,
+            message,
+        } => {
+            let result = match (ok, status) {
+                (true, _) => Ok(()),
+                (false, Some(status)) => Err(ClientApiError::Server {
+                    status,
+                    code,
+                    message: message.unwrap_or_default(),
+                    details: None,
+                }),
+                (false, None) => Err(ClientApiError::InvalidResponse),
+            };
+            ctrl.realtime.finish_delete(req_id, result);
+        }
+        ServerMessage::Hello { .. }
+        | ServerMessage::Pong { .. }
+        | ServerMessage::Changed { .. }
+        | ServerMessage::ServerRestarting
+        | ServerMessage::Unknown => {}
     }
 }
 

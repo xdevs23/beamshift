@@ -7,6 +7,7 @@ mod chain_summary;
 mod composer;
 mod dictate;
 mod exploration;
+mod live_tail;
 mod loading_state;
 mod model_selection;
 mod new_chat;
@@ -75,6 +76,7 @@ use crate::manager::composer::{
     ComposerActions, ComposerActivity, ComposerPopover, ComposerSignals, ManagerComposer,
 };
 use crate::manager::dictate::ManagerDictation;
+use crate::manager::live_tail::{LiveTail, LoaderTrigger, setup_live_tail};
 use crate::manager::loading_state::{
     ConversationFetchStart, ConversationLoadContext, ConversationLoadController,
     ConversationLoadState, derive_loading_signals, snapshot_for_active_target, snapshot_for_scope,
@@ -976,6 +978,7 @@ impl ActionCtx {
             consent: self.consent,
             model_state: self.model,
             show_toast: self.show_toast,
+            live_tail: LiveTail::new(),
         };
         setup_catalog_loader(self, catalog_rev);
         setup_pending_harness_selection(self);
@@ -994,6 +997,7 @@ impl ActionCtx {
             self.local_refresh,
             self.retry_load_seq,
         );
+        setup_live_tail(loader, older_blocks_reset);
         setup_draft_sync(self);
         self.wire_url_overlay_sync(set_url_state);
         if self.role == ChatSurfaceRole::CodingSession
@@ -3451,6 +3455,7 @@ struct ConversationLoaderCtx {
     consent: Option<HarnessConsentCtx>,
     model_state: ManagerModelState,
     show_toast: Callback<(String, bool)>,
+    live_tail: LiveTail,
 }
 
 fn apply_incremental_tail_update(
@@ -3501,6 +3506,7 @@ async fn fetch_conversation_or_tail_step(
             api::fetch_conversation(ctx.role, context.scope.project_id(), requested_id).await,
         );
     };
+    let live_tails_at_start = ctx.live_tail.applied_count();
     match api::fetch_conversation_tail(
         ctx.role,
         context.scope.project_id(),
@@ -3514,6 +3520,9 @@ async fn fetch_conversation_or_tail_step(
                 || ctx.scope.try_get_untracked().flatten().as_ref() != Some(&context.scope)
             {
                 return ConversationFetchStep::Aborted;
+            }
+            if ctx.live_tail.applied_count() != live_tails_at_start {
+                return ConversationFetchStep::AppliedTail;
             }
             if tail_requires_full_reload(context, target.conversation_id, &tail) {
                 return full_fetch_step(
@@ -3608,6 +3617,7 @@ fn spawn_conversation_fetch_loop(
 
             match step {
                 ConversationFetchStep::AppliedTail => {
+                    ctx.live_tail.restart_if_inactive(ctx.snapshot);
                     if !ctx.controller.take_dirty_or_finish(generation, &context) {
                         break;
                     }
@@ -3624,6 +3634,7 @@ fn spawn_conversation_fetch_loop(
                     if !apply_conversation_snapshot(&context, *resp, ctx) {
                         break;
                     }
+                    ctx.live_tail.restart(ctx.snapshot);
                 }
                 ConversationFetchStep::Error(ClientApiError::Server { status: 404, .. })
                     if requested_id.is_some() =>
@@ -3673,67 +3684,70 @@ fn setup_conversation_loader(
     local_refresh: ReadSignal<u64>,
     retry_load_seq: RwSignal<u64>,
 ) {
-    let load_conversation = Effect::new(
-        move |prev: Option<Option<(ConversationLoadContext, u64)>>| {
-            let scope = loader.scope.get();
-            let retry_seq = retry_load_seq.get();
-            let Some(active_scope) = scope else {
-                loader.controller.reset_for_empty_project();
-                older_blocks_reset.reset();
-                loader.set_snapshot.set(None);
-                loader.awaiting_run_snapshot.maybe_update(|pending| {
-                    let had_entries = !pending.is_empty();
-                    pending.clear();
-                    had_entries
-                });
-                return None;
-            };
-            let target = loader.thread_target.get();
-            let epoch = loader.thread_epoch.get();
-            ledger_rev.track();
-            local_refresh.track();
-
-            let current_context = ConversationLoadContext::new(active_scope, target, epoch);
-            let prev_state = prev.flatten();
-            let context_changed = prev_state
-                .as_ref()
-                .is_none_or(|(prev_ctx, _)| prev_ctx != &current_context);
-            let retry_changed = prev_state
-                .as_ref()
-                .is_some_and(|(_, prev_retry)| *prev_retry != retry_seq);
-            let pins_latest = prev_state.as_ref().is_some_and(|(prev_ctx, _)| {
-                let loaded_id = loader.snapshot.with_untracked(|snap| {
-                    snap.as_ref()?.active_conversation.as_ref().map(|c| c.id)
-                });
-                current_context.pins_loaded_latest(prev_ctx, loaded_id)
+    let load_conversation = Effect::new(move |prev: Option<Option<LoaderTrigger>>| {
+        let scope = loader.scope.get();
+        let retry_seq = retry_load_seq.get();
+        let Some(active_scope) = scope else {
+            loader.controller.reset_for_empty_project();
+            older_blocks_reset.reset();
+            loader.set_snapshot.set(None);
+            loader.awaiting_run_snapshot.maybe_update(|pending| {
+                let had_entries = !pending.is_empty();
+                pending.clear();
+                had_entries
             });
-            let start = if retry_changed || (context_changed && !pins_latest) {
-                ConversationFetchStart::Foreground
-            } else if pins_latest {
-                ConversationFetchStart::PinnedLatest
-            } else {
-                ConversationFetchStart::Background
-            };
-            if context_changed && !pins_latest {
-                older_blocks_reset.reset();
-            }
-            let Some(generation) = loader
-                .controller
-                .begin_fetch(current_context.clone(), start)
-            else {
-                return Some((current_context, retry_seq));
-            };
+            return None;
+        };
+        let target = loader.thread_target.get();
+        let epoch = loader.thread_epoch.get();
+        ledger_rev.track();
+        let trigger = LoaderTrigger {
+            context: ConversationLoadContext::new(active_scope, target, epoch),
+            retry_seq,
+            local_refresh: local_refresh.get(),
+        };
+
+        let prev_trigger = prev.flatten();
+        if prev_trigger.as_ref() == Some(&trigger) && loader.live_tail.is_live() {
+            return Some(trigger);
+        }
+        let current_context = trigger.context.clone();
+        let context_changed = prev_trigger
+            .as_ref()
+            .is_none_or(|seen| seen.context != current_context);
+        let retry_changed = prev_trigger
+            .as_ref()
+            .is_some_and(|seen| seen.retry_seq != retry_seq);
+        let pins_latest = prev_trigger.as_ref().is_some_and(|seen| {
+            let loaded_id = loader
+                .snapshot
+                .with_untracked(|snap| snap.as_ref()?.active_conversation.as_ref().map(|c| c.id));
+            current_context.pins_loaded_latest(&seen.context, loaded_id)
+        });
+        let start = if retry_changed || (context_changed && !pins_latest) {
+            ConversationFetchStart::Foreground
+        } else if pins_latest {
+            ConversationFetchStart::PinnedLatest
+        } else {
+            ConversationFetchStart::Background
+        };
+        if context_changed && !pins_latest {
+            older_blocks_reset.reset();
+        }
+        if let Some(generation) = loader
+            .controller
+            .begin_fetch(current_context.clone(), start)
+        {
             spawn_conversation_fetch_loop(
                 loader,
                 older_blocks_reset,
-                current_context.clone(),
+                current_context,
                 generation,
                 start.is_foreground(),
             );
-
-            Some((current_context, retry_seq))
-        },
-    );
+        }
+        Some(trigger)
+    });
     on_cleanup(move || load_conversation.stop());
 }
 

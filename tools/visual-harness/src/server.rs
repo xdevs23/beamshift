@@ -744,6 +744,7 @@ async fn hold_ws_connection(
                 beamshift_contracts::ComponentKind::WebAssets,
                 "vh-web-assets-deterministic",
             ),
+            realtime_sync: false,
         };
         match serde_json::to_string(&hello) {
             Ok(text) => {

@@ -135,7 +135,7 @@ use shell::{
 use sidepane::{
     GlobalDraftReviewModal, GlobalSidepane, SidepaneCtx, SidepaneDockPill, setup_sidepane_url_sync,
 };
-use socket::{ConnectionState, RevSignals, ServerSocketLifecycle, SocketHandle};
+use socket::{ConnectionState, RevSignals, ServerSocketLifecycle, SocketCtx, SocketHandle};
 use stages::{
     ManagerStage, ScratchChatStage, SessionsChatStage, SupervisionStage, TerminalEmptyStage,
 };
@@ -242,6 +242,9 @@ fn App() -> impl IntoView {
     });
     provide_context(draft_sync::DraftToastCtx(show_toast));
     draft_sync::install_unload_flush_listeners();
+    let socket_ctx = SocketCtx(socket);
+    draft_sync::install_draft_socket(socket_ctx.handle());
+    provide_context(socket_ctx);
     provide_context(ServerSocketLifecycle {
         connection,
         restarting_rev: server_restarting_rev,

@@ -15,7 +15,7 @@ use beamshift_contracts::{
     PutServerDraftRequest, PutServerDraftResponse, ServerDraftConflictResponse, ServerDraftDto,
     ServerDraftQuoteDto,
 };
-use beamshift_core::access::{AccessLinkId, Permission};
+use beamshift_core::access::{AccessLinkId, EffectiveRolePermissions, Permission};
 use beamshift_core::change::{ChangeScope, ChangeSignal};
 use beamshift_core::project::{ProjectId, ProjectStore};
 use beamshift_core::server_draft::{
@@ -31,7 +31,9 @@ use serde::Deserialize;
 use tokio::task;
 
 use crate::api::ApiError;
-use crate::auth::AuthenticatedSession;
+use crate::auth::{
+    AuthenticatedSession, require_project_permission, require_untargeted_permission,
+};
 use crate::board_attachments::BoardAttachmentStore;
 use crate::http_ranges::set_header;
 use crate::manager_attachments::{ManagerAttachmentStore, StagedAttachmentSurface};
@@ -72,24 +74,92 @@ async fn attach_no_store_header(request: Request, next: Next) -> Response {
     response
 }
 
-pub async fn get_scratch_draft(
-    session: AuthenticatedSession,
-    State(context): State<Arc<ServerContext>>,
-    Query(query): Query<DraftQuery>,
-) -> Result<Json<GetServerDraftResponse>, ApiError> {
-    if query.scope_kind != DraftScopeKindWire::ScratchChat {
-        return Err(ApiError::bad_request(
-            "invalid_scope_kind",
-            "Invalid draft scope kind.",
-        ));
-    }
-    session.require_untargeted(Permission::HostScratchUse)?;
-    validate_target_id(&query.target_id)?;
+#[derive(Debug)]
+pub(crate) struct DraftLocator {
+    pub project_id: Option<ProjectId>,
+    pub scope_kind: DraftScopeKindWire,
+    pub target_id: String,
+}
 
-    let key = DraftKey::scratch(query.target_id);
+#[derive(Clone, Copy)]
+pub(crate) struct DraftActor<'a> {
+    pub permissions: &'a EffectiveRolePermissions,
+    pub link_id: AccessLinkId,
+}
+
+pub(crate) enum SaveDraftOutcome {
+    Saved(PutServerDraftResponse),
+    Conflict(ServerDraftConflictResponse),
+}
+
+pub(crate) enum DeleteDraftOutcome {
+    Cleared,
+    AlreadyEmpty,
+    Conflict(Box<ServerDraftConflictResponse>),
+}
+
+impl DraftLocator {
+    fn resolve_scope(&self) -> Result<DraftScopeKind, ApiError> {
+        match (&self.project_id, self.scope_kind) {
+            (None, DraftScopeKindWire::ScratchChat) => Ok(DraftScopeKind::ScratchChat),
+            (Some(_), DraftScopeKindWire::ManagerChat) => Ok(DraftScopeKind::ManagerChat),
+            (Some(_), DraftScopeKindWire::CodingChat) => Ok(DraftScopeKind::CodingChat),
+            (Some(_), DraftScopeKindWire::BoardTask) => Ok(DraftScopeKind::BoardTask),
+            (Some(_), DraftScopeKindWire::BoardComment) => Ok(DraftScopeKind::BoardComment),
+            (None, _)
+            | (Some(_), DraftScopeKindWire::ScratchChat | DraftScopeKindWire::Unknown) => Err(
+                ApiError::bad_request("invalid_scope_kind", "Invalid draft scope kind."),
+            ),
+        }
+    }
+
+    fn authorize(
+        self,
+        permissions: &EffectiveRolePermissions,
+        permission_for_scope: fn(DraftScopeKind) -> Permission,
+    ) -> Result<DraftKey, ApiError> {
+        let key = DraftKey {
+            scope_kind: self.resolve_scope()?,
+            project_id: self.project_id,
+            target_id: self.target_id,
+        };
+        require_draft_permission(permissions, &key, permission_for_scope)?;
+        validate_target_id(&key.target_id)?;
+        Ok(key)
+    }
+}
+
+fn require_draft_permission(
+    permissions: &EffectiveRolePermissions,
+    key: &DraftKey,
+    permission_for_scope: fn(DraftScopeKind) -> Permission,
+) -> Result<(), ApiError> {
+    let permission = permission_for_scope(key.scope_kind);
+    match &key.project_id {
+        Some(project_id) => require_project_permission(permissions, permission, project_id),
+        None => require_untargeted_permission(permissions, permission),
+    }
+}
+
+pub(crate) fn authorize_draft_read(
+    permissions: &EffectiveRolePermissions,
+    locator: DraftLocator,
+) -> Result<DraftKey, ApiError> {
+    locator.authorize(permissions, read_permission_for_scope)
+}
+
+pub(crate) fn can_read_draft(permissions: &EffectiveRolePermissions, key: &DraftKey) -> bool {
+    require_draft_permission(permissions, key, read_permission_for_scope).is_ok()
+}
+
+pub(crate) async fn load_draft(
+    context: &ServerContext,
+    key: DraftKey,
+) -> Result<GetServerDraftResponse, ApiError> {
     let manager_attachments = Arc::clone(&context.manager_attachments);
     let board_attachments = Arc::clone(&context.board_attachments);
-    let state = run_storage(&context.store, move |store| {
+    run_storage(&context.store, move |store| {
+        ensure_draft_project_exists(store, &key)?;
         let stored = store.get_draft_state(&key).map_err(ApiError::from_store)?;
         Ok(GetServerDraftResponse {
             draft: stored
@@ -98,25 +168,23 @@ pub async fn get_scratch_draft(
             revision: stored.revision,
         })
     })
-    .await?;
-
-    Ok(Json(state))
+    .await
 }
 
-pub async fn put_scratch_draft(
-    session: AuthenticatedSession,
-    State(context): State<Arc<ServerContext>>,
-    Json(payload): Json<PutServerDraftRequest>,
-) -> Result<Response, ApiError> {
-    if payload.scope_kind != DraftScopeKindWire::ScratchChat {
-        return Err(ApiError::bad_request(
-            "invalid_scope_kind",
-            "Invalid draft scope kind.",
-        ));
+pub(crate) async fn save_draft(
+    context: &ServerContext,
+    actor: DraftActor<'_>,
+    project_id: Option<ProjectId>,
+    payload: PutServerDraftRequest,
+) -> Result<SaveDraftOutcome, ApiError> {
+    let key = DraftLocator {
+        project_id,
+        scope_kind: payload.scope_kind,
+        target_id: payload.target_id,
     }
-    session.require_untargeted(Permission::HostScratchUse)?;
-    validate_target_id(&payload.target_id)?;
-    validate_expected_revision(payload.expected_revision)?;
+    .authorize(actor.permissions, write_permission_for_scope)?;
+    let expected_revision = payload.expected_revision;
+    validate_expected_revision(expected_revision)?;
     let upsert = validate_and_convert_payload(
         payload.body,
         payload.title,
@@ -124,37 +192,165 @@ pub async fn put_scratch_draft(
         payload.quotes,
     )?;
 
-    let key = DraftKey::scratch(payload.target_id);
-    let expected_revision = payload.expected_revision;
-    let actor_link_id = Some(session.session.link_id);
+    let actor_link_id = Some(actor.link_id);
     let manager_attachments = Arc::clone(&context.manager_attachments);
     let board_attachments = Arc::clone(&context.board_attachments);
-    let outcome = run_storage(&context.store, move |store| {
+    run_storage(&context.store, move |store| {
         let outcome = store
             .upsert_draft(&key, &upsert, expected_revision, actor_link_id)
             .map_err(ApiError::from_store)?;
         Ok(match outcome {
             UpsertServerDraftOutcome::Saved(state) => {
-                PutRouteOutcome::Saved(PutServerDraftResponse {
+                SaveDraftOutcome::Saved(PutServerDraftResponse {
                     draft: state
                         .draft
                         .map(|entry| draft_to_dto(entry, &manager_attachments, &board_attachments)),
                     revision: state.revision,
                 })
             }
-            UpsertServerDraftOutcome::Conflict(current) => PutRouteOutcome::Conflict(
+            UpsertServerDraftOutcome::Conflict(current) => SaveDraftOutcome::Conflict(
                 conflict_response(current, &manager_attachments, &board_attachments),
             ),
         })
     })
-    .await?;
+    .await
+}
 
-    match outcome {
-        PutRouteOutcome::Saved(response) => Ok(Json(response).into_response()),
-        PutRouteOutcome::Conflict(conflict) => {
-            Ok((StatusCode::CONFLICT, Json(conflict)).into_response())
+pub(crate) async fn delete_draft_entry(
+    context: &ServerContext,
+    actor: DraftActor<'_>,
+    locator: DraftLocator,
+    expected_revision: Option<i64>,
+) -> Result<DeleteDraftOutcome, ApiError> {
+    let key = locator.authorize(actor.permissions, write_permission_for_scope)?;
+    validate_expected_revision(expected_revision)?;
+
+    let cleared_signal = ChangeSignal::scoped(
+        key.scope_kind.change_topic(),
+        key.project_id
+            .clone()
+            .map_or(ChangeScope::Scratch, ChangeScope::Project),
+    );
+    let actor_link_id = Some(actor.link_id);
+    let manager_attachments = Arc::clone(&context.manager_attachments);
+    let board_attachments = Arc::clone(&context.board_attachments);
+    let outcome = run_storage(&context.store, move |store| {
+        ensure_draft_project_exists(store, &key)?;
+        let cleared = store
+            .clear_draft(&key, expected_revision, actor_link_id)
+            .map_err(ApiError::from_store)?;
+        Ok(match cleared {
+            ClearServerDraftOutcome::Cleared(_) => DeleteDraftOutcome::Cleared,
+            ClearServerDraftOutcome::AlreadyEmpty(_) => DeleteDraftOutcome::AlreadyEmpty,
+            ClearServerDraftOutcome::Conflict(current) => DeleteDraftOutcome::Conflict(Box::new(
+                conflict_response(current, &manager_attachments, &board_attachments),
+            )),
+        })
+    })
+    .await?;
+    if matches!(outcome, DeleteDraftOutcome::Cleared) {
+        context.bus.push(cleared_signal);
+    }
+    Ok(outcome)
+}
+
+fn ensure_draft_project_exists(store: &SqliteStore, key: &DraftKey) -> Result<(), ApiError> {
+    let Some(project_id) = &key.project_id else {
+        return Ok(());
+    };
+    if store
+        .get_project(project_id)
+        .map_err(ApiError::from_store)?
+        .is_none()
+    {
+        return Err(ApiError::not_found(
+            "project_not_found",
+            "Project not found.",
+        ));
+    }
+    Ok(())
+}
+
+async fn respond_to_get(
+    context: &ServerContext,
+    session: &AuthenticatedSession,
+    project_id: Option<ProjectId>,
+    query: DraftQuery,
+) -> Result<Json<GetServerDraftResponse>, ApiError> {
+    let key = authorize_draft_read(&session.permissions, query.into_locator(project_id))?;
+    load_draft(context, key).await.map(Json)
+}
+
+async fn respond_to_put(
+    context: &ServerContext,
+    session: &AuthenticatedSession,
+    project_id: Option<ProjectId>,
+    payload: PutServerDraftRequest,
+) -> Result<Response, ApiError> {
+    Ok(
+        match save_draft(context, session.draft_actor(), project_id, payload).await? {
+            SaveDraftOutcome::Saved(response) => Json(response).into_response(),
+            SaveDraftOutcome::Conflict(conflict) => {
+                (StatusCode::CONFLICT, Json(conflict)).into_response()
+            }
+        },
+    )
+}
+
+async fn respond_to_delete(
+    context: &ServerContext,
+    session: &AuthenticatedSession,
+    project_id: Option<ProjectId>,
+    query: DraftQuery,
+) -> Result<Response, ApiError> {
+    let expected_revision = query.expected_revision;
+    let locator = query.into_locator(project_id);
+    Ok(
+        match delete_draft_entry(context, session.draft_actor(), locator, expected_revision).await?
+        {
+            DeleteDraftOutcome::Cleared | DeleteDraftOutcome::AlreadyEmpty => {
+                StatusCode::NO_CONTENT.into_response()
+            }
+            DeleteDraftOutcome::Conflict(conflict) => {
+                (StatusCode::CONFLICT, Json(conflict)).into_response()
+            }
+        },
+    )
+}
+
+impl DraftQuery {
+    fn into_locator(self, project_id: Option<ProjectId>) -> DraftLocator {
+        DraftLocator {
+            project_id,
+            scope_kind: self.scope_kind,
+            target_id: self.target_id,
         }
     }
+}
+
+impl AuthenticatedSession {
+    fn draft_actor(&self) -> DraftActor<'_> {
+        DraftActor {
+            permissions: &self.permissions,
+            link_id: self.session.link_id,
+        }
+    }
+}
+
+pub async fn get_scratch_draft(
+    session: AuthenticatedSession,
+    State(context): State<Arc<ServerContext>>,
+    Query(query): Query<DraftQuery>,
+) -> Result<Json<GetServerDraftResponse>, ApiError> {
+    respond_to_get(&context, &session, None, query).await
+}
+
+pub async fn put_scratch_draft(
+    session: AuthenticatedSession,
+    State(context): State<Arc<ServerContext>>,
+    Json(payload): Json<PutServerDraftRequest>,
+) -> Result<Response, ApiError> {
+    respond_to_put(&context, &session, None, payload).await
 }
 
 pub async fn delete_scratch_draft(
@@ -162,48 +358,7 @@ pub async fn delete_scratch_draft(
     State(context): State<Arc<ServerContext>>,
     Query(query): Query<DraftQuery>,
 ) -> Result<Response, ApiError> {
-    if query.scope_kind != DraftScopeKindWire::ScratchChat {
-        return Err(ApiError::bad_request(
-            "invalid_scope_kind",
-            "Invalid draft scope kind.",
-        ));
-    }
-    session.require_untargeted(Permission::HostScratchUse)?;
-    validate_target_id(&query.target_id)?;
-    validate_expected_revision(query.expected_revision)?;
-
-    let key = DraftKey::scratch(query.target_id);
-    let expected_revision = query.expected_revision;
-    let actor_link_id = Some(session.session.link_id);
-    let manager_attachments = Arc::clone(&context.manager_attachments);
-    let board_attachments = Arc::clone(&context.board_attachments);
-    let outcome = run_storage(&context.store, move |store| {
-        let cleared = store
-            .clear_draft(&key, expected_revision, actor_link_id)
-            .map_err(ApiError::from_store)?;
-        Ok(match cleared {
-            ClearServerDraftOutcome::Cleared(_) => DeleteRouteOutcome::Cleared,
-            ClearServerDraftOutcome::AlreadyEmpty(_) => DeleteRouteOutcome::AlreadyEmpty,
-            ClearServerDraftOutcome::Conflict(current) => DeleteRouteOutcome::Conflict(Box::new(
-                conflict_response(current, &manager_attachments, &board_attachments),
-            )),
-        })
-    })
-    .await?;
-
-    match outcome {
-        DeleteRouteOutcome::Cleared => {
-            context.bus.push(ChangeSignal::scoped(
-                DraftScopeKind::ScratchChat.change_topic(),
-                ChangeScope::Scratch,
-            ));
-            Ok(StatusCode::NO_CONTENT.into_response())
-        }
-        DeleteRouteOutcome::AlreadyEmpty => Ok(StatusCode::NO_CONTENT.into_response()),
-        DeleteRouteOutcome::Conflict(conflict) => {
-            Ok((StatusCode::CONFLICT, Json(*conflict)).into_response())
-        }
-    }
+    respond_to_delete(&context, &session, None, query).await
 }
 
 pub async fn get_draft(
@@ -212,36 +367,7 @@ pub async fn get_draft(
     Path(project_id): Path<String>,
     Query(query): Query<DraftQuery>,
 ) -> Result<Json<GetServerDraftResponse>, ApiError> {
-    let scope_kind = parse_scope_kind(query.scope_kind)?;
-    let pid = ProjectId::new(project_id);
-    session.require_project(read_permission_for_scope(scope_kind), &pid)?;
-    validate_target_id(&query.target_id)?;
-
-    let key = DraftKey::new(pid.clone(), scope_kind, query.target_id);
-    let manager_attachments = Arc::clone(&context.manager_attachments);
-    let board_attachments = Arc::clone(&context.board_attachments);
-    let state = run_storage(&context.store, move |store| {
-        if store
-            .get_project(&pid)
-            .map_err(ApiError::from_store)?
-            .is_none()
-        {
-            return Err(ApiError::not_found(
-                "project_not_found",
-                "Project not found.",
-            ));
-        }
-        let stored = store.get_draft_state(&key).map_err(ApiError::from_store)?;
-        Ok(GetServerDraftResponse {
-            draft: stored
-                .draft
-                .map(|entry| draft_to_dto(entry, &manager_attachments, &board_attachments)),
-            revision: stored.revision,
-        })
-    })
-    .await?;
-
-    Ok(Json(state))
+    respond_to_get(&context, &session, Some(ProjectId::new(project_id)), query).await
 }
 
 pub async fn put_draft(
@@ -250,54 +376,13 @@ pub async fn put_draft(
     Path(project_id): Path<String>,
     Json(payload): Json<PutServerDraftRequest>,
 ) -> Result<Response, ApiError> {
-    let scope_kind = parse_scope_kind(payload.scope_kind)?;
-    let pid = ProjectId::new(project_id);
-    session.require_project(write_permission_for_scope(scope_kind), &pid)?;
-    validate_target_id(&payload.target_id)?;
-    validate_expected_revision(payload.expected_revision)?;
-    let upsert = validate_and_convert_payload(
-        payload.body,
-        payload.title,
-        payload.attachment_ids,
-        payload.quotes,
-    )?;
-
-    let key = DraftKey::new(pid.clone(), scope_kind, payload.target_id);
-    let expected_revision = payload.expected_revision;
-    let actor_link_id = Some(session.session.link_id);
-    let manager_attachments = Arc::clone(&context.manager_attachments);
-    let board_attachments = Arc::clone(&context.board_attachments);
-    let outcome = run_storage(&context.store, move |store| {
-        let outcome = store
-            .upsert_draft(&key, &upsert, expected_revision, actor_link_id)
-            .map_err(ApiError::from_store)?;
-        Ok(match outcome {
-            UpsertServerDraftOutcome::Saved(state) => {
-                PutRouteOutcome::Saved(PutServerDraftResponse {
-                    draft: state
-                        .draft
-                        .map(|entry| draft_to_dto(entry, &manager_attachments, &board_attachments)),
-                    revision: state.revision,
-                })
-            }
-            UpsertServerDraftOutcome::Conflict(current) => PutRouteOutcome::Conflict(
-                conflict_response(current, &manager_attachments, &board_attachments),
-            ),
-        })
-    })
-    .await?;
-
-    match outcome {
-        PutRouteOutcome::Saved(response) => Ok(Json(response).into_response()),
-        PutRouteOutcome::Conflict(conflict) => {
-            Ok((StatusCode::CONFLICT, Json(conflict)).into_response())
-        }
-    }
-}
-
-enum PutRouteOutcome {
-    Saved(PutServerDraftResponse),
-    Conflict(ServerDraftConflictResponse),
+    respond_to_put(
+        &context,
+        &session,
+        Some(ProjectId::new(project_id)),
+        payload,
+    )
+    .await
 }
 
 pub async fn delete_draft(
@@ -306,60 +391,7 @@ pub async fn delete_draft(
     Path(project_id): Path<String>,
     Query(query): Query<DraftQuery>,
 ) -> Result<Response, ApiError> {
-    let scope_kind = parse_scope_kind(query.scope_kind)?;
-    let pid = ProjectId::new(project_id);
-    session.require_project(write_permission_for_scope(scope_kind), &pid)?;
-    validate_target_id(&query.target_id)?;
-    validate_expected_revision(query.expected_revision)?;
-
-    let key = DraftKey::new(pid.clone(), scope_kind, query.target_id);
-    let expected_revision = query.expected_revision;
-    let actor_link_id = Some(session.session.link_id);
-    let pid_for_check = pid.clone();
-    let manager_attachments = Arc::clone(&context.manager_attachments);
-    let board_attachments = Arc::clone(&context.board_attachments);
-    let outcome = run_storage(&context.store, move |store| {
-        if store
-            .get_project(&pid_for_check)
-            .map_err(ApiError::from_store)?
-            .is_none()
-        {
-            return Err(ApiError::not_found(
-                "project_not_found",
-                "Project not found.",
-            ));
-        }
-        let cleared = store
-            .clear_draft(&key, expected_revision, actor_link_id)
-            .map_err(ApiError::from_store)?;
-        Ok(match cleared {
-            ClearServerDraftOutcome::Cleared(_) => DeleteRouteOutcome::Cleared,
-            ClearServerDraftOutcome::AlreadyEmpty(_) => DeleteRouteOutcome::AlreadyEmpty,
-            ClearServerDraftOutcome::Conflict(current) => DeleteRouteOutcome::Conflict(Box::new(
-                conflict_response(current, &manager_attachments, &board_attachments),
-            )),
-        })
-    })
-    .await?;
-
-    match outcome {
-        DeleteRouteOutcome::Cleared => {
-            context
-                .bus
-                .push(ChangeSignal::for_project(scope_kind.change_topic(), pid));
-            Ok(StatusCode::NO_CONTENT.into_response())
-        }
-        DeleteRouteOutcome::AlreadyEmpty => Ok(StatusCode::NO_CONTENT.into_response()),
-        DeleteRouteOutcome::Conflict(conflict) => {
-            Ok((StatusCode::CONFLICT, Json(*conflict)).into_response())
-        }
-    }
-}
-
-enum DeleteRouteOutcome {
-    Cleared,
-    AlreadyEmpty,
-    Conflict(Box<ServerDraftConflictResponse>),
+    respond_to_delete(&context, &session, Some(ProjectId::new(project_id)), query).await
 }
 
 fn conflict_response(
@@ -392,18 +424,6 @@ const fn write_permission_for_scope(scope_kind: DraftScopeKind) -> Permission {
         DraftScopeKind::CodingChat => Permission::ProjectVmUse,
         DraftScopeKind::ScratchChat => Permission::HostScratchUse,
         DraftScopeKind::BoardTask | DraftScopeKind::BoardComment => Permission::ProjectBoardWrite,
-    }
-}
-
-fn parse_scope_kind(wire: DraftScopeKindWire) -> Result<DraftScopeKind, ApiError> {
-    match wire {
-        DraftScopeKindWire::ManagerChat => Ok(DraftScopeKind::ManagerChat),
-        DraftScopeKindWire::CodingChat => Ok(DraftScopeKind::CodingChat),
-        DraftScopeKindWire::BoardTask => Ok(DraftScopeKind::BoardTask),
-        DraftScopeKindWire::BoardComment => Ok(DraftScopeKind::BoardComment),
-        DraftScopeKindWire::ScratchChat | DraftScopeKindWire::Unknown => Err(
-            ApiError::bad_request("invalid_scope_kind", "Invalid draft scope kind."),
-        ),
     }
 }
 

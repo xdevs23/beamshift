@@ -11,7 +11,7 @@ use beamshift_contracts::{
     is_standalone_boundary_payload, oldest_cursor_block_id, slice_before_cursor_on_turn_boundary,
     slice_tail_on_turn_boundary, turn_boundary_indices,
 };
-use beamshift_core::access::Permission;
+use beamshift_core::access::{EffectiveRolePermissions, Permission};
 use beamshift_core::ledger::{
     Block, BlockId, BlockPayload, Conversation, ConversationId, ConversationKind, ModelSwitchSeed,
     StoredConversationConfig, StreamingTail,
@@ -21,7 +21,10 @@ use beamshift_core::project::ProjectId;
 use beamshift_store::{LedgerError, LedgerReadView, SqliteStore, StoreError};
 use serde::Deserialize;
 
-use crate::auth::AuthenticatedSession;
+use crate::api::ApiError;
+use crate::auth::{
+    AuthenticatedSession, require_project_permission, require_untargeted_permission,
+};
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_catalog::load_display_catalog_models;
 use crate::manager_records::{
@@ -437,11 +440,96 @@ fn load_incremental_tail_dtos(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConversationReadScope {
+    Manager(ProjectId),
+    Coding(ProjectId),
+    Scratch,
+}
+
+impl ConversationReadScope {
+    pub(crate) const fn kind(&self) -> ConversationKind {
+        match self {
+            Self::Manager(_) => ConversationKind::Manager,
+            Self::Coding(_) => ConversationKind::Coding,
+            Self::Scratch => ConversationKind::Scratch,
+        }
+    }
+
+    pub(crate) const fn project_id(&self) -> Option<&ProjectId> {
+        match self {
+            Self::Manager(project_id) | Self::Coding(project_id) => Some(project_id),
+            Self::Scratch => None,
+        }
+    }
+
+    pub(crate) fn require_read(
+        &self,
+        permissions: &EffectiveRolePermissions,
+    ) -> Result<(), ApiError> {
+        match self {
+            Self::Manager(project_id) => {
+                require_project_permission(permissions, Permission::ProjectManagerRead, project_id)
+            }
+            Self::Coding(project_id) => {
+                require_project_permission(permissions, Permission::ProjectVmRead, project_id)
+            }
+            Self::Scratch => require_untargeted_permission(permissions, Permission::HostScratchUse),
+        }
+    }
+}
+
 pub(crate) struct ConversationTailRequest {
     pub project_id: Option<ProjectId>,
     pub kind: ConversationKind,
     pub conv_id: ConversationId,
     pub after_block_id: Option<BlockId>,
+}
+
+async fn respond_with_blocks(
+    session: &AuthenticatedSession,
+    state: &PaginationApiState,
+    scope: &ConversationReadScope,
+    conv_id: ConversationId,
+    query: &ConversationBlocksQuery,
+) -> Result<Json<ManagerBlocksPageResponse>, ManagerApiError> {
+    scope
+        .require_read(&session.permissions)
+        .map_err(ManagerApiError::Auth)?;
+    load_conversation_blocks_for_kind(
+        &state.store,
+        &state.harnesses,
+        scope.project_id().cloned(),
+        scope.kind(),
+        conv_id,
+        BlockId::new(query.before_block_id),
+        query.limit,
+    )
+    .await
+    .map(Json)
+}
+
+async fn respond_with_tail(
+    session: &AuthenticatedSession,
+    state: &PaginationApiState,
+    scope: &ConversationReadScope,
+    conv_id: ConversationId,
+    query: &ConversationTailQuery,
+) -> Result<Json<ManagerBlocksTailResponse>, ManagerApiError> {
+    scope
+        .require_read(&session.permissions)
+        .map_err(ManagerApiError::Auth)?;
+    load_conversation_tail_for_kind(
+        state,
+        ConversationTailRequest {
+            project_id: scope.project_id().cloned(),
+            kind: scope.kind(),
+            conv_id,
+            after_block_id: query.after_block_id.map(BlockId::new),
+        },
+    )
+    .await
+    .map(Json)
 }
 
 async fn get_conversation_blocks(
@@ -450,21 +538,14 @@ async fn get_conversation_blocks(
     Path((project_id, raw_conv_id)): Path<(String, i64)>,
     Query(query): Query<ConversationBlocksQuery>,
 ) -> Result<Json<ManagerBlocksPageResponse>, ManagerApiError> {
-    let pid = ProjectId::new(project_id);
-    session
-        .require_project(Permission::ProjectManagerRead, &pid)
-        .map_err(ManagerApiError::Auth)?;
-    let response = load_conversation_blocks_for_kind(
-        &state.store,
-        &state.harnesses,
-        Some(pid),
-        ConversationKind::Manager,
+    respond_with_blocks(
+        &session,
+        &state,
+        &ConversationReadScope::Manager(ProjectId::new(project_id)),
         ConversationId::new(raw_conv_id),
-        BlockId::new(query.before_block_id),
-        query.limit,
+        &query,
     )
-    .await?;
-    Ok(Json(response))
+    .await
 }
 
 async fn get_session_conversation_blocks(
@@ -473,21 +554,14 @@ async fn get_session_conversation_blocks(
     Path((project_id, raw_conv_id)): Path<(String, i64)>,
     Query(query): Query<ConversationBlocksQuery>,
 ) -> Result<Json<ManagerBlocksPageResponse>, ManagerApiError> {
-    let pid = ProjectId::new(project_id);
-    session
-        .require_project(Permission::ProjectVmRead, &pid)
-        .map_err(ManagerApiError::Auth)?;
-    let response = load_conversation_blocks_for_kind(
-        &state.store,
-        &state.harnesses,
-        Some(pid),
-        ConversationKind::Coding,
+    respond_with_blocks(
+        &session,
+        &state,
+        &ConversationReadScope::Coding(ProjectId::new(project_id)),
         ConversationId::new(raw_conv_id),
-        BlockId::new(query.before_block_id),
-        query.limit,
+        &query,
     )
-    .await?;
-    Ok(Json(response))
+    .await
 }
 
 async fn get_scratch_conversation_blocks(
@@ -496,20 +570,14 @@ async fn get_scratch_conversation_blocks(
     Path(raw_conv_id): Path<i64>,
     Query(query): Query<ConversationBlocksQuery>,
 ) -> Result<Json<ManagerBlocksPageResponse>, ManagerApiError> {
-    session
-        .require_untargeted(Permission::HostScratchUse)
-        .map_err(ManagerApiError::Auth)?;
-    let response = load_conversation_blocks_for_kind(
-        &state.store,
-        &state.harnesses,
-        None,
-        ConversationKind::Scratch,
+    respond_with_blocks(
+        &session,
+        &state,
+        &ConversationReadScope::Scratch,
         ConversationId::new(raw_conv_id),
-        BlockId::new(query.before_block_id),
-        query.limit,
+        &query,
     )
-    .await?;
-    Ok(Json(response))
+    .await
 }
 
 async fn get_conversation_tail(
@@ -518,21 +586,14 @@ async fn get_conversation_tail(
     Path((project_id, raw_conv_id)): Path<(String, i64)>,
     Query(query): Query<ConversationTailQuery>,
 ) -> Result<Json<ManagerBlocksTailResponse>, ManagerApiError> {
-    let pid = ProjectId::new(project_id);
-    session
-        .require_project(Permission::ProjectManagerRead, &pid)
-        .map_err(ManagerApiError::Auth)?;
-    let response = load_conversation_tail_for_kind(
+    respond_with_tail(
+        &session,
         &state,
-        ConversationTailRequest {
-            project_id: Some(pid),
-            kind: ConversationKind::Manager,
-            conv_id: ConversationId::new(raw_conv_id),
-            after_block_id: query.after_block_id.map(BlockId::new),
-        },
+        &ConversationReadScope::Manager(ProjectId::new(project_id)),
+        ConversationId::new(raw_conv_id),
+        &query,
     )
-    .await?;
-    Ok(Json(response))
+    .await
 }
 
 async fn get_session_conversation_tail(
@@ -541,21 +602,14 @@ async fn get_session_conversation_tail(
     Path((project_id, raw_conv_id)): Path<(String, i64)>,
     Query(query): Query<ConversationTailQuery>,
 ) -> Result<Json<ManagerBlocksTailResponse>, ManagerApiError> {
-    let pid = ProjectId::new(project_id);
-    session
-        .require_project(Permission::ProjectVmRead, &pid)
-        .map_err(ManagerApiError::Auth)?;
-    let response = load_conversation_tail_for_kind(
+    respond_with_tail(
+        &session,
         &state,
-        ConversationTailRequest {
-            project_id: Some(pid),
-            kind: ConversationKind::Coding,
-            conv_id: ConversationId::new(raw_conv_id),
-            after_block_id: query.after_block_id.map(BlockId::new),
-        },
+        &ConversationReadScope::Coding(ProjectId::new(project_id)),
+        ConversationId::new(raw_conv_id),
+        &query,
     )
-    .await?;
-    Ok(Json(response))
+    .await
 }
 
 async fn get_scratch_conversation_tail(
@@ -564,20 +618,14 @@ async fn get_scratch_conversation_tail(
     Path(raw_conv_id): Path<i64>,
     Query(query): Query<ConversationTailQuery>,
 ) -> Result<Json<ManagerBlocksTailResponse>, ManagerApiError> {
-    session
-        .require_untargeted(Permission::HostScratchUse)
-        .map_err(ManagerApiError::Auth)?;
-    let response = load_conversation_tail_for_kind(
+    respond_with_tail(
+        &session,
         &state,
-        ConversationTailRequest {
-            project_id: None,
-            kind: ConversationKind::Scratch,
-            conv_id: ConversationId::new(raw_conv_id),
-            after_block_id: query.after_block_id.map(BlockId::new),
-        },
+        &ConversationReadScope::Scratch,
+        ConversationId::new(raw_conv_id),
+        &query,
     )
-    .await?;
-    Ok(Json(response))
+    .await
 }
 
 pub(crate) async fn load_conversation_blocks_for_kind(

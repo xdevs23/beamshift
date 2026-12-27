@@ -51,14 +51,7 @@ impl AuthenticatedSession {
     }
 
     pub fn require_untargeted(&self, permission: Permission) -> Result<(), ApiError> {
-        if self.allows_untargeted(permission) {
-            Ok(())
-        } else {
-            Err(ApiError::forbidden(
-                "forbidden",
-                "You do not have permission to perform this action.",
-            ))
-        }
+        require_untargeted_permission(&self.permissions, permission)
     }
 
     pub fn require_project(
@@ -66,11 +59,7 @@ impl AuthenticatedSession {
         permission: Permission,
         project_id: &ProjectId,
     ) -> Result<(), ApiError> {
-        if self.allows_project(permission, project_id) {
-            Ok(())
-        } else {
-            Err(ApiError::not_found("not_found", "Resource not found."))
-        }
+        require_project_permission(&self.permissions, permission, project_id)
     }
 
     pub fn require_tab_access(&self, tab: &TabMeta) -> Result<(), ApiError> {
@@ -102,6 +91,32 @@ impl AuthenticatedSession {
                 self.allows_untargeted(Permission::HostHarnessesManage)
             }
         }
+    }
+}
+
+pub(crate) fn require_untargeted_permission(
+    permissions: &EffectiveRolePermissions,
+    permission: Permission,
+) -> Result<(), ApiError> {
+    if permissions.allows_untargeted(permission) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(
+            "forbidden",
+            "You do not have permission to perform this action.",
+        ))
+    }
+}
+
+pub(crate) fn require_project_permission(
+    permissions: &EffectiveRolePermissions,
+    permission: Permission,
+    project_id: &ProjectId,
+) -> Result<(), ApiError> {
+    if permissions.allows_project(permission, project_id) {
+        Ok(())
+    } else {
+        Err(ApiError::not_found("not_found", "Resource not found."))
     }
 }
 

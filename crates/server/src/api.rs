@@ -1088,8 +1088,15 @@ async fn launch_project_tab(
     complete_detached(async move {
         let lifecycle_guard = context.project_lifecycle_lock.lock().await;
         let project = load_project(&context, &pid).await?;
-        let resolved =
-            resolve_session_workdir(&context, &project, worktree, &lifecycle_guard).await?;
+        let is_local_shell = matches!(launch, ProjectTabLaunch::LocalShell);
+        let resolved = resolve_session_workdir(
+            &context,
+            &project,
+            worktree,
+            is_local_shell,
+            &lifecycle_guard,
+        )
+        .await?;
         let spec = match launch {
             ProjectTabLaunch::Vm { entrypoint, label } => LaunchSpec::LaunchVm {
                 owner: TabOwner::Project(pid),
@@ -1135,10 +1142,41 @@ struct ResolvedSessionWorkdir {
     worktree_rollback: Option<worktrees_api::SessionWorktreeRollback>,
 }
 
+async fn resolve_tab_worktree(
+    context: &ServerContext,
+    project: &Project,
+    options: SessionWorktreeOptions,
+    is_local_shell: bool,
+    lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
+) -> Result<worktrees_api::SessionWorktree, ApiError> {
+    if is_local_shell {
+        worktrees_api::resolve_or_create_for_local_shell(
+            context,
+            project,
+            options.worktree_id,
+            options.branch,
+            options.create_worktree,
+            lifecycle_guard,
+        )
+        .await
+    } else {
+        worktrees_api::resolve_or_create_for_session(
+            context,
+            project,
+            options.worktree_id,
+            options.branch,
+            options.create_worktree,
+            lifecycle_guard,
+        )
+        .await
+    }
+}
+
 async fn resolve_session_workdir(
     context: &ServerContext,
     project: &Project,
     options: SessionWorktreeOptions,
+    is_local_shell: bool,
     lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
 ) -> Result<ResolvedSessionWorkdir, ApiError> {
     let has_wt_opt = options
@@ -1154,8 +1192,14 @@ async fn resolve_session_workdir(
     match project.source_kind {
         ProjectSourceKind::Local => {
             if !has_wt_opt {
-                session_mutex::enforce_session_mutex(context, project, SessionLaunchKind::Manual)
+                if !is_local_shell {
+                    session_mutex::enforce_session_mutex(
+                        context,
+                        project,
+                        SessionLaunchKind::Manual,
+                    )
                     .await?;
+                }
                 return Ok(ResolvedSessionWorkdir {
                     workdir: project.root_path.clone(),
                     git_repo_dir: None,
@@ -1173,20 +1217,15 @@ async fn resolve_session_workdir(
                             "Worktrees require a Git-backed project.",
                         )
                     })?;
-            session_mutex::enforce_session_mutex(context, project, SessionLaunchKind::Managed)
-                .await?;
-            let session_wt = worktrees_api::resolve_or_create_for_session(
-                context,
-                project,
-                options.worktree_id,
-                options.branch,
-                options.create_worktree,
-                lifecycle_guard,
-            )
-            .await?;
-            let workdir = session_wt.worktree.path.clone();
+            if !is_local_shell {
+                session_mutex::enforce_session_mutex(context, project, SessionLaunchKind::Managed)
+                    .await?;
+            }
+            let session_wt =
+                resolve_tab_worktree(context, project, options, is_local_shell, lifecycle_guard)
+                    .await?;
             Ok(ResolvedSessionWorkdir {
-                workdir,
+                workdir: session_wt.worktree.path,
                 git_repo_dir: Some(git_repo),
                 worktree_rollback: session_wt.rollback,
             })
@@ -1198,25 +1237,21 @@ async fn resolve_session_workdir(
                     "Worktrees require a Git-backed project.",
                 )
             })?;
-            if options.create_worktree
-                || options
-                    .branch
-                    .as_deref()
-                    .is_some_and(|value| !value.trim().is_empty())
+            if !is_local_shell
+                && (options.create_worktree
+                    || options
+                        .branch
+                        .as_deref()
+                        .is_some_and(|value| !value.trim().is_empty()))
             {
                 session_mutex::enforce_session_mutex(context, project, SessionLaunchKind::Managed)
                     .await?;
             }
-            let session_wt = worktrees_api::resolve_or_create_for_session(
-                context,
-                project,
-                options.worktree_id,
-                options.branch,
-                options.create_worktree,
-                lifecycle_guard,
-            )
-            .await?;
-            if !session_wt.worktree.is_primary
+            let session_wt =
+                resolve_tab_worktree(context, project, options, is_local_shell, lifecycle_guard)
+                    .await?;
+            if !is_local_shell
+                && !session_wt.worktree.is_primary
                 && let Err(err) = session_mutex::enforce_session_mutex(
                     context,
                     project,
@@ -1230,9 +1265,8 @@ async fn resolve_session_workdir(
                 }
                 return Err(err);
             }
-            let workdir = session_wt.worktree.path.clone();
             Ok(ResolvedSessionWorkdir {
-                workdir,
+                workdir: session_wt.worktree.path,
                 git_repo_dir: Some(bare_repo.to_path_buf()),
                 worktree_rollback: session_wt.rollback,
             })

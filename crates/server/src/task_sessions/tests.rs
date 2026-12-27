@@ -770,23 +770,23 @@ async fn assert_managed_blocks_manual_routes(
         ProjectSessionMutexModeWire::ManagedActive
     );
 
-    let manual_tab_payload = serde_json::to_string(&OpenTabRequest::Local {
+    let local_shell_payload = serde_json::to_string(&OpenTabRequest::Local {
         worktree_id: None,
         branch: None,
         create_worktree: false,
         cols: 120,
         rows: 34,
     })?;
-    let (tab_status, tab_body) = send_authed_json(
+    let (local_status, local_body) = send_authed_json(
         addr,
         "POST",
         "/api/projects/proj-mutex/tabs",
         cookie,
-        Some(&manual_tab_payload),
+        Some(&local_shell_payload),
     )
     .await?;
-    assert_eq!(tab_status, StatusCode::CONFLICT);
-    assert!(tab_body.contains("session_mutex_blocked"));
+    assert_ne!(local_status, StatusCode::CONFLICT, "{local_body}");
+    assert!(!local_body.contains("session_mutex_blocked"));
 
     let manual_chat_payload = serde_json::to_string(&CreateManagerConversationRequest {
         harness: None,
@@ -1305,15 +1305,16 @@ async fn task_checkout_exclusivity_enforced_across_tabs_sessions_switches_forks_
         cols: 80,
         rows: 24,
     })?;
-    assert_conflict_json(
+    let (local_status, local_body) = send_authed_json(
         server.addr,
         "POST",
         "/api/projects/proj-excl/tabs",
         &cookie,
         Some(&tab_body),
-        "task_checkout_exclusive",
     )
     .await?;
+    assert_ne!(local_status, StatusCode::CONFLICT, "{local_body}");
+    assert!(!local_body.contains("task_checkout_exclusive"));
 
     let create_conv_body = serde_json::to_string(&CreateManagerConversationRequest {
         harness: None,

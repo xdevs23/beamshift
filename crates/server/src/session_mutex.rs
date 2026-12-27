@@ -464,7 +464,9 @@ fn collect_tab_blockers(
     };
 
     for tab in live_tabs {
-        if matches!(tab.state, TabState::Exited { .. }) {
+        if matches!(tab.state, TabState::Exited { .. })
+            || tab.kind == beamshift_core::terminal::TabKind::Local
+        {
             continue;
         }
         let label = format!("Terminal #{}", short_id(tab.id.as_str()));
@@ -833,6 +835,6 @@ mod tests {
         );
 
         assert_eq!(managed.len(), 2);
-        assert_eq!(manual.len(), 2);
+        assert_eq!(manual.len(), 1);
     }
 }

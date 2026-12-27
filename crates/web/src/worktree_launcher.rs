@@ -11,10 +11,9 @@ use crate::access::{AccessCtx, can_project_memo};
 use crate::api;
 use crate::harness_consent::{HarnessConsentCtx, NonFreeChip};
 use crate::icons::{
-    IconChevronRight, IconClock, IconClose, IconGitBranch, IconLock, IconMessageSquare, IconPlus,
-    IconTerminal, IconTrash,
+    IconChevronRight, IconClock, IconClose, IconGitBranch, IconLock, IconPlus, IconTerminal,
+    IconTrash,
 };
-use crate::manager::{HeadlessChatLaunchCtx, WorktreeChoice};
 use crate::project_display::{
     find_tab_worktree, find_worktree_for_path, format_worktree_count, host_shell_label,
     is_non_shell_entrypoint, worktree_branch_label,
@@ -58,13 +57,6 @@ impl LauncherTarget {
         match self {
             Self::LocalCheckout => None,
             Self::Worktree(id) => Some(id),
-        }
-    }
-
-    fn into_headless_choice(self) -> WorktreeChoice {
-        match self {
-            Self::LocalCheckout => WorktreeChoice::Default,
-            Self::Worktree(id) => WorktreeChoice::Existing(id),
         }
     }
 }
@@ -470,7 +462,6 @@ fn NewWorktreePane(
     let can_vm_use = can_project_memo(ctx.project_id, AccessCtx::can_project_vm_use);
     let can_local_shell = can_project_memo(ctx.project_id, AccessCtx::can_project_shell_local);
     let consent = use_context::<HarnessConsentCtx>();
-    let headless_launch = use_context::<HeadlessChatLaunchCtx>();
 
     view! {
         <div class="flex flex-col gap-1.5 min-h-0">
@@ -522,34 +513,6 @@ fn NewWorktreePane(
             <div class="h-px mx-1.5 bg-border flex-none"></div>
 
             <div class="flex flex-col gap-0.5 min-h-0 overflow-y-auto overscroll-contain [scrollbar-width:thin]">
-                {move || can_vm_use.get().then(|| headless_launch.map(|launch_ctx| {
-                    view! {
-                        <button
-                            type="button"
-                            class="w-full min-h-[38px] max-md:min-h-11 px-2.5 rounded-[9px] flex items-center gap-2.5 text-left hover:enabled:bg-hover transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-default"
-                            disabled=move || creating_wt.get()
-                            on:click=move |_| {
-                                if creating_wt.get_untracked() {
-                                    return;
-                                }
-                                let Some(pid) = ctx.project_id.get_untracked() else {
-                                    return;
-                                };
-                                let branch = draft_branch_arg();
-                                branch_draft.set(String::new());
-                                launch_ctx.launch(pid, WorktreeChoice::CreateNew { branch });
-                            }
-                        >
-                            <IconMessageSquare class="!w-3.5 !h-3.5 text-brand-text flex-none" />
-                            <span class="flex-1 min-w-0 text-[13.5px] font-medium text-text-strong truncate">
-                                "Headless chat"
-                            </span>
-                            <span class="flex-none font-mono text-[11.5px] text-text-muted whitespace-nowrap">
-                                "session"
-                            </span>
-                        </button>
-                    }
-                }))}
                 {move || {
                     let allow_vm = can_vm_use.get();
                     let allow_local = can_local_shell.get();
@@ -1118,7 +1081,6 @@ fn ExistingWorktreeLaunchActions(
     let can_vm_use = can_project_memo(ctx.project_id, AccessCtx::can_project_vm_use);
     let can_local_shell = can_project_memo(ctx.project_id, AccessCtx::can_project_shell_local);
     let consent = use_context::<HarnessConsentCtx>();
-    let headless_launch = use_context::<HeadlessChatLaunchCtx>();
 
     view! {
         <div class="flex flex-col gap-1.5 p-0.5">
@@ -1128,27 +1090,6 @@ fn ExistingWorktreeLaunchActions(
                     {move || target_label.get().unwrap_or_default()}
                 </span>
             </div>
-            {move || can_vm_use.get().then(|| headless_launch.map(|launch_ctx| {
-                view! {
-                    <button
-                        type="button"
-                        class="w-full min-h-[34px] max-md:min-h-11 px-2.5 rounded-lg bg-surface-hi hover:enabled:bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] inline-flex items-center justify-center gap-1.5 text-[12.5px] font-medium text-text-strong transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-default"
-                        disabled=move || is_deleting_selected.get()
-                        on:click=move |_| {
-                            let Some(pid) = ctx.project_id.get_untracked() else {
-                                return;
-                            };
-                            let Some(target) = selected_target.get_untracked() else {
-                                return;
-                            };
-                            launch_ctx.launch(pid, target.into_headless_choice());
-                        }
-                    >
-                        <IconMessageSquare class="!w-3.5 !h-3.5 text-brand-text flex-none" />
-                        <span>"Headless chat"</span>
-                    </button>
-                }
-            }))}
             {move || {
                 if !can_vm_use.get() {
                     None
@@ -1334,7 +1275,6 @@ mod tests {
         existing_tab_label, initial_launcher_tab, launcher_summary_label, reconcile_launcher_tab,
         reconcile_launcher_target,
     };
-    use crate::manager::WorktreeChoice;
 
     const fn managed_targets(worktrees: &[ProjectWorktreeRecord]) -> LauncherTargets<'_> {
         LauncherTargets {
@@ -1586,19 +1526,6 @@ mod tests {
     fn launch_targets_only_name_a_worktree_when_one_is_selected() {
         let worktree = LauncherTarget::Worktree(String::from("wt-a"));
         assert_eq!(LauncherTarget::LocalCheckout.into_worktree_id(), None);
-        assert_eq!(
-            worktree.clone().into_worktree_id(),
-            Some(String::from("wt-a"))
-        );
-        assert_eq!(
-            LauncherTarget::LocalCheckout
-                .into_headless_choice()
-                .to_create_worktree_fields_for_project(true, true, &[]),
-            (None, None, false)
-        );
-        assert_eq!(
-            worktree.into_headless_choice(),
-            WorktreeChoice::Existing(String::from("wt-a"))
-        );
+        assert_eq!(worktree.into_worktree_id(), Some(String::from("wt-a")));
     }
 }

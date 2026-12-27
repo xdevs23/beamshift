@@ -291,12 +291,59 @@ fn delete_worktree_blocking(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskCheckoutPolicy {
+    EnforceExclusive,
+    AllowLocalShell,
+}
+
 pub async fn resolve_or_create_for_session(
     context: &ServerContext,
     project: &Project,
     worktree_id: Option<String>,
     branch: Option<String>,
     create_worktree: bool,
+    lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
+) -> Result<SessionWorktree, ApiError> {
+    resolve_or_create_for_session_with_policy(
+        context,
+        project,
+        worktree_id,
+        branch,
+        create_worktree,
+        TaskCheckoutPolicy::EnforceExclusive,
+        lifecycle_guard,
+    )
+    .await
+}
+
+pub async fn resolve_or_create_for_local_shell(
+    context: &ServerContext,
+    project: &Project,
+    worktree_id: Option<String>,
+    branch: Option<String>,
+    create_worktree: bool,
+    lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
+) -> Result<SessionWorktree, ApiError> {
+    resolve_or_create_for_session_with_policy(
+        context,
+        project,
+        worktree_id,
+        branch,
+        create_worktree,
+        TaskCheckoutPolicy::AllowLocalShell,
+        lifecycle_guard,
+    )
+    .await
+}
+
+async fn resolve_or_create_for_session_with_policy(
+    context: &ServerContext,
+    project: &Project,
+    worktree_id: Option<String>,
+    branch: Option<String>,
+    create_worktree: bool,
+    task_checkout_policy: TaskCheckoutPolicy,
     _lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
 ) -> Result<SessionWorktree, ApiError> {
     let store = Arc::clone(&context.store);
@@ -304,19 +351,21 @@ pub async fn resolve_or_create_for_session(
     let project_owned = project.clone();
 
     task::spawn_blocking(move || {
-        resolve_or_create_for_session_blocking(
+        resolve_or_create_for_session_blocking_with_policy(
             &data_dir,
             store.as_ref(),
             &project_owned,
             worktree_id.as_deref(),
             branch.as_deref(),
             create_worktree,
+            task_checkout_policy,
         )
     })
     .await
     .map_err(|_| ApiError::internal("worktree session setup task failed"))?
 }
 
+#[cfg(test)]
 fn resolve_or_create_for_session_blocking(
     data_dir: &Path,
     store: &SqliteStore,
@@ -324,6 +373,26 @@ fn resolve_or_create_for_session_blocking(
     worktree_id: Option<&str>,
     branch: Option<&str>,
     create_worktree: bool,
+) -> Result<SessionWorktree, ApiError> {
+    resolve_or_create_for_session_blocking_with_policy(
+        data_dir,
+        store,
+        project,
+        worktree_id,
+        branch,
+        create_worktree,
+        TaskCheckoutPolicy::EnforceExclusive,
+    )
+}
+
+fn resolve_or_create_for_session_blocking_with_policy(
+    data_dir: &Path,
+    store: &SqliteStore,
+    project: &Project,
+    worktree_id: Option<&str>,
+    branch: Option<&str>,
+    create_worktree: bool,
+    task_checkout_policy: TaskCheckoutPolicy,
 ) -> Result<SessionWorktree, ApiError> {
     let requested_wt = worktree_id.map(str::trim).filter(|value| !value.is_empty());
     let requested_branch = branch.map(str::trim).filter(|value| !value.is_empty());
@@ -344,10 +413,11 @@ fn resolve_or_create_for_session_blocking(
             .map_err(ApiError::from_store)?
             .filter(|item| item.project_id == project.id)
             .ok_or_else(|| ApiError::not_found("worktree_not_found", "Worktree not found."))?;
-        if store
-            .get_task_checkout_by_worktree(&existing.id)
-            .map_err(ApiError::from_store)?
-            .is_some()
+        if task_checkout_policy == TaskCheckoutPolicy::EnforceExclusive
+            && store
+                .get_task_checkout_by_worktree(&existing.id)
+                .map_err(ApiError::from_store)?
+                .is_some()
         {
             return Err(ApiError::conflict(
                 "task_checkout_exclusive",

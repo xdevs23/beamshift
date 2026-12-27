@@ -688,8 +688,7 @@ fn css_px(
         layout.with(|current| {
             current
                 .as_ref()
-                .map(|layout| format!("{:.2}px", pick(layout)))
-                .unwrap_or_default()
+                .map_or_default(|layout| format!("{:.2}px", pick(layout)))
         })
     }
 }

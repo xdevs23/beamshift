@@ -1411,10 +1411,9 @@ mod tests {
         let delivered =
             store.consume_unacknowledged_claim_revocations(&project_id, &session_a, None)?;
         assert_eq!(delivered.len(), 1);
-        assert!(
-            store
-                .consume_unacknowledged_claim_revocations(&project_id, &session_a, None)?
-                .is_empty()
+        assert_eq!(
+            store.consume_unacknowledged_claim_revocations(&project_id, &session_a, None)?,
+            [] as [beamshift_core::task_claim::TaskClaimRevocation; 0]
         );
         let rev = store
             .active_claim_revocation_for_task(&project_id, &session_a, task.id)?
@@ -1500,10 +1499,9 @@ mod tests {
         )?;
         assert_eq!(switched_track.track, TaskTrack::Orchestrated);
         assert!(store.get_task_claim(top.id)?.is_none());
-        assert!(
-            store
-                .list_unacknowledged_claim_revocations(&project_id, &session_b, Some(top.id))?
-                .is_empty()
+        assert_eq!(
+            store.list_unacknowledged_claim_revocations(&project_id, &session_b, Some(top.id))?,
+            [] as [beamshift_core::task_claim::TaskClaimRevocation; 0]
         );
 
         let top_del = create_ready_manual_task(&store, &project_id, "Top Delete")?;

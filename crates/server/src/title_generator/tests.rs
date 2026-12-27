@@ -679,7 +679,10 @@ async fn auto_title_guards_assistant_spoken_and_existing_manual_title() -> Resul
     generator.shutdown().await;
     shutdown.cancel();
 
-    assert!(deriver.take_requests().is_empty());
+    assert_eq!(
+        deriver.take_requests(),
+        [] as [crate::title_generator::TitleDeriveRequest; 0]
+    );
     Ok(())
 }
 
@@ -884,7 +887,7 @@ async fn explicit_regenerate_validates_prose_consent_and_truncates_overlong_outp
         )
         .await?;
     assert!(regenerated.chars().count() <= MAX_CONVERSATION_TITLE_CHARS);
-    assert!(!regenerated.is_empty());
+    assert_ne!(regenerated, "");
 
     let requests = deriver.take_requests();
     assert_eq!(requests.len(), 1);
@@ -1381,7 +1384,10 @@ async fn title_fallback_respects_model_curation_and_allowlist() -> Result<(), Ti
             crate::manager_catalog::CatalogSelectionError::AllowlistEmpty
         ))
     ));
-    assert!(deriver.take_requests().is_empty());
+    assert_eq!(
+        deriver.take_requests(),
+        [] as [crate::title_generator::TitleDeriveRequest; 0]
+    );
 
     generator.shutdown().await;
     shutdown.cancel();

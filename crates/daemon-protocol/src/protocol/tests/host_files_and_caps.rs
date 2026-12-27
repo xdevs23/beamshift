@@ -211,7 +211,7 @@ fn open_tab_encodes_legacy_host_files_for_v5_daemon() -> Result<(), Box<dyn Erro
 
     let (legacy_wire, legacy_fields) =
         encode_open_tab_host_files(files, &DaemonCapabilities::legacy_baseline());
-    assert!(legacy_wire.is_empty());
+    assert_eq!(legacy_wire, [] as [crate::protocol::HostFileWire; 0]);
     assert_eq!(legacy_fields.clipboard, Some(PathBuf::from("/run/cb.json")));
     assert_eq!(legacy_fields.mcp, Some(PathBuf::from("/run/mcp.json")));
     assert_eq!(

@@ -826,8 +826,7 @@ fn apply_agy_generic_entry(parsed: &mut ParsedAgyTranscript, entry: &AgyTranscri
     let content_raw = entry
         .content
         .as_ref()
-        .map(extract_text_from_value)
-        .unwrap_or_default();
+        .map_or_default(extract_text_from_value);
     let stripped_content = strip_agy_generic_timestamps(&content_raw);
 
     if is_error_status || error_text.is_some() {
@@ -1372,7 +1371,10 @@ mod tests {
 
         let env = TerminalSessionDiscoveryEnv::isolated(None, Some(state_home), BTreeMap::new());
         let sessions = discover_agy_terminal_sessions(std::slice::from_ref(&project), &env);
-        assert!(sessions.is_empty());
+        assert_eq!(
+            sessions,
+            [] as [beamshift_harness::DiscoveredTerminalSession; 0]
+        );
         Ok(())
     }
 

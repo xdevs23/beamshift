@@ -452,8 +452,7 @@ impl CodexSessionActor {
         let deferred = self
             .active_turn
             .as_mut()
-            .map(|turn| turn.steers.take_deferred())
-            .unwrap_or_default();
+            .map_or_default(|turn| turn.steers.take_deferred());
         for (input, reply) in deferred {
             match self.send_turn_steer(codex_turn_id.to_owned(), input) {
                 Ok(rpc_id) => {

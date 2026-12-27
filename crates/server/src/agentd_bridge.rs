@@ -3513,7 +3513,10 @@ mod tests {
             };
             assert_eq!(turn_id, "turn-2");
             assert_eq!(prompt, "steer now");
-            assert!(attachments.is_empty());
+            assert_eq!(
+                attachments,
+                [] as [beamshift_agent_protocol::TurnAttachment; 0]
+            );
             let reply = AgentdToHost::TurnSteered {
                 request_id,
                 session_key,
@@ -3948,11 +3951,11 @@ mod tests {
             let encoded = serde_json::to_string(&msg)?;
             ws_stream.send(ClientMessage::Text(encoded.into())).await?;
         }
-        assert!(
+        assert_eq!(
             snapshot_rx
                 .await
-                .map_err(|_| BridgeTestError::Protocol("snapshot listener dropped"))?
-                .is_empty()
+                .map_err(|_| BridgeTestError::Protocol("snapshot listener dropped"))?,
+            [] as [beamshift_agent_protocol::LiveSessionSnapshot; 0]
         );
 
         let peer_task = tokio::spawn(async move {

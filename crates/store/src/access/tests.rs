@@ -693,7 +693,7 @@ fn role_delete_rejects_in_use_role_and_cascades_unused_role_ledger()
         created_by_link_id: None,
     })?;
     assert_eq!(temp_link.role_id, in_use.id);
-    assert!(!temp_token.expose_secret().is_empty());
+    assert_ne!(temp_token.expose_secret(), "");
     assert!(matches!(
         store.delete_role(in_use.id),
         Err(StoreError::Access(AccessStoreError::RoleInUse {
@@ -949,7 +949,10 @@ fn reusable_access_links_support_multi_redeem_idempotent_revocation_and_expiry()
     assert_eq!(revoked_again.link.status, AccessLinkStatus::Revoked);
     assert_eq!(revoked_again.link.revoked_at, revoked.link.revoked_at);
     assert_eq!(revoked_again.revoked_session_count(), 0);
-    assert!(revoked_again.revoked_session_hashes.is_empty());
+    assert_eq!(
+        revoked_again.revoked_session_hashes,
+        [] as [beamshift_core::access::SessionTokenHash; 0]
+    );
 
     let (expiring_reusable, expiring_secret) = store.create_access_link(&CreateAccessLinkSpec {
         role_id: role.id,

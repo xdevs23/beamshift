@@ -1470,10 +1470,10 @@ async fn assert_startup_recovery_cleans_stale_running(
         .get_subagent(stale.id)?
         .ok_or(SubagentTestError::Unexpected("missing recovered subagent"))?;
     assert_eq!(recovered.status, SubagentStatus::Failed);
-    assert!(
+    assert_eq!(
         fx.store
-            .list_streaming_tails(stale.ledger_conversation_id)?
-            .is_empty()
+            .list_streaming_tails(stale.ledger_conversation_id)?,
+        [] as [beamshift_core::ledger::StreamingTail; 0]
     );
     Ok(())
 }
@@ -1629,7 +1629,7 @@ async fn submit_result_completes_teardown_revocation_and_wakeup_after_caller_dro
     let sub_id = SubagentId::new(spawned.subagent_id);
     let started = accept_started_session(&fx, &mut ws, "sess-submit-drop").await?;
     let (turn_id, _) = accept_turn(&mut ws, &started.session_key).await?;
-    assert!(!turn_id.is_empty());
+    assert_ne!(turn_id, "");
 
     {
         let mut submit_fut = Box::pin(fx.runtime.subagents.submit_result(
@@ -1755,7 +1755,7 @@ async fn assert_silent_child_stop_unblocks_parent_nudge(
         .await?;
     let stopped_child_session = accept_started_session(fx, ws, "sess-child-2").await?;
     let (stopped_child_turn, _) = accept_turn(ws, &stopped_child_session.session_key).await?;
-    assert!(!stopped_child_turn.is_empty());
+    assert_ne!(stopped_child_turn, "");
 
     send_agentd_msg(
         ws,
@@ -1779,7 +1779,7 @@ async fn assert_silent_child_stop_unblocks_parent_nudge(
 
     let (parent_nudge_turn, nudge_prompt) =
         accept_turn_for_key(ws, &parent_session.session_key).await?;
-    assert!(!parent_nudge_turn.is_empty());
+    assert_ne!(parent_nudge_turn, "");
     assert!(nudge_prompt.contains("subagent_submit_result"));
     Ok(())
 }
@@ -1821,7 +1821,7 @@ async fn nested_parent_subagent_waits_for_running_child_without_spurious_nudge()
         .await?;
     let child_session = accept_started_session(&fx, &mut ws, "sess-child-1").await?;
     let (child_turn_1, _) = accept_turn(&mut ws, &child_session.session_key).await?;
-    assert!(!child_turn_1.is_empty());
+    assert_ne!(child_turn_1, "");
 
     send_agentd_msg(
         &mut ws,
@@ -2301,7 +2301,7 @@ async fn subagent_completion_during_active_parent_turn_defers_until_turn_ends_an
     let sub_id = SubagentId::new(spawned.subagent_id);
     let started = accept_started_session(&fx, &mut ws, "sess-sub-busy").await?;
     let (sub_turn_id, _) = accept_turn(&mut ws, &started.session_key).await?;
-    assert!(!sub_turn_id.is_empty());
+    assert_ne!(sub_turn_id, "");
 
     let submitted: SubmitOutput = fx
         .call_ok(
@@ -2554,7 +2554,10 @@ async fn pending_parent_notification_survives_restart_and_flushes_on_fresh_subag
             .get_subagent(run.id)?
             .is_some_and(|sub| sub.parent_notification_pending)
     );
-    assert!(store.list_blocks(conv_id)?.is_empty());
+    assert_eq!(
+        store.list_blocks(conv_id)?,
+        [] as [beamshift_core::ledger::Block; 0]
+    );
     runtime1.shutdown().await;
 
     assert!(
@@ -3098,7 +3101,10 @@ async fn stop_turn_and_commit_preserves_running_subagent_and_buffers_completion_
         .await?;
     assert_eq!(appended.len(), 1);
 
-    assert!(fx.store.list_streaming_tails(fx.conv_id)?.is_empty());
+    assert_eq!(
+        fx.store.list_streaming_tails(fx.conv_id)?,
+        [] as [beamshift_core::ledger::StreamingTail; 0]
+    );
     assert!(!fx.runtime.manager_runner.is_turn_running(fx.conv_id));
     assert!(fx.runtime.manager_runner.has_background_work(fx.conv_id));
     assert!(fx.runtime.manager_runner.is_busy(fx.conv_id));

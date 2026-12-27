@@ -730,8 +730,7 @@ impl BoardCtx {
         self.snapshot.with(|current| {
             current
                 .as_ref()
-                .map(|snap| snap.session_mutex.clone())
-                .unwrap_or_default()
+                .map_or_default(|snap| snap.session_mutex.clone())
         })
     }
 

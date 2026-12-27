@@ -108,7 +108,7 @@ fn DraftDialogFrame(ctx: BoardCtx, draft: Memo<Option<BoardDraftRecord>>) -> imp
         }
     });
     let read = move |field: fn(&BoardDraftRecord) -> String| {
-        draft.with(|current| current.as_ref().map(field).unwrap_or_default())
+        draft.with(|current| current.as_ref().map_or_default(field))
     };
     let kind = Memo::new(move |_| draft.with(|current| current.as_ref().map(|draft| draft.kind)));
     let preview_url = Memo::new(move |_| {

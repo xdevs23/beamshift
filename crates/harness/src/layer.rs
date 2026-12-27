@@ -124,7 +124,6 @@ impl HarnessLayer {
         self.drivers.is_empty()
     }
 
-    #[must_use]
     pub fn all(&self) -> impl ExactSizeIterator<Item = &Arc<dyn HarnessDriver>> {
         self.drivers.values()
     }
@@ -589,15 +588,18 @@ mod tests {
         assert_eq!(available_ids, vec!["beta", "alpha"]);
 
         let (empty_harnesses, empty_errors) = layer.discover(&[]).await;
-        assert!(empty_harnesses.is_empty());
-        assert!(empty_errors.is_empty());
+        assert_eq!(
+            empty_harnesses,
+            [] as [crate::layer::DiscoveredHarnessModels; 0]
+        );
+        assert_eq!(empty_errors, [] as [crate::layer::HarnessProbeError; 0]);
         assert_eq!(alpha_calls.load(Ordering::SeqCst), 0);
         assert_eq!(beta_calls.load(Ordering::SeqCst), 0);
         assert_eq!(gamma_calls.load(Ordering::SeqCst), 0);
 
         let beta_id = HarnessId::parse("beta")?;
         let (beta_only, beta_errors) = layer.discover(std::slice::from_ref(&beta_id)).await;
-        assert!(beta_errors.is_empty());
+        assert_eq!(beta_errors, [] as [crate::layer::HarnessProbeError; 0]);
         assert_eq!(beta_only.len(), 1);
         assert_eq!(beta_only[0].id, beta_id);
         assert_eq!(beta_calls.load(Ordering::SeqCst), 1);
@@ -679,11 +681,7 @@ mod tests {
     }
 
     fn recorded_programs(records: &Mutex<Vec<OsString>>) -> Vec<OsString> {
-        records
-            .lock()
-            .ok()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
+        records.lock().ok().map_or_default(|guard| guard.clone())
     }
 
     #[tokio::test]
@@ -741,7 +739,7 @@ mod tests {
         assert_eq!(available_ids, vec!["alpha"]);
 
         let (discovered, errors) = layer.discover(std::slice::from_ref(&alpha_id)).await;
-        assert!(errors.is_empty());
+        assert_eq!(errors, [] as [crate::layer::HarnessProbeError; 0]);
         assert_eq!(discovered.len(), 1);
         assert_eq!(
             recorded_programs(&alpha_discovered),

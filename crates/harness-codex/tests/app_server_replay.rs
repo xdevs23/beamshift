@@ -24,7 +24,7 @@ async fn replay_model_list_paginates_filters_hidden_and_orders_default_first()
         .layer
         .discover(std::slice::from_ref(&sandbox.codex_id))
         .await;
-    assert!(errors.is_empty());
+    assert_eq!(errors, [] as [beamshift_harness::HarnessProbeError; 0]);
     assert_eq!(discovered.len(), 1);
     assert_eq!(discovered[0].id, sandbox.codex_id);
     assert_eq!(
@@ -516,7 +516,7 @@ async fn replay_thread_compact_covers_deduplicated_auto_native_and_handoff()
     );
 
     let native_result = started.handle.compact_session(None).await?;
-    assert!(native_result.is_empty());
+    assert_eq!(native_result, "");
     assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
 
     let handoff_summary = started

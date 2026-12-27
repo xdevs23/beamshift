@@ -840,7 +840,7 @@ fn daemon_prunes_dead_and_unauthorized_agy_sessions() -> Result<(), IntegrationE
     assert_eq!(not_found_server.finish()?.len(), 1);
 
     let remaining = list_dir_file_names(&events_dir.path.join("agy-sessions"))?;
-    assert!(remaining.is_empty());
+    assert_eq!(remaining, [] as [std::string::String; 0]);
     Ok(())
 }
 
@@ -998,7 +998,7 @@ fn daemon_does_not_deliver_on_startup_when_notify_disabled() -> Result<(), Integ
         .output()?;
 
     assert!(output.status.success());
-    assert!(idle_server.finish()?.is_empty());
+    assert_eq!(idle_server.finish()?, [] as [std::string::String; 0]);
     assert!(!stub_log.exists());
     assert_eq!(
         read_session_cursor(&app_data_dir.path, "conv-disabled")?,
@@ -1160,7 +1160,7 @@ fn bash_env_script_fast_path_and_strict_validation() -> Result<(), IntegrationEr
         String::from_utf8_lossy(&outside_agy.stdout),
         "UNSET|UNSET|\nUNSET\n"
     );
-    assert!(outside_agy.stderr.is_empty());
+    assert_eq!(outside_agy.stderr, [] as [u8; 0]);
     assert!(!marker_file.exists());
 
     let custom_preserved = Command::new("bash")
@@ -1207,7 +1207,7 @@ fn bash_env_script_fast_path_and_strict_validation() -> Result<(), IntegrationEr
             .output()?;
         assert!(rejected.status.success());
         assert_eq!(String::from_utf8_lossy(&rejected.stdout), "ok|UNSET\n");
-        assert!(rejected.stderr.is_empty());
+        assert_eq!(rejected.stderr, [] as [u8; 0]);
     }
     assert!(!marker_file.exists());
     Ok(())
@@ -1268,7 +1268,7 @@ fn bash_env_script_registers_once_hides_token_in_xtrace_and_preserves_bash_remat
         .output()?;
     assert!(second_agy.status.success());
     assert_eq!(String::from_utf8_lossy(&second_agy.stdout), "fast|UNSET\n");
-    assert!(second_agy.stderr.is_empty());
+    assert_eq!(second_agy.stderr, [] as [u8; 0]);
     assert!(!marker_file.exists());
     Ok(())
 }

@@ -373,8 +373,7 @@ pub fn stream_get<W: Write>(
         .headers()
         .get("content-type")
         .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .unwrap_or_default()
+        .map_or_default(str::trim)
         .to_owned();
 
     let mut reader = response.body_mut().as_reader();

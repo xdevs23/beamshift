@@ -1764,7 +1764,7 @@ mod tests {
         AxumPath(domain): AxumPath<String>,
         Query(query): Query<HashMap<String, String>>,
     ) -> (StatusCode, String) {
-        assert!(!domain.is_empty());
+        assert_ne!(domain, "");
         assert_eq!(query.get("type").map(String::as_str), Some("pair"));
         *state
             .cert_requests
@@ -2290,7 +2290,10 @@ mod tests {
         assert_eq!(mock.state.status_request_count(), 1);
         assert_eq!(mock.state.cert_request_count(), 0);
         assert_eq!(state.snapshot(true).tailscale_issue, None);
-        assert!(bus.take_signals().is_empty());
+        assert_eq!(
+            bus.take_signals(),
+            [] as [beamshift_core::change::ChangeSignal; 0]
+        );
         {
             let inner = resolver
                 .inner
@@ -2323,7 +2326,10 @@ mod tests {
             state.snapshot(true).tailscale_issue,
             Some(beta_issue.to_dto())
         );
-        assert!(bus.take_signals().is_empty());
+        assert_eq!(
+            bus.take_signals(),
+            [] as [beamshift_core::change::ChangeSignal; 0]
+        );
 
         resolver.shutdown().await;
         mock.stop().await;
@@ -2369,7 +2375,10 @@ mod tests {
             state.snapshot(true).tailscale_issue,
             Some(node_issue.to_dto())
         );
-        assert!(bus.take_signals().is_empty());
+        assert_eq!(
+            bus.take_signals(),
+            [] as [beamshift_core::change::ChangeSignal; 0]
+        );
 
         resolver.shutdown().await;
         mock.stop().await;
@@ -2397,7 +2406,10 @@ mod tests {
             ));
         }
         assert_eq!(state.snapshot(true).tailscale_issue, None);
-        assert!(bus.take_signals().is_empty());
+        assert_eq!(
+            bus.take_signals(),
+            [] as [beamshift_core::change::ChangeSignal; 0]
+        );
 
         resolver.shutdown().await;
         Ok(())

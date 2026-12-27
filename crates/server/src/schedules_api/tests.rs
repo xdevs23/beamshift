@@ -1030,7 +1030,7 @@ async fn delete_schedule_notifies_once_and_second_delete_is_not_found()
         .send("DELETE", &format!("/api/schedules/{}", wake.id), None)
         .await?;
     assert_eq!(status, StatusCode::NO_CONTENT.as_u16());
-    assert!(body.is_empty());
+    assert_eq!(body, "");
     probe.assert_notified();
     server.expect_schedule_bus_event()?;
 
@@ -1087,7 +1087,10 @@ async fn browser_auth_middleware_rejects_unauthenticated_requests_and_allows_val
         .await?;
     assert_eq!(status, StatusCode::OK.as_u16());
     let listed: ScheduleListResponse = serde_json::from_str(&body)?;
-    assert!(listed.schedules.is_empty());
+    assert_eq!(
+        listed.schedules,
+        [] as [beamshift_contracts::ScheduleDto; 0]
+    );
 
     server.stop().await
 }

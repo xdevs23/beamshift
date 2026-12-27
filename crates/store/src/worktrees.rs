@@ -623,7 +623,10 @@ mod tests {
             ))
         ));
         assert_eq!(store.get_project(&rolled_back_id)?, None);
-        assert!(store.list_worktrees(&rolled_back_id)?.is_empty());
+        assert_eq!(
+            store.list_worktrees(&rolled_back_id)?,
+            [] as [beamshift_core::worktree::ProjectWorktree; 0]
+        );
         Ok(())
     }
 }

@@ -71,22 +71,18 @@ impl<K, V> LayerRegistry<K, V> {
         self.entries.is_empty()
     }
 
-    #[must_use]
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&K, &V)> {
         self.entries.iter().map(|(key, value)| (key, value))
     }
 
-    #[must_use]
     pub fn keys(&self) -> impl ExactSizeIterator<Item = &K> {
         self.entries.iter().map(|(key, _)| key)
     }
 
-    #[must_use]
     pub fn values(&self) -> impl ExactSizeIterator<Item = &V> {
         self.entries.iter().map(|(_, value)| value)
     }
 
-    #[must_use]
     pub fn into_values(self) -> impl ExactSizeIterator<Item = V> {
         self.entries.into_iter().map(|(_, value)| value)
     }

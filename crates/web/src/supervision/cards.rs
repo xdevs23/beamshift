@@ -147,15 +147,13 @@ fn SupervisionAgentCard(
     });
     let subagent_ids = Memo::new(move |_| {
         agent.with(|item| {
-            item.as_ref()
-                .map(|entry| {
-                    entry
-                        .running_subagents
-                        .iter()
-                        .map(|sub| sub.id)
-                        .collect::<Vec<i64>>()
-                })
-                .unwrap_or_default()
+            item.as_ref().map_or_default(|entry| {
+                entry
+                    .running_subagents
+                    .iter()
+                    .map(|sub| sub.id)
+                    .collect::<Vec<i64>>()
+            })
         })
     });
     let has_subagents = Memo::new(move |_| !subagent_ids.with(Vec::is_empty));
@@ -221,8 +219,7 @@ fn SupervisionAgentCard(
                             {move || {
                                 agent.with(|item| {
                                     item.as_ref()
-                                        .map(resolve_agent_title)
-                                        .unwrap_or_default()
+                                        .map_or_default(resolve_agent_title)
                                 })
                             }}
                         </span>
@@ -248,8 +245,7 @@ fn SupervisionAgentCard(
                             {move || {
                                 agent.with(|item| {
                                     item.as_ref()
-                                        .map(|entry| entry.project_name.clone())
-                                        .unwrap_or_default()
+                                        .map_or_default(|entry| entry.project_name.clone())
                                 })
                             }}
                         </span>
@@ -287,8 +283,7 @@ fn SupervisionAgentCard(
                             {move || {
                                 agent.with(|item| {
                                     item.as_ref()
-                                        .map(format_agent_status)
-                                        .unwrap_or_default()
+                                        .map_or_default(format_agent_status)
                                 })
                             }}
                         </span>

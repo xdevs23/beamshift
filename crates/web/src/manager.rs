@@ -2486,13 +2486,9 @@ fn apply_model_selection(
         ),
         None => (None, String::new(), current_effort),
     };
-    if (current_harness != next_harness && model_state.set_harness.try_set(next_harness).is_some())
+    !((current_harness != next_harness && model_state.set_harness.try_set(next_harness).is_some())
         || (current_model != next_model && model_state.set_model_id.try_set(next_model).is_some())
-        || (current_effort != next_effort && model_state.set_effort.try_set(next_effort).is_some())
-    {
-        return false;
-    }
-    true
+        || (current_effort != next_effort && model_state.set_effort.try_set(next_effort).is_some()))
 }
 
 fn apply_model_selection_if_alive(
@@ -5594,8 +5590,7 @@ fn migrate_detached_materialization(
     let to_chat_key = ChatDraftKey::new(ctx.role, scope.project_id(), Some(created_id));
     let detached_ids = detached
         .as_ref()
-        .map(|items| items.iter().map(|i| i.server_id.clone()).collect())
-        .unwrap_or_default();
+        .map_or_default(|items| items.iter().map(|i| i.server_id.clone()).collect());
     migrate_new_chat_draft_storage(MigrateNewChatDraftArgs {
         role: ctx.role,
         scope,
@@ -6355,8 +6350,7 @@ fn handle_send_error(
         saved
             .attachments
             .as_ref()
-            .map(crate::staged_attachments::StagedSendAttachments::attachment_ids)
-            .unwrap_or_default(),
+            .map_or_default(crate::staged_attachments::StagedSendAttachments::attachment_ids),
     );
     let verify_key = if origin_deleted {
         if let Some(attachments) = saved.attachments {
@@ -6650,8 +6644,7 @@ fn restore_failed_send_into_materialized_in_view(
     let mut restored_attachment_ids = saved
         .attachments
         .as_ref()
-        .map(crate::staged_attachments::StagedSendAttachments::attachment_ids)
-        .unwrap_or_default();
+        .map_or_default(crate::staged_attachments::StagedSendAttachments::attachment_ids);
     for id in ctx.composer.attachments.ready_attachment_ids_untracked() {
         if !restored_attachment_ids.contains(&id) {
             restored_attachment_ids.push(id);
@@ -6721,8 +6714,7 @@ fn restore_failed_send_into_materialized_detached(
     let restored_attachment_ids = saved
         .attachments
         .as_ref()
-        .map(crate::staged_attachments::StagedSendAttachments::attachment_ids)
-        .unwrap_or_default();
+        .map_or_default(crate::staged_attachments::StagedSendAttachments::attachment_ids);
     let restored_snapshot = DraftSnapshot {
         body: saved.draft,
         title: None,
@@ -6804,8 +6796,7 @@ fn restore_failed_send_draft(
         let attachment_ids = saved
             .attachments
             .as_ref()
-            .map(crate::staged_attachments::StagedSendAttachments::attachment_ids)
-            .unwrap_or_default();
+            .map_or_default(crate::staged_attachments::StagedSendAttachments::attachment_ids);
         let restored = DraftSnapshot {
             body: saved.draft,
             title: None,

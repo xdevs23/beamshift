@@ -2,7 +2,14 @@
   description = "Beamshift";
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    agentic-vm.url = "github:xdevs23/agentic-vm";
+    foundrix = {
+      url = "github:xdevs23/foundrix";
+      inputs.nixpkgs.follows = "agentic-vm/ultra-vm/nixpkgs-guest";
+    };
+    agentic-vm = {
+      url = "github:xdevs23/agentic-vm";
+      inputs.ultra-vm.inputs.foundrix.follows = "foundrix";
+    };
     claude-code-10x = {
       url = "gitlab:xdevs23/claude-code-10x";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -753,13 +760,89 @@ font.save(sys.argv[2])
         '';
 
       sherpaOnnxFor = pkgs:
+        let
+          cache = [
+            {
+              name = "espeak-ng-ed530aa113046142eb5115cf2fc9157854d0ffe1.zip";
+              src = pkgs.fetchurl {
+                url = "https://github.com/csukuangfj/espeak-ng/archive/ed530aa113046142eb5115cf2fc9157854d0ffe1.zip";
+                hash = "sha256-5OJiy+NPf+IfkfG6M5fyco4fMOr7rnhT8rdTqe0T8N0=";
+              };
+            }
+            {
+              name = "kaldi-native-fbank-1.22.3.tar.gz";
+              src = pkgs.fetchurl {
+                url = "https://github.com/csukuangfj/kaldi-native-fbank/archive/refs/tags/v1.22.3.tar.gz";
+                hash = "sha256-kXbMZvx84e34XPNVsG4yDFfbYpffdCd/V1GDRoiTz2E=";
+              };
+            }
+            {
+              name = "simple-sentencepiece-0.7.tar.gz";
+              src = pkgs.fetchurl {
+                url = "https://github.com/pkufool/simple-sentencepiece/archive/refs/tags/v0.7.tar.gz";
+                hash = "sha256-F0ioIgYKNbqp9mCfhO/I61TcDnS57OPYI2e3EZ/cda8=";
+              };
+            }
+            {
+              name = "kaldifst-1.8.0.tar.gz";
+              src = pkgs.fetchurl {
+                url = "https://github.com/k2-fsa/kaldifst/archive/refs/tags/v1.8.0.tar.gz";
+                hash = "sha256-PyR7flokCQcSAvXivGIABg9mcowKNEPAOSOtJyPgQLM=";
+              };
+            }
+            {
+              name = "kaldi-decoder-0.3.0.tar.gz";
+              src = pkgs.fetchurl {
+                url = "https://github.com/k2-fsa/kaldi-decoder/archive/refs/tags/v0.3.0.tar.gz";
+                hash = "sha256-ufNM+0/TsTRBAO6tee9NN6oVliJ0ueMFbeNFAh92obA=";
+              };
+            }
+            {
+              name = "cargs-1.0.3.tar.gz";
+              src = pkgs.fetchurl {
+                url = "https://github.com/likle/cargs/archive/refs/tags/v1.0.3.tar.gz";
+                hash = "sha256-3bolvTXpxsdbxwbBJgAbjOjghNQO83BQ5qppY+g264s=";
+              };
+            }
+            {
+              name = "piper-phonemize-f3ff95afc03640bc1399e113e83361192a2fafb4.zip";
+              src = pkgs.fetchurl {
+                url = "https://github.com/csukuangfj/piper-phonemize/archive/f3ff95afc03640bc1399e113e83361192a2fafb4.zip";
+                hash = "sha256-2cyk4r3H1t2N/7lqRmgoPb0/d6nBlKPlMMHo66lAal0=";
+              };
+            }
+            {
+              name = "openfst-1.8.5-2026-07-09.tar.gz";
+              src = pkgs.fetchurl {
+                url = "https://github.com/csukuangfj/openfst/archive/refs/tags/v1.8.5-2026-07-09.tar.gz";
+                hash = "sha256-L/cSoylS/LAdNREhpryMz0/cayqgbOjfKzCV3t1RjA4=";
+              };
+            }
+            {
+              name = "hclust-cpp-2026-02-25.tar.gz";
+              src = pkgs.fetchurl {
+                url = "https://github.com/csukuangfj/hclust-cpp/archive/refs/tags/2026-02-25.tar.gz";
+                hash = "sha256-jxTgJMcJ1zr7QK5pyyLeS3Pbpny85A8uUYgT2oE5q1Y=";
+              };
+            }
+          ];
+        in
         (pkgs.sherpa-onnx.override {
           pythonSupport = false;
           websocketSupport = false;
-        }).overrideAttrs {
+        }).overrideAttrs (old: {
           pname = "sherpa-onnx-beamshift";
+          version = "1.13.8";
           src = sherpa-onnx-src;
-        };
+          postPatch = (old.postPatch or "") + ''
+            substituteInPlace cmake/espeak-ng-for-piper.cmake \
+              --replace-fail $'      -Wno-format\n' $'      -Wno-format\n      -Wno-error=format-security\n' \
+              --replace-fail $'        -Wno-unused-result\n' $'        -Wno-unused-result\n        -Wno-error=format-security\n'
+          '';
+          preConfigure = ''
+            ${pkgs.lib.concatMapStringsSep "\n" (s: "cp ${s.src} ./${s.name}") cache}
+          '';
+        });
 
       sherpaOnnxLibDirFor = pkgs:
         let

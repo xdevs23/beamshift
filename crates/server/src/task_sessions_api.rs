@@ -43,7 +43,7 @@ pub async fn start_or_resume_task_session(
     session.require_project(Permission::ProjectVmUse, &pid)?;
     session.require_project(Permission::ProjectWorktreesWrite, &pid)?;
 
-    let request = payload.map(|Json(body)| body).unwrap_or_default();
+    let request = payload.map_or_default(|Json(body)| body);
     let actor = BoardEventActor::user_with_link(session.session.link_id);
     let binding = SessionAccessBinding {
         role_id: session.session.role_id,
@@ -97,7 +97,7 @@ pub async fn start_branch_session(
     session.require_project(Permission::ProjectVmUse, &pid)?;
     session.require_project(Permission::ProjectWorktreesWrite, &pid)?;
 
-    let request = payload.map(|Json(body)| body).unwrap_or_default();
+    let request = payload.map_or_default(|Json(body)| body);
     let binding = SessionAccessBinding {
         role_id: session.session.role_id,
         link_id: Some(session.session.link_id),

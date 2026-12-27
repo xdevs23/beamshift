@@ -613,15 +613,11 @@ impl StagedAttachmentBucketStore {
         attachments: Vec<ManagerAttachmentUploadResponse>,
     ) -> BucketMutationEffects {
         let mut effects = BucketMutationEffects::default();
-        let current_ids: Vec<String> = self
-            .buckets
-            .get(target)
-            .map(|list| {
-                list.iter()
-                    .filter_map(|item| item.status.server_id().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let current_ids: Vec<String> = self.buckets.get(target).map_or_default(|list| {
+            list.iter()
+                .filter_map(|item| item.status.server_id().map(str::to_owned))
+                .collect()
+        });
         let incoming_ids: Vec<&str> = attachments.iter().map(|att| att.id.as_str()).collect();
         if current_ids.len() == incoming_ids.len()
             && current_ids

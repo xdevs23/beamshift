@@ -337,7 +337,7 @@ fn migration_20_upgrades_pre_v20_subtasks_and_enforces_constraints() -> Result<(
     let fk_violations: Vec<String> = fk_stmt
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<Result<_, _>>()?;
-    assert!(fk_violations.is_empty());
+    assert_eq!(fk_violations, [] as [std::string::String; 0]);
 
     Ok(())
 }

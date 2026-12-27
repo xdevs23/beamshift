@@ -6206,8 +6206,8 @@ mod launch_mode_tests {
         );
         assert!(creds.live_mcp.exists() && creds.live_agentd.exists());
         assert!(!creds.dead_mcp.exists() && !creds.dead_agentd.exists());
-        assert!(!store.list_streaming_tails(live_conv_id)?.is_empty());
-        assert!(store.list_streaming_tails(dead_conv_id)?.is_empty());
+        assert_ne!(store.list_streaming_tails(live_conv_id)?, Vec::new());
+        assert_eq!(store.list_streaming_tails(dead_conv_id)?, Vec::new());
         let live_mcp_cfg: beamshift_guest_wire::McpBridgeConfig =
             serde_json::from_slice(&fs::read(&creds.live_mcp)?)?;
         assert!(restarted_mcp.authenticate(&live_mcp_cfg.token).is_ok());

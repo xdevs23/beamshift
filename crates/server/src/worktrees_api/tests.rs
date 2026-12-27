@@ -290,7 +290,10 @@ fn resolve_session_creates_default_branch_primary_for_legacy_project_without_wor
 -> Result<(), WorktreeApiTestError> {
     let dir = TempDir::new("beamshift-wt-legacy")?;
     let (store, project) = setup_managed_project(&dir, "trunk", false)?;
-    assert!(store.list_worktrees(&project.id)?.is_empty());
+    assert_eq!(
+        store.list_worktrees(&project.id)?,
+        [] as [beamshift_core::worktree::ProjectWorktree; 0]
+    );
 
     let resolved =
         resolve_or_create_for_session_blocking(&dir.path, &store, &project, None, None, false)?;

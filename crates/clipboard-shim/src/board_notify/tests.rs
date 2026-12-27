@@ -390,7 +390,10 @@ fn bounded_atomic_store_deduplicates_evicts_oldest_and_handles_db_reset()
     };
     apply_fetched_batch(&events_path, &head_path, &mut cursor, &reset_batch)?;
     assert_eq!(cursor, Some(3));
-    assert!(read_all_stored_batches(&events_path).is_empty());
+    assert_eq!(
+        read_all_stored_batches(&events_path),
+        [] as [beamshift_guest_wire::BoardNotificationBatch; 0]
+    );
 
     Ok(())
 }

@@ -83,9 +83,12 @@ fn decodes_legacy_v5_payloads_and_infers_legacy_baseline() -> Result<(), Box<dyn
                 DaemonCapabilities::from_handshake(capabilities, protocol_version, daemon_pid)?,
                 DaemonCapabilities::legacy_baseline()
             );
-            assert!(live_tabs.is_empty());
-            assert!(background_boots.is_empty());
-            assert!(pending_host_commands.is_empty());
+            assert_eq!(live_tabs, [] as [crate::protocol::TabMetaWire; 0]);
+            assert_eq!(background_boots, [] as [crate::protocol::TabMetaWire; 0]);
+            assert_eq!(
+                pending_host_commands,
+                [] as [crate::protocol::HostCommandRequestWire; 0]
+            );
         }
         other => return Err(format!("expected Welcome, got {other:?}").into()),
     }
@@ -105,7 +108,7 @@ fn assert_legacy_open_tab_host_files(legacy_open_tab: RpcRequest) -> Result<(), 
             agentd_host_file,
             ..
         } => {
-            assert!(host_files.is_empty());
+            assert_eq!(host_files, [] as [crate::protocol::HostFileWire; 0]);
             let resolved = resolve_open_tab_host_files(
                 host_files,
                 clipboard_host_file,

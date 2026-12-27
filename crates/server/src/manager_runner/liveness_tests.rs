@@ -657,8 +657,14 @@ async fn stop_turn_and_commit_stops_only_turn_preserving_background_work_and_vm_
             assert!(!runner_inside.has_in_flight_turn(conv_id));
             assert!(runner_inside.has_background_work(conv_id));
             assert!(runner_inside.is_busy(conv_id));
-            assert!(bg_inside.stopped_conversations().is_empty());
-            assert!(bg_inside.discarded_notifications().is_empty());
+            assert_eq!(
+                bg_inside.stopped_conversations(),
+                [] as [beamshift_core::ledger::ConversationId; 0]
+            );
+            assert_eq!(
+                bg_inside.discarded_notifications(),
+                [] as [beamshift_core::ledger::ConversationId; 0]
+            );
         })
         .await;
     assert!(fake_turn.await.is_ok());
@@ -666,8 +672,14 @@ async fn stop_turn_and_commit_stops_only_turn_preserving_background_work_and_vm_
     assert!(!fixture.runner.is_turn_running(conv.id));
     assert!(fixture.runner.has_background_work(conv.id));
     assert!(fixture.runner.is_busy(conv.id));
-    assert!(fixture.background.stopped_conversations().is_empty());
-    assert!(fixture.background.discarded_notifications().is_empty());
+    assert_eq!(
+        fixture.background.stopped_conversations(),
+        [] as [beamshift_core::ledger::ConversationId; 0]
+    );
+    assert_eq!(
+        fixture.background.discarded_notifications(),
+        [] as [beamshift_core::ledger::ConversationId; 0]
+    );
     assert_eq!(
         crate::manager_vm::test_support::is_vm_busy(&fixture.pool, conv.id).await,
         Some(true)
@@ -831,7 +843,10 @@ async fn cancel_turns_for_harness_stops_background_work_and_clears_stale_peer_wi
 
     assert!(!fixture.runner.has_background_work(conv.id));
     assert_eq!(fixture.background.stopped_conversations(), vec![conv.id]);
-    assert!(fixture.background.discarded_notifications().is_empty());
+    assert_eq!(
+        fixture.background.discarded_notifications(),
+        [] as [beamshift_core::ledger::ConversationId; 0]
+    );
     assert!(lock_unpoison(&fixture.runner.peer_sessions).is_empty());
     assert_eq!(
         crate::manager_vm::test_support::is_vm_busy(&fixture.pool, conv.id).await,
@@ -931,11 +946,11 @@ async fn flush_board_notifications_before_prompt_flushes_pending_draft_rejection
 
     let stored_blocks = fixture.store.list_blocks(pm.id)?;
     assert_eq!(stored_blocks.len(), 2);
-    assert!(
+    assert_eq!(
         fixture
             .store
-            .list_pending_draft_rejections_for_conversation(pm.id)?
-            .is_empty()
+            .list_pending_draft_rejections_for_conversation(pm.id)?,
+        [] as [beamshift_core::board_draft::PendingDraftRejection; 0]
     );
 
     fixture.finish().await;

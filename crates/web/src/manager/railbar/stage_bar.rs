@@ -432,8 +432,7 @@ fn StageTitleHeader(
                                         title=move || {
                                             active_conv_id
                                                 .get()
-                                                .map(|_| "Double-click to rename")
-                                                .unwrap_or_default()
+                                                .map_or_default(|_| "Double-click to rename")
                                         }
                                         on:dblclick=move |_| start_edit()
                                     >

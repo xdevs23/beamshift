@@ -1192,7 +1192,10 @@ mod tests {
             Some(empty_branch.conversation.id),
         )
         .await?;
-        assert!(empty_snap.blocks.is_empty());
+        assert_eq!(
+            empty_snap.blocks,
+            [] as [beamshift_contracts::ManagerBlockDto; 0]
+        );
         assert_eq!(empty_snap.recovery, None);
 
         let prefixed_branch = fork_project_conversation_continuation(

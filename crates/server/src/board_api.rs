@@ -1224,7 +1224,7 @@ mod tests {
             let api_error = BoardApiError::from_store(&StoreError::BoardTransition(refusal));
             assert_eq!(api_error.status, StatusCode::CONFLICT);
             assert_eq!(api_error.code, expected_code);
-            assert!(!api_error.message.is_empty());
+            assert_ne!(api_error.message, "");
         }
     }
 

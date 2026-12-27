@@ -645,10 +645,9 @@ fn deleting_parent_conversation_cascades_subagents_ledgers_and_releases_blocks()
     assert!(store.delete_conversation(&project_id, doomed_parent.id)?);
     assert!(store.get_subagent(sub1.id)?.is_none());
     assert!(store.get_subagent(sub2.id)?.is_none());
-    assert!(
-        store
-            .list_subagents_for_conversation(doomed_parent.id)?
-            .is_empty()
+    assert_eq!(
+        store.list_subagents_for_conversation(doomed_parent.id)?,
+        [] as [beamshift_core::subagent::SubagentRun; 0]
     );
     assert!(
         store
@@ -719,10 +718,9 @@ fn moving_parent_conversation_updates_subagents_and_ledger_project_ids()
 
     let moved = store.move_conversation(&source, parent.id, &target)?;
     assert_eq!(moved.conversation.project_id, Some(target.clone()));
-    assert!(
-        store
-            .list_streaming_tails(sub1.ledger_conversation_id)?
-            .is_empty()
+    assert_eq!(
+        store.list_streaming_tails(sub1.ledger_conversation_id)?,
+        [] as [beamshift_core::ledger::StreamingTail; 0]
     );
 
     let moved_sub1 = store
@@ -743,7 +741,10 @@ fn moving_parent_conversation_updates_subagents_and_ledger_project_ids()
     assert_eq!(ledger1.project_id, Some(target.clone()));
     assert_eq!(ledger2.project_id, Some(target.clone()));
 
-    assert!(store.list_conversations(&source)?.is_empty());
+    assert_eq!(
+        store.list_conversations(&source)?,
+        [] as [beamshift_core::ledger::Conversation; 0]
+    );
     let target_convs = store.list_conversations(&target)?;
     assert_eq!(target_convs.len(), 1);
     assert_eq!(target_convs[0].id, parent.id);
@@ -980,11 +981,13 @@ fn assert_orphaned_child_pending_and_targeted_discard(
         store.discard_pending_parent_notifications(conv_b, &[other_sub_2])?,
         1
     );
-    assert!(store.list_blocks(conv_b)?.is_empty());
-    assert!(
-        store
-            .list_conversations_with_pending_parent_notifications()?
-            .is_empty()
+    assert_eq!(
+        store.list_blocks(conv_b)?,
+        [] as [beamshift_core::ledger::Block; 0]
+    );
+    assert_eq!(
+        store.list_conversations_with_pending_parent_notifications()?,
+        [] as [beamshift_core::ledger::ConversationId; 0]
     );
     Ok(())
 }
@@ -1114,11 +1117,13 @@ fn pending_parent_notifications_order_deliver_atomically_and_discard()
         store.deliver_pending_parent_notifications(conv_a.id)?.len(),
         3
     );
-    assert!(pending_subagent_ids(&store, conv_a.id)?.is_empty());
-    assert!(
-        store
-            .deliver_pending_parent_notifications(conv_a.id)?
-            .is_empty()
+    assert_eq!(
+        pending_subagent_ids(&store, conv_a.id)?,
+        [] as [beamshift_core::subagent::SubagentId; 0]
+    );
+    assert_eq!(
+        store.deliver_pending_parent_notifications(conv_a.id)?,
+        [] as [beamshift_core::ledger::BlockId; 0]
     );
     assert_eq!(
         store.list_conversations_with_pending_parent_notifications()?,
@@ -1186,7 +1191,10 @@ fn deliver_pending_parent_notifications_rolls_back_on_block_insert_failure()
         pending_subagent_ids(&store, conv.id)?,
         vec![first.id, second.id]
     );
-    assert!(store.list_blocks(conv.id)?.is_empty());
+    assert_eq!(
+        store.list_blocks(conv.id)?,
+        [] as [beamshift_core::ledger::Block; 0]
+    );
 
     assert_eq!(
         sqlite_conn.execute("DROP TRIGGER fail_block_insert;", [])?,
@@ -1198,7 +1206,10 @@ fn deliver_pending_parent_notifications_rolls_back_on_block_insert_failure()
         store.deliver_pending_parent_notifications(conv.id)?.len(),
         2
     );
-    assert!(pending_subagent_ids(&store, conv.id)?.is_empty());
+    assert_eq!(
+        pending_subagent_ids(&store, conv.id)?,
+        [] as [beamshift_core::subagent::SubagentId; 0]
+    );
     assert_eq!(store.list_blocks(conv.id)?.len(), 2);
     Ok(())
 }
@@ -1251,10 +1262,9 @@ fn migration_42_defaults_existing_subagents_to_not_pending_and_adds_partial_inde
         .get_subagent(SubagentId::new(7))?
         .ok_or(SubagentTestError::MissingSubagent(SubagentId::new(7)))?;
     assert!(!existing.parent_notification_pending);
-    assert!(
-        store
-            .list_conversations_with_pending_parent_notifications()?
-            .is_empty()
+    assert_eq!(
+        store.list_conversations_with_pending_parent_notifications()?,
+        [] as [beamshift_core::ledger::ConversationId; 0]
     );
     drop(store);
 

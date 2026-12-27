@@ -535,7 +535,10 @@ mod tests {
 
         let owner = owner_session(&fixture.context.store)?;
         let response = call_supervision(owner, &fixture).await?;
-        assert!(response.agents.is_empty());
+        assert_eq!(
+            response.agents,
+            [] as [beamshift_contracts::SupervisionAgentDto; 0]
+        );
 
         fixture.shutdown_context().await;
         Ok(())
@@ -638,7 +641,10 @@ mod tests {
 
         let empty_session = session_with_grants(&fixture, "no-perms", &[])?;
         let empty_resp = call_supervision(empty_session, &fixture).await?;
-        assert!(empty_resp.agents.is_empty());
+        assert_eq!(
+            empty_resp.agents,
+            [] as [beamshift_contracts::SupervisionAgentDto; 0]
+        );
 
         let mgr_a_session = session_with_grants(
             &fixture,
@@ -681,7 +687,10 @@ mod tests {
             &[(Permission::HostCommandsRead, PermissionScope::Global)],
         )?;
         let approvals_resp = call_supervision(approvals_session, &fixture).await?;
-        assert!(approvals_resp.agents.is_empty());
+        assert_eq!(
+            approvals_resp.agents,
+            [] as [beamshift_contracts::SupervisionAgentDto; 0]
+        );
 
         let owner = owner_session(&fixture.context.store)?;
         let owner_resp = call_supervision(owner, &fixture).await?;

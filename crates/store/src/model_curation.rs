@@ -584,7 +584,10 @@ mod tests {
         assert_eq!(store.status()?.schema_version, SchemaVersion::new(53));
         let config = store.get_model_curation_config()?;
         assert!(!config.enforce_allowlist);
-        assert!(config.entries.is_empty());
+        assert_eq!(
+            config.entries,
+            [] as [beamshift_core::model_curation::ModelCurationEntry; 0]
+        );
         drop(store);
 
         let db = Connection::open(&db_path)?;
@@ -703,7 +706,10 @@ mod tests {
         assert!(after_delete.find_entry(&cc, "claude-opus-4-6").is_some());
         assert!(reopened.delete_discovered_model_override(&cc, "claude-opus-4-6")?);
         assert!(!reopened.delete_discovered_model_override(&cc, "claude-opus-4-6")?);
-        assert!(reopened.get_model_curation_config()?.entries.is_empty());
+        assert_eq!(
+            reopened.get_model_curation_config()?.entries,
+            [] as [beamshift_core::model_curation::ModelCurationEntry; 0]
+        );
         drop(reopened);
 
         let db = Connection::open(dir.path.join("state.db"))?;
@@ -778,7 +784,7 @@ mod tests {
         })?;
         assert!(updated_custom.find_entry(&pi, "openai/gpt-5").is_some());
         let custom_changes = consumer.drain();
-        assert!(!custom_changes.is_empty());
+        assert_ne!(custom_changes, [] as [crate::change_feed::TableChange; 0]);
         assert!(
             custom_changes
                 .iter()

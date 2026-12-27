@@ -785,8 +785,7 @@ pub(crate) fn chat_conversation_attachments_base_url(
     conv_id: i64,
 ) -> String {
     chat_conversation_url(role, project_id, conv_id)
-        .map(|base| format!("{base}/attachments"))
-        .unwrap_or_default()
+        .map_or_default(|base| format!("{base}/attachments"))
 }
 
 pub(crate) fn chat_conversation_blocks_url(

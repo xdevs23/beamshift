@@ -237,7 +237,10 @@ fn unborn_repo_reports_unborn_head_and_diffs_staged_files() -> Result<(), TestEr
     let staged_diff = read_file_diff(&dir.path, "hello.rs", None, GitFileGroupWire::Staged)?;
     assert_eq!(staged_diff.additions, 1);
     assert_eq!(staged_diff.deletions, 0);
-    assert!(!staged_diff.hunks.is_empty());
+    assert_ne!(
+        staged_diff.hunks,
+        [] as [beamshift_contracts::GitDiffHunkDto; 0]
+    );
     Ok(())
 }
 
@@ -471,7 +474,10 @@ fn handles_unmerged_entries_and_combined_conflict_diff() -> Result<(), TestError
     assert_eq!(repo.conflicts[0].kind, GitFileChangeKindWire::Conflict);
 
     let conflict_diff = read_file_diff(&dir.path, "shared.txt", None, GitFileGroupWire::Conflict)?;
-    assert!(!conflict_diff.hunks.is_empty());
+    assert_ne!(
+        conflict_diff.hunks,
+        [] as [beamshift_contracts::GitDiffHunkDto; 0]
+    );
     assert!(conflict_diff.hunks[0].header.starts_with("@@@ "));
     assert!(
         conflict_diff.hunks[0]
@@ -735,7 +741,10 @@ fn real_bare_remote_rejects_non_fast_forward_pull() -> Result<(), TestError> {
     let failed_repo = after_failed_pull
         .as_repo()
         .ok_or(TestError::Assertion("expected repo"))?;
-    assert!(failed_repo.conflicts.is_empty());
+    assert_eq!(
+        failed_repo.conflicts,
+        [] as [beamshift_contracts::GitChangedFileDto; 0]
+    );
     assert_eq!(failed_repo.head.ahead(), 1);
     assert_eq!(failed_repo.head.behind(), 1);
     Ok(())
@@ -1252,7 +1261,10 @@ fn handles_bare_repo_dubious_ownership_and_nested_git_repo_gracefully() -> Resul
     assert_eq!(nested_diff.path, "subrepo/");
     assert_eq!(nested_diff.group, GitFileGroupWire::Untracked);
     assert!(!nested_diff.is_binary);
-    assert!(nested_diff.hunks.is_empty());
+    assert_eq!(
+        nested_diff.hunks,
+        [] as [beamshift_contracts::GitDiffHunkDto; 0]
+    );
 
     for bad in ["subrepo//", ".git/", "../subrepo/", "/subrepo/"] {
         let err = read_file_diff(&outer.path, bad, None, GitFileGroupWire::Untracked);

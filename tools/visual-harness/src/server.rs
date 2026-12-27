@@ -365,13 +365,11 @@ fn fixtures_overlap(a: &ResponseFixture, b: &ResponseFixture) -> bool {
 }
 
 pub fn normalize_query(raw_query: Option<&str>) -> Vec<(String, String)> {
-    let mut pairs: Vec<(String, String)> = raw_query
-        .map(|q| {
-            form_urlencoded::parse(q.as_bytes())
-                .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut pairs: Vec<(String, String)> = raw_query.map_or_default(|q| {
+        form_urlencoded::parse(q.as_bytes())
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect()
+    });
     pairs.sort();
     pairs
 }

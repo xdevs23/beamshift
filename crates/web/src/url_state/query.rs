@@ -388,8 +388,7 @@ fn parse_git(params: &BTreeMap<&str, &str>) -> Option<UrlGitOverlay> {
     let selected_file = params.get("git_file").and_then(|v| parse_git_file(v));
     let search_query = params
         .get("git_q")
-        .map(|v| decode_query_component(v))
-        .unwrap_or_default();
+        .map_or_default(|v| decode_query_component(v));
     Some(UrlGitOverlay {
         selected_file,
         search_query,
@@ -442,8 +441,7 @@ fn parse_import(params: &BTreeMap<&str, &str>) -> Option<UrlImportOverlay> {
         .and_then(|v| HarnessId::parse(&decode_query_component(v)).ok());
     let search_query = params
         .get("import_q")
-        .map(|v| decode_query_component(v))
-        .unwrap_or_default();
+        .map_or_default(|v| decode_query_component(v));
     Some(UrlImportOverlay {
         harness_filter,
         search_query,
@@ -761,8 +759,7 @@ fn parse_expand_key(raw: &str) -> Option<ExpandKey> {
 fn parse_board_view(params: &BTreeMap<&str, &str>) -> UrlBoardView {
     let query = params
         .get("bq")
-        .map(|v| decode_query_component(v))
-        .unwrap_or_default();
+        .map_or_default(|v| decode_query_component(v));
     let milestone = params.get("bm").map_or(MilestoneFilter::All, |v| match *v {
         "u" => MilestoneFilter::Lane(LaneKey::Unassigned),
         other => other

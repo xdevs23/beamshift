@@ -43,8 +43,7 @@ impl NewFolderForm {
     fn draft_name(&self) -> String {
         self.draft
             .as_ref()
-            .map(|draft| draft.name.clone())
-            .unwrap_or_default()
+            .map_or_default(|draft| draft.name.clone())
     }
 
     pub(super) fn toggle(&mut self) {

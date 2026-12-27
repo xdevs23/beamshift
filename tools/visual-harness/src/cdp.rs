@@ -2162,14 +2162,12 @@ fn has_exact_word_token(haystack: &str, token: &str) -> bool {
 }
 
 fn json_str_list(val: Option<&Value>) -> Vec<String> {
-    val.and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(ToOwned::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+    val.and_then(Value::as_array).map_or_default(|arr| {
+        arr.iter()
+            .filter_map(Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect()
+    })
 }
 
 fn extract_console_args(params: &Value) -> String {

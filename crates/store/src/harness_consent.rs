@@ -343,7 +343,10 @@ mod tests {
 
         {
             let store = SqliteStore::open(&dir.path)?;
-            assert!(store.list_stored_harness_consents()?.is_empty());
+            assert_eq!(
+                store.list_stored_harness_consents()?,
+                [] as [beamshift_core::harness_consent::StoredHarnessConsent; 0]
+            );
             assert_eq!(store.get_stored_harness_consent(&cc)?, None);
 
             assert!(store.set_stored_harness_consent(&cc, true)?);
@@ -581,11 +584,17 @@ mod tests {
         assert_eq!(store.list_catalog_commands()?.len(), 3);
 
         assert!(!store.set_stored_harness_consent(&cc, false)?);
-        assert!(store.list_harness_catalog_commands(&cc)?.is_empty());
+        assert_eq!(
+            store.list_harness_catalog_commands(&cc)?,
+            [] as [beamshift_core::manager_catalog::SlashCommandDescriptor; 0]
+        );
         assert_eq!(store.list_catalog_commands()?.len(), 2);
 
         store.revoke_stored_harness_consents(std::slice::from_ref(&codex))?;
-        assert!(store.list_harness_catalog_commands(&codex)?.is_empty());
+        assert_eq!(
+            store.list_harness_catalog_commands(&codex)?,
+            [] as [beamshift_core::manager_catalog::SlashCommandDescriptor; 0]
+        );
         let remaining = store.list_catalog_commands()?;
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].harness, pi);

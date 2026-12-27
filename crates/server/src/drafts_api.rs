@@ -898,9 +898,7 @@ mod tests {
     ) -> Result<TestHttpResponse, Box<dyn Error>> {
         let mut stream = TcpStream::connect(addr).await?;
         let payload = body.unwrap_or("");
-        let cookie_header = cookie
-            .map(|value| format!("Cookie: {value}\r\n"))
-            .unwrap_or_default();
+        let cookie_header = cookie.map_or_default(|value| format!("Cookie: {value}\r\n"));
         let content_type = if body.is_some() {
             "Content-Type: application/json\r\n"
         } else {

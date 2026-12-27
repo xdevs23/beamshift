@@ -190,9 +190,7 @@ impl DiscoveryCoalescer {
                 let waiters = {
                     let mut map = lock_unpoison(&in_flight);
                     guard.armed = false;
-                    map.remove(&task_key)
-                        .map(|entry| entry.waiters)
-                        .unwrap_or_default()
+                    map.remove(&task_key).map_or_default(|entry| entry.waiters)
                 };
                 for waiter in waiters {
                     if waiter.send(outcome.clone()).is_err() {
@@ -1117,14 +1115,13 @@ mod tests {
         let pi = HarnessId::parse("pi")?;
         let (harnesses, errors) =
             discover_protocol_harnesses(&layer, std::slice::from_ref(&pi)).await;
-        assert!(errors.is_empty());
+        assert_eq!(
+            errors,
+            [] as [beamshift_agent_protocol::HarnessDiscoveryError; 0]
+        );
         assert_eq!(harnesses.len(), 1);
         assert_eq!(
-            observed
-                .lock()
-                .ok()
-                .map(|guard| guard.clone())
-                .unwrap_or_default(),
+            observed.lock().ok().map_or_default(|guard| guard.clone()),
             vec![OsString::from("/nix/store/demo/bin/first-bin")]
         );
         Ok(())

@@ -382,8 +382,7 @@ fn CollapsedImageThumbsStrip(
         collapsed_thumbs.with(|thumbs| {
             thumbs
                 .as_ref()
-                .map(|items| items.visible.clone())
-                .unwrap_or_default()
+                .map_or_default(|items| items.visible.clone())
         })
     });
     let overflow_badge = Memo::new(move |_| {

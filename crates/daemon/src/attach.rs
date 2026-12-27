@@ -293,7 +293,7 @@ mod tests {
             Some(DaemonCapabilities::current_daemon().to_wire())
         );
         assert_eq!(build_hash.as_deref(), Some(crate::DAEMON_BUILD_HASH));
-        assert!(!crate::DAEMON_BUILD_HASH.is_empty());
+        assert_ne!(crate::DAEMON_BUILD_HASH, "");
 
         let mut old = spawn_attach(&context, Some(4), "old-srv", &shutdown)?;
         old.task.await??;

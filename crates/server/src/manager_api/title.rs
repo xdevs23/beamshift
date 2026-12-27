@@ -777,7 +777,10 @@ mod tests {
             idle_conv.id,
             &fixture.project_b,
         )?;
-        assert!(moved.demoted_messages.is_empty());
+        assert_eq!(
+            moved.demoted_messages,
+            [] as [beamshift_core::ledger::DemotedQueuedMessage; 0]
+        );
         assert!(
             !fixture
                 .store

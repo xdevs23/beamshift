@@ -603,8 +603,7 @@ fn apply_pi_tool_result_message(parsed: &mut ParsedPiFile, message: &PiJsonlMess
     let raw_text = message
         .content
         .as_ref()
-        .map(extract_pi_tool_result_text)
-        .unwrap_or_default();
+        .map_or_default(extract_pi_tool_result_text);
     let sanitized = sanitize_preview_text(&raw_text, MAX_IMPORT_TOOL_OUTPUT_CHARS);
     if message.is_error == Some(true) {
         let message_text = if sanitized.is_empty() {

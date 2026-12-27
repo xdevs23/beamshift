@@ -489,7 +489,10 @@ async fn push_endpoint_enforces_role_and_task_scoping() -> Result<(), ApiTestErr
     let unscoped_batch =
         poll_debounced_board_events(&store, &hub, &shutdown, &orch_unscoped, immediate).await?;
     assert_eq!(unscoped_batch.status, BoardChangesStatusWire::FilteredEmpty);
-    assert!(unscoped_batch.events.is_empty());
+    assert_eq!(
+        unscoped_batch.events,
+        [] as [beamshift_guest_wire::BoardNotificationEvent; 0]
+    );
 
     let orch_scoped = McpPrincipal::for_role(
         String::from("jti-orch-scoped"),
@@ -520,9 +523,7 @@ async fn send_http_get(
     bearer_token: Option<&str>,
 ) -> Result<(u16, String), ApiTestError> {
     let mut stream = TcpStream::connect(addr).await?;
-    let auth_line = bearer_token
-        .map(|tok| format!("Authorization: Bearer {tok}\r\n"))
-        .unwrap_or_default();
+    let auth_line = bearer_token.map_or_default(|tok| format!("Authorization: Bearer {tok}\r\n"));
     let request = format!(
         "GET {path_and_query} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth_line}Connection: close\r\n\r\n"
     );
@@ -754,7 +755,10 @@ fn pre_v47_mcp_after_cursor_bootstraps_cleanly_without_replaying_baseline_or_ski
     assert_eq!(lower_cursor_page.from_cursor, Some(12));
     assert_eq!(lower_cursor_page.next_cursor, baseline_cursor);
     assert_eq!(lower_cursor_page.latest_cursor, baseline_cursor);
-    assert!(lower_cursor_page.events.is_empty());
+    assert_eq!(
+        lower_cursor_page.events,
+        [] as [beamshift_core::board_event::BoardEvent; 0]
+    );
 
     let new_task = create_task_on_track(
         &store,
@@ -778,7 +782,10 @@ fn pre_v47_mcp_after_cursor_bootstraps_cleanly_without_replaying_baseline_or_ski
     let higher_cursor_page = query_for_principal(&store, &empty_principal, 50)?;
     assert_eq!(higher_cursor_page.status, BoardChangesStatus::Bootstrap);
     assert_eq!(higher_cursor_page.next_cursor, 0);
-    assert!(higher_cursor_page.events.is_empty());
+    assert_eq!(
+        higher_cursor_page.events,
+        [] as [beamshift_core::board_event::BoardEvent; 0]
+    );
 
     let empty_new_task = create_task_on_track(
         &store,

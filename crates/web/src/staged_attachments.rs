@@ -1140,10 +1140,7 @@ pub fn attach_picked_files(
     let Some(picker) = file_picker_ref.get_untracked() else {
         return;
     };
-    let files = picker
-        .files()
-        .map(|list| file_list_items(&list))
-        .unwrap_or_default();
+    let files = picker.files().map_or_default(|list| file_list_items(&list));
     picker.set_value("");
     if !disabled {
         attachments.attach_files(files);
@@ -1193,8 +1190,7 @@ pub fn handle_staged_drop(
 pub fn read_clipboard_files(transfer: &DataTransfer) -> Vec<File> {
     let from_files = transfer
         .files()
-        .map(|list| file_list_items(&list))
-        .unwrap_or_default();
+        .map_or_default(|list| file_list_items(&list));
     if !from_files.is_empty() {
         return from_files;
     }

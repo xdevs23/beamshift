@@ -696,7 +696,10 @@ impl AgentdHarness {
             sessions,
         };
         let (harness, initial_snapshot) = disconnected.reconnect().await?;
-        assert!(initial_snapshot.is_empty());
+        assert_eq!(
+            initial_snapshot,
+            [] as [beamshift_agent_protocol::LiveSessionSnapshot; 0]
+        );
         Ok(harness)
     }
 
@@ -1507,7 +1510,7 @@ async fn panicked_session_worker_reaps_slot_and_allows_restart_without_disturbin
         test_spec("/work/b", None, true)?,
     )
     .await?;
-    assert!(!sibling_sid.is_empty());
+    assert_ne!(sibling_sid, "");
 
     send_run_turn(&mut harness, "turn-b-req", &session_b, "turn-b", "steady").await?;
     let (accepted_b, _) = await_turns_started(&mut harness, 1).await?;
@@ -1614,7 +1617,7 @@ async fn malformed_wire_frame_preserves_request_id_in_command_error()
         test_spec("/work/ok", None, true)?,
     )
     .await?;
-    assert!(!sid.is_empty());
+    assert_ne!(sid, "");
 
     let state = harness.shutdown().await?;
     assert_eq!(state.live_count(), 0);
@@ -1693,7 +1696,7 @@ async fn resume_on_same_connection_does_not_duplicate_already_forwarded_live_eve
         test_spec("/work/dedup", None, true)?,
     )
     .await?;
-    assert!(!sid.is_empty());
+    assert_ne!(sid, "");
 
     send_run_turn(&mut harness, "r-dedup", &primary, "t-dedup", "live").await?;
     let (accepted, _) = await_turns_started(&mut harness, 1).await?;
@@ -1837,7 +1840,7 @@ async fn steer_turn_dispatches_out_of_band_during_active_turn_and_rejects_idle()
         test_spec("/work/steer", None, false)?,
     )
     .await?;
-    assert!(!sid.is_empty());
+    assert_ne!(sid, "");
 
     send_steer_turn(&mut harness, "steer-idle", &primary, "turn-1", "idle").await?;
     recv_command_error(&mut harness, "steer-idle", AgentErrorCode::NoActiveTurn).await?;
@@ -1938,7 +1941,7 @@ async fn rapid_back_to_back_steers_preserve_fifo_order() -> Result<(), Multiplex
         test_spec("/work/fifo", None, false)?,
     )
     .await?;
-    assert!(!sid.is_empty());
+    assert_ne!(sid, "");
 
     send_run_turn(&mut harness, "run-fifo", &primary, "turn-fifo", "initial").await?;
     let (mut saw_accepted, mut saw_initial) = (false, false);
@@ -2070,7 +2073,7 @@ async fn steer_turn_reports_flushed_event_seq_covering_flushed_text_end()
         test_spec("/work/steer-flush", None, false)?,
     )
     .await?;
-    assert!(!sid.is_empty());
+    assert_ne!(sid, "");
 
     send_run_turn(&mut harness, "run-flush", &primary, "turn-flush", "pre").await?;
     let (mut saw_accepted, mut saw_initial) = (false, false);
@@ -2340,7 +2343,7 @@ async fn disconnected_non_turn_replies_flush_in_order_on_reconnect()
         test_spec("/work/buf-replies", None, false)?,
     )
     .await?;
-    assert!(!sid.is_empty());
+    assert_ne!(sid, "");
 
     let disconnected = harness.disconnect().await?;
 

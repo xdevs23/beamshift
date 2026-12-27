@@ -1328,10 +1328,7 @@ mod tests {
             None,
         );
         assert_eq!(unrelated_err, Err(ClaimPathError::PathNotAccessible));
-        let rendered_err = unrelated_err
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+        let rendered_err = unrelated_err.err().map_or_default(|e| e.to_string());
         assert!(!rendered_err.contains("top-secret-file"));
 
         assert_eq!(

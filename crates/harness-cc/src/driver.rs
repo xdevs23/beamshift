@@ -795,8 +795,7 @@ async fn start_claude_session(
             return Err(err);
         }
     };
-    let commands =
-        parse_claude_commands(init_payload.map(|data| data.commands).unwrap_or_default());
+    let commands = parse_claude_commands(init_payload.map_or_default(|data| data.commands));
 
     let session_id = seen_session_id
         .filter(|sid| !sid.is_empty())
@@ -1458,7 +1457,7 @@ impl ClaudeSessionActor {
         old_child.terminate().await;
         self.spec = next_spec;
         let updated_commands =
-            parse_claude_commands(init_payload.map(|data| data.commands).unwrap_or_default());
+            parse_claude_commands(init_payload.map_or_default(|data| data.commands));
         if updated_commands != self.known_commands {
             self.known_commands.clone_from(&updated_commands);
             self.events.update_commands(updated_commands);
@@ -2072,7 +2071,10 @@ mod tests {
 
         turn.handle_stream_event(thinking_start(0, Some("  ")), &sink);
         turn.handle_stream_event(thinking_delta(0, "\n"), &sink);
-        assert!(drain_turn_events(&mut rx).is_empty());
+        assert_eq!(
+            drain_turn_events(&mut rx),
+            [] as [beamshift_agent_protocol::HarnessTurnEvent; 0]
+        );
 
         turn.handle_stream_event(thinking_delta(0, "Checking"), &sink);
         assert_eq!(
@@ -2119,7 +2121,10 @@ mod tests {
         turn.handle_stream_event(thinking_delta(1, "  \t\n "), &sink);
         turn.handle_stream_event(block_stop(1), &sink);
 
-        assert!(drain_turn_events(&mut rx).is_empty());
+        assert_eq!(
+            drain_turn_events(&mut rx),
+            [] as [beamshift_agent_protocol::HarnessTurnEvent; 0]
+        );
     }
 
     #[test]
@@ -2179,7 +2184,10 @@ mod tests {
             r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"auto"}}"#,
         )?;
         emit_claude_compaction_event(&incoming, None, &sink);
-        assert!(drain_turn_events(&mut rx).is_empty());
+        assert_eq!(
+            drain_turn_events(&mut rx),
+            [] as [beamshift_agent_protocol::HarnessTurnEvent; 0]
+        );
         Ok(())
     }
 

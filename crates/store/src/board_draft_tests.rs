@@ -254,10 +254,9 @@ fn migration_30_backfills_matching_manager_drafts_and_ignores_invalid_or_cross_p
         assert_eq!(draft.last_touched_conversation_id, expected_conv);
     }
 
-    assert!(
-        store
-            .list_pending_draft_rejection_conversations()?
-            .is_empty()
+    assert_eq!(
+        store.list_pending_draft_rejection_conversations()?,
+        [] as [beamshift_core::ledger::ConversationId; 0]
     );
     Ok(())
 }
@@ -364,15 +363,13 @@ fn rejecting_unowned_draft_does_not_queue_notification() -> Result<(), DraftTest
         "Unowned feedback",
     )?;
     assert_eq!(ui_decided.status, DraftStatus::Rejected);
-    assert!(
-        store
-            .list_pending_draft_rejection_conversations()?
-            .is_empty()
+    assert_eq!(
+        store.list_pending_draft_rejection_conversations()?,
+        [] as [beamshift_core::ledger::ConversationId; 0]
     );
-    assert!(
-        store
-            .list_pending_draft_rejections_for_conversation(conv.id)?
-            .is_empty()
+    assert_eq!(
+        store.list_pending_draft_rejections_for_conversation(conv.id)?,
+        [] as [beamshift_core::board_draft::PendingDraftRejection; 0]
     );
     Ok(())
 }
@@ -447,10 +444,9 @@ fn rejecting_draft_queues_pending_notification_and_approve_or_dismiss_clears_it(
         decide_draft(&store, pm_draft.id, DraftDecisionAction::Approve, "")?.status,
         DraftStatus::Approved
     );
-    assert!(
-        store
-            .list_pending_draft_rejection_conversations()?
-            .is_empty()
+    assert_eq!(
+        store.list_pending_draft_rejection_conversations()?,
+        [] as [beamshift_core::ledger::ConversationId; 0]
     );
 
     assert_eq!(
@@ -471,10 +467,9 @@ fn rejecting_draft_queues_pending_notification_and_approve_or_dismiss_clears_it(
         decide_draft(&store, pm_draft.id, DraftDecisionAction::Dismiss, "")?.status,
         DraftStatus::Dismissed
     );
-    assert!(
-        store
-            .list_pending_draft_rejection_conversations()?
-            .is_empty()
+    assert_eq!(
+        store.list_pending_draft_rejection_conversations()?,
+        [] as [beamshift_core::ledger::ConversationId; 0]
     );
     Ok(())
 }
@@ -562,10 +557,9 @@ fn cas_clear_protects_concurrent_re_rejection_and_respects_stopped_state()
         )?,
         BoardNotificationAppendOutcome::Appended(_)
     ));
-    assert!(
-        store
-            .list_pending_draft_rejections_for_conversation(pm_conv.id)?
-            .is_empty()
+    assert_eq!(
+        store.list_pending_draft_rejections_for_conversation(pm_conv.id)?,
+        [] as [beamshift_core::board_draft::PendingDraftRejection; 0]
     );
     assert_eq!(store.list_blocks(pm_conv.id)?.len(), 2);
     assert_eq!(
@@ -662,10 +656,9 @@ fn moving_or_deleting_conversation_clears_draft_links_and_pending_rejections()
         .status,
         DraftStatus::Rejected
     );
-    assert!(
-        store
-            .list_pending_draft_rejections_for_conversation(conv_move.id)?
-            .is_empty()
+    assert_eq!(
+        store.list_pending_draft_rejections_for_conversation(conv_move.id)?,
+        [] as [beamshift_core::board_draft::PendingDraftRejection; 0]
     );
 
     assert!(store.delete_conversation(&proj_a, conv_delete.id)?);
@@ -673,10 +666,9 @@ fn moving_or_deleting_conversation_clears_draft_links_and_pending_rejections()
         .get_board_draft(draft_delete.id)?
         .ok_or(DraftTestError::MissingDraft(draft_delete.id))?;
     assert_eq!(loaded_delete.last_touched_conversation_id, None);
-    assert!(
-        store
-            .list_pending_draft_rejection_conversations()?
-            .is_empty()
+    assert_eq!(
+        store.list_pending_draft_rejection_conversations()?,
+        [] as [beamshift_core::ledger::ConversationId; 0]
     );
 
     let cross_task_id = create_task(&store, &proj_a, None, "Cross check")?;

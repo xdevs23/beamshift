@@ -101,8 +101,7 @@ impl DragDropState {
         Some(
             event
                 .data_transfer()
-                .map(|transfer| DroppedItems::read(&transfer.items()))
-                .unwrap_or_default(),
+                .map_or_default(|transfer| DroppedItems::read(&transfer.items())),
         )
     }
 

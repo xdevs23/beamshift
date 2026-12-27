@@ -22,6 +22,7 @@ mod slash_commands;
 mod spine;
 mod spine_chains;
 mod subagents;
+mod thread_scroll;
 mod time_format;
 mod tool_view;
 mod transfer_modal;
@@ -55,7 +56,7 @@ use crate::client_state::{
     SessionsMode,
 };
 use crate::draft_sync::{
-    DraftSnapshot, DraftSyncController, DraftSyncTarget, chat_draft_target_id,
+    DraftSnapshot, DraftSyncController, DraftSyncTarget, SendClearToken, chat_draft_target_id,
     delete_server_draft_bg, dtos_to_quotes, merge_and_persist_server_draft_bg,
     merge_source_into_target_server_draft_bg, persist_server_draft_bg, quotes_to_dtos,
 };
@@ -117,6 +118,10 @@ use crate::manager::spine::{
 };
 pub(crate) use crate::manager::subagents::subagent_role_label;
 use crate::manager::subagents::{SubagentDrawerCtx, SubagentInspectDrawer, SubagentSpineContext};
+use crate::manager::thread_scroll::{
+    PrependHold, SentMessageReveal, is_element_pinned_to_bottom, observe_thread_resize,
+    scroll_element_to_bottom,
+};
 pub(crate) use crate::manager::time_format::format_elapsed_ms;
 pub(crate) use crate::manager::tool_view::{
     ChainStableId, ExpandKey, ThinkingStableId, ToolStableId,
@@ -129,7 +134,8 @@ pub(crate) use crate::manager::transfer_modal::{
 };
 use crate::project_display::worktree_branch_label;
 use crate::scroll_restore::{
-    ScrollRestoreOutcome, ScrollRestorePagination, setup_paginated_scroll_restore,
+    ScrollRestoreAxis, ScrollRestoreOutcome, ScrollRestorePagination,
+    setup_paginated_scroll_restore,
 };
 use crate::session_import::format_imported_origin_banner;
 use crate::sidepane::SidepaneCtx;
@@ -143,7 +149,6 @@ use crate::url_state::{
 };
 use crate::voice_model_status::VoiceModelStatus;
 
-const SCROLL_PIN_THRESHOLD_PX: i32 = 48;
 const QUOTE_FLIP_TOP_THRESHOLD_PX: f64 = 110.0;
 
 fn monotonic_now_ms() -> f64 {
@@ -163,10 +168,6 @@ fn monotonic_now_ms() -> f64 {
         cell.set(next);
         next
     })
-}
-
-pub(in crate::manager) const fn is_scroll_pinned_to_bottom(scroll_top: i32) -> bool {
-    scroll_top.saturating_abs() <= SCROLL_PIN_THRESHOLD_PX
 }
 
 #[component]
@@ -434,6 +435,7 @@ struct ActionCtx {
     stopping_vm_ids: RwSignal<HashSet<String>>,
     quote_popover: RwSignal<Option<QuoteSelection>>,
     pinned_to_bottom: RwSignal<bool>,
+    sent_message_reveal: RwSignal<SentMessageReveal>,
     sending_targets: RwSignal<HashMap<(ChatScope, ThreadTarget), MessageDeliveryMode>>,
     recovering_targets: RwSignal<HashMap<(ChatScope, i64), RecoverManagerTurnMode>>,
     awaiting_run_snapshot: RwSignal<HashSet<(ChatScope, i64)>>,
@@ -887,6 +889,7 @@ impl ActionCtx {
             stopping_vm_ids: RwSignal::new(HashSet::new()),
             quote_popover: RwSignal::new(None),
             pinned_to_bottom: RwSignal::new(true),
+            sent_message_reveal: RwSignal::new(SentMessageReveal::Idle),
             sending_targets: parts.sending_targets,
             recovering_targets: RwSignal::new(HashMap::new()),
             awaiting_run_snapshot: parts.awaiting_run_snapshot,
@@ -1697,12 +1700,7 @@ impl ActionCtx {
             let completed_at_ms = monotonic_now_ms();
             let rtt_ms = (completed_at_ms - started_at_ms).max(0.0);
 
-            let still_current = ctx
-                .older_blocks_generation
-                .try_get_value()
-                .is_some_and(|current| current == generation)
-                && ctx.thread.scope.try_get_untracked().flatten().as_ref() == Some(&scope);
-            if !still_current {
+            if !ctx.is_current_older_blocks_fetch(&scope, generation) {
                 return;
             }
             match outcome {
@@ -1713,10 +1711,7 @@ impl ActionCtx {
                         }
                         return;
                     }
-                    let prev_scroll_height = scroll_ref
-                        .try_get_untracked()
-                        .flatten()
-                        .map(|el| el.scroll_height());
+                    let hold = ctx.hold_viewport_for_prepend(scroll_ref, &scope, generation);
                     let mut prepend_outcome = None;
                     ctx.set_snapshot.update(|maybe_snap| {
                         if let Some(snap) = maybe_snap.as_mut() {
@@ -1728,6 +1723,7 @@ impl ActionCtx {
                         ctx.loading_older_blocks.set(false);
                     }
                     let Some(outcome) = prepend_outcome else {
+                        drop(hold);
                         ctx.update_prefetch_estimator(ScrollPrefetchEstimator::cancel_in_flight);
                         return;
                     };
@@ -1739,16 +1735,20 @@ impl ActionCtx {
                     } else {
                         0
                     };
-                    ctx.finish_older_blocks_prepend(OlderBlocksPrependFinish {
+                    let finish = OlderBlocksPrependFinish {
                         scroll_ref,
                         scope,
                         generation,
-                        prev_scroll_height,
                         added_blocks: effective_added,
                         has_more_before: outcome.has_more_before,
                         rtt_ms,
-                        completed_at_ms,
-                    });
+                    };
+                    match hold {
+                        Some(hold) => hold.release_after_next_frame(move || {
+                            ctx.finish_older_blocks_prepend(&finish);
+                        }),
+                        None => ctx.finish_older_blocks_prepend(&finish),
+                    }
                 }
                 Err(err) => {
                     if !ctx.loading_older_blocks.is_disposed() {
@@ -1764,75 +1764,53 @@ impl ActionCtx {
         });
     }
 
-    fn finish_older_blocks_prepend(&self, finish: OlderBlocksPrependFinish) {
-        let sync_el = finish.scroll_ref.try_get_untracked().flatten();
-        let sync_height_changed = sync_el
-            .as_ref()
-            .zip(finish.prev_scroll_height)
-            .is_some_and(|(el, prev_height)| el.scroll_height() != prev_height);
+    fn is_current_older_blocks_fetch(&self, scope: &ChatScope, generation: u64) -> bool {
+        self.older_blocks_generation.try_get_value() == Some(generation)
+            && self.thread.scope.try_get_untracked().flatten().as_ref() == Some(scope)
+    }
 
-        if sync_height_changed || finish.added_blocks == 0 || sync_el.is_none() {
-            let post_viewport = sync_el.map(|el| {
-                if let Some(prev_height) = finish.prev_scroll_height {
-                    let added_height = f64::from((el.scroll_height() - prev_height).max(0));
-                    self.update_prefetch_estimator(|est| est.notify_prepend_height(added_height));
-                }
-                ScrollViewport::from_dom(el.scroll_top(), el.scroll_height(), el.client_height())
-            });
-            let next = self
-                .prefetch_estimator
-                .try_update_value(|est| {
-                    est.record_fetch_success(
-                        finish.rtt_ms,
-                        finish.added_blocks,
-                        finish.has_more_before,
-                        post_viewport,
-                        finish.completed_at_ms,
-                    )
-                })
-                .unwrap_or(PrefetchDecision::Idle);
-            if let PrefetchDecision::Fetch { limit } = next {
-                self.start_older_blocks_fetch(finish.scroll_ref, limit);
-            }
+    fn hold_viewport_for_prepend(
+        &self,
+        scroll_ref: NodeRef<Div>,
+        scope: &ChatScope,
+        generation: u64,
+    ) -> Option<PrependHold> {
+        let el = scroll_ref.try_get_untracked().flatten()?;
+        let scroller: &Element = el.as_ref();
+        let ctx = *self;
+        let scope = scope.clone();
+        PrependHold::begin(
+            scroller,
+            move || ctx.is_current_older_blocks_fetch(&scope, generation),
+            move |growth_px| {
+                ctx.update_prefetch_estimator(|est| est.notify_prepend_height(growth_px));
+            },
+        )
+    }
+
+    fn finish_older_blocks_prepend(&self, finish: &OlderBlocksPrependFinish) {
+        if !self.is_current_older_blocks_fetch(&finish.scope, finish.generation) {
             return;
         }
-
-        let ctx = *self;
-        request_animation_frame(move || {
-            let still_current = ctx
-                .older_blocks_generation
-                .try_get_value()
-                .is_some_and(|current| current == finish.generation)
-                && ctx.thread.scope.try_get_untracked().flatten().as_ref() == Some(&finish.scope);
-            if !still_current {
-                return;
-            }
-            let post_viewport = finish.scroll_ref.try_get_untracked().flatten().map(|el| {
-                if let Some(prev_height) = finish.prev_scroll_height {
-                    let added_height = f64::from((el.scroll_height() - prev_height).max(0));
-                    ctx.update_prefetch_estimator(|est| {
-                        est.notify_prepend_height(added_height);
-                    });
-                }
-                ScrollViewport::from_dom(el.scroll_top(), el.scroll_height(), el.client_height())
-            });
-            let now_ms = monotonic_now_ms();
-            let next = ctx
-                .prefetch_estimator
-                .try_update_value(|est| {
-                    est.record_fetch_success(
-                        finish.rtt_ms,
-                        finish.added_blocks,
-                        finish.has_more_before,
-                        post_viewport,
-                        now_ms,
-                    )
-                })
-                .unwrap_or(PrefetchDecision::Idle);
-            if let PrefetchDecision::Fetch { limit } = next {
-                ctx.start_older_blocks_fetch(finish.scroll_ref, limit);
-            }
+        let post_viewport = finish.scroll_ref.try_get_untracked().flatten().map(|el| {
+            ScrollViewport::from_dom(el.scroll_top(), el.scroll_height(), el.client_height())
         });
+        let now_ms = monotonic_now_ms();
+        let next = self
+            .prefetch_estimator
+            .try_update_value(|est| {
+                est.record_fetch_success(
+                    finish.rtt_ms,
+                    finish.added_blocks,
+                    finish.has_more_before,
+                    post_viewport,
+                    now_ms,
+                )
+            })
+            .unwrap_or(PrefetchDecision::Idle);
+        if let PrefetchDecision::Fetch { limit } = next {
+            self.start_older_blocks_fetch(finish.scroll_ref, limit);
+        }
     }
 
     fn build_older_blocks_pane_props(&self, scroll_ref: NodeRef<Div>) -> OlderBlocksPaneProps {
@@ -2193,6 +2171,7 @@ fn ChatSessionView(
                 project_root=ctx.project_root
                 worktree_id=ctx.worktree_id
                 pinned_to_bottom=ctx.pinned_to_bottom
+                sent_message_reveal=ctx.sent_message_reveal
                 quotes=ctx.composer.quotes
                 quote_popover=ctx.quote_popover
                 spine_ui=ctx.spine_ui
@@ -3371,11 +3350,9 @@ struct OlderBlocksPrependFinish {
     scroll_ref: NodeRef<Div>,
     scope: ChatScope,
     generation: u64,
-    prev_scroll_height: Option<i32>,
     added_blocks: usize,
     has_more_before: bool,
     rtt_ms: f64,
-    completed_at_ms: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -5714,6 +5691,8 @@ struct SendOrigin<'a> {
     draft_key: Option<&'a DraftKey>,
     materialized: Option<ManagerConversationDto>,
     requested_harness: Option<HarnessId>,
+    send_clear: Option<SendClearToken>,
+    reveal_after_block_id: Option<i64>,
 }
 
 struct SessionWorktreeCreateArgs {
@@ -5802,6 +5781,17 @@ fn build_slash_command_request(
     }
 }
 
+fn begin_sent_message_reveal(ctx: &ActionCtx, delivery_mode: MessageDeliveryMode) -> Option<i64> {
+    ctx.sent_message_reveal.set(SentMessageReveal::ScrollNow);
+    let starts_soon = delivery_mode == MessageDeliveryMode::Steer
+        || !ctx.thread.activity.get_untracked().turn_running;
+    starts_soon.then(|| {
+        ctx.thread
+            .blocks
+            .with_untracked(|blocks| blocks.last().map_or(0, |block| block.id))
+    })
+}
+
 struct ComposerMessageInput {
     draft: String,
     quotes: Vec<String>,
@@ -5854,7 +5844,8 @@ fn dispatch_message_from_composer(
     let session_worktree_fields = capture_session_worktree_fields(&ctx, target_conv_id);
     ctx.composer.draft_text.set(String::new());
     ctx.composer.quotes.set(Vec::new());
-    ctx.composer.draft_sync.clear_now(false);
+    let send_clear = ctx.composer.draft_sync.begin_send_clear();
+    let reveal_after_block_id = begin_sent_message_reveal(&ctx, delivery_mode);
     ctx.sending_targets.maybe_update(|pending| {
         pending.insert((scope.clone(), origin_thread), delivery_mode) != Some(delivery_mode)
     });
@@ -5878,6 +5869,8 @@ fn dispatch_message_from_composer(
             draft_key: origin_draft_key.as_ref(),
             materialized: materialized_conv,
             requested_harness: req.harness.take(),
+            send_clear,
+            reveal_after_block_id,
         };
         handle_send_outcome(
             &ctx,
@@ -5930,6 +5923,7 @@ fn dispatch_slash_command_from_composer(
     let session_worktree_fields = capture_session_worktree_fields(&ctx, target_conv_id);
     ctx.composer.draft_text.set(String::new());
     ctx.composer.draft_sync.clear_now(true);
+    let reveal_after_block_id = begin_sent_message_reveal(&ctx, MessageDeliveryMode::Queue);
     ctx.sending_targets.maybe_update(|pending| {
         pending.insert((scope.clone(), origin_thread), MessageDeliveryMode::Queue)
             != Some(MessageDeliveryMode::Queue)
@@ -5954,6 +5948,8 @@ fn dispatch_slash_command_from_composer(
             draft_key: origin_draft_key.as_ref(),
             materialized: materialized_conv,
             requested_harness: req.harness.take(),
+            send_clear: None,
+            reveal_after_block_id,
         };
         handle_send_outcome(
             &ctx,
@@ -6184,6 +6180,9 @@ fn handle_send_outcome(
     let origin_thread = origin.thread;
     let live_scope = ctx.thread.scope.try_get_untracked().flatten();
     let same_scope = live_scope.as_ref() == Some(scope);
+    if let Some(token) = origin.send_clear.take() {
+        ctx.composer.draft_sync.finish_send_clear(token);
+    }
     let send_key = (scope.clone(), origin_thread);
     if !ctx.sending_targets.is_disposed() {
         ctx.sending_targets
@@ -6232,13 +6231,31 @@ fn handle_send_outcome(
                         );
                     });
                 }
-                if !try_switch_thread_target(
-                    ctx.thread_target,
-                    ctx.thread_epoch,
-                    ThreadTarget::Selected(conversation_id),
-                ) || ctx.pinned_to_bottom.try_set(true).is_some()
+                let already_viewing_conversation = ctx
+                    .thread
+                    .active_conversation
+                    .try_with_untracked(|conv| {
+                        conv.as_ref().is_some_and(|c| c.id == conversation_id)
+                    })
+                    .unwrap_or(false)
+                    && ctx.thread_target.try_get_untracked() != Some(ThreadTarget::NewChat);
+                if !already_viewing_conversation
+                    && !try_switch_thread_target(
+                        ctx.thread_target,
+                        ctx.thread_epoch,
+                        ThreadTarget::Selected(conversation_id),
+                    )
                 {
                     return;
+                }
+                if let Some(newest_block_id) = origin.reveal_after_block_id {
+                    let reveal = SentMessageReveal::AwaitingMessage {
+                        conversation_id,
+                        newest_block_id,
+                    };
+                    if ctx.sent_message_reveal.try_set(reveal).is_none() {
+                        return;
+                    }
                 }
             }
             if ctx.set_local_refresh.is_disposed() {
@@ -6915,17 +6932,6 @@ fn attach_selection_listener(on_change: Callback<()>) {
     });
 }
 
-#[derive(Clone, Copy)]
-struct BottomGrowthBaseline {
-    conversation_id: i64,
-    oldest_block_id: Option<i64>,
-    newest_block_id: Option<i64>,
-    block_count: usize,
-    tail_bytes: usize,
-    active_working: bool,
-    scroll_height: i32,
-}
-
 #[component]
 fn ScrollableThreadPane(
     role: ChatSurfaceRole,
@@ -6936,6 +6942,7 @@ fn ScrollableThreadPane(
     project_root: Memo<String>,
     worktree_id: Memo<Option<String>>,
     pinned_to_bottom: RwSignal<bool>,
+    sent_message_reveal: RwSignal<SentMessageReveal>,
     quotes: RwSignal<Vec<String>>,
     quote_popover: RwSignal<Option<QuoteSelection>>,
     spine_ui: SpineUiState,
@@ -6962,7 +6969,6 @@ fn ScrollableThreadPane(
             && thread.has_messages.get()
     });
     let loaded_block_count = Memo::new(move |_| thread.blocks.with(Vec::len));
-    let bottom_baseline = StoredValue::new(Option::<BottomGrowthBaseline>::None);
 
     let scroll_restore = setup_paginated_scroll_restore(
         Callback::new(move |()| {
@@ -6976,7 +6982,7 @@ fn ScrollableThreadPane(
         }),
         scroll_key,
         scroll_ready,
-        true,
+        ScrollRestoreAxis::BottomAnchored,
         Some(Callback::new(move |outcome: ScrollRestoreOutcome| {
             match outcome {
                 ScrollRestoreOutcome::Restored(_) => {
@@ -7001,14 +7007,15 @@ fn ScrollableThreadPane(
     );
 
     let scroll_to_bottom = move || {
+        let Some(el) = scroll_ref.try_get_untracked().flatten() else {
+            return;
+        };
         scroll_restore.on_user_interact();
         older_blocks.on_reset_motion.run(());
-        if let Some(el) = scroll_ref.get_untracked() {
-            el.set_scroll_top(0);
-            pinned_to_bottom.set(true);
-            scroll_restore.flush();
-            older_blocks.on_seed_restored_viewport.run(());
-        }
+        scroll_element_to_bottom(el.as_ref());
+        pinned_to_bottom.set(true);
+        scroll_restore.flush();
+        older_blocks.on_seed_restored_viewport.run(());
     };
 
     let reset_on_thread_switch = Effect::new(move |prev: Option<(u64, Option<i64>, bool)>| {
@@ -7024,12 +7031,9 @@ fn ScrollableThreadPane(
             let switched = prev_epoch != current.0 || prev_cid != current.1 || entered_loading;
             if switched {
                 scroll_restore.cancel_pending_save();
-                bottom_baseline.set_value(None);
                 older_blocks.on_thread_switch.run(());
-                if let Some(el) = scroll_ref.get_untracked()
-                    && el.scroll_top() != 0
-                {
-                    el.set_scroll_top(0);
+                if let Some(el) = scroll_ref.get_untracked() {
+                    scroll_element_to_bottom(el.as_ref());
                 }
                 if !pinned_to_bottom.get_untracked() {
                     pinned_to_bottom.set(true);
@@ -7039,90 +7043,60 @@ fn ScrollableThreadPane(
         current
     });
 
-    let snap_when_pinned = Effect::new(move |_| {
-        let pinned = pinned_to_bottom.get();
-        let loading = thread.is_loading_active_chat.get();
-        let has_blocks = loaded_block_count.get() > 0;
-        if pinned && !loading && has_blocks && !scroll_restore.is_restoring() {
-            if let Some(el) = scroll_ref.get_untracked()
-                && el.scroll_top() != 0
-            {
-                el.set_scroll_top(0);
-            }
-            if !scroll_restore.has_user_interacted() {
-                let scroll_ref_raf = scroll_ref;
-                let pinned_raf = pinned_to_bottom;
-                request_animation_frame(move || {
-                    if !pinned_raf.is_disposed()
-                        && pinned_raf.get_untracked()
-                        && !scroll_restore.is_restoring()
-                        && !scroll_restore.has_user_interacted()
-                        && let Some(el) = scroll_ref_raf.try_get_untracked().flatten()
-                        && el.scroll_top() != 0
-                    {
-                        el.set_scroll_top(0);
-                    }
-                });
-            }
+    let reveal_sent_message = Effect::new(move |_| {
+        let reveal = sent_message_reveal.get();
+        if reveal == SentMessageReveal::Idle {
+            return;
+        }
+        let active_id = thread
+            .active_conversation
+            .with(|conv| conv.as_ref().map(|item| item.id));
+        let step = thread.blocks.with(|blocks| {
+            thread
+                .streaming_tails
+                .with(|tails| reveal.advance(active_id, blocks, tails))
+        });
+        if step.next != reveal {
+            sent_message_reveal.set(step.next);
+        }
+        if step.scroll_to_bottom {
+            request_animation_frame(scroll_to_bottom);
         }
     });
 
-    let compensate_bottom_growth = Effect::new(move |_| {
-        let conv_id = thread
-            .active_conversation
-            .with(|conv| conv.as_ref().map(|item| item.id));
-        let (oldest_block_id, newest_block_id, block_count) = thread.blocks.with(|blocks| {
-            (
-                blocks.first().map(|block| block.id),
-                blocks.last().map(|block| block.id),
-                blocks.len(),
-            )
-        });
-        let tail_bytes = thread
-            .streaming_tails
-            .with(|tails| tails.iter().map(|tail| tail.content.len()).sum::<usize>());
-        let active_working = thread.active_working.get();
-        let Some(cid) = conv_id else {
-            bottom_baseline.set_value(None);
+    let on_direct_scroll_input = move || {
+        scroll_restore.on_user_interact();
+        if sent_message_reveal.get_untracked() != SentMessageReveal::Idle {
+            sent_message_reveal.set(SentMessageReveal::Idle);
+        }
+    };
+
+    let last_client_height = StoredValue::new(Option::<i32>::None);
+    let sync_pinned = move || {
+        if scroll_restore.is_restoring() || !scroll_ready.try_get_untracked().unwrap_or(false) {
             return;
-        };
-        let Some(el) = scroll_ref.get_untracked() else {
-            bottom_baseline.set_value(None);
-            return;
-        };
-        let current_height = el.scroll_height();
-        if let Some(prev) = bottom_baseline.get_value()
-            && prev.conversation_id == cid
-            && prev.oldest_block_id == oldest_block_id
-            && !pinned_to_bottom.get_untracked()
-            && !scroll_restore.is_restoring()
-        {
-            let tail_changed = newest_block_id > prev.newest_block_id
-                || block_count > prev.block_count
-                || tail_bytes != prev.tail_bytes
-                || active_working != prev.active_working;
-            if tail_changed {
-                let delta = current_height - prev.scroll_height;
-                if delta > 0 && el.scroll_top() < 0 {
-                    el.set_scroll_top(el.scroll_top().saturating_sub(delta));
-                }
+        }
+        if let Some(el) = scroll_ref.try_get_untracked().flatten() {
+            let next_client_height = el.client_height();
+            let prev_client_height = last_client_height
+                .try_update_value(|slot| slot.replace(next_client_height))
+                .flatten();
+            if prev_client_height.is_some_and(|prev| next_client_height < prev)
+                && pinned_to_bottom.try_get_untracked() == Some(true)
+            {
+                scroll_element_to_bottom(el.as_ref());
+            }
+            let is_pinned = is_element_pinned_to_bottom(el.as_ref());
+            if pinned_to_bottom.try_get_untracked() == Some(!is_pinned) {
+                pinned_to_bottom.set(is_pinned);
             }
         }
-        bottom_baseline.set_value(Some(BottomGrowthBaseline {
-            conversation_id: cid,
-            oldest_block_id,
-            newest_block_id,
-            block_count,
-            tail_bytes,
-            active_working,
-            scroll_height: current_height,
-        }));
-    });
+    };
+    observe_thread_resize(scroll_ref, sync_pinned);
 
     on_cleanup(move || {
         reset_on_thread_switch.stop();
-        snap_when_pinned.stop();
-        compensate_bottom_growth.stop();
+        reveal_sent_message.stop();
     });
 
     let update_quote_selection = Callback::new(move |()| {
@@ -7160,31 +7134,20 @@ fn ScrollableThreadPane(
         <div class="relative flex-1 min-h-0">
             <div
                 node_ref=scroll_ref
-                class="absolute inset-0 flex flex-col-reverse overflow-y-auto overflow-x-hidden overscroll-contain [overflow-anchor:none]"
+                class="absolute inset-0 flex flex-col overflow-y-auto overflow-x-hidden overscroll-contain [overflow-anchor:none]"
                 on:wheel=move |event| {
-                    scroll_restore.on_user_interact();
+                    on_direct_scroll_input();
                     older_blocks.on_wheel_delta_y.run(event.delta_y());
                 }
-                on:touchstart=move |_| scroll_restore.on_user_interact()
-                on:pointerdown=move |_| scroll_restore.on_user_interact()
+                on:touchstart=move |_| on_direct_scroll_input()
+                on:pointerdown=move |_| on_direct_scroll_input()
                 on:scroll=move |_| {
                     quote_popover.set(None);
                     if scroll_restore.is_restoring() || !scroll_ready.get_untracked() {
                         return;
                     }
                     scroll_restore.on_scroll();
-                    if let Some(el) = scroll_ref.get_untracked() {
-                        let is_pinned = is_scroll_pinned_to_bottom(el.scroll_top());
-                        if pinned_to_bottom.get_untracked() != is_pinned {
-                            pinned_to_bottom.set(is_pinned);
-                        }
-                        let height = el.scroll_height();
-                        bottom_baseline.update_value(|slot| {
-                            if let Some(baseline) = slot.as_mut() {
-                                baseline.scroll_height = height;
-                            }
-                        });
-                    }
+                    sync_pinned();
                     older_blocks.on_scroll.run(());
                 }
                 on:mouseup=move |_| update_quote_selection.run(())
@@ -7304,9 +7267,13 @@ fn ScrollableThreadPane(
                                 </div>
                             </Show>
                             {move || {
-                                thread
-                                    .active_conversation
-                                    .with(|conv| conv.as_ref().and_then(|c| c.imported_origin.clone()))
+                                (!thread.has_more_before.get())
+                                    .then(|| {
+                                        thread.active_conversation.with(|conv| {
+                                            conv.as_ref().and_then(|c| c.imported_origin.clone())
+                                        })
+                                    })
+                                    .flatten()
                                     .map(|origin| {
                                         let label = format_imported_origin_banner(&origin);
                                         view! {
@@ -7732,11 +7699,10 @@ mod tests {
     use leptos::prelude::*;
 
     use super::{
-        DeleteFailureRecovery, SCROLL_PIN_THRESHOLD_PX, ThreadTarget, WorktreeChoice,
-        apply_stop_vm_snapshot_outcome, close_stage_popovers, dismiss_all_stage_popovers,
-        is_scroll_pinned_to_bottom, merge_moved_draft, plan_delete_failure_recovery,
-        prune_conversation_from_list, resolve_inbound_url_thread_target, resolve_owning_vm,
-        worktree_reconciliation_request,
+        DeleteFailureRecovery, ThreadTarget, WorktreeChoice, apply_stop_vm_snapshot_outcome,
+        close_stage_popovers, dismiss_all_stage_popovers, merge_moved_draft,
+        plan_delete_failure_recovery, prune_conversation_from_list,
+        resolve_inbound_url_thread_target, resolve_owning_vm, worktree_reconciliation_request,
     };
     use crate::client_state::PersistedManagerTarget;
     use crate::manager::composer::{ComposerPopover, toggle_composer_popover};
@@ -8213,16 +8179,6 @@ mod tests {
                 })
             );
         });
-    }
-
-    #[test]
-    fn column_reverse_scroll_pin_threshold_handles_negative_offsets() {
-        assert!(is_scroll_pinned_to_bottom(0));
-        assert!(is_scroll_pinned_to_bottom(-SCROLL_PIN_THRESHOLD_PX));
-        assert!(is_scroll_pinned_to_bottom(SCROLL_PIN_THRESHOLD_PX));
-        assert!(!is_scroll_pinned_to_bottom(-(SCROLL_PIN_THRESHOLD_PX + 1)));
-        assert!(!is_scroll_pinned_to_bottom(SCROLL_PIN_THRESHOLD_PX + 1));
-        assert!(!is_scroll_pinned_to_bottom(i32::MIN));
     }
 
     #[test]

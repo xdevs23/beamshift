@@ -418,7 +418,7 @@ pub fn ManagerThreadView(
     };
 
     view! {
-        <div class=container_cls>
+        <div class=container_cls data-thread-turns="">
             <For each=move || turn_keys.get() key=|key| key.clone() let:turn_key>
                 <KeyedTurnSlot
                     role=role

@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::error::Error;
 use std::fmt;
 use std::rc::Rc;
 
@@ -14,6 +15,46 @@ use web_sys::{File, ProgressEvent, XmlHttpRequest};
 
 use crate::api::{ClientApiError, encode_path_segment, parse_server_error};
 use crate::float_convert::float_to_u32;
+use crate::timer::BrowserTimer;
+
+const STALL_NOTICE_MS: i32 = 8_000;
+const STALL_GIVE_UP_MS: i32 = 25_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadProgressHealth {
+    Active,
+    Stalled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UploadError {
+    Request(ClientApiError),
+    Stalled,
+}
+
+impl fmt::Display for UploadError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Request(cause) => cause.fmt(formatter),
+            Self::Stalled => formatter.write_str("Upload stalled — check connection and retry"),
+        }
+    }
+}
+
+impl Error for UploadError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Request(cause) => Some(cause),
+            Self::Stalled => None,
+        }
+    }
+}
+
+impl From<ClientApiError> for UploadError {
+    fn from(cause: ClientApiError) -> Self {
+        Self::Request(cause)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AttachmentPhase {
@@ -41,7 +82,10 @@ impl AttachmentPhase {
 enum AttachmentNotice {
     UploadFailed {
         file_name: String,
-        cause: ClientApiError,
+        cause: UploadError,
+    },
+    UploadStalled {
+        file_name: String,
     },
     TerminalDisconnected,
     FoldersSkipped,
@@ -50,7 +94,7 @@ enum AttachmentNotice {
 
 impl AttachmentNotice {
     const fn is_error(&self) -> bool {
-        !matches!(self, Self::UploadCancelled)
+        !matches!(self, Self::UploadCancelled | Self::UploadStalled { .. })
     }
 }
 
@@ -58,6 +102,9 @@ impl fmt::Display for AttachmentNotice {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UploadFailed { file_name, cause } => write!(formatter, "{file_name}: {cause}"),
+            Self::UploadStalled { file_name } => {
+                write!(formatter, "{file_name}: upload stalled, check connection")
+            }
             Self::TerminalDisconnected => {
                 formatter.write_str("Terminal disconnected before paths could be inserted")
             }
@@ -203,6 +250,7 @@ impl AttachmentController {
                     &file,
                     &file_name,
                     move |loaded, _| self.handle_progress(id, loaded),
+                    move |health| self.handle_health(id, health),
                     move |outcome| {
                         self.handle_file_finished(id, outcome.map(|resp| resp.path));
                     },
@@ -242,7 +290,23 @@ impl AttachmentController {
         }
     }
 
-    fn handle_file_finished(self, id: u64, outcome: Result<String, ClientApiError>) {
+    fn handle_health(self, id: u64, health: UploadProgressHealth) {
+        if health == UploadProgressHealth::Active {
+            return;
+        }
+        let stalled_name = self
+            .batch
+            .try_with_value(|slot| {
+                let batch = slot.as_ref().filter(|batch| batch.id == id)?;
+                Some(batch.current.as_ref()?.file.name())
+            })
+            .flatten();
+        if let Some(file_name) = stalled_name {
+            self.notify(&AttachmentNotice::UploadStalled { file_name });
+        }
+    }
+
+    fn handle_file_finished(self, id: u64, outcome: Result<String, UploadError>) {
         let finished = self
             .batch
             .try_update_value(|slot| {
@@ -334,11 +398,154 @@ struct InFlightFile {
     _request: StreamingFileUpload,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SilenceVerdict {
+    Stalled,
+    GiveUp,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct UploadStallTracker {
+    bytes_loaded: f64,
+    health: UploadProgressHealth,
+}
+
+impl UploadStallTracker {
+    const fn new() -> Self {
+        Self {
+            bytes_loaded: 0.0,
+            health: UploadProgressHealth::Active,
+        }
+    }
+
+    const fn allowed_silence_ms(self) -> i32 {
+        match self.health {
+            UploadProgressHealth::Active => STALL_NOTICE_MS,
+            UploadProgressHealth::Stalled => STALL_GIVE_UP_MS - STALL_NOTICE_MS,
+        }
+    }
+
+    fn record_loaded(&mut self, loaded: f64) -> bool {
+        let advanced = loaded > self.bytes_loaded;
+        if advanced {
+            self.bytes_loaded = loaded;
+            self.health = UploadProgressHealth::Active;
+        }
+        advanced
+    }
+
+    const fn record_silence(&mut self) -> SilenceVerdict {
+        match self.health {
+            UploadProgressHealth::Active => {
+                self.health = UploadProgressHealth::Stalled;
+                SilenceVerdict::Stalled
+            }
+            UploadProgressHealth::Stalled => SilenceVerdict::GiveUp,
+        }
+    }
+}
+
+struct UploadWatchdog {
+    timer: BrowserTimer,
+    tracker: UploadStallTracker,
+}
+
+impl UploadWatchdog {
+    fn start(
+        on_health: Rc<dyn Fn(UploadProgressHealth)>,
+        on_give_up: impl Fn() + 'static,
+    ) -> Result<Rc<RefCell<Self>>, ClientApiError> {
+        let window = web_sys::window().ok_or(ClientApiError::NoWindow)?;
+        let watchdog = Rc::new_cyclic(|weak| {
+            RefCell::new(Self {
+                timer: BrowserTimer::new(
+                    &window,
+                    weak,
+                    |watchdog: &mut Self| Some(&mut watchdog.timer),
+                    move |watchdog| {
+                        let verdict = watchdog.borrow_mut().record_silence();
+                        match verdict {
+                            SilenceVerdict::Stalled => on_health(UploadProgressHealth::Stalled),
+                            SilenceVerdict::GiveUp => on_give_up(),
+                        }
+                    },
+                ),
+                tracker: UploadStallTracker::new(),
+            })
+        });
+        watchdog.borrow_mut().arm();
+        Ok(watchdog)
+    }
+
+    fn arm(&mut self) {
+        if let Err(cause) = self.timer.arm(self.tracker.allowed_silence_ms()) {
+            warn_attachment_failure("upload stall timer", &cause);
+        }
+    }
+
+    fn record_loaded(&mut self, loaded: f64) -> bool {
+        let advanced = self.tracker.record_loaded(loaded);
+        if advanced {
+            self.arm();
+        }
+        advanced
+    }
+
+    fn record_silence(&mut self) -> SilenceVerdict {
+        let verdict = self.tracker.record_silence();
+        if verdict == SilenceVerdict::Stalled {
+            self.arm();
+        }
+        verdict
+    }
+
+    fn cancel(&mut self) {
+        self.timer.cancel();
+    }
+}
+
+type FinishCallback<T> = Box<dyn FnOnce(Result<T, UploadError>)>;
+
+struct UploadCompletion<T> {
+    xhr: XmlHttpRequest,
+    on_finish: RefCell<Option<FinishCallback<T>>>,
+}
+
+impl<T: DeserializeOwned + 'static> UploadCompletion<T> {
+    fn finish(&self, watchdog: &RefCell<UploadWatchdog>, outcome: Result<T, UploadError>) {
+        watchdog.borrow_mut().cancel();
+        let callback = self.on_finish.take();
+        if let Some(callback) = callback {
+            callback(outcome);
+        }
+    }
+
+    fn give_up(&self) {
+        let callback = self.on_finish.take();
+        abort_upload(&self.xhr);
+        if let Some(callback) = callback {
+            callback(Err(UploadError::Stalled));
+        }
+    }
+
+    fn finish_handler(
+        self: &Rc<Self>,
+        watchdog: &Rc<RefCell<UploadWatchdog>>,
+        read_outcome: impl Fn(&XmlHttpRequest) -> Result<T, UploadError> + 'static,
+    ) -> Closure<dyn FnMut()> {
+        let completion = Rc::clone(self);
+        let watchdog = Rc::clone(watchdog);
+        Closure::new(move || completion.finish(&watchdog, read_outcome(&completion.xhr)))
+    }
+}
+
 pub(crate) struct StreamingFileUpload {
     xhr: XmlHttpRequest,
+    watchdog: Rc<RefCell<UploadWatchdog>>,
     _on_progress: Closure<dyn FnMut(ProgressEvent)>,
     _on_load: Closure<dyn FnMut()>,
-    _on_error: Closure<dyn FnMut()>,
+    _on_connection_lost: Closure<dyn FnMut()>,
+    _on_timeout: Closure<dyn FnMut()>,
 }
 
 impl StreamingFileUpload {
@@ -346,62 +553,40 @@ impl StreamingFileUpload {
         url: &str,
         file: &File,
         file_name: &str,
-        mut on_progress: impl FnMut(f64, f64) + 'static,
-        on_finish: impl FnOnce(Result<T, ClientApiError>) + 'static,
-    ) -> Result<Self, ClientApiError> {
-        let xhr = XmlHttpRequest::new().map_err(|_| ClientApiError::RequestBuild)?;
-        xhr.open("POST", url)
-            .map_err(|_| ClientApiError::RequestBuild)?;
-        let encoded_name = js_sys::encode_uri_component(file_name)
-            .as_string()
-            .ok_or(ClientApiError::RequestBuild)?;
-        for (name, value) in [
-            (ATTACHMENT_FILENAME_HEADER, encoded_name.as_str()),
-            ("Content-Type", "application/octet-stream"),
-            ("Accept", "application/json"),
-        ] {
-            xhr.set_request_header(name, value)
-                .map_err(|_| ClientApiError::RequestBuild)?;
-        }
+        on_progress: impl FnMut(f64, f64) + 'static,
+        on_health: impl Fn(UploadProgressHealth) + 'static,
+        on_finish: impl FnOnce(Result<T, UploadError>) + 'static,
+    ) -> Result<Self, UploadError> {
+        let xhr = open_upload_request(url, file_name)?;
+        let upload = xhr.upload().map_err(|_| ClientApiError::RequestBuild)?;
+        let on_health: Rc<dyn Fn(UploadProgressHealth)> = Rc::new(on_health);
+        let completion = Rc::new(UploadCompletion {
+            xhr: xhr.clone(),
+            on_finish: RefCell::new(Some(Box::new(on_finish))),
+        });
+        let stuck_completion = Rc::clone(&completion);
+        let watchdog = UploadWatchdog::start(Rc::clone(&on_health), move || {
+            stuck_completion.give_up();
+        })?;
 
-        let fallback_total = file.size().max(0.0);
-        let on_progress_cb =
-            Closure::<dyn FnMut(ProgressEvent)>::new(move |event: ProgressEvent| {
-                let total = if event.length_computable() {
-                    event.total()
-                } else {
-                    fallback_total
-                };
-                on_progress(event.loaded(), total);
-            });
-        let finished_xhr = xhr.clone();
-        let on_finish_cell = Rc::new(RefCell::new(Some(on_finish)));
-        let on_load_finish = Rc::clone(&on_finish_cell);
-        let on_load_cb = Closure::<dyn FnMut()>::new(move || {
-            let outcome = read_upload_response::<T>(&finished_xhr);
-            let callback = on_load_finish.borrow_mut().take();
-            if let Some(callback) = callback {
-                callback(outcome);
-            }
-        });
-        let on_error_finish = on_finish_cell;
-        let on_error_cb = Closure::<dyn FnMut()>::new(move || {
-            let callback = on_error_finish.borrow_mut().take();
-            if let Some(callback) = callback {
-                callback(Err(ClientApiError::Network));
-            }
-        });
-        xhr.upload()
-            .map_err(|_| ClientApiError::RequestBuild)?
-            .set_onprogress(Some(on_progress_cb.as_ref().unchecked_ref()));
+        let on_progress_cb = progress_handler(&watchdog, on_health, file.size(), on_progress);
+        let on_load_cb = completion.finish_handler(&watchdog, |xhr| Ok(read_upload_response(xhr)?));
+        let on_connection_lost_cb =
+            completion.finish_handler(&watchdog, |_| Err(ClientApiError::Network.into()));
+        let on_timeout_cb = completion.finish_handler(&watchdog, |_| Err(UploadError::Stalled));
+        upload.set_onprogress(Some(on_progress_cb.as_ref().unchecked_ref()));
         xhr.set_onload(Some(on_load_cb.as_ref().unchecked_ref()));
-        xhr.set_onerror(Some(on_error_cb.as_ref().unchecked_ref()));
+        xhr.set_onerror(Some(on_connection_lost_cb.as_ref().unchecked_ref()));
+        xhr.set_onabort(Some(on_connection_lost_cb.as_ref().unchecked_ref()));
+        xhr.set_ontimeout(Some(on_timeout_cb.as_ref().unchecked_ref()));
 
         let request = Self {
             xhr,
+            watchdog,
             _on_progress: on_progress_cb,
             _on_load: on_load_cb,
-            _on_error: on_error_cb,
+            _on_connection_lost: on_connection_lost_cb,
+            _on_timeout: on_timeout_cb,
         };
         request
             .xhr
@@ -413,17 +598,65 @@ impl StreamingFileUpload {
 
 impl Drop for StreamingFileUpload {
     fn drop(&mut self) {
+        self.watchdog.borrow_mut().cancel();
         self.xhr.set_onload(None);
         self.xhr.set_onerror(None);
+        self.xhr.set_onabort(None);
+        self.xhr.set_ontimeout(None);
         match self.xhr.upload() {
             Ok(upload) => upload.set_onprogress(None),
             Err(cause) => warn_attachment_failure("upload progress detach", &cause),
         }
-        if self.xhr.ready_state() != XmlHttpRequest::DONE
-            && let Err(cause) = self.xhr.abort()
-        {
-            warn_attachment_failure("upload cancel", &cause);
+        if self.xhr.ready_state() != XmlHttpRequest::DONE {
+            abort_upload(&self.xhr);
         }
+    }
+}
+
+fn open_upload_request(url: &str, file_name: &str) -> Result<XmlHttpRequest, ClientApiError> {
+    let xhr = XmlHttpRequest::new().map_err(|_| ClientApiError::RequestBuild)?;
+    xhr.open("POST", url)
+        .map_err(|_| ClientApiError::RequestBuild)?;
+    let encoded_name = js_sys::encode_uri_component(file_name)
+        .as_string()
+        .ok_or(ClientApiError::RequestBuild)?;
+    for (name, value) in [
+        (ATTACHMENT_FILENAME_HEADER, encoded_name.as_str()),
+        ("Content-Type", "application/octet-stream"),
+        ("Accept", "application/json"),
+    ] {
+        xhr.set_request_header(name, value)
+            .map_err(|_| ClientApiError::RequestBuild)?;
+    }
+    Ok(xhr)
+}
+
+fn progress_handler(
+    watchdog: &Rc<RefCell<UploadWatchdog>>,
+    on_health: Rc<dyn Fn(UploadProgressHealth)>,
+    file_size: f64,
+    mut on_progress: impl FnMut(f64, f64) + 'static,
+) -> Closure<dyn FnMut(ProgressEvent)> {
+    let watchdog = Rc::clone(watchdog);
+    let fallback_total = file_size.max(0.0);
+    Closure::new(move |event: ProgressEvent| {
+        let total = if event.length_computable() {
+            event.total()
+        } else {
+            fallback_total
+        };
+        let loaded = event.loaded();
+        let advanced = watchdog.borrow_mut().record_loaded(loaded);
+        if advanced {
+            on_health(UploadProgressHealth::Active);
+        }
+        on_progress(loaded, total);
+    })
+}
+
+fn abort_upload(xhr: &XmlHttpRequest) {
+    if let Err(cause) = xhr.abort() {
+        warn_attachment_failure("upload cancel", &cause);
     }
 }
 
@@ -453,4 +686,40 @@ fn warn_attachment_failure(step: &'static str, cause: &JsValue) {
         &JsValue::from_str(&format!("file attachment: {step} failed")),
         cause,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        STALL_GIVE_UP_MS, STALL_NOTICE_MS, SilenceVerdict, UploadProgressHealth, UploadStallTracker,
+    };
+
+    #[test]
+    fn silent_upload_is_marked_stalled_before_it_is_given_up() {
+        let mut tracker = UploadStallTracker::new();
+        let notice_after = tracker.allowed_silence_ms();
+        assert_eq!(notice_after, STALL_NOTICE_MS);
+        assert_eq!(tracker.record_silence(), SilenceVerdict::Stalled);
+        assert_eq!(tracker.health, UploadProgressHealth::Stalled);
+        assert_eq!(
+            notice_after + tracker.allowed_silence_ms(),
+            STALL_GIVE_UP_MS
+        );
+        assert_eq!(tracker.record_silence(), SilenceVerdict::GiveUp);
+    }
+
+    #[test]
+    fn only_newly_sent_bytes_recover_a_stalled_upload() {
+        let mut tracker = UploadStallTracker::new();
+        assert!(!tracker.record_loaded(0.0));
+        assert!(tracker.record_loaded(512.0));
+        assert_eq!(tracker.record_silence(), SilenceVerdict::Stalled);
+
+        assert!(!tracker.record_loaded(512.0));
+        assert_eq!(tracker.health, UploadProgressHealth::Stalled);
+
+        assert!(tracker.record_loaded(513.0));
+        assert_eq!(tracker.health, UploadProgressHealth::Active);
+        assert_eq!(tracker.record_silence(), SilenceVerdict::Stalled);
+    }
 }

@@ -7,13 +7,14 @@ use beamshift_contracts::{
     AgentSessionStatusWire, BoardSnapshot, ClaimIsolationModeWire, ClaimJumpTargetWire,
     ClaimLivenessWire, CuratedModelEntryDto, GetServerDraftResponse, GitHeadState, GitRepoSnapshot,
     GitRepoStatus, GitStatusResponse, HarnessId, HeadlessSessionSummary, HostCommandSnapshotRecord,
-    ManagerBlockDto, ManagerBlockPayloadDto, ManagerConversationDto, ManagerConversationResponse,
-    ManagerConversationSettingsDto, ManagerHistoryWindowDto, ManagerOwningVmDto,
-    ManagerOwningVmState, ManagerRole, ManagerToolKind, ManagerToolPresentationDto, MilestoneLane,
-    MilestoneRecord, ModelEntrySourceWire, ModelsSettingsHarnessDto, ModelsSettingsResponse,
-    ProjectBranchesResponse, ProjectSessionMutexDto, ProjectSessionMutexModeWire,
-    ProjectWorktreeRecord, ReasoningEffortLevel, ScratchSummary, StatusBuckets, SubTaskRecord,
-    TaskCheckoutDto, TaskClaimDto, TaskRecord, TaskStatusWire, TaskTrackWire, TaskTypeWire,
+    ManagerBlockDto, ManagerBlockPayloadDto, ManagerBlocksTailResponse, ManagerConversationDto,
+    ManagerConversationResponse, ManagerConversationSettingsDto, ManagerHistoryWindowDto,
+    ManagerOwningVmDto, ManagerOwningVmState, ManagerRole, ManagerTailDeltaDto, ManagerToolKind,
+    ManagerToolPresentationDto, MilestoneLane, MilestoneRecord, ModelEntrySourceWire,
+    ModelsSettingsHarnessDto, ModelsSettingsResponse, ProjectBranchesResponse,
+    ProjectSessionMutexDto, ProjectSessionMutexModeWire, ProjectWorktreeRecord,
+    ReasoningEffortLevel, ScratchSummary, StatusBuckets, SubTaskRecord, TaskCheckoutDto,
+    TaskClaimDto, TaskRecord, TaskStatusWire, TaskTrackWire, TaskTypeWire,
     TitleGenerationSettingsResponse,
 };
 use serde::{Deserialize, Serialize};
@@ -855,7 +856,11 @@ fn scratch_401_response(pi: &HarnessId) -> ManagerConversationResponse {
                 },
             },
         ],
-        history: ManagerHistoryWindowDto::default(),
+        history: ManagerHistoryWindowDto {
+            has_more_before: false,
+            oldest_loaded_block_id: Some(1),
+            newest_loaded_block_id: Some(2),
+        },
         streaming_tails: Vec::new(),
         queued_messages: Vec::new(),
         queued_parked_by_stop: false,
@@ -1150,7 +1155,20 @@ fn build_fixtures(_: &VariantConfig) -> HarnessResult<FixtureSet> {
         .with_optional(),
     );
 
-    let scratch_resp = scratch_401_response(&pi);
+    push_scratch_fixtures(&mut fixtures, &pi)?;
+    push_project_and_session_fixtures(&mut fixtures, &agy, &cc)?;
+    push_draft_fixtures(&mut fixtures)?;
+
+    Ok(FixtureSet {
+        projection_version: PROJECTION_VERSION,
+        provenance: String::from("synthetic"),
+        fixtures,
+        initial_state: BTreeMap::new(),
+    })
+}
+
+fn push_scratch_fixtures(fixtures: &mut Vec<ResponseFixture>, pi: &HarnessId) -> HarnessResult<()> {
+    let scratch_resp = scratch_401_response(pi);
     fixtures.push(
         ResponseFixture::get_json(
             "scratch.conv_401",
@@ -1179,16 +1197,40 @@ fn build_fixtures(_: &VariantConfig) -> HarnessResult<FixtureSet> {
         )?
         .with_optional(),
     );
-
-    push_project_and_session_fixtures(&mut fixtures, &agy, &cc)?;
-    push_draft_fixtures(&mut fixtures)?;
-
-    Ok(FixtureSet {
-        projection_version: PROJECTION_VERSION,
-        provenance: String::from("synthetic"),
-        fixtures,
-        initial_state: BTreeMap::new(),
-    })
+    fixtures.push(
+        ResponseFixture::get_json(
+            "scratch.conv_401_tail",
+            "/api/scratch/conversations/401/tail",
+            FixturePolicy::Repeat,
+            &ManagerBlocksTailResponse {
+                conversation_id: 401,
+                conversations: scratch_resp.conversations.clone(),
+                active_conversation: scratch_resp.active_conversation.clone(),
+                delta: ManagerTailDeltaDto {
+                    reset_required: false,
+                    blocks: Vec::new(),
+                    updated_blocks: Vec::new(),
+                    removed_block_ids: Vec::new(),
+                    newest_loaded_block_id: Some(2),
+                },
+                streaming_tails: Vec::new(),
+                queued_messages: Vec::new(),
+                queued_parked_by_stop: false,
+                settings: scratch_resp.settings.clone(),
+                latest_project_settings: None,
+                is_running: false,
+                has_background_work: false,
+                run_status: None,
+                subagents: Vec::new(),
+                recovery: None,
+                owning_vm: scratch_resp.owning_vm.clone(),
+                available_commands: Vec::new(),
+            },
+        )?
+        .with_query(&[("after_block_id", "2")])
+        .with_optional(),
+    );
+    Ok(())
 }
 
 #[derive(Debug, Deserialize, Serialize)]

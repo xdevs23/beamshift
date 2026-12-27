@@ -208,11 +208,11 @@ impl AttachmentBlockItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct LightboxTarget {
-    inline_url: String,
-    download_url: String,
-    display_name: String,
-    size_label: String,
+pub(crate) struct LightboxTarget {
+    pub(crate) inline_url: String,
+    pub(crate) download_url: String,
+    pub(crate) display_name: String,
+    pub(crate) size_label: String,
 }
 
 #[must_use]
@@ -537,7 +537,7 @@ fn attach_lightbox_keydown(
 }
 
 #[component]
-fn AttachmentImageLightbox(target: RwSignal<Option<LightboxTarget>>) -> impl IntoView {
+pub(crate) fn AttachmentImageLightbox(target: RwSignal<Option<LightboxTarget>>) -> impl IntoView {
     let dialog_ref = NodeRef::<Div>::new();
     let close_btn_ref = NodeRef::<Button>::new();
     let return_focus = StoredValue::new_local(Option::<HtmlElement>::None);
@@ -583,71 +583,89 @@ fn AttachmentImageLightbox(target: RwSignal<Option<LightboxTarget>>) -> impl Int
         <Show when=move || target.with(Option::is_some)>
             {move || {
                 target.get().map(|item| {
-                    let aria_label = item.display_name.clone();
-                    let header_name = item.display_name.clone();
-                    let dl_name = item.display_name.clone();
                     view! {
-                        <div
-                            class="fixed inset-0 z-[120] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 sm:p-8"
-                            role="dialog"
-                            aria-modal="true"
-                            aria-label=aria_label
-                            on:click=move |event| {
-                                event.stop_propagation();
-                                close_lightbox.run(());
-                            }
-                        >
-                            <div
-                                node_ref=dialog_ref
-                                tabindex="-1"
-                                class="max-w-[92vw] max-h-[90vh] flex flex-col rounded-[16px] overflow-hidden bg-surface shadow-[0_24px_64px_rgba(0,0,0,0.45),inset_0_0_0_1px_var(--border-strong)] outline-none"
-                                on:click=move |event| event.stop_propagation()
-                            >
-                                <div class="flex items-center justify-between gap-3 px-4 py-2.5 border-b border-divider bg-surface">
-                                    <div class="flex items-center gap-2 min-w-0">
-                                        <span class="text-[13px] font-medium text-text-strong truncate">
-                                            {header_name}
-                                        </span>
-                                        <span class="text-[11.5px] text-text-muted tabular-nums whitespace-nowrap flex-none">
-                                            {item.size_label}
-                                        </span>
-                                    </div>
-                                    <div class="flex items-center gap-1 flex-none">
-                                        <a
-                                            href=item.download_url
-                                            download=dl_name
-                                            aria-label="Download image"
-                                            title="Download"
-                                            class="h-8 px-2.5 rounded-[8px] inline-flex items-center gap-1.5 text-[12.5px] font-medium text-text hover:bg-hover hover:text-text-strong transition-colors"
-                                        >
-                                            <IconDownload class="!w-3.5 !h-3.5" />
-                                            <span>"Download"</span>
-                                        </a>
-                                        <button
-                                            node_ref=close_btn_ref
-                                            type="button"
-                                            aria-label="Close preview"
-                                            title="Close"
-                                            class="w-8 h-8 rounded-[8px] grid place-items-center text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors"
-                                            on:click=move |_| close_lightbox.run(())
-                                        >
-                                            <IconClose class="!w-4 !h-4" />
-                                        </button>
-                                    </div>
-                                </div>
-                                <div class="overflow-auto flex items-center justify-center bg-canvas/60 p-3">
-                                    <img
-                                        src=item.inline_url
-                                        alt=item.display_name
-                                        class="max-w-[86vw] max-h-[76vh] object-contain block rounded-[8px]"
-                                    />
-                                </div>
-                            </div>
-                        </div>
+                        <LightboxDialog
+                            item=item
+                            dialog_ref=dialog_ref
+                            close_btn_ref=close_btn_ref
+                            on_close=close_lightbox
+                        />
                     }
                 })
             }}
         </Show>
+    }
+}
+
+#[component]
+fn LightboxDialog(
+    item: LightboxTarget,
+    dialog_ref: NodeRef<Div>,
+    close_btn_ref: NodeRef<Button>,
+    on_close: Callback<()>,
+) -> impl IntoView {
+    let aria_label = item.display_name.clone();
+    let header_name = item.display_name.clone();
+    let dl_name = item.display_name.clone();
+
+    view! {
+        <div
+            class="fixed inset-0 z-[120] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 sm:p-8"
+            role="dialog"
+            aria-modal="true"
+            aria-label=aria_label
+            on:click=move |event| {
+                event.stop_propagation();
+                on_close.run(());
+            }
+        >
+            <div
+                node_ref=dialog_ref
+                tabindex="-1"
+                class="max-w-[92vw] max-h-[90vh] flex flex-col rounded-[16px] overflow-hidden bg-surface shadow-[0_24px_64px_rgba(0,0,0,0.45),inset_0_0_0_1px_var(--border-strong)] outline-none"
+                on:click=move |event| event.stop_propagation()
+            >
+                <div class="flex items-center justify-between gap-3 px-4 py-2.5 border-b border-divider bg-surface">
+                    <div class="flex items-center gap-2 min-w-0">
+                        <span class="text-[13px] font-medium text-text-strong truncate">
+                            {header_name}
+                        </span>
+                        <span class="text-[11.5px] text-text-muted tabular-nums whitespace-nowrap flex-none">
+                            {item.size_label}
+                        </span>
+                    </div>
+                    <div class="flex items-center gap-1 flex-none">
+                        <a
+                            href=item.download_url
+                            download=dl_name
+                            aria-label="Download image"
+                            title="Download"
+                            class="h-8 px-2.5 rounded-[8px] inline-flex items-center gap-1.5 text-[12.5px] font-medium text-text hover:bg-hover hover:text-text-strong transition-colors"
+                        >
+                            <IconDownload class="!w-3.5 !h-3.5" />
+                            <span>"Download"</span>
+                        </a>
+                        <button
+                            node_ref=close_btn_ref
+                            type="button"
+                            aria-label="Close preview"
+                            title="Close"
+                            class="w-8 h-8 rounded-[8px] grid place-items-center text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors"
+                            on:click=move |_| on_close.run(())
+                        >
+                            <IconClose class="!w-4 !h-4" />
+                        </button>
+                    </div>
+                </div>
+                <div class="overflow-auto flex items-center justify-center bg-canvas/60 p-3">
+                    <img
+                        src=item.inline_url
+                        alt=item.display_name
+                        class="max-w-[86vw] max-h-[76vh] object-contain block rounded-[8px]"
+                    />
+                </div>
+            </div>
+        </div>
     }
 }
 

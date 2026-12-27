@@ -100,24 +100,112 @@ pub const fn effort_short_label(effort: ReasoningEffortLevel) -> &'static str {
     }
 }
 
-#[component]
-pub fn EffortMeter(level: u8) -> impl IntoView {
-    let bar_cls = |threshold: u8, height: &'static str| {
-        if level >= threshold {
-            format!("w-[2px] {height} rounded-[1px] bg-brand transition-colors")
-        } else {
-            format!("w-[2px] {height} rounded-[1px] bg-bar-track transition-colors")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::manager) enum EffortDialTone {
+    Off,
+    Subtle,
+    Neutral,
+    Info,
+    Review,
+    Peak,
+}
+
+impl EffortDialTone {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Subtle => "subtle",
+            Self::Neutral => "neutral",
+            Self::Info => "info",
+            Self::Review => "review",
+            Self::Peak => "peak",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::manager) struct EffortDialSpec {
+    pub fill_pct: u8,
+    pub tone: EffortDialTone,
+}
+
+pub(in crate::manager) fn effort_dial_spec(
+    effort: ReasoningEffortLevel,
+    supported_efforts: &[ReasoningEffortLevel],
+) -> EffortDialSpec {
+    if effort == ReasoningEffortLevel::None {
+        return EffortDialSpec {
+            fill_pct: 0,
+            tone: EffortDialTone::Off,
+        };
+    }
+    if effort == ReasoningEffortLevel::Unknown {
+        return EffortDialSpec {
+            fill_pct: 50,
+            tone: EffortDialTone::Subtle,
+        };
+    }
+
+    let mut active_levels: Vec<ReasoningEffortLevel> = supported_efforts
+        .iter()
+        .copied()
+        .filter(|level| {
+            !matches!(
+                level,
+                ReasoningEffortLevel::None | ReasoningEffortLevel::Unknown
+            )
+        })
+        .collect();
+    active_levels.sort_by_key(|level| level.rank());
+    active_levels.dedup();
+
+    let is_binary_toggle =
+        active_levels.len() == 1 && supported_efforts.contains(&ReasoningEffortLevel::None);
+
+    let fill_pct = active_levels
+        .iter()
+        .position(|&candidate| candidate == effort)
+        .map_or_else(
+            || {
+                let rank = usize::from(effort.rank());
+                u8::try_from(((rank * 100) + 3) / 6).unwrap_or(100)
+            },
+            |idx| {
+                let total = active_levels.len();
+                let step = idx + 1;
+                u8::try_from(((step * 100) + (total / 2)) / total).unwrap_or(100)
+            },
+        )
+        .clamp(1, 100);
+
+    let tone = if is_binary_toggle {
+        EffortDialTone::Info
+    } else {
+        match effort {
+            ReasoningEffortLevel::None => EffortDialTone::Off,
+            ReasoningEffortLevel::Unknown
+            | ReasoningEffortLevel::Minimal
+            | ReasoningEffortLevel::Low => EffortDialTone::Subtle,
+            ReasoningEffortLevel::Medium => EffortDialTone::Neutral,
+            ReasoningEffortLevel::High => EffortDialTone::Info,
+            ReasoningEffortLevel::XHigh => EffortDialTone::Review,
+            ReasoningEffortLevel::Maximum => EffortDialTone::Peak,
         }
     };
+
+    EffortDialSpec { fill_pct, tone }
+}
+
+#[component]
+pub fn EffortMeter(spec: EffortDialSpec) -> impl IntoView {
+    let style = format!("--dial-pct: {};", spec.fill_pct);
     view! {
-        <span class="inline-flex items-end gap-[1.5px] h-3 flex-none" aria-hidden="true">
-            <span class=bar_cls(1, "h-[18%]")></span>
-            <span class=bar_cls(2, "h-[34%]")></span>
-            <span class=bar_cls(3, "h-[50%]")></span>
-            <span class=bar_cls(4, "h-[66%]")></span>
-            <span class=bar_cls(5, "h-[82%]")></span>
-            <span class=bar_cls(6, "h-full")></span>
-        </span>
+        <span
+            class="bs-effort-dial"
+            data-tone=spec.tone.as_str()
+            style=style
+            aria-hidden="true"
+        ></span>
     }
 }
 
@@ -1247,7 +1335,24 @@ pub fn EffortPickerPopover(
         .position(|opt| *opt == selected_effort.get_untracked())
         .unwrap_or(0);
     let hi_index = RwSignal::new(initial_hi);
-    let list_options = StoredValue::new(supported_efforts.clone());
+    let option_views = supported_efforts
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(idx, effort)| {
+            let spec = effort_dial_spec(effort, &supported_efforts);
+            render_effort_option(
+                idx,
+                effort,
+                spec,
+                effort == default_effort,
+                selected_effort,
+                hi_index,
+                on_select,
+            )
+        })
+        .collect_view();
+    let list_options = StoredValue::new(supported_efforts);
 
     attach_window_escape(on_close);
 
@@ -1302,20 +1407,7 @@ pub fn EffortPickerPopover(
                 <span class="text-text-strong truncate">{model_name}</span>
             </div>
             <div class="p-1.5 flex flex-col gap-[3px]" role="menu">
-                {supported_efforts
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, effort)| {
-                        render_effort_option(
-                            idx,
-                            effort,
-                            effort == default_effort,
-                            selected_effort,
-                            hi_index,
-                            on_select,
-                        )
-                    })
-                    .collect_view()}
+                {option_views}
             </div>
         </div>
     }
@@ -1324,12 +1416,12 @@ pub fn EffortPickerPopover(
 fn render_effort_option(
     idx: usize,
     effort: ReasoningEffortLevel,
+    spec: EffortDialSpec,
     is_default: bool,
     selected_effort: ReadSignal<ReasoningEffortLevel>,
     hi_index: RwSignal<usize>,
     on_select: Callback<ReasoningEffortLevel>,
 ) -> impl IntoView {
-    let level = effort.rank();
     let label = effort_label(effort);
     view! {
         <button
@@ -1340,7 +1432,7 @@ fn render_effort_option(
             on:mouseenter=move |_| hi_index.set(idx)
             on:click=move |_| on_select.run(effort)
         >
-            <EffortMeter level=level />
+            <EffortMeter spec=spec />
             <span class="flex-1 min-w-0 inline-flex items-center gap-1.5">
                 <span>{label}</span>
                 {is_default.then(|| view! {
@@ -2277,5 +2369,119 @@ mod tests {
         assert_eq!(open_disabled_recent.recent.len(), 1);
         assert_eq!(open_disabled_recent.recent[0].id, "pi-default");
         Ok(())
+    }
+
+    #[test]
+    fn effort_dial_spec_scales_across_all_levels_subsets_and_binary_toggle() {
+        use super::{EffortDialSpec, EffortDialTone, effort_dial_spec};
+
+        let all_seven = [
+            ReasoningEffortLevel::None,
+            ReasoningEffortLevel::Minimal,
+            ReasoningEffortLevel::Low,
+            ReasoningEffortLevel::Medium,
+            ReasoningEffortLevel::High,
+            ReasoningEffortLevel::XHigh,
+            ReasoningEffortLevel::Maximum,
+        ];
+        assert_eq!(
+            effort_dial_spec(ReasoningEffortLevel::None, &all_seven),
+            EffortDialSpec {
+                fill_pct: 0,
+                tone: EffortDialTone::Off,
+            }
+        );
+        assert_eq!(
+            effort_dial_spec(ReasoningEffortLevel::Minimal, &all_seven),
+            EffortDialSpec {
+                fill_pct: 17,
+                tone: EffortDialTone::Subtle,
+            }
+        );
+        assert_eq!(
+            effort_dial_spec(ReasoningEffortLevel::Low, &all_seven),
+            EffortDialSpec {
+                fill_pct: 33,
+                tone: EffortDialTone::Subtle,
+            }
+        );
+        assert_eq!(
+            effort_dial_spec(ReasoningEffortLevel::Medium, &all_seven),
+            EffortDialSpec {
+                fill_pct: 50,
+                tone: EffortDialTone::Neutral,
+            }
+        );
+        assert_eq!(
+            effort_dial_spec(ReasoningEffortLevel::High, &all_seven),
+            EffortDialSpec {
+                fill_pct: 67,
+                tone: EffortDialTone::Info,
+            }
+        );
+        assert_eq!(
+            effort_dial_spec(ReasoningEffortLevel::XHigh, &all_seven),
+            EffortDialSpec {
+                fill_pct: 83,
+                tone: EffortDialTone::Review,
+            }
+        );
+        assert_eq!(
+            effort_dial_spec(ReasoningEffortLevel::Maximum, &all_seven),
+            EffortDialSpec {
+                fill_pct: 100,
+                tone: EffortDialTone::Peak,
+            }
+        );
+
+        let neon = [
+            ReasoningEffortLevel::Low,
+            ReasoningEffortLevel::Medium,
+            ReasoningEffortLevel::High,
+            ReasoningEffortLevel::XHigh,
+        ];
+        assert_eq!(
+            effort_dial_spec(ReasoningEffortLevel::Low, &neon).fill_pct,
+            25
+        );
+        assert_eq!(
+            effort_dial_spec(ReasoningEffortLevel::Medium, &neon).fill_pct,
+            50
+        );
+        assert_eq!(
+            effort_dial_spec(ReasoningEffortLevel::High, &neon).fill_pct,
+            75
+        );
+        assert_eq!(
+            effort_dial_spec(ReasoningEffortLevel::XHigh, &neon),
+            EffortDialSpec {
+                fill_pct: 100,
+                tone: EffortDialTone::Review,
+            }
+        );
+
+        let binary_toggle = [ReasoningEffortLevel::None, ReasoningEffortLevel::High];
+        assert_eq!(
+            effort_dial_spec(ReasoningEffortLevel::None, &binary_toggle),
+            EffortDialSpec {
+                fill_pct: 0,
+                tone: EffortDialTone::Off,
+            }
+        );
+        assert_eq!(
+            effort_dial_spec(ReasoningEffortLevel::High, &binary_toggle),
+            EffortDialSpec {
+                fill_pct: 100,
+                tone: EffortDialTone::Info,
+            }
+        );
+
+        assert_eq!(
+            effort_dial_spec(ReasoningEffortLevel::Unknown, &all_seven),
+            EffortDialSpec {
+                fill_pct: 50,
+                tone: EffortDialTone::Subtle,
+            }
+        );
     }
 }

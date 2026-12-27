@@ -13,6 +13,7 @@ use crate::client_state::SessionsMode;
 use crate::git_panel::GitStatusTrigger;
 use crate::harness_auth::HarnessAuthCtx;
 use crate::harness_consent::{HarnessConsentCtx, NonFreeChip};
+use crate::horizontal_pill_strip::HorizontalPillStrip;
 use crate::host_commands::{HostCommandRail, HostCommandsCtx};
 use crate::hotbar::{HotbarCtx, ProjectHotbar};
 use crate::icons::{
@@ -545,9 +546,14 @@ fn MobileTopIsland(
                 >
                     <nav
                         aria-label="Workspace views"
-                        class="flex-1 min-w-0 flex items-center gap-0.5 overflow-x-auto [scrollbar-width:none] [mask-image:linear-gradient(to_right,#000_calc(100%-8px),transparent_100%)] @compact-bar:[mask-image:none] @compact-bar:justify-center"
+                        class="flex-1 min-w-0"
                     >
-                        <StageNavButtons ctx=ctx />
+                        <HorizontalPillStrip
+                            role="group"
+                            class="@compact-bar:justify-center-safe [&>*]:!gap-0.5 @max-compact-bar:[&>*]:!gap-px"
+                        >
+                            <StageNavButtons ctx=ctx />
+                        </HorizontalPillStrip>
                     </nav>
                 </Show>
 
@@ -788,19 +794,26 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
         </Show>
 
         <Show when=move || show_supervision_sep.get()>
-            <span class="w-px h-4 bg-border-strong mx-1 flex-none" aria-hidden="true"></span>
+            <span class="w-px h-4 bg-border-strong mx-1 flex-none @max-compact-bar:hidden" aria-hidden="true"></span>
         </Show>
 
         <Show when=move || show_supervision.get()>
             <button
                 type="button"
                 disabled=move || !has_project.get()
-                class=move || pill_cls(Stage::Supervision)
+                title="Supervision"
+                aria-label="Supervision"
+                class=move || {
+                    format!(
+                        "{} @max-compact-bar:min-w-[26px] justify-center",
+                        pill_cls(Stage::Supervision)
+                    )
+                }
                 aria-current=move || current_attr(Stage::Supervision)
                 on:click=move |_| pick_stage(Stage::Supervision)
             >
-                <IconRadar class="!w-3.5 !h-3.5 @max-top-islands:hidden" />
-                <span>"Supervision"</span>
+                <IconRadar class="!w-3.5 !h-3.5 @max-top-islands:hidden @max-compact-bar:block" />
+                <span class="@max-compact-bar:hidden">"Supervision"</span>
             </button>
         </Show>
     }

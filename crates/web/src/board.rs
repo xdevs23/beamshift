@@ -24,7 +24,7 @@ use crate::board_task_type::{TaskTypeFilterBar, TypeFilter};
 use crate::icons::{
     IconCheck, IconChevronDown, IconColumns, IconFilter, IconFlag, IconPlus, IconSearch,
 };
-use crate::scroll_restore::setup_scroll_restore;
+use crate::scroll_restore::{ScrollRestoreAxis, setup_scroll_restore};
 use crate::sidepane::SidepaneCtx;
 use crate::styles::{
     BTN, BTN_PRIMARY, ICON_BTN, MENU_HEADING, MENU_OPTION, PICKER, POP_SHEET, STAGE_CARD,
@@ -745,7 +745,7 @@ fn BoardBody(
         }),
         scroll_key,
         scroll_ready,
-        false,
+        ScrollRestoreAxis::TopAnchored,
         None,
     );
 

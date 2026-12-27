@@ -3591,4 +3591,54 @@ body[data-dragging-project] * {
   .bs-draft-sync-run-unsynced {
     color: var(--draft-unsynced-text);
   }
+
+  .bs-effort-dial {
+    width: 14px;
+    height: 14px;
+    border-radius: 999px;
+    position: relative;
+    flex: none;
+    background: conic-gradient(
+      from 0deg,
+      var(--dial-color, var(--text)) calc(var(--dial-pct, 0) * 1%),
+      var(--bar-track) 0
+    );
+    -webkit-mask: radial-gradient(
+      farthest-side,
+      transparent calc(100% - 2.3px),
+      #000 calc(100% - 2.1px)
+    );
+    mask: radial-gradient(
+      farthest-side,
+      transparent calc(100% - 2.3px),
+      #000 calc(100% - 2.1px)
+    );
+  }
+
+  .bs-effort-dial[data-tone="off"] {
+    background: transparent;
+    -webkit-mask: none;
+    mask: none;
+    border: 1.5px dashed var(--bar-track);
+  }
+
+  .bs-effort-dial[data-tone="subtle"] {
+    --dial-color: var(--text-muted);
+  }
+
+  .bs-effort-dial[data-tone="neutral"] {
+    --dial-color: var(--text);
+  }
+
+  .bs-effort-dial[data-tone="info"] {
+    --dial-color: var(--info);
+  }
+
+  .bs-effort-dial[data-tone="review"] {
+    --dial-color: var(--review);
+  }
+
+  .bs-effort-dial[data-tone="peak"] {
+    --dial-color: var(--warn);
+  }
 }

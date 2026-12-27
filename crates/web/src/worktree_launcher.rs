@@ -39,8 +39,104 @@ struct LauncherTabState {
     user_picked_tab: bool,
 }
 
-const fn initial_launcher_tab(worktrees: &[ProjectWorktreeRecord]) -> LauncherTab {
-    if worktrees.is_empty() {
+const LOCAL_CHECKOUT_LABEL: &str = "Local checkout";
+
+const PRIMARY_BADGE: &str = "flex-none px-1.5 py-px rounded-[5px] bg-hover shadow-[inset_0_0_0_1px_var(--border)] text-[10.5px] font-medium text-text-muted whitespace-nowrap";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LauncherTarget {
+    LocalCheckout,
+    Worktree(String),
+}
+
+impl LauncherTarget {
+    fn is_worktree(&self, worktree_id: &str) -> bool {
+        matches!(self, Self::Worktree(id) if id == worktree_id)
+    }
+
+    fn into_worktree_id(self) -> Option<String> {
+        match self {
+            Self::LocalCheckout => None,
+            Self::Worktree(id) => Some(id),
+        }
+    }
+
+    fn into_headless_choice(self) -> WorktreeChoice {
+        match self {
+            Self::LocalCheckout => WorktreeChoice::Default,
+            Self::Worktree(id) => WorktreeChoice::Existing(id),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LauncherTargets<'a> {
+    is_local_project: bool,
+    worktrees: &'a [ProjectWorktreeRecord],
+    loading: bool,
+    has_error: bool,
+}
+
+impl LauncherTargets<'_> {
+    const fn is_empty(self) -> bool {
+        !self.is_local_project && self.worktrees.is_empty()
+    }
+
+    fn count(self) -> usize {
+        self.worktrees.len() + usize::from(self.is_local_project)
+    }
+
+    fn find_worktree(&self, worktree_id: &str) -> Option<&ProjectWorktreeRecord> {
+        self.worktrees.iter().find(|wt| wt.id == worktree_id)
+    }
+
+    fn contains(self, target: &LauncherTarget) -> bool {
+        match target {
+            LauncherTarget::LocalCheckout => self.is_local_project,
+            LauncherTarget::Worktree(id) => self.find_worktree(id).is_some(),
+        }
+    }
+
+    fn default_target(self) -> Option<LauncherTarget> {
+        if self.is_local_project {
+            return Some(LauncherTarget::LocalCheckout);
+        }
+        self.worktrees
+            .first()
+            .map(|wt| LauncherTarget::Worktree(wt.id.clone()))
+    }
+
+    fn target_label(self, target: &LauncherTarget) -> Option<String> {
+        match target {
+            LauncherTarget::LocalCheckout => Some(LOCAL_CHECKOUT_LABEL.to_owned()),
+            LauncherTarget::Worktree(id) => self
+                .find_worktree(id)
+                .map(|wt| worktree_branch_label(wt).to_owned()),
+        }
+    }
+}
+
+fn launcher_summary_label(targets: LauncherTargets<'_>) -> String {
+    let count = targets.worktrees.len();
+    match (targets.is_local_project, count) {
+        (true, 0) => LOCAL_CHECKOUT_LABEL.to_owned(),
+        (true, _) => format!("{LOCAL_CHECKOUT_LABEL} · {}", format_worktree_count(count)),
+        (false, 0) if targets.has_error => String::from("Worktrees unavailable"),
+        (false, 0) if targets.loading => String::from("Loading worktrees…"),
+        (false, _) => format_worktree_count(count),
+    }
+}
+
+fn existing_tab_label(targets: LauncherTargets<'_>) -> String {
+    if targets.worktrees.is_empty() && (targets.has_error || targets.loading) {
+        String::from("Existing")
+    } else {
+        format!("Existing ({})", targets.count())
+    }
+}
+
+const fn initial_launcher_tab(targets: LauncherTargets<'_>) -> LauncherTab {
+    if targets.is_empty() {
         LauncherTab::NewWorktree
     } else {
         LauncherTab::Existing
@@ -50,18 +146,16 @@ const fn initial_launcher_tab(worktrees: &[ProjectWorktreeRecord]) -> LauncherTa
 const fn reconcile_launcher_tab(
     current: LauncherTabState,
     project_switched: bool,
-    worktrees: &[ProjectWorktreeRecord],
-    loading: bool,
-    has_error: bool,
+    targets: LauncherTargets<'_>,
 ) -> LauncherTabState {
     if project_switched {
         return LauncherTabState {
-            tab: initial_launcher_tab(worktrees),
+            tab: initial_launcher_tab(targets),
             user_picked_tab: false,
         };
     }
-    if worktrees.is_empty() {
-        if !loading && !has_error && matches!(current.tab, LauncherTab::Existing) {
+    if targets.is_empty() {
+        if !targets.loading && !targets.has_error && matches!(current.tab, LauncherTab::Existing) {
             return LauncherTabState {
                 tab: LauncherTab::NewWorktree,
                 user_picked_tab: false,
@@ -78,6 +172,27 @@ const fn reconcile_launcher_tab(
     current
 }
 
+fn reconcile_launcher_target(
+    current: Option<LauncherTarget>,
+    project_switched: bool,
+    targets: LauncherTargets<'_>,
+) -> Option<LauncherTarget> {
+    current
+        .filter(|target| {
+            let awaiting_refresh = targets.loading && matches!(target, LauncherTarget::Worktree(_));
+            !project_switched && (awaiting_refresh || targets.contains(target))
+        })
+        .or_else(|| targets.default_target())
+}
+
+const fn launcher_row_class(is_selected: bool) -> &'static str {
+    if is_selected {
+        "flex items-center gap-1 rounded-[9px] p-0.5 bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] transition-colors"
+    } else {
+        "flex items-center gap-1 rounded-[9px] p-0.5 hover:bg-hover transition-colors"
+    }
+}
+
 const fn can_delete_worktree(worktree: &ProjectWorktreeRecord, is_open: bool) -> bool {
     !worktree.is_primary && !is_open
 }
@@ -86,6 +201,7 @@ const fn can_delete_worktree(worktree: &ProjectWorktreeRecord, is_open: bool) ->
 pub struct WorktreeLauncherCtx {
     pub project_id: Memo<Option<String>>,
     pub project_name: Memo<String>,
+    pub is_local_project: Memo<bool>,
     pub worktrees: Memo<Vec<ProjectWorktreeRecord>>,
     pub worktrees_loading: Memo<bool>,
     pub worktrees_error: Memo<Option<String>>,
@@ -96,6 +212,22 @@ pub struct WorktreeLauncherCtx {
     pub open_tab: Callback<OpenTabAction>,
     pub on_worktrees_changed: Callback<()>,
     pub show_toast: Callback<(String, bool)>,
+}
+
+impl WorktreeLauncherCtx {
+    fn with_targets<T>(self, read: impl FnOnce(LauncherTargets<'_>) -> T) -> T {
+        let is_local_project = self.is_local_project.get();
+        let loading = self.worktrees_loading.get();
+        let has_error = self.worktrees_error.with(Option::is_some);
+        self.worktrees.with(|worktrees| {
+            read(LauncherTargets {
+                is_local_project,
+                worktrees,
+                loading,
+                has_error,
+            })
+        })
+    }
 }
 
 #[component]
@@ -122,16 +254,7 @@ pub fn WorktreeLauncherPopover(ctx: WorktreeLauncherCtx, placement: &'static str
 
 #[component]
 pub fn WorktreeLauncherCard(ctx: WorktreeLauncherCtx) -> impl IntoView {
-    let summary_label = move || {
-        let count = ctx.worktrees.with(Vec::len);
-        if count == 0 && ctx.worktrees_error.with(Option::is_some) {
-            String::from("Worktrees unavailable")
-        } else if count == 0 && ctx.worktrees_loading.get() {
-            String::from("Loading worktrees…")
-        } else {
-            format_worktree_count(count)
-        }
-    };
+    let summary_label = move || ctx.with_targets(launcher_summary_label);
 
     view! {
         <div
@@ -160,15 +283,14 @@ fn WorktreeLauncherBody(ctx: WorktreeLauncherCtx) -> impl IntoView {
     let can_write_worktrees =
         can_project_memo(ctx.project_id, AccessCtx::can_project_worktrees_write);
     let tab = RwSignal::new(if can_write_worktrees.get_untracked() {
-        ctx.worktrees
-            .with_untracked(|list| initial_launcher_tab(list))
+        untrack(|| ctx.with_targets(initial_launcher_tab))
     } else {
         LauncherTab::Existing
     });
     let user_picked_tab = RwSignal::new(false);
     let last_project_id = RwSignal::new(ctx.project_id.get_untracked());
     let branch_draft = RwSignal::new(String::new());
-    let selected_wt_id = RwSignal::new(Option::<String>::None);
+    let selected_target = RwSignal::new(Option::<LauncherTarget>::None);
     let confirm_delete_id = RwSignal::new(Option::<String>::None);
     let creating_wt = RwSignal::new(false);
     let deleting_wt_id = RwSignal::new(Option::<String>::None);
@@ -176,9 +298,6 @@ fn WorktreeLauncherBody(ctx: WorktreeLauncherCtx) -> impl IntoView {
 
     let sync_selection = Effect::new(move |_| {
         let project_id = ctx.project_id.get();
-        let list = ctx.worktrees.get();
-        let loading = ctx.worktrees_loading.get();
-        let has_error = ctx.worktrees_error.with(Option::is_some);
         let project_switched = project_id != last_project_id.get_untracked();
         if project_switched {
             last_project_id.set(project_id);
@@ -188,7 +307,9 @@ fn WorktreeLauncherBody(ctx: WorktreeLauncherCtx) -> impl IntoView {
             user_picked_tab: user_picked_tab.get_untracked(),
         };
         let next_state = if can_write_worktrees.get() {
-            reconcile_launcher_tab(current_state, project_switched, &list, loading, has_error)
+            ctx.with_targets(|targets| {
+                reconcile_launcher_tab(current_state, project_switched, targets)
+            })
         } else {
             LauncherTabState {
                 tab: LauncherTab::Existing,
@@ -201,15 +322,19 @@ fn WorktreeLauncherBody(ctx: WorktreeLauncherCtx) -> impl IntoView {
         if next_state.user_picked_tab != current_state.user_picked_tab {
             user_picked_tab.set(next_state.user_picked_tab);
         }
-        let current = selected_wt_id.get_untracked();
-        let still_present = current
-            .as_deref()
-            .is_some_and(|id| list.iter().any(|wt| wt.id == id));
-        if !still_present {
-            selected_wt_id.set(list.first().map(|wt| wt.id.clone()));
+        let current_target = selected_target.get_untracked();
+        let next_target = ctx.with_targets(|targets| {
+            reconcile_launcher_target(current_target.clone(), project_switched, targets)
+        });
+        if next_target != current_target {
+            selected_target.set(next_target);
         }
         if let Some(confirm_id) = confirm_delete_id.get_untracked()
-            && !list.iter().any(|wt| wt.id == confirm_id && !wt.is_primary)
+            && !ctx.with_targets(|targets| {
+                targets
+                    .find_worktree(&confirm_id)
+                    .is_some_and(|wt| !wt.is_primary)
+            })
         {
             confirm_delete_id.set(None);
         }
@@ -224,20 +349,12 @@ fn WorktreeLauncherBody(ctx: WorktreeLauncherCtx) -> impl IntoView {
             return;
         }
         branch_draft.set(String::new());
-        selected_wt_id.set(Some(wt_id));
+        selected_target.set(Some(LauncherTarget::Worktree(wt_id)));
         user_picked_tab.set(true);
         tab.set(LauncherTab::Existing);
     });
 
-    let existing_tab_label = move || {
-        let count = ctx.worktrees.with(Vec::len);
-        if count == 0 && (ctx.worktrees_error.with(Option::is_some) || ctx.worktrees_loading.get())
-        {
-            String::from("Existing")
-        } else {
-            format!("Existing ({count})")
-        }
-    };
+    let existing_label = move || ctx.with_targets(existing_tab_label);
 
     view! {
         <div class="flex flex-col gap-1.5 min-h-0 flex-1">
@@ -255,7 +372,7 @@ fn WorktreeLauncherBody(ctx: WorktreeLauncherCtx) -> impl IntoView {
                     }
                 >
                     <IconClock class="!w-3.5 !h-3.5 flex-none" />
-                    <span class="truncate tabular-nums">{existing_tab_label}</span>
+                    <span class="truncate tabular-nums">{existing_label}</span>
                 </button>
                 <Show when=move || can_write_worktrees.get()>
                     <button
@@ -289,7 +406,7 @@ fn WorktreeLauncherBody(ctx: WorktreeLauncherCtx) -> impl IntoView {
                 _ => view! {
                     <ExistingWorktreesPane
                         ctx=ctx
-                        selected_wt_id=selected_wt_id
+                        selected_target=selected_target
                         confirm_delete_id=confirm_delete_id
                         deleting_wt_id=deleting_wt_id
                         now_secs=now_secs
@@ -403,7 +520,7 @@ fn NewWorktreePane(
 
             <div class="h-px mx-1.5 bg-border flex-none"></div>
 
-            <div class="flex flex-col gap-0.5 overflow-y-auto overscroll-contain max-h-[260px] [scrollbar-width:thin]">
+            <div class="flex flex-col gap-0.5 min-h-0 overflow-y-auto overscroll-contain [scrollbar-width:thin]">
                 {move || can_vm_use.get().then(|| headless_launch.map(|launch_ctx| {
                     view! {
                         <button
@@ -621,7 +738,7 @@ fn NewWorktreePane(
 #[component]
 fn ExistingWorktreesPane(
     ctx: WorktreeLauncherCtx,
-    selected_wt_id: RwSignal<Option<String>>,
+    selected_target: RwSignal<Option<LauncherTarget>>,
     confirm_delete_id: RwSignal<Option<String>>,
     deleting_wt_id: RwSignal<Option<String>>,
     now_secs: ReadSignal<u64>,
@@ -659,16 +776,36 @@ fn ExistingWorktreesPane(
     });
 
     let has_selected = Memo::new(move |_| {
-        let Some(selected_id) = selected_wt_id.get() else {
-            return false;
-        };
-        ctx.worktrees
-            .with(|list| list.iter().any(|wt| wt.id == selected_id))
+        selected_target.with(|selected| {
+            selected
+                .as_ref()
+                .is_some_and(|target| ctx.with_targets(|targets| targets.contains(target)))
+        })
     });
+    let empty_note = move || {
+        ctx.with_targets(|targets| {
+            if !targets.worktrees.is_empty() || targets.has_error {
+                None
+            } else if targets.loading {
+                Some("Loading worktrees…")
+            } else if targets.is_local_project {
+                None
+            } else {
+                Some("No persisted worktrees yet")
+            }
+        })
+    };
 
     view! {
         <div class="flex flex-col gap-1.5 min-h-0">
             <div class="flex flex-col gap-0.5 max-h-[212px] overflow-y-auto overscroll-contain [scrollbar-width:thin]">
+                <Show when=move || ctx.is_local_project.get()>
+                    <LocalCheckoutRow
+                        selected_target=selected_target
+                        confirm_delete_id=confirm_delete_id
+                    />
+                </Show>
+
                 <Show when=move || ctx.worktrees_error.with(Option::is_some)>
                     <div
                         class="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-danger-bg text-danger-text text-xs"
@@ -688,15 +825,9 @@ fn ExistingWorktreesPane(
                     </div>
                 </Show>
 
-                <Show when=move || ctx.worktrees.with(Vec::is_empty) && ctx.worktrees_error.with(Option::is_none)>
-                    <p class="px-2 py-3 text-[12.5px] text-text-faint">
-                        {move || if ctx.worktrees_loading.get() {
-                            "Loading worktrees…"
-                        } else {
-                            "No persisted worktrees yet"
-                        }}
-                    </p>
-                </Show>
+                {move || empty_note().map(|note| view! {
+                    <p class="px-2 py-3 text-[12.5px] text-text-faint">{note}</p>
+                })}
 
                 <For
                     each=move || worktree_ids.get()
@@ -707,7 +838,7 @@ fn ExistingWorktreesPane(
                         ctx=ctx
                         wt_id=wt_id
                         now_secs=now_secs
-                        selected_wt_id=selected_wt_id
+                        selected_target=selected_target
                         confirm_delete_id=confirm_delete_id
                         deleting_wt_id=deleting_wt_id
                         on_delete=delete_worktree
@@ -717,12 +848,42 @@ fn ExistingWorktreesPane(
 
             <Show when=move || has_selected.get()>
                 <div class="h-px mx-1.5 bg-border flex-none"></div>
-                <SelectedWorktreeHarnessBar
+                <ExistingWorktreeLaunchActions
                     ctx=ctx
-                    selected_wt_id=selected_wt_id
+                    selected_target=selected_target
                     deleting_wt_id=deleting_wt_id
                 />
             </Show>
+        </div>
+    }
+}
+
+#[component]
+fn LocalCheckoutRow(
+    selected_target: RwSignal<Option<LauncherTarget>>,
+    confirm_delete_id: RwSignal<Option<String>>,
+) -> impl IntoView {
+    let is_selected = Memo::new(move |_| {
+        selected_target.with(|selected| selected.as_ref() == Some(&LauncherTarget::LocalCheckout))
+    });
+
+    view! {
+        <div class=move || launcher_row_class(is_selected.get())>
+            <button
+                type="button"
+                class="flex-1 min-w-0 min-h-11 px-2 py-[5px] rounded-[7px] flex items-center gap-1.5 text-left cursor-pointer"
+                aria-pressed=move || if is_selected.get() { "true" } else { "false" }
+                on:click=move |_| {
+                    confirm_delete_id.set(None);
+                    selected_target.set(Some(LauncherTarget::LocalCheckout));
+                }
+            >
+                <IconGitBranch class="!w-3 !h-3 flex-none text-text-faint" />
+                <span class="font-mono text-[12.5px] font-medium text-text-strong truncate">
+                    {LOCAL_CHECKOUT_LABEL}
+                </span>
+                <span class=PRIMARY_BADGE>"Primary"</span>
+            </button>
         </div>
     }
 }
@@ -732,7 +893,7 @@ fn ExistingWorktreeRow(
     ctx: WorktreeLauncherCtx,
     wt_id: String,
     now_secs: ReadSignal<u64>,
-    selected_wt_id: RwSignal<Option<String>>,
+    selected_target: RwSignal<Option<LauncherTarget>>,
     confirm_delete_id: RwSignal<Option<String>>,
     deleting_wt_id: RwSignal<Option<String>>,
     on_delete: Callback<(String, String, bool)>,
@@ -792,7 +953,11 @@ fn ExistingWorktreeRow(
         })
     });
     let is_selected = Memo::new(move |_| {
-        selected_wt_id.with(|sel| sel.as_deref() == Some(wt_id_selected.as_str()))
+        selected_target.with(|selected| {
+            selected
+                .as_ref()
+                .is_some_and(|target| target.is_worktree(&wt_id_selected))
+        })
     });
     let is_confirming = Memo::new(move |_| {
         confirm_delete_id.with(|id| id.as_deref() == Some(wt_id_confirm.as_str()))
@@ -801,23 +966,15 @@ fn ExistingWorktreeRow(
         deleting_wt_id.with(|id| id.as_deref() == Some(wt_id_deleting.as_str()))
     });
 
-    let row_cls = move || {
-        if is_selected.get() {
-            "flex items-center gap-1 rounded-[9px] p-0.5 bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] transition-colors"
-        } else {
-            "flex items-center gap-1 rounded-[9px] p-0.5 hover:bg-hover transition-colors"
-        }
-    };
-
     view! {
-        <div class=row_cls>
+        <div class=move || launcher_row_class(is_selected.get())>
             <button
                 type="button"
                 class="flex-1 min-w-0 min-h-11 px-2 py-[5px] rounded-[7px] flex flex-col justify-center gap-0.5 text-left cursor-pointer"
                 aria-pressed=move || if is_selected.get() { "true" } else { "false" }
                 on:click=move |_| {
                     confirm_delete_id.set(None);
-                    selected_wt_id.set(Some(wt_id_select.clone()));
+                    selected_target.set(Some(LauncherTarget::Worktree(wt_id_select.clone())));
                 }
             >
                 <span class="flex items-center gap-1.5 min-w-0">
@@ -826,7 +983,7 @@ fn ExistingWorktreeRow(
                         {move || branch_label.get()}
                     </span>
                     <Show when=move || is_primary.get()>
-                        <span class="flex-none px-1.5 py-px rounded-[5px] bg-hover shadow-[inset_0_0_0_1px_var(--border)] text-[10.5px] font-medium text-text-muted whitespace-nowrap">
+                        <span class=PRIMARY_BADGE>
                             "Primary"
                         </span>
                     </Show>
@@ -934,24 +1091,28 @@ fn ExistingWorktreeRow(
 }
 
 #[component]
-fn SelectedWorktreeHarnessBar(
+fn ExistingWorktreeLaunchActions(
     ctx: WorktreeLauncherCtx,
-    selected_wt_id: RwSignal<Option<String>>,
+    selected_target: RwSignal<Option<LauncherTarget>>,
     deleting_wt_id: RwSignal<Option<String>>,
 ) -> impl IntoView {
-    let branch_label = Memo::new(move |_| {
-        let selected_id = selected_wt_id.get()?;
-        ctx.worktrees.with(|list| {
-            list.iter()
-                .find(|wt| wt.id == selected_id)
-                .map(|wt| worktree_branch_label(wt).to_owned())
+    let target_label = Memo::new(move |_| {
+        selected_target.with(|selected| {
+            selected
+                .as_ref()
+                .and_then(|target| ctx.with_targets(|targets| targets.target_label(target)))
         })
     });
     let is_deleting_selected = Memo::new(move |_| {
-        let Some(selected_id) = selected_wt_id.get() else {
-            return false;
-        };
-        deleting_wt_id.with(|deleting| deleting.as_deref() == Some(selected_id.as_str()))
+        deleting_wt_id.with(|deleting| {
+            deleting.as_deref().is_some_and(|id| {
+                selected_target.with(|selected| {
+                    selected
+                        .as_ref()
+                        .is_some_and(|target| target.is_worktree(id))
+                })
+            })
+        })
     });
     let can_vm_use = can_project_memo(ctx.project_id, AccessCtx::can_project_vm_use);
     let can_local_shell = can_project_memo(ctx.project_id, AccessCtx::can_project_shell_local);
@@ -963,7 +1124,7 @@ fn SelectedWorktreeHarnessBar(
             <div class="flex items-center gap-1.5 px-1 text-[11.5px] text-text-muted min-w-0">
                 <span class="flex-none">"Launch in"</span>
                 <span class="font-mono font-medium text-text-strong truncate">
-                    {move || branch_label.get().unwrap_or_default()}
+                    {move || target_label.get().unwrap_or_default()}
                 </span>
             </div>
             {move || can_vm_use.get().then(|| headless_launch.map(|launch_ctx| {
@@ -976,10 +1137,10 @@ fn SelectedWorktreeHarnessBar(
                             let Some(pid) = ctx.project_id.get_untracked() else {
                                 return;
                             };
-                            let Some(wt_id) = selected_wt_id.get_untracked() else {
+                            let Some(target) = selected_target.get_untracked() else {
                                 return;
                             };
-                            launch_ctx.launch(pid, WorktreeChoice::Existing(wt_id));
+                            launch_ctx.launch(pid, target.into_headless_choice());
                         }
                     >
                         <IconMessageSquare class="!w-3.5 !h-3.5 text-brand-text flex-none" />
@@ -1044,9 +1205,10 @@ fn SelectedWorktreeHarnessBar(
                                                     let Some(pid) = ctx.project_id.get_untracked() else {
                                                         return;
                                                     };
-                                                    let Some(wt_id) = selected_wt_id.get_untracked() else {
+                                                    let Some(target) = selected_target.get_untracked() else {
                                                         return;
                                                     };
+                                                    let worktree_id = target.into_worktree_id();
                                                     let ep_opt = ep_opt.clone();
                                                     let harness = harness.clone();
                                                     let launch_label = launch_label.clone();
@@ -1058,7 +1220,7 @@ fn SelectedWorktreeHarnessBar(
                                                                 entrypoint: ep_opt.clone(),
                                                                 harness: harness.clone(),
                                                                 label: launch_label.clone(),
-                                                                worktree_id: Some(wt_id.clone()),
+                                                                worktree_id: worktree_id.clone(),
                                                                 branch: None,
                                                                 create_worktree: false,
                                                             });
@@ -1087,7 +1249,7 @@ fn SelectedWorktreeHarnessBar(
                                                     let Some(pid) = ctx.project_id.get_untracked() else {
                                                         return;
                                                     };
-                                                    let Some(wt_id) = selected_wt_id.get_untracked() else {
+                                                    let Some(target) = selected_target.get_untracked() else {
                                                         return;
                                                     };
                                                     ctx.open_tab.run(OpenTabAction::Launch {
@@ -1095,7 +1257,7 @@ fn SelectedWorktreeHarnessBar(
                                                         entrypoint: ep_opt.clone(),
                                                         harness: harness.clone(),
                                                         label: launch_label.clone(),
-                                                        worktree_id: Some(wt_id),
+                                                        worktree_id: target.into_worktree_id(),
                                                         branch: None,
                                                         create_worktree: false,
                                                     });
@@ -1118,13 +1280,13 @@ fn SelectedWorktreeHarnessBar(
                                         let Some(pid) = ctx.project_id.get_untracked() else {
                                             return;
                                         };
-                                        let Some(wt_id) = selected_wt_id.get_untracked() else {
+                                        let Some(target) = selected_target.get_untracked() else {
                                             return;
                                         };
                                         ctx.open_tab.run(OpenTabAction::Local {
                                             project_id: pid,
                                             label: shell_label.clone(),
-                                            worktree_id: Some(wt_id),
+                                            worktree_id: target.into_worktree_id(),
                                             branch: None,
                                             create_worktree: false,
                                         });
@@ -1167,9 +1329,27 @@ mod tests {
     use beamshift_contracts::ProjectWorktreeRecord;
 
     use super::{
-        LauncherTab, LauncherTabState, can_delete_worktree, initial_launcher_tab,
-        reconcile_launcher_tab,
+        LauncherTab, LauncherTabState, LauncherTarget, LauncherTargets, can_delete_worktree,
+        existing_tab_label, initial_launcher_tab, launcher_summary_label, reconcile_launcher_tab,
+        reconcile_launcher_target,
     };
+    use crate::manager::WorktreeChoice;
+
+    const fn managed_targets(worktrees: &[ProjectWorktreeRecord]) -> LauncherTargets<'_> {
+        LauncherTargets {
+            is_local_project: false,
+            worktrees,
+            loading: false,
+            has_error: false,
+        }
+    }
+
+    const fn local_targets(worktrees: &[ProjectWorktreeRecord]) -> LauncherTargets<'_> {
+        LauncherTargets {
+            is_local_project: true,
+            ..managed_targets(worktrees)
+        }
+    }
 
     fn sample_worktree(id: &str, is_primary: bool) -> ProjectWorktreeRecord {
         ProjectWorktreeRecord {
@@ -1191,9 +1371,12 @@ mod tests {
     #[test]
     fn launcher_tab_transitions_handle_load_empty_list_and_project_switch() {
         let primary = sample_worktree("wt-primary", true);
-        assert_eq!(initial_launcher_tab(&[]), LauncherTab::NewWorktree);
         assert_eq!(
-            initial_launcher_tab(&[primary.clone()]),
+            initial_launcher_tab(managed_targets(&[])),
+            LauncherTab::NewWorktree
+        );
+        assert_eq!(
+            initial_launcher_tab(managed_targets(&[primary.clone()])),
             LauncherTab::Existing
         );
 
@@ -1202,7 +1385,7 @@ mod tests {
             user_picked_tab: false,
         };
         assert_eq!(
-            reconcile_launcher_tab(initial_new, false, &[primary.clone()], false, false),
+            reconcile_launcher_tab(initial_new, false, managed_targets(&[primary.clone()])),
             LauncherTabState {
                 tab: LauncherTab::Existing,
                 user_picked_tab: false,
@@ -1214,7 +1397,7 @@ mod tests {
             user_picked_tab: true,
         };
         assert_eq!(
-            reconcile_launcher_tab(user_new, false, &[primary.clone()], false, false),
+            reconcile_launcher_tab(user_new, false, managed_targets(&[primary.clone()])),
             user_new
         );
 
@@ -1223,30 +1406,44 @@ mod tests {
             user_picked_tab: true,
         };
         assert_eq!(
-            reconcile_launcher_tab(existing_picked, false, &[], false, false),
+            reconcile_launcher_tab(existing_picked, false, managed_targets(&[])),
             LauncherTabState {
                 tab: LauncherTab::NewWorktree,
                 user_picked_tab: false,
             }
         );
         assert_eq!(
-            reconcile_launcher_tab(existing_picked, false, &[], true, false),
+            reconcile_launcher_tab(
+                existing_picked,
+                false,
+                LauncherTargets {
+                    loading: true,
+                    ..managed_targets(&[])
+                }
+            ),
             existing_picked
         );
         assert_eq!(
-            reconcile_launcher_tab(existing_picked, false, &[], false, true),
+            reconcile_launcher_tab(
+                existing_picked,
+                false,
+                LauncherTargets {
+                    has_error: true,
+                    ..managed_targets(&[])
+                }
+            ),
             existing_picked
         );
 
         assert_eq!(
-            reconcile_launcher_tab(user_new, true, &[primary], false, false),
+            reconcile_launcher_tab(user_new, true, managed_targets(&[primary])),
             LauncherTabState {
                 tab: LauncherTab::Existing,
                 user_picked_tab: false,
             }
         );
         assert_eq!(
-            reconcile_launcher_tab(existing_picked, true, &[], false, false),
+            reconcile_launcher_tab(existing_picked, true, managed_targets(&[])),
             LauncherTabState {
                 tab: LauncherTab::NewWorktree,
                 user_picked_tab: false,
@@ -1262,5 +1459,142 @@ mod tests {
         assert!(!can_delete_worktree(&primary, true));
         assert!(can_delete_worktree(&secondary, false));
         assert!(!can_delete_worktree(&secondary, true));
+    }
+
+    #[test]
+    fn local_project_without_worktrees_offers_only_the_local_checkout() {
+        let targets = local_targets(&[]);
+        assert_eq!(targets.count(), 1);
+        assert_eq!(existing_tab_label(targets), "Existing (1)");
+        assert_eq!(launcher_summary_label(targets), "Local checkout");
+        assert_eq!(initial_launcher_tab(targets), LauncherTab::Existing);
+        for user_picked_tab in [false, true] {
+            let existing = LauncherTabState {
+                tab: LauncherTab::Existing,
+                user_picked_tab,
+            };
+            assert_eq!(reconcile_launcher_tab(existing, false, targets), existing);
+        }
+        assert_eq!(
+            reconcile_launcher_target(None, false, targets),
+            Some(LauncherTarget::LocalCheckout)
+        );
+    }
+
+    #[test]
+    fn local_project_with_worktrees_counts_and_defaults_to_the_local_checkout() {
+        let list = [
+            sample_worktree("wt-a", false),
+            sample_worktree("wt-b", false),
+        ];
+        let targets = local_targets(&list);
+        assert_eq!(existing_tab_label(targets), "Existing (3)");
+        assert_eq!(
+            launcher_summary_label(targets),
+            "Local checkout · 2 worktrees"
+        );
+        assert_eq!(
+            launcher_summary_label(local_targets(&list[..1])),
+            "Local checkout · 1 worktree"
+        );
+        assert_eq!(initial_launcher_tab(targets), LauncherTab::Existing);
+        assert_eq!(
+            reconcile_launcher_target(None, false, targets),
+            Some(LauncherTarget::LocalCheckout)
+        );
+        let picked = Some(LauncherTarget::Worktree(String::from("wt-b")));
+        assert_eq!(
+            reconcile_launcher_target(picked.clone(), false, targets),
+            picked
+        );
+        assert_eq!(
+            reconcile_launcher_target(picked, false, local_targets(&list[..1])),
+            Some(LauncherTarget::LocalCheckout)
+        );
+    }
+
+    #[test]
+    fn local_project_never_reports_missing_worktrees_while_loading_or_failed() {
+        for (loading, has_error) in [(true, false), (false, true)] {
+            let targets = LauncherTargets {
+                loading,
+                has_error,
+                ..local_targets(&[])
+            };
+            assert_eq!(launcher_summary_label(targets), "Local checkout");
+            assert_eq!(existing_tab_label(targets), "Existing");
+            assert_eq!(initial_launcher_tab(targets), LauncherTab::Existing);
+        }
+    }
+
+    #[test]
+    fn switching_projects_drops_targets_of_the_previous_project() {
+        let list = [sample_worktree("wt-a", false)];
+        assert_eq!(
+            reconcile_launcher_target(
+                Some(LauncherTarget::LocalCheckout),
+                true,
+                managed_targets(&list)
+            ),
+            Some(LauncherTarget::Worktree(String::from("wt-a")))
+        );
+        assert_eq!(
+            reconcile_launcher_target(
+                Some(LauncherTarget::LocalCheckout),
+                true,
+                managed_targets(&[])
+            ),
+            None
+        );
+        let loading_local = LauncherTargets {
+            loading: true,
+            ..local_targets(&[])
+        };
+        assert_eq!(
+            reconcile_launcher_target(
+                Some(LauncherTarget::Worktree(String::from("wt-a"))),
+                true,
+                loading_local
+            ),
+            Some(LauncherTarget::LocalCheckout)
+        );
+    }
+
+    #[test]
+    fn created_worktree_stays_selected_until_the_refreshed_list_arrives() {
+        let created = Some(LauncherTarget::Worktree(String::from("wt-new")));
+        let refreshing = LauncherTargets {
+            loading: true,
+            ..local_targets(&[])
+        };
+        assert_eq!(
+            reconcile_launcher_target(created.clone(), false, refreshing),
+            created
+        );
+        let refreshed = [sample_worktree("wt-new", false)];
+        assert_eq!(
+            reconcile_launcher_target(created.clone(), false, local_targets(&refreshed)),
+            created
+        );
+    }
+
+    #[test]
+    fn launch_targets_only_name_a_worktree_when_one_is_selected() {
+        let worktree = LauncherTarget::Worktree(String::from("wt-a"));
+        assert_eq!(LauncherTarget::LocalCheckout.into_worktree_id(), None);
+        assert_eq!(
+            worktree.clone().into_worktree_id(),
+            Some(String::from("wt-a"))
+        );
+        assert_eq!(
+            LauncherTarget::LocalCheckout
+                .into_headless_choice()
+                .to_create_worktree_fields_for_project(true, true, &[]),
+            (None, None, false)
+        );
+        assert_eq!(
+            worktree.into_headless_choice(),
+            WorktreeChoice::Existing(String::from("wt-a"))
+        );
     }
 }

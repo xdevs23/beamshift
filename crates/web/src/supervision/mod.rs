@@ -20,7 +20,7 @@ use crate::harness_consent::HarnessConsentCtx;
 use crate::host_commands::HostCommandsCtx;
 use crate::icons::{IconRadar, IconRefreshCw, IconShield};
 use crate::live_clock::use_live_clock;
-use crate::scroll_restore::setup_scroll_restore;
+use crate::scroll_restore::{ScrollRestoreAxis, setup_scroll_restore};
 use crate::styles::{BTN, RimTone, STAGE_CARD, STAGE_ICON_BOX};
 use crate::url_state::{UrlState, sync_signal_with_url};
 
@@ -158,7 +158,7 @@ fn setup_supervision_scroll(
         }),
         scroll_key,
         scroll_ready,
-        false,
+        ScrollRestoreAxis::TopAnchored,
         None,
     )
 }

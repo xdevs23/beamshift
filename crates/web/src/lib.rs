@@ -900,6 +900,7 @@ fn App() -> impl IntoView {
     let worktree_launcher = WorktreeLauncherCtx {
         project_id: active_project_id,
         project_name: active_project_name,
+        is_local_project,
         worktrees: active_worktrees,
         worktrees_loading: active_worktrees_loading,
         worktrees_error: active_worktrees_error,

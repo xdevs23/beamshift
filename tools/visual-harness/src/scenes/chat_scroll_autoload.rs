@@ -4,11 +4,12 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use beamshift_contracts::{
-    GetServerDraftResponse, HostCommandSnapshotRecord, ManagerBlockDto, ManagerBlockPayloadDto,
-    ManagerBlocksPageResponse, ManagerBlocksTailResponse, ManagerConversationDto,
-    ManagerConversationResponse, ManagerConversationSettingsDto, ManagerHistoryWindowDto,
-    ManagerRole, ManagerTailDeltaDto, ManagerToolKind, ManagerToolPresentationDto,
-    ReasoningEffortLevel, ScheduleListResponse,
+    ChangeTopic, GetServerDraftResponse, HostCommandSnapshotRecord, ManagerBlockDto,
+    ManagerBlockPayloadDto, ManagerBlocksPageResponse, ManagerBlocksTailResponse,
+    ManagerConversationDto, ManagerConversationResponse, ManagerConversationSettingsDto,
+    ManagerHistoryWindowDto, ManagerRole, ManagerStreamKind, ManagerStreamingTailDto,
+    ManagerTailDeltaDto, ManagerToolKind, ManagerToolPresentationDto, ReasoningEffortLevel,
+    ScheduleListResponse, ServerMessage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -25,7 +26,7 @@ use crate::server::{FixturePolicy, FixtureSet, ResponseFixture};
 
 pub const SCENE: SceneDefinition = SceneDefinition {
     name: "chat-scroll-autoload",
-    purpose: "Verify chat threads start anchored at the bottom, resist rapid-switch sessionStorage debounce bleed, autoload older pages with <=1.5px viewport jump including at-ceiling loader unmount, return cleanly via Latest, and auto-page deep scroll restore across reload.",
+    purpose: "Verify chat threads start anchored at the bottom, resist rapid-switch sessionStorage debounce bleed, autoload older pages with <=1.5px viewport jump including at-ceiling loader unmount, return cleanly via Latest, auto-page deep scroll restore across reload, and keep visible text still while a response streams below it.",
     projection_version: PROJECTION_VERSION,
     source_files: &[
         "tools/visual-harness/src/scenes/chat_scroll_autoload.rs",
@@ -33,6 +34,8 @@ pub const SCENE: SceneDefinition = SceneDefinition {
         "crates/web/src/scroll_restore.rs",
         "crates/web/src/manager.rs",
         "crates/web/src/manager/prefetch.rs",
+        "crates/web/src/manager/spine.rs",
+        "crates/web/src/manager/thread_scroll.rs",
         "crates/web/src/manager/subagents/drawer.rs",
     ],
     variants: standard_variants,
@@ -42,6 +45,8 @@ pub const SCENE: SceneDefinition = SceneDefinition {
 
 const CONV_A_ID: i64 = 201;
 const CONV_B_ID: i64 = 202;
+const CONV_A_FIRST_BLOCK_ID: i64 = 1001;
+const CONV_B_FIRST_BLOCK_ID: i64 = 2001;
 const CONV_A_TITLE: &str = "Conversation Alpha";
 const CONV_B_TITLE: &str = "Conversation Beta";
 const CONV_A_NEWEST_MARKER: &str = "Alpha Turn 30";
@@ -51,6 +56,10 @@ const CONV_B_PAGE2_OLDEST_MARKER: &str = "Beta Turn 11";
 const CONV_B_OLDEST_MARKER: &str = "Beta Turn 1";
 const CONV_B_SCROLL_KEY: &str = "chat:manager:proj-1:202";
 const JUMP_TOLERANCE_PX: f64 = 1.5;
+const STREAM_SHIFT_TOLERANCE_PX: f64 = 0.01;
+const STREAM_CHUNKS: usize = 8;
+const FIRST_REPLY_MARKER: &str = "First streamed reply";
+const SECOND_REPLY_MARKER: &str = "Second streamed reply";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,6 +69,7 @@ struct ScrollContainerMetrics {
     scroll_height: f64,
     client_height: f64,
     max_scroll: f64,
+    distance_from_bottom: f64,
     remaining_to_top: f64,
     center_x: f64,
     center_y: f64,
@@ -79,6 +89,12 @@ struct AnchorMetric {
     container_top: f64,
     container_bottom: f64,
     visible_in_container: bool,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+struct TextPosition {
+    top: f64,
+    visible: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -118,7 +134,7 @@ fn push_turn_blocks(
         payload: ManagerBlockPayloadDto::Text {
             role: ManagerRole::User,
             content: format!(
-                "{marker} — verify bottom anchoring, scroll stability, and reverse-column geometry across page boundaries for turn {turn_num}."
+                "{marker} — verify bottom anchoring, scroll stability, and top-down geometry across page boundaries for turn {turn_num}."
             ),
             queued_from: None,
         },
@@ -137,7 +153,7 @@ fn push_turn_blocks(
             created_at: base_ts + 1_000,
             payload: ManagerBlockPayloadDto::Thinking {
                 content: format!(
-                    "Checking reverse-column scroll metrics and prepend height deltas for {marker}."
+                    "Checking top-down scroll metrics and prepend height deltas for {marker}."
                 ),
             },
         });
@@ -186,11 +202,11 @@ fn push_turn_blocks(
     *next_id += 1;
     let body = if turn_num.is_multiple_of(3) {
         format!(
-            "Completed analysis for {marker}.\n\n```rust\nfn verify_turn_{turn_num}(scroll_top: i32, scroll_height: i32) -> i32 {{\n    let clamped = scroll_height.saturating_sub(scroll_top.saturating_abs());\n    clamped.max(0)\n}}\n```\n\nThe reverse-column container maintains constant distance from the bottom edge whenever earlier blocks mount above the viewport."
+            "Completed analysis for {marker}.\n\n```rust\nfn verify_turn_{turn_num}(scroll_top: i32, scroll_height: i32) -> i32 {{\n    let clamped = scroll_height.saturating_sub(scroll_top);\n    clamped.max(0)\n}}\n```\n\nThe top-down container adds the height of earlier blocks to its scroll offset whenever they mount above the viewport."
         )
     } else {
         format!(
-            "Completed analysis for {marker}. Keeping overflow-anchor disabled on the reverse-column scroller avoids Chromium double-adjustment when earlier turns prepend above the viewport, while preserving bottom-pinned startup across conversation switches and reloads."
+            "Completed analysis for {marker}. Keeping overflow-anchor disabled on the top-down scroller avoids Chromium double-adjustment when earlier turns prepend above the viewport, while preserving bottom-anchored startup across conversation switches and reloads."
         )
     };
     blocks.push(ManagerBlockDto {
@@ -384,13 +400,10 @@ fn append_conv_b_page_fixtures(
     Ok(())
 }
 
-fn append_manager_scroll_fixtures(
-    fixtures: &mut Vec<ResponseFixture>,
-    agy: &beamshift_contracts::HarnessId,
-) -> HarnessResult<()> {
-    let thread_a = build_paginated_thread("Alpha", 1001)?;
-    let thread_b = build_paginated_thread("Beta", 2001)?;
-
+fn scroll_conversations(
+    thread_a: &PaginatedThreadData,
+    thread_b: &PaginatedThreadData,
+) -> (ManagerConversationDto, ManagerConversationDto) {
     let conv_a = make_conversation_dto(
         CONV_A_ID,
         CONV_A_TITLE,
@@ -405,6 +418,16 @@ fn append_manager_scroll_fixtures(
         thread_b.page1_newest_id,
         FIXED_CLOCK_START_MS - 120_000,
     );
+    (conv_a, conv_b)
+}
+
+fn append_manager_scroll_fixtures(
+    fixtures: &mut Vec<ResponseFixture>,
+    agy: &beamshift_contracts::HarnessId,
+) -> HarnessResult<()> {
+    let thread_a = build_paginated_thread("Alpha", CONV_A_FIRST_BLOCK_ID)?;
+    let thread_b = build_paginated_thread("Beta", CONV_B_FIRST_BLOCK_ID)?;
+    let (conv_a, conv_b) = scroll_conversations(&thread_a, &thread_b);
     let all_convs = vec![conv_a.clone(), conv_b.clone()];
 
     let resp_a = make_manager_response(&all_convs, &conv_a, &thread_a, agy);
@@ -518,7 +541,7 @@ async fn read_scroll_metrics(ctx: &SceneRunContext<'_>) -> HarnessResult<ScrollC
         .page
         .eval_json(
             r#"(() => {
-                const scroller = document.querySelector('main div.flex-col-reverse.overflow-y-auto');
+                const scroller = document.querySelector('main div.absolute.inset-0.flex-col.overflow-y-auto.overscroll-contain');
                 if (!scroller) {
                     return {
                         found: false,
@@ -526,6 +549,7 @@ async fn read_scroll_metrics(ctx: &SceneRunContext<'_>) -> HarnessResult<ScrollC
                         scrollHeight: 0,
                         clientHeight: 0,
                         maxScroll: 0,
+                        distanceFromBottom: 0,
                         remainingToTop: 0,
                         centerX: 0,
                         centerY: 0,
@@ -537,7 +561,7 @@ async fn read_scroll_metrics(ctx: &SceneRunContext<'_>) -> HarnessResult<ScrollC
                 }
                 const rect = scroller.getBoundingClientRect();
                 const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-                const remainingToTop = Math.max(0, maxScroll - Math.abs(scroller.scrollTop));
+                const remainingToTop = Math.max(0, scroller.scrollTop);
                 const latestBtn = document.querySelector('button[aria-label="Scroll to bottom"]');
                 const loaderBtn = Array.from(scroller.querySelectorAll('button, [role="status"]')).some(el => {
                     const t = (el.textContent || '');
@@ -549,6 +573,7 @@ async fn read_scroll_metrics(ctx: &SceneRunContext<'_>) -> HarnessResult<ScrollC
                     scrollHeight: scroller.scrollHeight,
                     clientHeight: scroller.clientHeight,
                     maxScroll,
+                    distanceFromBottom: maxScroll - scroller.scrollTop,
                     remainingToTop,
                     centerX: rect.left + rect.width / 2,
                     centerY: rect.top + rect.height / 2,
@@ -575,7 +600,7 @@ async fn measure_marker_anchor(
         .eval_json(&format!(
             r"(() => {{
                 const marker = {marker_json};
-                const scroller = document.querySelector('main div.flex-col-reverse.overflow-y-auto');
+                const scroller = document.querySelector('main div.absolute.inset-0.flex-col.overflow-y-auto.overscroll-contain');
                 if (!scroller) {{
                     return {{
                         found: false,
@@ -634,7 +659,7 @@ async fn find_visible_turn_anchor(
         .eval_json(&format!(
             r"(() => {{
                 const prefix = {prefix_json};
-                const scroller = document.querySelector('main div.flex-col-reverse.overflow-y-auto');
+                const scroller = document.querySelector('main div.absolute.inset-0.flex-col.overflow-y-auto.overscroll-contain');
                 if (!scroller) {{
                     return {{
                         found: false,
@@ -848,7 +873,7 @@ async fn step1_verify_conv_a_initial_bottom(
         .wait_for_condition(
             "Conversation Alpha newest turn mounted",
             r"(() => {
-                const scroller = document.querySelector('main div.flex-col-reverse.overflow-y-auto');
+                const scroller = document.querySelector('main div.absolute.inset-0.flex-col.overflow-y-auto.overscroll-contain');
                 return Boolean(scroller && (scroller.textContent || '').includes('Alpha Turn 30'));
             })()",
             Duration::from_secs(15),
@@ -861,7 +886,7 @@ async fn step1_verify_conv_a_initial_bottom(
     let blocks_count = blocks_delivery_count(ctx)?;
 
     let passed = metrics.found
-        && metrics.scroll_top.abs() <= 1.0
+        && metrics.distance_from_bottom.abs() <= 1.0
         && metrics.max_scroll > 500.0
         && metrics.overflow_anchor == "none"
         && !metrics.latest_button_visible
@@ -871,7 +896,7 @@ async fn step1_verify_conv_a_initial_bottom(
 
     ctx.check(MeasurementRecord {
         predicate: String::from(
-            "Conv A initial load starts at end of chat (scrollTop === 0, newest turn visible, Latest hidden, overflow-anchor: none, 0 older-page fetches)",
+            "Conv A initial load starts at end of chat (scrollTop === scrollHeight - clientHeight, newest turn visible, Latest hidden, overflow-anchor: none, 0 older-page fetches)",
         ),
         passed,
         actual: json!({
@@ -920,7 +945,7 @@ async fn step2_verify_rapid_switch_no_bleed(
         12,
         || async {
             let m = read_scroll_metrics(ctx).await?;
-            Ok(m.scroll_top <= -1000.0)
+            Ok(m.distance_from_bottom >= 1000.0)
         },
     )
     .await?;
@@ -929,7 +954,7 @@ async fn step2_verify_rapid_switch_no_bleed(
         .await?;
     pump_frames(ctx, 2).await?;
     let conv_a_scrolled = read_scroll_metrics(ctx).await?;
-    let scrolled_enough = scrolled_mid && conv_a_scrolled.scroll_top <= -1100.0;
+    let scrolled_enough = scrolled_mid && conv_a_scrolled.distance_from_bottom >= 1100.0;
 
     click_conv_b_in_railbar(ctx).await?;
 
@@ -937,7 +962,7 @@ async fn step2_verify_rapid_switch_no_bleed(
         .wait_for_condition(
             "Conversation Beta newest turn mounted after rapid switch",
             r"(() => {
-                const scroller = document.querySelector('main div.flex-col-reverse.overflow-y-auto');
+                const scroller = document.querySelector('main div.absolute.inset-0.flex-col.overflow-y-auto.overscroll-contain');
                 return Boolean(scroller && (scroller.textContent || '').includes('Beta Turn 30'));
             })()",
             Duration::from_secs(15),
@@ -952,9 +977,8 @@ async fn step2_verify_rapid_switch_no_bleed(
     let blocks_count = blocks_delivery_count(ctx)?;
 
     let passed = scrolled_enough
-        && conv_a_scrolled.scroll_top <= -1100.0
         && metrics.found
-        && metrics.scroll_top.abs() <= 1.0
+        && metrics.distance_from_bottom.abs() <= 1.0
         && !metrics.latest_button_visible
         && newest.found
         && newest.visible_in_container
@@ -963,11 +987,11 @@ async fn step2_verify_rapid_switch_no_bleed(
 
     ctx.check(MeasurementRecord {
         predicate: String::from(
-            "Rapid switch from scrolled-up Conv A (<50ms before debounce) to fresh Conv B starts at scrollTop === 0 with newest turn visible, zero sessionStorage bleed, and zero unwanted older-page fetches",
+            "Rapid switch from scrolled-up Conv A (<50ms before debounce) to fresh Conv B starts at the bottom with newest turn visible, zero sessionStorage bleed, and zero unwanted older-page fetches",
         ),
         passed,
         actual: json!({
-            "convAScrolledTop": conv_a_scrolled.scroll_top,
+            "convADistanceFromBottom": conv_a_scrolled.distance_from_bottom,
             "convBMetrics": metrics,
             "convBNewestAnchor": newest,
             "convBSavedOffset": conv_b_saved,
@@ -1013,7 +1037,7 @@ async fn step3_verify_page2_autoload_zero_jump(
         .wait_for_condition(
             "Conv B Page 2 mounted and loading cleared",
             r"(() => {
-                const scroller = document.querySelector('main div.flex-col-reverse.overflow-y-auto');
+                const scroller = document.querySelector('main div.absolute.inset-0.flex-col.overflow-y-auto.overscroll-contain');
                 if (!scroller) return false;
                 const txt = scroller.textContent || '';
                 return txt.includes('Beta Turn 20') && txt.includes('Beta Turn 11') && !txt.includes('Loading earlier messages');
@@ -1026,18 +1050,19 @@ async fn step3_verify_page2_autoload_zero_jump(
     let after_metrics = read_scroll_metrics(ctx).await?;
     let after_anchor = measure_marker_anchor(ctx, &before_anchor.marker).await?;
     let delta_top = (after_anchor.rect_top - before_anchor.rect_top).abs();
-    let scroll_top_delta = (after_metrics.scroll_top - before_metrics.scroll_top).abs();
+    let scroll_top_delta = after_metrics.scroll_top - before_metrics.scroll_top;
     let height_delta = after_metrics.scroll_height - before_metrics.scroll_height;
 
     let passed = before_anchor.found
         && after_anchor.found
         && delta_top <= JUMP_TOLERANCE_PX
         && height_delta > 400.0
+        && (scroll_top_delta - height_delta).abs() <= JUMP_TOLERANCE_PX
         && after_metrics.latest_button_visible;
 
     ctx.check(MeasurementRecord {
         predicate: String::from(
-            "Upward scroll autoloads Conv B Page 2 with <=1.5px anchor jump and increased scrollHeight",
+            "Upward scroll autoloads Conv B Page 2 with <=1.5px anchor jump and scrollTop advanced by the prepended height",
         ),
         passed,
         actual: json!({
@@ -1105,7 +1130,7 @@ async fn step4_verify_page3_ceiling_unmount_zero_jump(
         .wait_for_condition(
             "Conv B Page 3 mounted and top pagination slot unmounted",
             r"(() => {
-                const scroller = document.querySelector('main div.flex-col-reverse.overflow-y-auto');
+                const scroller = document.querySelector('main div.absolute.inset-0.flex-col.overflow-y-auto.overscroll-contain');
                 if (!scroller) return false;
                 const txt = scroller.textContent || '';
                 const hasLoader = txt.includes('Load earlier messages') || txt.includes('Loading earlier messages');
@@ -1186,7 +1211,7 @@ async fn step5_verify_latest_button_resets_bottom(
     let saved_after = parse_saved_offset(after.session_storage_raw.as_deref(), CONV_B_SCROLL_KEY);
 
     let passed = before.latest_button_visible
-        && after.scroll_top.abs() <= 1.0
+        && after.distance_from_bottom.abs() <= 1.0
         && !after.latest_button_visible
         && newest.found
         && newest.visible_in_container
@@ -1194,13 +1219,13 @@ async fn step5_verify_latest_button_resets_bottom(
 
     ctx.check(MeasurementRecord {
         predicate: String::from(
-            "Clicking Latest returns scrollTop === 0, hides Latest button, shows newest turn, and clears saved sessionStorage offset",
+            "Clicking Latest returns to the bottom, hides Latest button, shows newest turn, and clears saved sessionStorage offset",
         ),
         passed,
         actual: json!({
             "beforeLatestVisible": before.latest_button_visible,
-            "beforeScrollTop": before.scroll_top,
-            "afterScrollTop": after.scroll_top,
+            "beforeDistanceFromBottom": before.distance_from_bottom,
+            "afterDistanceFromBottom": after.distance_from_bottom,
             "afterLatestVisible": after.latest_button_visible,
             "newestAnchor": newest,
             "savedOffsetAfterLatest": saved_after
@@ -1228,7 +1253,7 @@ async fn step6_verify_deep_scroll_restore_on_reload(
         35,
         || async {
             let m = read_scroll_metrics(ctx).await?;
-            Ok(m.scroll_top.abs() >= target_depth)
+            Ok(m.distance_from_bottom >= target_depth)
         },
     )
     .await?;
@@ -1243,7 +1268,7 @@ async fn step6_verify_deep_scroll_restore_on_reload(
         .wait_for_condition(
             "Conv B reloaded into fresh document with Page 1 mounted",
             r"(() => {
-                const scroller = document.querySelector('main div.flex-col-reverse.overflow-y-auto');
+                const scroller = document.querySelector('main div.absolute.inset-0.flex-col.overflow-y-auto.overscroll-contain');
                 if (!scroller) return false;
                 const txt = scroller.textContent || '';
                 return txt.includes('Beta Turn 30');
@@ -1257,7 +1282,7 @@ async fn step6_verify_deep_scroll_restore_on_reload(
         .wait_for_condition(
             "Deep scroll restore fetched Conv B Page 2 after reload",
             r"(() => {
-                const scroller = document.querySelector('main div.flex-col-reverse.overflow-y-auto');
+                const scroller = document.querySelector('main div.absolute.inset-0.flex-col.overflow-y-auto.overscroll-contain');
                 if (!scroller) return false;
                 const txt = scroller.textContent || '';
                 return txt.includes('Beta Turn 20') && txt.includes('Beta Turn 11');
@@ -1271,11 +1296,11 @@ async fn step6_verify_deep_scroll_restore_on_reload(
     let page2_anchor = measure_marker_anchor(ctx, CONV_B_PAGE2_MARKER).await?;
     let page2_oldest = measure_marker_anchor(ctx, CONV_B_PAGE2_OLDEST_MARKER).await?;
     let restore_delta = saved_offset.map_or(f64::INFINITY, |saved| {
-        (post_reload.scroll_top - f64::from(saved)).abs()
+        (post_reload.distance_from_bottom - f64::from(saved)).abs()
     });
 
     let passed = scrolled_deep
-        && saved_offset.is_some_and(|saved| f64::from(saved.saturating_abs()) > page1_max_scroll)
+        && saved_offset.is_some_and(|saved| f64::from(saved) > page1_max_scroll)
         && page2_anchor.found
         && page2_oldest.found
         && restore_delta <= 40.0
@@ -1283,15 +1308,15 @@ async fn step6_verify_deep_scroll_restore_on_reload(
 
     ctx.check(MeasurementRecord {
         predicate: String::from(
-            "Deep scroll restore across page reload automatically pages back to Page 2 and restores scrollTop near saved offset",
+            "Deep scroll restore across page reload automatically pages back to Page 2 and restores the saved distance from the bottom",
         ),
         passed,
         actual: json!({
             "page1MaxScroll": page1_max_scroll,
             "targetDepth": target_depth,
-            "preReloadScrollTop": pre_reload.scroll_top,
+            "preReloadDistanceFromBottom": pre_reload.distance_from_bottom,
             "savedOffset": saved_offset,
-            "postReloadScrollTop": post_reload.scroll_top,
+            "postReloadDistanceFromBottom": post_reload.distance_from_bottom,
             "restoreDeltaPx": restore_delta,
             "postReloadScrollHeight": post_reload.scroll_height,
             "latestButtonVisible": post_reload.latest_button_visible,
@@ -1304,6 +1329,286 @@ async fn step6_verify_deep_scroll_restore_on_reload(
     Ok(())
 }
 
+struct StreamedThread {
+    base: ManagerBlocksTailResponse,
+    newest_block_id: i64,
+}
+
+impl StreamedThread {
+    fn for_conv_b() -> HarnessResult<Self> {
+        let thread_a = build_paginated_thread("Alpha", CONV_A_FIRST_BLOCK_ID)?;
+        let thread_b = build_paginated_thread("Beta", CONV_B_FIRST_BLOCK_ID)?;
+        let (conv_a, conv_b) = scroll_conversations(&thread_a, &thread_b);
+        let base =
+            make_empty_tail_response(&[conv_a, conv_b.clone()], &conv_b, &harness_id("agy")?);
+        Ok(Self {
+            base,
+            newest_block_id: thread_b.page1_newest_id,
+        })
+    }
+
+    fn streaming(&self, content: String) -> ManagerBlocksTailResponse {
+        ManagerBlocksTailResponse {
+            streaming_tails: vec![ManagerStreamingTailDto {
+                stream_id: String::from("vh-stream"),
+                kind: ManagerStreamKind::Text,
+                content,
+                updated_at: FIXED_CLOCK_START_MS,
+            }],
+            is_running: true,
+            ..self.base.clone()
+        }
+    }
+
+    fn append_text(&mut self, role: ManagerRole, content: String) {
+        self.newest_block_id += 1;
+        self.base.delta.blocks.push(ManagerBlockDto {
+            id: self.newest_block_id,
+            created_at: FIXED_CLOCK_START_MS,
+            payload: ManagerBlockPayloadDto::Text {
+                role,
+                content,
+                queued_from: None,
+            },
+        });
+        self.base.delta.newest_loaded_block_id = Some(self.newest_block_id);
+    }
+}
+
+fn chunk_label(marker: &str, chunk: usize) -> String {
+    format!("{marker} chunk {chunk} end.")
+}
+
+fn streamed_reply(marker: &str, chunks: usize) -> String {
+    (1..=chunks)
+        .map(|chunk| {
+            format!(
+                "{} Each streamed paragraph adds several lines below the text that is being read, so the reading position has to stay exactly where it was before the paragraph arrived.",
+                chunk_label(marker, chunk)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+async fn install_stream_driver(ctx: &SceneRunContext<'_>) -> HarnessResult<()> {
+    let installed = ctx
+        .page
+        .eval_json(&format!(
+            r"(() => {{
+                const driver = {{ payload: null, socket: null }};
+                window.__vhStream = driver;
+                const originalSend = WebSocket.prototype.send;
+                WebSocket.prototype.send = function(data) {{
+                    if (new URL(this.url).pathname === '/ws') driver.socket = this;
+                    return originalSend.call(this, data);
+                }};
+                const originalFetch = window.fetch.bind(window);
+                window.fetch = function(input, init) {{
+                    const url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+                    if (driver.payload !== null && url.includes('/conversations/{CONV_B_ID}/tail')) {{
+                        return Promise.resolve(new Response(driver.payload, {{
+                            status: 200,
+                            headers: {{ 'content-type': 'application/json' }},
+                        }}));
+                    }}
+                    return originalFetch(input, init);
+                }};
+                window.dispatchEvent(new Event('online'));
+                return driver.socket !== null;
+            }})()"
+        ))
+        .await?;
+    if installed.as_bool() != Some(true) {
+        return Err(HarnessError::assertion(
+            "stream driver did not capture the app socket",
+        ));
+    }
+    Ok(())
+}
+
+async fn deliver_stream_update(
+    ctx: &SceneRunContext<'_>,
+    tail: &ManagerBlocksTailResponse,
+    expected_text: &str,
+) -> HarnessResult<()> {
+    let payload = serde_json::to_string(tail)
+        .and_then(|body| serde_json::to_string(&body))
+        .map_err(|err| HarnessError::json("encode streamed tail", err))?;
+    let frame = serde_json::to_string(&ServerMessage::Changed {
+        topic: ChangeTopic::Ledger,
+    })
+    .and_then(|body| serde_json::to_string(&body))
+    .map_err(|err| HarnessError::json("encode ledger change frame", err))?;
+    let delivered = ctx
+        .page
+        .eval_json(&format!(
+            r"(() => {{
+                window.__vhStream.payload = {payload};
+                return window.__vhStream.socket.dispatchEvent(new MessageEvent('message', {{ data: {frame} }}));
+            }})()"
+        ))
+        .await?;
+    if delivered.as_bool() != Some(true) {
+        return Err(HarnessError::assertion(
+            "app socket rejected the streamed change frame",
+        ));
+    }
+    let expected = serde_json::to_string(expected_text)
+        .map_err(|err| HarnessError::json("encode expected streamed text", err))?;
+    ctx.page
+        .wait_for_condition(
+            "streamed text mounted in the thread",
+            &format!(
+                r"(() => {{
+                    const scroller = document.querySelector('main div.absolute.inset-0.flex-col.overflow-y-auto.overscroll-contain');
+                    return Boolean(scroller && (scroller.textContent || '').includes({expected}));
+                }})()"
+            ),
+            Duration::from_secs(15),
+        )
+        .await?;
+    pump_frames(ctx, 3).await
+}
+
+async fn measure_text_top(ctx: &SceneRunContext<'_>, text: &str) -> HarnessResult<TextPosition> {
+    let text_json = serde_json::to_string(text)
+        .map_err(|err| HarnessError::json("encode measured text", err))?;
+    let raw = ctx
+        .page
+        .eval_json(&format!(
+            r"(() => {{
+                const wanted = {text_json};
+                const scroller = document.querySelector('main div.absolute.inset-0.flex-col.overflow-y-auto.overscroll-contain');
+                const bounds = scroller.getBoundingClientRect();
+                const walker = document.createTreeWalker(scroller, NodeFilter.SHOW_TEXT);
+                while (walker.nextNode()) {{
+                    const start = walker.currentNode.data.indexOf(wanted);
+                    if (start < 0) continue;
+                    const range = document.createRange();
+                    range.setStart(walker.currentNode, start);
+                    range.setEnd(walker.currentNode, start + wanted.length);
+                    const rect = range.getBoundingClientRect();
+                    return {{
+                        top: rect.top,
+                        visible: rect.bottom > bounds.top && rect.top < bounds.bottom,
+                    }};
+                }}
+                return {{ top: 0, visible: false }};
+            }})()"
+        ))
+        .await?;
+    serde_json::from_value(raw).map_err(|err| HarnessError::json("decode TextPosition", err))
+}
+
+struct StreamStability {
+    initial: TextPosition,
+    max_shift_px: f64,
+    height_growth_px: f64,
+    after: ScrollContainerMetrics,
+}
+
+impl StreamStability {
+    fn passed(&self) -> bool {
+        self.initial.visible
+            && self.max_shift_px <= STREAM_SHIFT_TOLERANCE_PX
+            && self.height_growth_px > 200.0
+            && self.after.latest_button_visible
+    }
+
+    fn into_measurement(self, predicate: &str) -> MeasurementRecord {
+        MeasurementRecord {
+            predicate: predicate.to_owned(),
+            passed: self.passed(),
+            actual: json!({
+                "initialPosition": self.initial,
+                "maxShiftPx": self.max_shift_px,
+                "heightGrowthPx": self.height_growth_px,
+                "metrics": self.after,
+            }),
+            diagnostic: false,
+        }
+    }
+}
+
+async fn stream_and_track_text(
+    ctx: &SceneRunContext<'_>,
+    thread: &StreamedThread,
+    marker: &str,
+    first_chunk: usize,
+    tracked_text: &str,
+) -> HarnessResult<StreamStability> {
+    let before = read_scroll_metrics(ctx).await?;
+    let initial = measure_text_top(ctx, tracked_text).await?;
+    let mut max_shift_px = 0.0_f64;
+    for chunk in first_chunk..=STREAM_CHUNKS {
+        let update = thread.streaming(streamed_reply(marker, chunk));
+        deliver_stream_update(ctx, &update, &chunk_label(marker, chunk)).await?;
+        let position = measure_text_top(ctx, tracked_text).await?;
+        max_shift_px = max_shift_px.max((position.top - initial.top).abs());
+    }
+    let after = read_scroll_metrics(ctx).await?;
+    Ok(StreamStability {
+        initial,
+        max_shift_px,
+        height_growth_px: after.scroll_height - before.scroll_height,
+        after,
+    })
+}
+
+async fn step7_verify_mid_thread_text_is_still_while_streaming(
+    ctx: &mut SceneRunContext<'_>,
+    thread: &mut StreamedThread,
+) -> HarnessResult<()> {
+    install_stream_driver(ctx).await?;
+    let anchor = find_visible_turn_anchor(ctx, "Beta").await?;
+    let tracked_text = format!("{} \u{2014}", anchor.marker);
+
+    let mut stability =
+        stream_and_track_text(ctx, thread, FIRST_REPLY_MARKER, 1, &tracked_text).await?;
+
+    let final_text = chunk_label("Follow-up question", 1);
+    thread.append_text(
+        ManagerRole::Assistant,
+        streamed_reply(FIRST_REPLY_MARKER, STREAM_CHUNKS),
+    );
+    thread.append_text(ManagerRole::User, final_text.clone());
+    deliver_stream_update(ctx, &thread.base, &final_text).await?;
+    let settled = measure_text_top(ctx, &tracked_text).await?;
+    stability.max_shift_px = stability
+        .max_shift_px
+        .max((settled.top - stability.initial.top).abs());
+
+    ctx.check(stability.into_measurement(
+        "Mid-thread text stays at 0.0px shift while a reply streams and new blocks are appended below",
+    ));
+    ctx.capture("conv-b-mid-thread-streaming", None).await
+}
+
+async fn step8_verify_growing_response_is_still_while_streaming(
+    ctx: &mut SceneRunContext<'_>,
+    thread: &StreamedThread,
+) -> HarnessResult<()> {
+    let first_label = chunk_label(SECOND_REPLY_MARKER, 1);
+    deliver_stream_update(
+        ctx,
+        &thread.streaming(streamed_reply(SECOND_REPLY_MARKER, 1)),
+        &first_label,
+    )
+    .await?;
+    ctx.page
+        .click_selector(r#"button[aria-label="Scroll to bottom"]"#)
+        .await?;
+    pump_frames(ctx, 4).await?;
+
+    let stability =
+        stream_and_track_text(ctx, thread, SECOND_REPLY_MARKER, 2, &first_label).await?;
+    ctx.check(stability.into_measurement(
+        "Text of a growing response stays at 0.0px shift while the rest of it streams downward",
+    ));
+    ctx.capture("conv-b-growing-response", None).await
+}
+
 fn run_scene<'b>(ctx: &'b mut SceneRunContext<'_>) -> SceneFuture<'b> {
     Box::pin(async move {
         let conv_a = step1_verify_conv_a_initial_bottom(ctx).await?;
@@ -1312,6 +1617,9 @@ fn run_scene<'b>(ctx: &'b mut SceneRunContext<'_>) -> SceneFuture<'b> {
         step4_verify_page3_ceiling_unmount_zero_jump(ctx, &after_page2).await?;
         step5_verify_latest_button_resets_bottom(ctx).await?;
         step6_verify_deep_scroll_restore_on_reload(ctx, conv_b_initial.max_scroll).await?;
+        let mut streamed = StreamedThread::for_conv_b()?;
+        step7_verify_mid_thread_text_is_still_while_streaming(ctx, &mut streamed).await?;
+        step8_verify_growing_response_is_still_while_streaming(ctx, &streamed).await?;
         Ok(())
     })
 }

@@ -11,7 +11,7 @@ use web_sys::{Element, EventTarget, Storage};
 const SCROLL_STORAGE_KEY: &str = "beamshift:scroll-positions";
 const MAX_SCROLL_ENTRIES: usize = 64;
 const SCROLL_SAVE_DEBOUNCE_MS: u64 = 150;
-const REVERSE_PIN_THRESHOLD_PX: i32 = 48;
+const BOTTOM_PIN_THRESHOLD_PX: i32 = 48;
 const MAX_RESTORE_ATTEMPTS: u8 = 4;
 const DEFAULT_SETTLE_FRAMES: u8 = 2;
 pub const MAX_AUTO_RESTORE_PAGES: u8 = 10;
@@ -34,8 +34,46 @@ pub fn should_flush_scroll_for_key(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollRestoreAxis {
-    Forward,
-    Reverse,
+    TopAnchored,
+    BottomAnchored,
+}
+
+impl ScrollRestoreAxis {
+    #[must_use]
+    pub const fn offset_from_scroll_top(self, scroll_top: i32, max_scroll: i32) -> i32 {
+        match self {
+            Self::TopAnchored => scroll_top,
+            Self::BottomAnchored => max_scroll.saturating_sub(scroll_top),
+        }
+    }
+
+    #[must_use]
+    pub const fn scroll_top_for_offset(self, offset: i32, max_scroll: i32) -> i32 {
+        let scroll_top = match self {
+            Self::TopAnchored => offset,
+            Self::BottomAnchored => max_scroll.saturating_sub(offset),
+        };
+        if scroll_top > 0 { scroll_top } else { 0 }
+    }
+
+    fn read_offset(self, el: &Element) -> i32 {
+        let max_scroll = max_scroll_top(el.scroll_height(), el.client_height());
+        self.offset_from_scroll_top(el.scroll_top(), max_scroll)
+    }
+
+    fn apply_offset(self, el: &Element, offset: i32) {
+        let max_scroll = max_scroll_top(el.scroll_height(), el.client_height());
+        let scroll_top = self.scroll_top_for_offset(offset, max_scroll);
+        if el.scroll_top() != scroll_top {
+            el.set_scroll_top(scroll_top);
+        }
+    }
+}
+
+#[must_use]
+pub const fn max_scroll_top(scroll_height: i32, client_height: i32) -> i32 {
+    let max_scroll = scroll_height.saturating_sub(client_height);
+    if max_scroll > 0 { max_scroll } else { 0 }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,24 +92,13 @@ pub enum DeepRestoreDecision {
 
 #[must_use]
 pub const fn decide_deep_restore_step(
-    axis: ScrollRestoreAxis,
     target_offset: i32,
     max_scroll: i32,
     has_more_before: bool,
     page_status: DeepRestorePageStatus,
     pages_requested: u8,
 ) -> DeepRestoreDecision {
-    let target_magnitude = match axis {
-        ScrollRestoreAxis::Reverse => target_offset.saturating_abs(),
-        ScrollRestoreAxis::Forward => {
-            if target_offset > 0 {
-                target_offset
-            } else {
-                0
-            }
-        }
-    };
-    if max_scroll >= target_magnitude
+    if max_scroll >= target_offset
         || !has_more_before
         || matches!(page_status, DeepRestorePageStatus::Stalled)
         || pages_requested >= MAX_AUTO_RESTORE_PAGES
@@ -85,11 +112,10 @@ pub const fn decide_deep_restore_step(
 }
 
 #[must_use]
-pub const fn should_save_scroll_offset(offset: i32, reverse_column: bool) -> bool {
-    if reverse_column {
-        offset.saturating_abs() > REVERSE_PIN_THRESHOLD_PX
-    } else {
-        offset > 0
+pub const fn should_save_scroll_offset(offset: i32, axis: ScrollRestoreAxis) -> bool {
+    match axis {
+        ScrollRestoreAxis::TopAnchored => offset > 0,
+        ScrollRestoreAxis::BottomAnchored => offset > BOTTOM_PIN_THRESHOLD_PX,
     }
 }
 
@@ -122,12 +148,12 @@ impl ScrollPositionStore {
             .map(|entry| entry.offset)
     }
 
-    pub fn record(&mut self, key: String, offset: i32, reverse_column: bool) {
+    pub fn record(&mut self, key: String, offset: i32, axis: ScrollRestoreAxis) {
         if key.is_empty() {
             return;
         }
         self.entries.retain(|entry| entry.key != key);
-        if should_save_scroll_offset(offset, reverse_column) {
+        if should_save_scroll_offset(offset, axis) {
             self.entries.push(ScrollEntry { key, offset });
             if self.entries.len() > MAX_SCROLL_ENTRIES {
                 let drop_count = self.entries.len() - MAX_SCROLL_ENTRIES;
@@ -157,22 +183,22 @@ impl ScrollPositionStore {
     }
 }
 
-pub fn save_scroll_position(key: &str, offset: i32, reverse_column: bool) {
+pub fn save_scroll_position(key: &str, offset: i32, axis: ScrollRestoreAxis) {
     if key.is_empty() {
         return;
     }
     let mut store = ScrollPositionStore::load();
     let before = store.clone();
-    store.record(key.to_owned(), offset, reverse_column);
+    store.record(key.to_owned(), offset, axis);
     if store != before {
         store.save();
     }
 }
 
 #[must_use]
-pub fn load_scroll_position(key: &str, reverse_column: bool) -> Option<i32> {
+pub fn load_scroll_position(key: &str, axis: ScrollRestoreAxis) -> Option<i32> {
     let offset = ScrollPositionStore::load().get(key)?;
-    should_save_scroll_offset(offset, reverse_column).then_some(offset)
+    should_save_scroll_offset(offset, axis).then_some(offset)
 }
 
 fn session_storage() -> Option<Storage> {
@@ -253,7 +279,7 @@ pub struct ScrollRestoreHandle {
     get_element: Callback<(), Option<Element>>,
     key: Memo<Option<String>>,
     ready: Memo<bool>,
-    reverse_column: bool,
+    axis: ScrollRestoreAxis,
     save_timer: StoredValue<Option<TimeoutHandle>, LocalStorage>,
     user_interacted: StoredValue<bool>,
     restoring: StoredValue<bool>,
@@ -265,11 +291,6 @@ impl ScrollRestoreHandle {
     #[must_use]
     pub fn is_restoring(self) -> bool {
         self.restoring.try_get_value().unwrap_or(false)
-    }
-
-    #[must_use]
-    pub fn has_user_interacted(self) -> bool {
-        self.user_interacted.try_get_value().unwrap_or(false)
     }
 
     pub fn cancel_pending_save(self) {
@@ -342,7 +363,7 @@ impl ScrollRestoreHandle {
         let Some(el) = self.get_element.run(()) else {
             return;
         };
-        save_scroll_position(expected_key, el.scroll_top(), self.reverse_column);
+        save_scroll_position(expected_key, self.axis.read_offset(&el), self.axis);
     }
 
     pub fn flush(self) {
@@ -356,7 +377,7 @@ impl ScrollRestoreHandle {
         let Some(el) = self.get_element.run(()) else {
             return;
         };
-        save_scroll_position(&key, el.scroll_top(), self.reverse_column);
+        save_scroll_position(&key, self.axis.read_offset(&el), self.axis);
     }
 }
 
@@ -364,38 +385,29 @@ pub fn setup_scroll_restore(
     get_element: Callback<(), Option<Element>>,
     key: Memo<Option<String>>,
     ready: Memo<bool>,
-    reverse_column: bool,
+    axis: ScrollRestoreAxis,
     on_restored: Option<Callback<ScrollRestoreOutcome>>,
 ) -> ScrollRestoreHandle {
-    setup_scroll_restore_inner(get_element, key, ready, reverse_column, on_restored, None)
+    setup_scroll_restore_inner(get_element, key, ready, axis, on_restored, None)
 }
 
 pub fn setup_paginated_scroll_restore(
     get_element: Callback<(), Option<Element>>,
     key: Memo<Option<String>>,
     ready: Memo<bool>,
-    reverse_column: bool,
+    axis: ScrollRestoreAxis,
     on_restored: Option<Callback<ScrollRestoreOutcome>>,
     pagination: ScrollRestorePagination,
 ) -> ScrollRestoreHandle {
-    setup_scroll_restore_inner(
-        get_element,
-        key,
-        ready,
-        reverse_column,
-        on_restored,
-        Some(pagination),
-    )
+    setup_scroll_restore_inner(get_element, key, ready, axis, on_restored, Some(pagination))
 }
 
 fn begin_key_restore(attempt_ctx: RestoreAttemptCtx, target_key: &str, next_gen: u64) {
-    let Some(saved_offset) = load_scroll_position(target_key, attempt_ctx.reverse_column) else {
-        if let Some(el) = attempt_ctx.get_element.run(())
-            && el.scroll_top() != 0
-        {
-            el.set_scroll_top(0);
+    let Some(saved_offset) = load_scroll_position(target_key, attempt_ctx.axis) else {
+        if let Some(el) = attempt_ctx.get_element.run(()) {
+            attempt_ctx.axis.apply_offset(&el, 0);
         }
-        if attempt_ctx.reverse_column {
+        if attempt_ctx.axis == ScrollRestoreAxis::BottomAnchored {
             attempt_ctx.restoring.set_value(true);
             if let Some(cb) = attempt_ctx.on_restored {
                 cb.run(ScrollRestoreOutcome::SettledAtDefault);
@@ -410,6 +422,11 @@ fn begin_key_restore(attempt_ctx: RestoreAttemptCtx, target_key: &str, next_gen:
         return;
     };
     attempt_ctx.restoring.set_value(true);
+    if attempt_ctx.axis == ScrollRestoreAxis::BottomAnchored
+        && let Some(el) = attempt_ctx.get_element.run(())
+    {
+        attempt_ctx.axis.apply_offset(&el, saved_offset);
+    }
     if let Some(pag) = attempt_ctx.pagination {
         attempt_ctx.deep_restore.set_value(Some(DeepRestoreState {
             generation: next_gen,
@@ -426,7 +443,7 @@ fn setup_scroll_restore_inner(
     get_element: Callback<(), Option<Element>>,
     key: Memo<Option<String>>,
     ready: Memo<bool>,
-    reverse_column: bool,
+    axis: ScrollRestoreAxis,
     on_restored: Option<Callback<ScrollRestoreOutcome>>,
     pagination: Option<ScrollRestorePagination>,
 ) -> ScrollRestoreHandle {
@@ -441,7 +458,7 @@ fn setup_scroll_restore_inner(
         get_element,
         key,
         ready,
-        reverse_column,
+        axis,
         save_timer,
         user_interacted,
         restoring,
@@ -454,7 +471,7 @@ fn setup_scroll_restore_inner(
 
     let attempt_ctx = RestoreAttemptCtx {
         get_element,
-        reverse_column,
+        axis,
         user_interacted,
         restoring,
         restore_gen,
@@ -543,7 +560,7 @@ fn spawn_deep_restore_continuation(
 #[derive(Clone, Copy)]
 struct RestoreAttemptCtx {
     get_element: Callback<(), Option<Element>>,
-    reverse_column: bool,
+    axis: ScrollRestoreAxis,
     user_interacted: StoredValue<bool>,
     restoring: StoredValue<bool>,
     restore_gen: StoredValue<u64>,
@@ -563,10 +580,8 @@ fn schedule_default_settle(ctx: RestoreAttemptCtx, generation: u64, remaining_fr
             }
             return;
         }
-        if let Some(el) = ctx.get_element.run(())
-            && el.scroll_top() != 0
-        {
-            el.set_scroll_top(0);
+        if let Some(el) = ctx.get_element.run(()) {
+            ctx.axis.apply_offset(&el, 0);
         }
         if remaining_frames > 1 {
             schedule_default_settle(ctx, generation, remaining_frames - 1);
@@ -586,7 +601,7 @@ fn finish_scroll_restore(ctx: RestoreAttemptCtx, el: &Element, target_offset: i3
     if !ctx.deep_restore.is_disposed() {
         ctx.deep_restore.set_value(None);
     }
-    el.set_scroll_top(target_offset);
+    ctx.axis.apply_offset(el, target_offset);
     if let Some(cb) = ctx.on_restored {
         cb.run(ScrollRestoreOutcome::Restored(target_offset));
     }
@@ -632,7 +647,7 @@ fn schedule_restore_attempt(
             }
             return;
         };
-        let max_scroll = (el.scroll_height() - el.client_height()).max(0);
+        let max_scroll = max_scroll_top(el.scroll_height(), el.client_height());
         if let Some(pag) = ctx.pagination {
             let Some(mut state) = ctx.deep_restore.try_get_value().flatten() else {
                 return;
@@ -654,13 +669,7 @@ fn schedule_restore_attempt(
             } else {
                 DeepRestorePageStatus::Idle
             };
-            let axis = if ctx.reverse_column {
-                ScrollRestoreAxis::Reverse
-            } else {
-                ScrollRestoreAxis::Forward
-            };
             match decide_deep_restore_step(
-                axis,
                 target_offset,
                 max_scroll,
                 has_more,
@@ -705,7 +714,7 @@ fn schedule_restore_attempt(
 mod tests {
     use super::{
         DeepRestoreDecision, DeepRestorePageStatus, MAX_AUTO_RESTORE_PAGES, MAX_SCROLL_ENTRIES,
-        ScrollPositionStore, ScrollRestoreAxis, decide_deep_restore_step,
+        ScrollPositionStore, ScrollRestoreAxis, decide_deep_restore_step, max_scroll_top,
         should_flush_scroll_for_key, should_save_scroll_offset,
     };
 
@@ -747,53 +756,24 @@ mod tests {
     #[test]
     fn deep_restore_pages_back_until_target_height_exhausted_capped_or_stalled() {
         assert_eq!(
-            decide_deep_restore_step(
-                ScrollRestoreAxis::Reverse,
-                -8000,
-                2000,
-                true,
-                DeepRestorePageStatus::Idle,
-                0,
-            ),
+            decide_deep_restore_step(8000, 2000, true, DeepRestorePageStatus::Idle, 0,),
             DeepRestoreDecision::RequestOlderPage
         );
         assert_eq!(
-            decide_deep_restore_step(
-                ScrollRestoreAxis::Reverse,
-                -8000,
-                2000,
-                true,
-                DeepRestorePageStatus::Loading,
-                1,
-            ),
+            decide_deep_restore_step(8000, 2000, true, DeepRestorePageStatus::Loading, 1,),
             DeepRestoreDecision::WaitForInFlightPage
         );
         assert_eq!(
-            decide_deep_restore_step(
-                ScrollRestoreAxis::Reverse,
-                -8000,
-                8200,
-                true,
-                DeepRestorePageStatus::Idle,
-                2,
-            ),
+            decide_deep_restore_step(8000, 8200, true, DeepRestorePageStatus::Idle, 2,),
+            DeepRestoreDecision::ApplyAndFinish
+        );
+        assert_eq!(
+            decide_deep_restore_step(8000, 2000, false, DeepRestorePageStatus::Idle, 2,),
             DeepRestoreDecision::ApplyAndFinish
         );
         assert_eq!(
             decide_deep_restore_step(
-                ScrollRestoreAxis::Reverse,
-                -8000,
-                2000,
-                false,
-                DeepRestorePageStatus::Idle,
-                2,
-            ),
-            DeepRestoreDecision::ApplyAndFinish
-        );
-        assert_eq!(
-            decide_deep_restore_step(
-                ScrollRestoreAxis::Reverse,
-                -8000,
+                8000,
                 2000,
                 true,
                 DeepRestorePageStatus::Idle,
@@ -802,51 +782,62 @@ mod tests {
             DeepRestoreDecision::ApplyAndFinish
         );
         assert_eq!(
-            decide_deep_restore_step(
-                ScrollRestoreAxis::Reverse,
-                -8000,
-                2000,
-                true,
-                DeepRestorePageStatus::Stalled,
-                1,
-            ),
+            decide_deep_restore_step(8000, 2000, true, DeepRestorePageStatus::Stalled, 1,),
             DeepRestoreDecision::ApplyAndFinish
         );
     }
 
     #[test]
-    fn should_save_scroll_offset_respects_normal_and_reverse_pin_thresholds() {
-        assert!(!should_save_scroll_offset(0, false));
-        assert!(!should_save_scroll_offset(-10, false));
-        assert!(should_save_scroll_offset(1, false));
-        assert!(should_save_scroll_offset(420, false));
+    fn should_save_scroll_offset_respects_top_and_bottom_thresholds() {
+        let top = ScrollRestoreAxis::TopAnchored;
+        assert!(!should_save_scroll_offset(-10, top));
+        assert!(!should_save_scroll_offset(0, top));
+        assert!(should_save_scroll_offset(1, top));
 
-        assert!(!should_save_scroll_offset(0, true));
-        assert!(!should_save_scroll_offset(-48, true));
-        assert!(!should_save_scroll_offset(48, true));
-        assert!(should_save_scroll_offset(-49, true));
-        assert!(should_save_scroll_offset(-600, true));
+        let bottom = ScrollRestoreAxis::BottomAnchored;
+        assert!(!should_save_scroll_offset(-600, bottom));
+        assert!(!should_save_scroll_offset(0, bottom));
+        assert!(!should_save_scroll_offset(48, bottom));
+        assert!(should_save_scroll_offset(49, bottom));
+    }
+
+    #[test]
+    fn bottom_anchored_offset_survives_height_growth_and_clamps_at_top() {
+        let axis = ScrollRestoreAxis::BottomAnchored;
+        let max_before = max_scroll_top(9000, 1000);
+        let offset = axis.offset_from_scroll_top(3000, max_before);
+        assert_eq!(offset, 5000);
+        assert_eq!(axis.scroll_top_for_offset(offset, 12_000), 7000);
+        assert_eq!(axis.scroll_top_for_offset(offset, 2000), 0);
+        assert_eq!(axis.scroll_top_for_offset(0, max_before), max_before);
+        assert_eq!(max_scroll_top(600, 1000), 0);
+
+        let top = ScrollRestoreAxis::TopAnchored;
+        assert_eq!(top.offset_from_scroll_top(420, max_before), 420);
+        assert_eq!(top.scroll_top_for_offset(420, 12_000), 420);
     }
 
     #[test]
     fn scroll_position_store_updates_removes_when_pinned_and_evicts_lru() {
+        let top = ScrollRestoreAxis::TopAnchored;
+        let bottom = ScrollRestoreAxis::BottomAnchored;
         let mut store = ScrollPositionStore::default();
-        store.record(String::from("board:p1"), 240, false);
+        store.record(String::from("board:p1"), 240, top);
         assert_eq!(store.get("board:p1"), Some(240));
 
-        store.record(String::from("board:p1"), 0, false);
+        store.record(String::from("board:p1"), 0, top);
         assert_eq!(store.get("board:p1"), None);
 
-        store.record(String::from("chat:manager:p1:5"), -300, true);
-        assert_eq!(store.get("chat:manager:p1:5"), Some(-300));
-        store.record(String::from("chat:manager:p1:5"), -10, true);
+        store.record(String::from("chat:manager:p1:5"), 300, bottom);
+        assert_eq!(store.get("chat:manager:p1:5"), Some(300));
+        store.record(String::from("chat:manager:p1:5"), 10, bottom);
         assert_eq!(store.get("chat:manager:p1:5"), None);
 
         for idx in 0..=(MAX_SCROLL_ENTRIES + 5) {
             store.record(
                 format!("k:{idx}"),
                 100 + i32::try_from(idx).unwrap_or(0),
-                false,
+                top,
             );
         }
         assert_eq!(store.get("k:0"), None);

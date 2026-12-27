@@ -10,9 +10,9 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{ClipboardEvent, DataTransfer, DragEvent, File, Url};
 
-use crate::api::{self, ClientApiError};
+use crate::api;
 use crate::attachment_drop::{DragDropState, DroppedItems};
-use crate::attachments::{StreamingFileUpload, whole_percent};
+use crate::attachments::{StreamingFileUpload, UploadError, UploadProgressHealth, whole_percent};
 use crate::attachments_ui::file_list_items;
 use crate::chat_role::ChatScope;
 use crate::client_state::{ChatDraftKey, PersistedStagedAttachment};
@@ -56,6 +56,7 @@ pub enum StagedAttachmentStatus {
     Uploading {
         bytes_sent: f64,
         bytes_total: f64,
+        health: UploadProgressHealth,
     },
     Ready {
         scope_id: Option<String>,
@@ -74,6 +75,19 @@ impl StagedAttachmentStatus {
     }
 
     #[must_use]
+    pub const fn upload_health(&self) -> Option<UploadProgressHealth> {
+        match self {
+            Self::Uploading { health, .. } => Some(*health),
+            Self::Ready { .. } | Self::Failed { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_stalled(&self) -> bool {
+        matches!(self.upload_health(), Some(UploadProgressHealth::Stalled))
+    }
+
+    #[must_use]
     pub const fn is_ready(&self) -> bool {
         matches!(self, Self::Ready { .. })
     }
@@ -89,6 +103,7 @@ impl StagedAttachmentStatus {
             Self::Uploading {
                 bytes_sent,
                 bytes_total,
+                ..
             } => whole_percent(*bytes_sent, *bytes_total),
             Self::Ready { .. } => 100,
             Self::Failed { .. } => 0,
@@ -191,6 +206,13 @@ impl Drop for StagedSendAttachments {
     }
 }
 
+#[derive(Clone)]
+struct StagedUploadSource {
+    scope_id: Option<String>,
+    file_name: String,
+    file: File,
+}
+
 #[derive(Clone, Copy)]
 pub struct StagedAttachmentController {
     pub items: RwSignal<Vec<PendingStagedAttachment>>,
@@ -199,6 +221,7 @@ pub struct StagedAttachmentController {
     endpoint: StagedAttachmentEndpoint,
     store: StoredValue<StagedAttachmentBucketStore, LocalStorage>,
     in_flight: StoredValue<HashMap<u64, StreamingFileUpload>, LocalStorage>,
+    upload_sources: StoredValue<HashMap<u64, StagedUploadSource>, LocalStorage>,
     show_toast: Callback<(String, bool)>,
 }
 
@@ -244,6 +267,7 @@ impl StagedAttachmentController {
             endpoint,
             store: StoredValue::new_local(bucket_store),
             in_flight: StoredValue::new_local(HashMap::new()),
+            upload_sources: StoredValue::new_local(HashMap::new()),
             show_toast,
         };
         on_cleanup(move || controller.cleanup_on_unmount());
@@ -262,9 +286,8 @@ impl StagedAttachmentController {
     }
 
     #[must_use]
-    pub fn has_uploading(self) -> bool {
-        self.items
-            .with(|list| list.iter().any(|item| item.status.is_uploading()))
+    pub fn has_uploading(self) -> Option<UploadProgressHealth> {
+        self.items.with(|list| combined_upload_health(list))
     }
 
     #[must_use]
@@ -281,10 +304,10 @@ impl StagedAttachmentController {
     }
 
     #[must_use]
-    pub fn has_uploading_untracked(self) -> bool {
+    pub fn has_uploading_untracked(self) -> Option<UploadProgressHealth> {
         self.items
-            .try_with_untracked(|list| list.iter().any(|item| item.status.is_uploading()))
-            .unwrap_or(false)
+            .try_with_untracked(|list| combined_upload_health(list))
+            .flatten()
     }
 
     #[must_use]
@@ -404,11 +427,48 @@ impl StagedAttachmentController {
             self.notify_wait_for_chat();
             return;
         }
-        let scope_id = scope.project_id();
-        let url = (self.endpoint.upload)(scope_id);
         for file in files {
-            self.start_file_upload(scope_id, &url, &file);
+            self.start_file_upload(scope.project_id(), file);
         }
+    }
+
+    #[must_use]
+    pub fn can_retry(self, local_id: u64) -> bool {
+        self.upload_sources
+            .try_with_value(|sources| sources.contains_key(&local_id))
+            .unwrap_or(false)
+    }
+
+    pub fn retry(self, local_id: u64) {
+        let Some(source) = self
+            .upload_sources
+            .try_with_value(|sources| sources.get(&local_id).cloned())
+            .flatten()
+        else {
+            return;
+        };
+        let Some(effects) = self
+            .store
+            .try_update_value(|store| store.restart_upload(local_id, source.file.size().max(0.0)))
+            .flatten()
+        else {
+            return;
+        };
+        self.close_upload_request(local_id);
+        self.apply_effects(effects);
+        if !self.last_announcement.is_disposed() {
+            self.last_announcement
+                .set(format!("Retrying upload of {}", source.file_name));
+        }
+        self.send_upload(local_id, source);
+    }
+
+    fn close_upload_request(self, local_id: u64) {
+        drop(
+            self.in_flight
+                .try_update_value(|map| map.remove(&local_id))
+                .flatten(),
+        );
     }
 
     fn has_active_bucket(self) -> bool {
@@ -651,6 +711,7 @@ impl StagedAttachmentController {
             self.apply_effects(effects);
         } else {
             drop(self.in_flight.try_update_value(std::mem::take));
+            drop(self.upload_sources.try_update_value(std::mem::take));
         }
     }
 
@@ -667,6 +728,11 @@ impl StagedAttachmentController {
         {
             web_sys::console::debug_1(&"staged attachment store disposed".into());
         }
+        self.upload_sources.update_value(|sources| {
+            for local_id in &effects.release_source_ids {
+                drop(sources.remove(local_id));
+            }
+        });
         for url in &effects.revoke_blob_urls {
             revoke_blob_url(url);
         }
@@ -712,14 +778,14 @@ impl StagedAttachmentController {
         }
     }
 
-    fn start_file_upload(self, scope_id: Option<&str>, url: &str, file: &File) {
+    fn start_file_upload(self, scope_id: Option<&str>, file: File) {
         let mime = file.type_();
         let file_name = resolve_display_name(&file.name(), &mime);
         let raw_size = file.size().max(0.0);
         let size_bytes = float_to_u64(raw_size);
         let is_image = is_image_file(&mime, &file_name);
         let preview_url = is_image
-            .then(|| create_object_url(file))
+            .then(|| create_object_url(&file))
             .flatten()
             .map(AttachmentPreviewUrl::ObjectBlob);
 
@@ -744,15 +810,33 @@ impl StagedAttachmentController {
             }
             return;
         };
-        self.apply_effects(begin_effects);
-
-        let upload_scope_id = scope_id.map(str::to_owned);
-        let toast_name = file_name.clone();
-        match StreamingFileUpload::send::<ManagerAttachmentUploadResponse>(
-            url,
+        let source = StagedUploadSource {
+            scope_id: scope_id.map(str::to_owned),
+            file_name,
             file,
+        };
+        self.upload_sources
+            .update_value(|sources| drop(sources.insert(local_id, source.clone())));
+        self.apply_effects(begin_effects);
+        self.send_upload(local_id, source);
+    }
+
+    fn send_upload(self, local_id: u64, source: StagedUploadSource) {
+        let StagedUploadSource {
+            scope_id,
+            file_name,
+            file,
+        } = source;
+        let url = (self.endpoint.upload)(scope_id.as_deref());
+        let upload_scope_id = scope_id.clone();
+        let toast_name = file_name.clone();
+        let stalled_name = file_name.clone();
+        match StreamingFileUpload::send::<ManagerAttachmentUploadResponse>(
+            &url,
+            &file,
             &file_name,
             move |loaded, total| self.handle_progress(local_id, loaded, total),
+            move |health| self.handle_health(local_id, &stalled_name, health),
             move |outcome| {
                 self.handle_finished(local_id, upload_scope_id.as_deref(), &toast_name, outcome);
             },
@@ -767,7 +851,7 @@ impl StagedAttachmentController {
                 }
             }
             Err(err) => {
-                self.handle_finished(local_id, scope_id, &file_name, Err(err));
+                self.handle_finished(local_id, scope_id.as_deref(), &file_name, Err(err));
             }
         }
     }
@@ -784,18 +868,35 @@ impl StagedAttachmentController {
         }
     }
 
+    fn handle_health(self, local_id: u64, file_name: &str, health: UploadProgressHealth) {
+        if self.items.is_disposed() {
+            return;
+        }
+        let Some(effects) = self
+            .store
+            .try_update_value(|store| store.update_health(local_id, health))
+        else {
+            return;
+        };
+        let active_items_changed = effects.active_items_changed;
+        self.apply_effects(effects);
+        if active_items_changed
+            && health == UploadProgressHealth::Stalled
+            && !self.last_announcement.is_disposed()
+        {
+            self.last_announcement
+                .set(format!("Upload of {file_name} stalled"));
+        }
+    }
+
     fn handle_finished(
         self,
         local_id: u64,
         upload_scope_id: Option<&str>,
         file_name: &str,
-        outcome: Result<ManagerAttachmentUploadResponse, ClientApiError>,
+        outcome: Result<ManagerAttachmentUploadResponse, UploadError>,
     ) {
-        drop(
-            self.in_flight
-                .try_update_value(|map| map.remove(&local_id))
-                .flatten(),
-        );
+        self.close_upload_request(local_id);
         if self.store.is_disposed() {
             if let Ok(resp) = outcome {
                 delete_server_attachment_bg((self.endpoint.delete)(upload_scope_id, &resp.id));
@@ -1100,14 +1201,29 @@ pub fn read_clipboard_files(transfer: &DataTransfer) -> Vec<File> {
     DroppedItems::read(&transfer.items()).files
 }
 
+fn combined_upload_health(items: &[PendingStagedAttachment]) -> Option<UploadProgressHealth> {
+    items
+        .iter()
+        .filter_map(|item| item.status.upload_health())
+        .reduce(|combined, health| {
+            if combined == UploadProgressHealth::Stalled {
+                combined
+            } else {
+                health
+            }
+        })
+}
+
 #[must_use]
-pub const fn send_block_reason(has_uploading: bool, has_failed: bool) -> Option<&'static str> {
-    if has_uploading {
-        Some("Wait for uploads to finish")
-    } else if has_failed {
-        Some("Remove failed attachments before sending")
-    } else {
-        None
+pub const fn send_block_reason(
+    uploading: Option<UploadProgressHealth>,
+    has_failed: bool,
+) -> Option<&'static str> {
+    match uploading {
+        Some(UploadProgressHealth::Stalled) => Some("Upload stalled — retry or remove attachment"),
+        Some(UploadProgressHealth::Active) => Some("Wait for uploads to finish"),
+        None if has_failed => Some("Remove failed attachments before sending"),
+        None => None,
     }
 }
 
@@ -1247,10 +1363,25 @@ mod tests {
     use super::{
         AttachmentPreviewUrl, FileVisualKind, PendingStagedAttachment, StagedAttachmentStatus,
         build_ready_server_attachment, build_restored_staged_attachment, classify_file_kind,
-        format_file_size, is_image_file, prepend_restored_attachments, resolve_display_name,
-        send_block_reason, should_intercept_paste,
+        combined_upload_health, format_file_size, is_image_file, prepend_restored_attachments,
+        resolve_display_name, send_block_reason, should_intercept_paste,
     };
+    use crate::attachments::UploadProgressHealth;
     use crate::client_state::PersistedStagedAttachment;
+
+    fn sample_uploading_item(
+        local_id: u64,
+        health: UploadProgressHealth,
+    ) -> PendingStagedAttachment {
+        PendingStagedAttachment {
+            status: StagedAttachmentStatus::Uploading {
+                bytes_sent: 32.0,
+                bytes_total: 128.0,
+                health,
+            },
+            ..sample_ready_item(local_id, "pending.png")
+        }
+    }
 
     fn sample_ready_item(local_id: u64, name: &str) -> PendingStagedAttachment {
         PendingStagedAttachment {
@@ -1471,8 +1602,10 @@ mod tests {
         let uploading = StagedAttachmentStatus::Uploading {
             bytes_sent: 640.0,
             bytes_total: 1000.0,
+            health: UploadProgressHealth::Active,
         };
         assert!(uploading.is_uploading());
+        assert!(!uploading.is_stalled());
         assert_eq!(uploading.uploaded_percent(), 64);
 
         let ready = StagedAttachmentStatus::Ready {
@@ -1491,18 +1624,46 @@ mod tests {
         assert!(failed.is_failed());
         assert_eq!(failed.uploaded_percent(), 0);
 
-        assert_eq!(send_block_reason(false, false), None);
+        assert_eq!(send_block_reason(None, false), None);
         assert_eq!(
-            send_block_reason(true, false),
+            send_block_reason(Some(UploadProgressHealth::Active), false),
             Some("Wait for uploads to finish")
         );
         assert_eq!(
-            send_block_reason(true, true),
+            send_block_reason(Some(UploadProgressHealth::Active), true),
             Some("Wait for uploads to finish")
         );
         assert_eq!(
-            send_block_reason(false, true),
+            send_block_reason(None, true),
             Some("Remove failed attachments before sending")
         );
+    }
+
+    #[test]
+    fn one_stalled_upload_among_active_ones_blocks_sending_with_the_stalled_reason() {
+        let ready = sample_ready_item(1, "done.png");
+        let active = sample_uploading_item(2, UploadProgressHealth::Active);
+        let stalled = sample_uploading_item(3, UploadProgressHealth::Stalled);
+        assert!(stalled.status.is_uploading());
+        assert!(stalled.status.is_stalled());
+
+        assert_eq!(combined_upload_health(std::slice::from_ref(&ready)), None);
+        assert_eq!(
+            combined_upload_health(&[ready.clone(), active.clone()]),
+            Some(UploadProgressHealth::Active)
+        );
+        for items in [
+            [ready.clone(), active.clone(), stalled.clone()],
+            [stalled, ready, active],
+        ] {
+            let combined = combined_upload_health(&items);
+            assert_eq!(combined, Some(UploadProgressHealth::Stalled));
+            for has_failed in [false, true] {
+                assert_eq!(
+                    send_block_reason(combined, has_failed),
+                    Some("Upload stalled — retry or remove attachment")
+                );
+            }
+        }
     }
 }

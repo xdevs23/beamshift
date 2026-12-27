@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::ManagerAttachmentUploadResponse;
 
+use crate::attachments::UploadProgressHealth;
 use crate::chat_role::ChatScope;
 use crate::client_state::{ChatDraftKey, PersistedStagedAttachment};
 
@@ -41,6 +42,7 @@ enum BucketMode {
 #[derive(Debug, Default)]
 pub(super) struct BucketMutationEffects {
     pub abort_local_ids: Vec<u64>,
+    pub release_source_ids: Vec<u64>,
     pub revoke_blob_urls: Vec<String>,
     pub delete_server_urls: Vec<String>,
     pub verify_server_items: Vec<ServerAttachmentCheck>,
@@ -198,6 +200,7 @@ impl StagedAttachmentBucketStore {
                 status: StagedAttachmentStatus::Uploading {
                     bytes_sent: 0.0,
                     bytes_total: raw_size,
+                    health: UploadProgressHealth::Active,
                 },
             });
         drop(self.in_flight_bucket.insert(local_id, bucket));
@@ -208,6 +211,55 @@ impl StagedAttachmentBucketStore {
                 ..BucketMutationEffects::default()
             },
         ))
+    }
+
+    pub(super) fn restart_upload(
+        &mut self,
+        local_id: u64,
+        raw_size: f64,
+    ) -> Option<BucketMutationEffects> {
+        let bucket = self.active_bucket.clone()?;
+        let item = self
+            .buckets
+            .get_mut(&bucket)?
+            .iter_mut()
+            .find(|entry| entry.local_id == local_id)?;
+        if !item.status.is_stalled() && !item.status.is_failed() {
+            return None;
+        }
+        item.status = StagedAttachmentStatus::Uploading {
+            bytes_sent: 0.0,
+            bytes_total: raw_size,
+            health: UploadProgressHealth::Active,
+        };
+        drop(self.in_flight_bucket.insert(local_id, bucket));
+        Some(BucketMutationEffects {
+            active_items_changed: true,
+            ..BucketMutationEffects::default()
+        })
+    }
+
+    pub(super) fn update_health(
+        &mut self,
+        local_id: u64,
+        next_health: UploadProgressHealth,
+    ) -> BucketMutationEffects {
+        let Some(bucket) = self.in_flight_bucket.get(&local_id) else {
+            return BucketMutationEffects::default();
+        };
+        let mut updated = false;
+        if let Some(list) = self.buckets.get_mut(bucket)
+            && let Some(item) = list.iter_mut().find(|entry| entry.local_id == local_id)
+            && let StagedAttachmentStatus::Uploading { health, .. } = &mut item.status
+            && *health != next_health
+        {
+            *health = next_health;
+            updated = true;
+        }
+        BucketMutationEffects {
+            active_items_changed: updated && self.active_bucket.as_ref() == Some(bucket),
+            ..BucketMutationEffects::default()
+        }
     }
 
     pub(super) fn update_progress(
@@ -225,6 +277,7 @@ impl StagedAttachmentBucketStore {
             && let StagedAttachmentStatus::Uploading {
                 bytes_sent,
                 bytes_total,
+                ..
             } = &mut item.status
         {
             let safe_total = total.max(*bytes_total).max(loaded);
@@ -261,6 +314,7 @@ impl StagedAttachmentBucketStore {
         let is_active = self.active_bucket.as_ref() == Some(&bucket);
         match outcome {
             Ok(resp) => {
+                effects.release_source_ids.push(local_id);
                 let mut attached = false;
                 if let Some(list) = self.buckets.get_mut(&bucket)
                     && let Some(item) = list.iter_mut().find(|entry| entry.local_id == local_id)
@@ -322,7 +376,7 @@ impl StagedAttachmentBucketStore {
             drop(self.buckets.remove(&bucket));
         }
         if let Some(item) = removed {
-            collect_blob_url(&item, &mut effects.revoke_blob_urls);
+            release_local_file(&item, &mut effects);
             collect_server_delete(self.endpoint.delete, &item, &mut effects.delete_server_urls);
             effects.active_items_changed = true;
         }
@@ -526,7 +580,7 @@ impl StagedAttachmentBucketStore {
         let mut deleted_targets = HashSet::new();
         if let Some(removed) = self.buckets.remove(target_key) {
             for item in removed {
-                collect_blob_url(&item, &mut effects.revoke_blob_urls);
+                release_local_file(&item, &mut effects);
                 if let Some((scope_id, server_id)) = item.status.server_target()
                     && deleted_targets.insert((scope_id.map(str::to_owned), server_id.to_owned()))
                 {
@@ -583,7 +637,7 @@ impl StagedAttachmentBucketStore {
                 if item.status.is_uploading() {
                     next_items.push(item);
                 } else {
-                    collect_blob_url(&item, &mut effects.revoke_blob_urls);
+                    release_local_file(&item, &mut effects);
                 }
             }
         }
@@ -628,7 +682,7 @@ impl StagedAttachmentBucketStore {
             .extend(self.in_flight_bucket.drain().map(|(local_id, _)| local_id));
         for (_, items) in self.buckets.drain() {
             for item in items {
-                collect_blob_url(&item, &mut effects.revoke_blob_urls);
+                release_local_file(&item, &mut effects);
             }
         }
         self.active_bucket = None;
@@ -656,7 +710,7 @@ impl StagedAttachmentBucketStore {
                 {
                     keep.push(item);
                 } else {
-                    collect_blob_url(&item, &mut effects.revoke_blob_urls);
+                    release_local_file(&item, &mut effects);
                     collect_server_delete(delete_url, &item, &mut effects.delete_server_urls);
                 }
             }
@@ -698,7 +752,7 @@ impl StagedAttachmentBucketStore {
         for key in evicted_keys {
             if let Some(items) = self.buckets.remove(&key) {
                 for item in items {
-                    collect_blob_url(&item, &mut effects.revoke_blob_urls);
+                    release_local_file(&item, &mut effects);
                 }
             }
         }
@@ -806,9 +860,10 @@ fn bucket_matches_scope(key: &AttachmentBucketKey, scope: Option<&ChatScope>) ->
     }
 }
 
-fn collect_blob_url(item: &PendingStagedAttachment, out: &mut Vec<String>) {
+fn release_local_file(item: &PendingStagedAttachment, effects: &mut BucketMutationEffects) {
+    effects.release_source_ids.push(item.local_id);
     if let Some(AttachmentPreviewUrl::ObjectBlob(url)) = &item.preview_url {
-        out.push(url.clone());
+        effects.revoke_blob_urls.push(url.clone());
     }
 }
 
@@ -825,6 +880,7 @@ pub(super) fn ready_persisted_items(
 mod tests {
     use beamshift_contracts::ManagerAttachmentUploadResponse;
 
+    use crate::attachments::UploadProgressHealth;
     use crate::chat_role::ChatSurfaceRole;
     use crate::client_state::ChatDraftKey;
 
@@ -1383,5 +1439,105 @@ mod tests {
             StagedAttachmentStatus::Failed { message } if message == "File no longer on server"
         ));
         assert!(super::ready_persisted_items(store.active_items()).is_empty());
+    }
+
+    fn begin_text_upload(store: &mut StagedAttachmentBucketStore) -> Result<u64, &'static str> {
+        store
+            .begin_upload(String::from("notes.txt"), 1000, 1000.0, false, None)
+            .map(|(local_id, _)| local_id)
+            .ok_or("upload should begin")
+    }
+
+    fn uploading(bytes_sent: f64, health: UploadProgressHealth) -> StagedAttachmentStatus {
+        StagedAttachmentStatus::Uploading {
+            bytes_sent,
+            bytes_total: 1000.0,
+            health,
+        }
+    }
+
+    #[test]
+    fn stalled_upload_keeps_its_progress_and_recovers_when_bytes_move_again()
+    -> Result<(), &'static str> {
+        let mut store = StagedAttachmentBucketStore::new_persistent_single(TEST_ENDPOINT);
+        let local_id = begin_text_upload(&mut store)?;
+        drop(store.update_progress(local_id, 250.0, 1000.0));
+
+        let stalled_fx = store.update_health(local_id, UploadProgressHealth::Stalled);
+        assert!(stalled_fx.active_items_changed);
+        assert_eq!(
+            store.active_items()[0].status,
+            uploading(250.0, UploadProgressHealth::Stalled)
+        );
+        let repeated_fx = store.update_health(local_id, UploadProgressHealth::Stalled);
+        assert!(!repeated_fx.active_items_changed);
+
+        let recovered_fx = store.update_health(local_id, UploadProgressHealth::Active);
+        assert!(recovered_fx.active_items_changed);
+        assert_eq!(
+            store.active_items()[0].status,
+            uploading(250.0, UploadProgressHealth::Active)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_and_failed_uploads_restart_from_zero_but_others_do_not() -> Result<(), &'static str>
+    {
+        let mut store = StagedAttachmentBucketStore::new_persistent_single(TEST_ENDPOINT);
+        let local_id = begin_text_upload(&mut store)?;
+        drop(store.update_progress(local_id, 250.0, 1000.0));
+        assert!(store.restart_upload(local_id, 1000.0).is_none());
+
+        drop(store.update_health(local_id, UploadProgressHealth::Stalled));
+        let stalled_retry = store
+            .restart_upload(local_id, 1000.0)
+            .ok_or("stalled upload should restart")?;
+        assert!(stalled_retry.active_items_changed);
+        assert!(stalled_retry.release_source_ids.is_empty());
+        assert_eq!(
+            store.active_items()[0].status,
+            uploading(0.0, UploadProgressHealth::Active)
+        );
+
+        let failure = store.finish_upload(local_id, None, Err(String::from("connection lost")));
+        assert!(failure.failed);
+        assert!(failure.effects.release_source_ids.is_empty());
+        assert!(store.restart_upload(local_id, 1000.0).is_some());
+
+        let success = store.finish_upload(
+            local_id,
+            None,
+            Ok(ManagerAttachmentUploadResponse {
+                id: String::from("srv-notes"),
+                name: String::from("notes.txt"),
+                size_bytes: 1000,
+            }),
+        );
+        assert!(success.attached);
+        assert_eq!(success.effects.release_source_ids, vec![local_id]);
+        assert!(store.restart_upload(local_id, 1000.0).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_upload_source_is_released_on_remove_bucket_delete_project_switch_and_unmount()
+    -> Result<(), &'static str> {
+        let chat = chat_key("proj-1", Some(1));
+        let discards: [fn(&mut StagedAttachmentBucketStore, &ChatDraftKey, u64) -> Vec<u64>; 4] = [
+            |store, _, local_id| store.remove_from_active(local_id).release_source_ids,
+            |store, key, _| store.delete_bucket(key).release_source_ids,
+            |store, _, _| store.reset_for_project_switch(None).release_source_ids,
+            |store, _, _| store.cleanup_on_unmount().release_source_ids,
+        ];
+        for discard in discards {
+            let mut store = StagedAttachmentBucketStore::new_persistent_chat(TEST_ENDPOINT);
+            drop(store.switch_bucket(Some(AttachmentBucketKey::Chat(chat.clone()))));
+            let local_id = begin_text_upload(&mut store)?;
+            drop(store.finish_upload(local_id, None, Err(String::from("connection lost"))));
+            assert_eq!(discard(&mut store, &chat, local_id), vec![local_id]);
+            assert!(store.active_items().is_empty());
+        }
+        Ok(())
     }
 }

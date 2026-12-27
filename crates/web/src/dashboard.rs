@@ -18,7 +18,7 @@ use web_sys::{Element, KeyboardEvent};
 
 use crate::host_commands::HostCommandsCtx;
 use crate::icons::{IconAlertCircle, IconPause, IconPlay, IconRefreshCw};
-use crate::scroll_restore::setup_scroll_restore;
+use crate::scroll_restore::{ScrollRestoreAxis, setup_scroll_restore};
 use crate::session_actions::SessionActionDeps;
 use crate::sessions::{SessionOwner, SessionRequest};
 use crate::styles::{BTN, DOT_LIVE, DOT_OFF, DOT_WARN, STAGE_CARD, STAGE_ICON_BOX};
@@ -101,7 +101,7 @@ fn setup_dashboard_url_and_scroll(
         }),
         scroll_key,
         scroll_ready,
-        false,
+        ScrollRestoreAxis::TopAnchored,
         None,
     );
     (expanded_ids, vm_filter, scroll_restore)

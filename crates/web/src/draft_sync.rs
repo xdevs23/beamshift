@@ -481,6 +481,18 @@ enum DeferredRemote {
     Snapshot(DraftSnapshot, Option<i64>),
 }
 
+#[must_use]
+#[derive(Debug)]
+pub struct SendClearToken {
+    target_epoch: u64,
+}
+
+impl SendClearToken {
+    const fn into_target_epoch(self) -> u64 {
+        self.target_epoch
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DraftSyncMachine {
     local: DraftSnapshot,
@@ -493,6 +505,10 @@ pub struct DraftSyncMachine {
     initialized: bool,
     deferred_remote: Option<DeferredRemote>,
     deferred_dictation: Option<(String, i64)>,
+    target_epoch: u64,
+    cleared_through_revision: Option<i64>,
+    pending_send_clears: u32,
+    withheld_remote: bool,
 }
 
 impl DraftSyncMachine {
@@ -502,7 +518,10 @@ impl DraftSyncMachine {
     }
 
     pub fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            target_epoch: self.target_epoch.wrapping_add(1),
+            ..Self::default()
+        };
     }
 
     #[must_use]
@@ -667,7 +686,8 @@ impl DraftSyncMachine {
             self.synced_revision = server_revision;
         }
         self.initialized = true;
-        match server_snapshot {
+        let superseded = self.withhold_if_superseded_by_send(server_revision);
+        match server_snapshot.filter(|_| !superseded) {
             None => {
                 self.synced = DraftSnapshot::default();
                 if self.local != self.synced && allow_retry {
@@ -760,6 +780,9 @@ impl DraftSyncMachine {
         }
         if let Some(snapshot) = remote {
             let normalized = snapshot.clone().normalized();
+            if !normalized.is_empty() && self.withhold_if_superseded_by_send(revision) {
+                return false;
+            }
             if self.initialized
                 && let (Some(current_rev), Some(incoming_rev)) = (self.synced_revision, revision)
             {
@@ -809,7 +832,43 @@ impl DraftSyncMachine {
         self.initialized = true;
     }
 
+    fn withhold_if_superseded_by_send(&mut self, revision: Option<i64>) -> bool {
+        if self.pending_send_clears > 0 {
+            self.withheld_remote = true;
+            return true;
+        }
+        revision
+            .zip(self.cleared_through_revision)
+            .is_some_and(|(incoming, cleared)| incoming <= cleared)
+    }
+
+    pub fn begin_send_clear(&mut self) -> SendClearToken {
+        self.mark_cleared();
+        self.track_pending_clear()
+    }
+
+    pub fn track_pending_clear(&mut self) -> SendClearToken {
+        self.pending_send_clears = self.pending_send_clears.saturating_add(1);
+        SendClearToken {
+            target_epoch: self.target_epoch,
+        }
+    }
+
+    pub fn finish_send_clear(
+        &mut self,
+        token: SendClearToken,
+        cleared_revision: Option<i64>,
+    ) -> bool {
+        if token.into_target_epoch() != self.target_epoch {
+            return false;
+        }
+        self.cleared_through_revision = self.cleared_through_revision.max(cleared_revision);
+        self.pending_send_clears = self.pending_send_clears.saturating_sub(1);
+        self.pending_send_clears == 0 && std::mem::take(&mut self.withheld_remote)
+    }
+
     pub fn mark_cleared(&mut self) {
+        self.cleared_through_revision = self.cleared_through_revision.max(self.synced_revision);
         self.local = DraftSnapshot::default();
         self.synced = DraftSnapshot::default();
         self.in_flight = None;
@@ -1104,7 +1163,7 @@ pub struct RemoteDraftUpdate {
 #[derive(Default)]
 struct InFlightControl {
     handoff: Option<DraftSnapshot>,
-    cleared_by_send: bool,
+    cleared_by_send: Option<SendClearToken>,
 }
 
 type RemoteHookFn = Rc<dyn Fn(Option<RemoteDraftUpdate>)>;
@@ -1415,29 +1474,54 @@ impl DraftSyncController {
     }
 
     pub fn clear_now(self, send_delete: bool) {
-        self.cancel_timer();
         let target = self.active_target.try_get_value().flatten();
         let current_rev = self.synced_revision();
-        if let Some(control) = self
+        self.clear_locally(DraftSyncMachine::mark_cleared);
+        if send_delete && let Some(target) = target {
+            delete_server_draft_bg(target, current_rev);
+        }
+    }
+
+    pub fn begin_send_clear(self) -> Option<SendClearToken> {
+        let mut token = None;
+        self.clear_locally(|machine| token = Some(machine.begin_send_clear()));
+        token
+    }
+
+    pub fn finish_send_clear(self, token: SendClearToken) {
+        self.settle_send_clear(token, None);
+    }
+
+    fn settle_send_clear(self, token: SendClearToken, cleared_revision: Option<i64>) {
+        let refetch = self
+            .machine
+            .try_with_value(|cell| cell.borrow_mut().finish_send_clear(token, cleared_revision))
+            .unwrap_or(false);
+        if refetch {
+            self.fetch_remote_current();
+        }
+    }
+
+    fn clear_locally(self, clear: impl FnOnce(&mut DraftSyncMachine)) {
+        self.cancel_timer();
+        let detached_put = self
             .in_flight_control
             .try_update_value(Option::take)
-            .flatten()
-        {
-            control.borrow_mut().cleared_by_send = true;
-        }
+            .flatten();
         if !self.generation.is_disposed() {
             self.generation.update_value(|epoch| {
                 *epoch = epoch.wrapping_add(1);
             });
         }
         if let Some(cell) = self.machine.try_with_value(Rc::clone) {
-            cell.borrow_mut().mark_cleared();
+            clear(&mut cell.borrow_mut());
+            if let Some(control) = detached_put {
+                control.borrow_mut().cleared_by_send =
+                    Some(cell.borrow_mut().track_pending_clear());
+            }
             self.sync_signals_from_machine(&cell.borrow());
         }
         self.wake_flush_waiters();
-        if send_delete && let Some(target) = target {
-            delete_server_draft_bg(target, current_rev);
-        }
     }
 
     fn switch_target(self, previous: Option<DraftSyncTarget>, next: Option<DraftSyncTarget>) {
@@ -1689,7 +1773,8 @@ impl DraftSyncController {
                         .revision
                         .or_else(|| saved.draft.as_ref().map(|d| d.revision));
                     if self.generation.try_get_value() != Some(epoch) {
-                        finish_detached_in_flight(target, &control, server_rev).await;
+                        self.finish_detached_in_flight(target, &control, server_rev)
+                            .await;
                         break;
                     }
                     match self.handle_put_saved(&current, server_rev) {
@@ -1702,7 +1787,8 @@ impl DraftSyncController {
                 }
                 Ok(PutServerDraftOutcome::Conflict(conflict)) => {
                     if self.generation.try_get_value() != Some(epoch) {
-                        finish_detached_in_flight(target, &control, conflict.revision).await;
+                        self.finish_detached_in_flight(target, &control, conflict.revision)
+                            .await;
                         break;
                     }
                     match self.handle_put_conflict(&conflict, conflict_retries) {
@@ -1715,7 +1801,7 @@ impl DraftSyncController {
                 }
                 Err(err) => {
                     if self.generation.try_get_value() != Some(epoch) {
-                        finish_detached_in_flight(target, &control, None).await;
+                        self.finish_detached_in_flight(target, &control, None).await;
                         break;
                     }
                     self.handle_put_error(&target, epoch, err);
@@ -1727,6 +1813,35 @@ impl DraftSyncController {
             self.in_flight_control.set_value(None);
         }
         self.wake_flush_waiters();
+    }
+
+    async fn finish_detached_in_flight(
+        self,
+        target: DraftSyncTarget,
+        control: &Rc<RefCell<InFlightControl>>,
+        saved_revision: Option<i64>,
+    ) {
+        let (handoff, cleared_by_send) = {
+            let mut ctrl = control.borrow_mut();
+            (ctrl.handoff.take(), ctrl.cleared_by_send.take())
+        };
+        if let Some(latest) = handoff {
+            persist_chained_handoff(&target, latest, saved_revision).await;
+        }
+        if let Some(token) = cleared_by_send {
+            if let Some(rev) = saved_revision
+                && let Err(err) = api::delete_server_draft(
+                    target.project_id.as_deref(),
+                    target.scope_kind,
+                    &target.target_id,
+                    Some(rev),
+                )
+                .await
+            {
+                leptos::logging::warn!("post-clear stale draft cleanup failed: {err}");
+            }
+            self.settle_send_clear(token, saved_revision);
+        }
     }
 
     fn handle_put_saved(
@@ -1856,51 +1971,33 @@ impl DraftSyncController {
     }
 }
 
-async fn finish_detached_in_flight(
-    target: DraftSyncTarget,
-    control: &Rc<RefCell<InFlightControl>>,
+async fn persist_chained_handoff(
+    target: &DraftSyncTarget,
+    latest: DraftSnapshot,
     saved_revision: Option<i64>,
 ) {
-    let (handoff, cleared_by_send) = {
-        let mut ctrl = control.borrow_mut();
-        (ctrl.handoff.take(), ctrl.cleared_by_send)
+    let normalized = latest.normalized();
+    let req = PutServerDraftRequest {
+        scope_kind: target.scope_kind,
+        target_id: target.target_id.clone(),
+        body: normalized.body,
+        title: normalized.title,
+        attachment_ids: normalized.attachment_ids,
+        quotes: normalized.quotes,
+        expected_revision: saved_revision,
     };
-    if let Some(latest) = handoff {
-        let normalized = latest.normalized();
-        let req = PutServerDraftRequest {
-            scope_kind: target.scope_kind,
-            target_id: target.target_id.clone(),
-            body: normalized.body.clone(),
-            title: normalized.title.clone(),
-            attachment_ids: normalized.attachment_ids.clone(),
-            quotes: normalized.quotes.clone(),
-            expected_revision: saved_revision,
-        };
-        match api::put_server_draft(target.project_id.as_deref(), &req).await {
-            Ok(PutServerDraftOutcome::Saved(_)) => {}
-            Ok(PutServerDraftOutcome::Conflict(conflict)) => {
-                let retry = PutServerDraftRequest {
-                    expected_revision: conflict.revision,
-                    ..req
-                };
-                if let Err(err) = api::put_server_draft(target.project_id.as_deref(), &retry).await
-                {
-                    leptos::logging::warn!("handoff draft retry failed: {err}");
-                }
+    match api::put_server_draft(target.project_id.as_deref(), &req).await {
+        Ok(PutServerDraftOutcome::Saved(_)) => {}
+        Ok(PutServerDraftOutcome::Conflict(conflict)) => {
+            let retry = PutServerDraftRequest {
+                expected_revision: conflict.revision,
+                ..req
+            };
+            if let Err(err) = api::put_server_draft(target.project_id.as_deref(), &retry).await {
+                leptos::logging::warn!("handoff draft retry failed: {err}");
             }
-            Err(err) => leptos::logging::warn!("handoff draft save failed: {err}"),
         }
-    } else if cleared_by_send
-        && let Some(rev) = saved_revision
-        && let Err(err) = api::delete_server_draft(
-            target.project_id.as_deref(),
-            target.scope_kind,
-            &target.target_id,
-            Some(rev),
-        )
-        .await
-    {
-        leptos::logging::warn!("post-clear stale draft cleanup failed: {err}");
+        Err(err) => leptos::logging::warn!("handoff draft save failed: {err}"),
     }
 }
 
@@ -2604,6 +2701,105 @@ mod tests {
 
         assert_eq!(machine.flush_now(), Some(snap("next msg")));
         assert_eq!(machine.on_save_error(600, false), Some(1_500));
+    }
+
+    fn synced_machine(body: &str, revision: i64) -> DraftSyncMachine {
+        let mut machine = DraftSyncMachine::new();
+        assert!(machine.apply_remote_snapshot(Some(&snap(body)), Some(revision)));
+        machine
+    }
+
+    #[test]
+    fn fetch_racing_send_clear_never_repastes_acknowledged_draft() {
+        let mut machine = DraftSyncMachine::new();
+        machine.mark_initialized_empty(None);
+        assert_eq!(
+            machine.record_local_edit(snap("ship it"), 0),
+            DraftScheduleAction::ScheduleTimerMs(DRAFT_DEBOUNCE_MS)
+        );
+        assert_eq!(machine.on_timer_fired(), Some(snap("ship it")));
+        assert_eq!(machine.on_save_ack(&snap("ship it"), Some(5)), None);
+
+        let send = machine.begin_send_clear();
+        assert!(!machine.apply_remote_snapshot(Some(&snap("ship it")), Some(5)));
+        assert!(machine.local().is_empty());
+
+        assert!(machine.finish_send_clear(send, None));
+        assert!(!machine.apply_remote_snapshot(Some(&snap("ship it")), Some(5)));
+        assert!(machine.local().is_empty());
+
+        assert!(machine.apply_remote_snapshot(Some(&snap("from phone")), Some(6)));
+        assert_eq!(machine.local(), &snap("from phone"));
+    }
+
+    #[test]
+    fn fetch_racing_detached_put_cleanup_never_repastes_late_saved_draft() {
+        let mut machine = synced_machine("ship", 5);
+        assert_eq!(
+            machine.record_local_edit(snap("ship it"), 0),
+            DraftScheduleAction::ScheduleTimerMs(DRAFT_DEBOUNCE_MS)
+        );
+        assert_eq!(machine.on_timer_fired(), Some(snap("ship it")));
+
+        let send = machine.begin_send_clear();
+        let detached_put = machine.track_pending_clear();
+        assert!(!machine.apply_remote_snapshot(Some(&snap("ship it")), Some(6)));
+
+        assert!(!machine.finish_send_clear(send, None));
+        assert!(!machine.apply_remote_snapshot(Some(&snap("ship it")), Some(6)));
+
+        assert!(machine.finish_send_clear(detached_put, Some(6)));
+        assert!(!machine.apply_remote_snapshot(Some(&snap("ship it")), Some(6)));
+        assert!(machine.local().is_empty());
+
+        assert!(machine.apply_remote_snapshot(Some(&snap("from phone")), Some(8)));
+    }
+
+    #[test]
+    fn plain_clear_rejects_cleared_revision() {
+        let mut machine = synced_machine("done", 3);
+        machine.mark_cleared();
+        assert!(!machine.apply_remote_snapshot(Some(&snap("done")), Some(3)));
+        assert!(machine.apply_remote_snapshot(Some(&snap("next")), Some(4)));
+    }
+
+    #[test]
+    fn switching_target_mid_send_leaves_new_target_unaffected() {
+        let mut machine = synced_machine("sent in a", 9);
+        let send_in_a = machine.begin_send_clear();
+        machine.reset();
+        assert!(machine.apply_remote_snapshot(Some(&snap("draft in b")), Some(1)));
+
+        let send_in_b = machine.begin_send_clear();
+        assert!(!machine.finish_send_clear(send_in_a, Some(9)));
+        assert!(!machine.apply_remote_snapshot(Some(&snap("draft in b")), Some(2)));
+        assert!(machine.finish_send_clear(send_in_b, None));
+        assert!(machine.apply_remote_snapshot(Some(&snap("newer in b")), Some(3)));
+    }
+
+    #[test]
+    fn save_conflict_against_sent_draft_keeps_local_text_and_never_repastes() {
+        let mut emptied = synced_machine("sent", 5);
+        let emptied_send = emptied.begin_send_clear();
+        assert_eq!(
+            emptied.on_save_conflict(Some(&snap("sent")), Some(6), true),
+            ConflictResolution::Synced
+        );
+        assert!(emptied.local().is_empty());
+        assert!(emptied.finish_send_clear(emptied_send, None));
+
+        let mut restored = synced_machine("sent", 5);
+        let restored_send = restored.begin_send_clear();
+        assert_eq!(
+            restored.record_local_edit(snap("sent"), 0),
+            DraftScheduleAction::ScheduleTimerMs(DRAFT_DEBOUNCE_MS)
+        );
+        assert_eq!(restored.flush_now(), Some(snap("sent")));
+        assert_eq!(
+            restored.on_save_conflict(Some(&snap("sent")), Some(6), true),
+            ConflictResolution::RetryLocal(snap("sent"))
+        );
+        assert!(restored.finish_send_clear(restored_send, None));
     }
 
     #[test]

@@ -23,12 +23,12 @@ use crate::draft_sync::{
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
     IconAlertCircle, IconChevronDown, IconClock, IconClose, IconMic, IconPaperclip, IconPause,
-    IconQuote, IconSendHorizontal, IconSlidersHorizontal, IconStop, IconZap,
+    IconQuote, IconSendHorizontal, IconStop, IconZap,
 };
 use crate::manager::dictate::{DictatePhase, ManagerDictation, format_elapsed};
 use crate::manager::pickers::{
-    EffortMeter, EffortPickerPopover, ModelPickerPopover, custom_model_dto, effort_label,
-    effort_short_label,
+    EffortMeter, EffortPickerPopover, ModelPickerPopover, custom_model_dto, effort_dial_spec,
+    effort_label, effort_short_label,
 };
 use crate::manager::slash_commands::{
     SLASH_COMMAND_BUSY_ERROR, SlashCommandPopover, SlashMenuDomIds, active_slash_query,
@@ -1878,14 +1878,22 @@ fn EffortTriggerButton(
                 class=move || trigger_class(signals.open_popover.get() == ComposerPopover::Effort)
                 on:click=move |_| on_toggle.run(())
             >
-                {move || view! { <EffortMeter level=signals.selected_effort.get().rank() /> }}
+                {move || {
+                    let effort = signals.selected_effort.get();
+                    let spec = active_model.with(|m| {
+                        let supported = m
+                            .as_ref()
+                            .map_or(&[][..], |item| item.supported_efforts.as_slice());
+                        effort_dial_spec(effort, supported)
+                    });
+                    view! { <EffortMeter spec=spec /> }
+                }}
                 <span class="text-[12.5px] font-medium text-text max-sm:hidden">
                     {move || effort_label(signals.selected_effort.get())}
                 </span>
                 <span class="hidden max-sm:inline text-[12px] font-medium text-text">
                     {move || effort_short_label(signals.selected_effort.get())}
                 </span>
-                <IconSlidersHorizontal class="!w-[13px] !h-[13px] text-text-muted flex-none max-sm:hidden" />
                 <IconChevronDown class="!w-[13px] !h-[13px] text-text-muted flex-none" />
             </button>
             <Show when=move || signals.open_popover.get() == ComposerPopover::Effort>

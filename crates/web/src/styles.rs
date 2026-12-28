@@ -28,9 +28,28 @@ impl RimTone {
 
 pub const ISLAND: &str = "rounded-[14px] bg-glass-fill backdrop-blur-2xl shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border),0_20px_50px_-18px_var(--shade)]";
 
-pub const POP_SHEET: &str = "bs-glass-sheet motion-safe:animate-rise";
+pub const GLASS_CHASSIS: &str = "rounded-[14px] overflow-hidden [--scroll-fade-bg:var(--dock-fill-solid)] bg-[linear-gradient(180deg,var(--dock-top)_0%,var(--dock-fill)_100%)] backdrop-blur-[28px] shadow-[inset_0_1px_0_0_var(--dock-specular),inset_0_0_0_1px_var(--dock-border),0_18px_44px_-22px_var(--shade)]";
 
-pub const GLASS_SHEET: &str = "bs-glass-sheet";
+pub const GLASS_SHEET: &str = "rounded-[14px] bg-glass-sheet backdrop-blur-2xl [--scroll-fade-bg:var(--glass-sheet-solid)] shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border),0_22px_54px_-18px_var(--shade)]";
+
+pub const POP_SHEET: &str = "rounded-[14px] bg-glass-sheet backdrop-blur-2xl [--scroll-fade-bg:var(--glass-sheet-solid)] shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border),0_22px_54px_-18px_var(--shade)] motion-safe:animate-rise";
+
+pub const HSCROLL_ROW: &str = "relative flex items-center flex-nowrap overflow-x-auto overflow-y-hidden [-webkit-overflow-scrolling:touch] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden flex-none cursor-grab";
+
+pub const SCROLL_WELL: &str = "group/scroll relative flex flex-col min-h-0";
+
+pub const SCROLL_INNER: &str = "overflow-y-auto overscroll-contain min-h-0 [scrollbar-width:thin] [scrollbar-color:var(--border-strong)_transparent]";
+
+pub const SCROLL_FADE: &str = "pointer-events-none absolute inset-x-0 bottom-0 h-6 opacity-[0.94] motion-safe:transition-opacity motion-safe:duration-150 bg-[linear-gradient(to_bottom,transparent,var(--scroll-fade-bg,var(--dock-fill-solid)))] data-[scroll-fade=false]:opacity-0 group-data-[scroll-fade=false]/scroll:opacity-0";
+
+pub const PROGRESS_RAIL: &str =
+    "relative w-full h-[1.5px] bg-divider overflow-hidden [--rail-tone:var(--info)]";
+
+pub const PROGRESS_RAIL_STRIP: &str = "absolute left-2.5 right-2.5 bottom-[1.5px] h-[1px] w-auto rounded-full pointer-events-none overflow-hidden [--rail-tone:var(--info)] bg-[color-mix(in_oklch,var(--rail-tone)_16%,transparent)]";
+
+pub const PROGRESS_BAR_DETERMINATE: &str = "after:content-[''] after:block after:h-full after:w-[var(--progress,0%)] after:bg-[linear-gradient(90deg,color-mix(in_oklch,var(--rail-tone)_45%,transparent),var(--rail-tone))] motion-safe:after:transition-[width] motion-safe:after:duration-[260ms] motion-safe:after:ease-[cubic-bezier(0.2,0.8,0.2,1)]";
+
+pub const PROGRESS_BAR_INDETERMINATE: &str = "after:content-[''] after:block after:h-full after:w-[58%] after:bg-[linear-gradient(90deg,transparent_0%,color-mix(in_oklch,var(--rail-tone)_32%,transparent)_24%,color-mix(in_oklch,var(--rail-tone)_82%,transparent)_50%,color-mix(in_oklch,var(--rail-tone)_32%,transparent)_76%,transparent_100%)] motion-safe:after:animate-rail-sweep motion-reduce:after:w-full motion-reduce:after:opacity-40";
 
 pub const STAGE_CARD: &str = "w-[min(460px,100%)] p-7 max-md:p-5 rounded-2xl bg-surface/80 shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border),0_12px_36px_-20px_var(--shade)] flex flex-col items-center text-center gap-2.5";
 

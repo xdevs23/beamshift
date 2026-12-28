@@ -19,7 +19,7 @@ use crate::session_import::logic::{
     primary_import_cta, session_display_title, short_session_id,
 };
 use crate::session_import::{BTN_QUIET_BASE, SEG_BTN, SEG_WELL};
-use crate::styles::RimTone;
+use crate::styles::{RimTone, SCROLL_FADE, SCROLL_INNER, SCROLL_WELL};
 
 const DETAIL_PANE: &str = "flex flex-col min-h-0";
 const DETAIL_PANE_HIDDEN_MOBILE: &str = "flex flex-col min-h-0 max-md:hidden";
@@ -183,10 +183,11 @@ fn SelectedSessionDetail(
             </div>
         </div>
 
-        <div node_ref=well_ref class="bs-scroll-well" data-scroll-fade="false">
+        <div node_ref=well_ref class=SCROLL_WELL data-scroll-fade="false">
             <div
                 node_ref=scroller_ref
-                class="bs-scroll-inner"
+                class=SCROLL_INNER
+                data-scroll-inner="true"
                 on:scroll=move |_| sync_scroll_fade_refs(well_ref, scroller_ref)
             >
                 <div class="px-[18px] pt-[14px] pb-6 flex flex-col gap-[14px]">
@@ -292,7 +293,7 @@ fn SelectedSessionDetail(
                     />
                 </div>
             </div>
-            <div class="bs-scroll-fade" aria-hidden="true"></div>
+            <div class=SCROLL_FADE aria-hidden="true"></div>
         </div>
 
         <footer class=DETAIL_FOOTER>

@@ -14,7 +14,7 @@ use leptos::prelude::*;
 use crate::dom_events::update_rim_pointer;
 use crate::icons::{IconPlus, IconSearch};
 use crate::settings::{SettingsCtx, SettingsErrorBanner, SettingsProgressRail, tw};
-use crate::styles::RimTone;
+use crate::styles::{HSCROLL_ROW, RimTone, SCROLL_WELL};
 
 use form::CustomModelForm;
 use logic::{HarnessFilter, count_enabled_models, filter_models};
@@ -57,8 +57,8 @@ pub(super) fn ModelsPanel(ctx: SettingsCtx) -> impl IntoView {
 
             <SettingsProgressRail active=busy />
 
-            <div class="bs-scroll-well">
-                <div class=tw::SETTINGS_INSPECTOR_BODY>
+            <div class=SCROLL_WELL>
+                <div class=tw::SETTINGS_INSPECTOR_BODY data-scroll-inner="true">
                     <SettingsErrorBanner error=state.error() class="max-w-[740px]" />
                     <ModelsRetryRow state=state />
 
@@ -266,7 +266,7 @@ fn ModelsFilterBar(state: ModelsPanelState) -> impl IntoView {
     let search_field_class = format!("{} w-full sm:w-[210px]", tw::SEARCH_FIELD);
     view! {
         <div class="flex items-center justify-between gap-2 flex-wrap max-w-[740px]">
-            <div class="board-hscroll-row min-w-0 flex-1">
+            <div class=format!("{HSCROLL_ROW} min-w-0 flex-1")>
                 <div class=tw::SEG_WELL role="tablist" aria-label="Filter models by harness">
                     <button
                         type="button"

@@ -40,7 +40,7 @@ use crate::staged_attachments::{
     send_block_reason,
 };
 use crate::staged_attachments_ui::{ComposerDropOverlay, StagedAttachmentStrip};
-use crate::styles::RimTone;
+use crate::styles::{PROGRESS_BAR_INDETERMINATE, PROGRESS_RAIL_STRIP, RimTone};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposerPopover {
@@ -1297,7 +1297,10 @@ fn DictationLiveBanner(
                             >
                                 <IconClose class="!w-3 !h-3 [stroke-width:2]" />
                             </button>
-                            <div class="bs-progress-rail is-strip is-indeterminate" aria-hidden="true"></div>
+                            <div
+                                class=format!("{PROGRESS_RAIL_STRIP} {PROGRESS_BAR_INDETERMINATE}")
+                                aria-hidden="true"
+                            ></div>
                         </div>
                     </div>
                 }

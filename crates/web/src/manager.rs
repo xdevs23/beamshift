@@ -147,7 +147,7 @@ use crate::sidepane::SidepaneCtx;
 use crate::staged_attachments::{
     StagedAttachmentController, StagedSendAttachments, send_block_reason,
 };
-use crate::styles::{BTN, POP_SHEET, RimTone};
+use crate::styles::{BTN, POP_SHEET, PROGRESS_BAR_INDETERMINATE, PROGRESS_RAIL, RimTone};
 use crate::url_state::{
     BoardItem, ChatRouteTarget, Stage, UrlState, normalize_expanded_keys, sync_hash_set_with_url,
     sync_signal_with_url,
@@ -186,7 +186,7 @@ pub(in crate::manager) fn ScrollToLatestButton(
                 type="button"
                 aria-label="Scroll to bottom"
                 class=format!(
-                    "{POP_SHEET} absolute bottom-3 left-1/2 -translate-x-1/2 z-[25] h-8 px-3 rounded-full inline-flex items-center gap-1.5 text-[12px] font-medium text-text hover:text-text-strong cursor-pointer transition-colors"
+                    "{POP_SHEET} absolute bottom-3 left-1/2 -translate-x-1/2 z-[25] h-8 px-3 !rounded-full inline-flex items-center gap-1.5 text-[12px] font-medium text-text hover:text-text-strong cursor-pointer transition-colors"
                 )
                 on:click=move |event| {
                     event.stop_propagation();
@@ -7363,7 +7363,7 @@ fn ScrollableThreadPane(
                                                     aria-live="polite"
                                                 >
                                                     <div
-                                                        class="w-full bs-progress-rail is-indeterminate rounded-full"
+                                                        class=format!("{PROGRESS_RAIL} {PROGRESS_BAR_INDETERMINATE} w-full rounded-full")
                                                         aria-hidden="true"
                                                     ></div>
                                                     <span class="bs-shimmer-live text-[12px] font-medium">
@@ -7537,7 +7537,10 @@ fn ChatLoadingState() -> impl IntoView {
                     <span class="w-[86%] h-2.5 rounded-full bg-hover motion-safe:animate-pulse"></span>
                     <span class="w-[68%] h-2.5 rounded-full bg-hover motion-safe:animate-pulse"></span>
                 </div>
-                <div class="bs-progress-rail is-indeterminate rounded-full" aria-hidden="true"></div>
+                <div
+                    class=format!("{PROGRESS_RAIL} {PROGRESS_BAR_INDETERMINATE} rounded-full")
+                    aria-hidden="true"
+                ></div>
                 <span class="bs-shimmer-live text-[12.5px] font-medium">"Loading chat…"</span>
             </div>
         </div>

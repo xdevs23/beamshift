@@ -14,7 +14,10 @@ use crate::icons::{
 };
 use crate::live_clock::use_live_clock;
 use crate::scroll_fade::{install_scroll_fade_observer, sync_scroll_fade_refs};
-use crate::styles::RimTone;
+use crate::styles::{
+    GLASS_SHEET, PROGRESS_BAR_DETERMINATE, PROGRESS_BAR_INDETERMINATE, PROGRESS_RAIL, RimTone,
+    SCROLL_FADE, SCROLL_INNER, SCROLL_WELL,
+};
 
 use super::GitPanelCtx;
 use super::diff_view::GitDiffPane;
@@ -27,7 +30,7 @@ use super::model::{
 
 const MOBILE_DRAWER_BREAKPOINT_PX: f64 = 820.0;
 
-const DRAWER_BASE_CLASS: &str = "bs-glass-sheet fixed top-3 right-3 bottom-16 !rounded-[16px] flex flex-col overflow-hidden motion-safe:transition-[width] motion-safe:duration-[190ms] motion-safe:ease-[cubic-bezier(0.2,0.8,0.2,1)] motion-reduce:transition-none max-[820px]:top-[calc(var(--mobile-top-bar-h)+6px)] max-[820px]:right-2 max-[820px]:left-2 max-[820px]:bottom-[calc(8px+env(safe-area-inset-bottom,0px))] max-[820px]:w-auto !shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong),0_28px_72px_-18px_var(--shade)] focus:outline-none";
+const DRAWER_BASE_CLASS: &str = "fixed top-3 right-3 bottom-16 !rounded-[16px] flex flex-col overflow-hidden motion-safe:transition-[width] motion-safe:duration-[190ms] motion-safe:ease-[cubic-bezier(0.2,0.8,0.2,1)] motion-reduce:transition-none max-[820px]:top-[calc(var(--mobile-top-bar-h)+6px)] max-[820px]:right-2 max-[820px]:left-2 max-[820px]:bottom-[calc(8px+env(safe-area-inset-bottom,0px))] max-[820px]:w-auto !shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong),0_28px_72px_-18px_var(--shade)] focus:outline-none";
 
 const SEARCH_FIELD_CLASS: &str = "inline-flex items-center gap-1.5 w-full h-[28px] px-2.5 max-md:min-h-11 max-md:h-auto [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:h-auto rounded-[7px] bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--border)] focus-within:shadow-[inset_0_0_0_1px_var(--focus)] motion-safe:transition-shadow motion-safe:duration-150 motion-reduce:transition-none";
 
@@ -112,7 +115,7 @@ pub fn GitDrawer(ctx: GitPanelCtx) -> impl IntoView {
                         } else {
                             "w-[min(1040px,calc(100vw-24px))]"
                         };
-                        format!("{DRAWER_BASE_CLASS} {width_cls}")
+                        format!("{GLASS_SHEET} {DRAWER_BASE_CLASS} {width_cls}")
                     }
                     on:click=move |event| event.stop_propagation()
                 >
@@ -428,9 +431,9 @@ fn GitSyncProgressRail(ctx: GitPanelCtx) -> impl IntoView {
         <div
             class=move || {
                 if busy.get() {
-                    "bs-progress-rail is-indeterminate flex-none"
+                    format!("{PROGRESS_RAIL} {PROGRESS_BAR_INDETERMINATE} flex-none")
                 } else {
-                    "bs-progress-rail flex-none"
+                    format!("{PROGRESS_RAIL} {PROGRESS_BAR_DETERMINATE} flex-none")
                 }
             }
             aria-hidden="true"
@@ -727,17 +730,18 @@ fn GitFileRail(ctx: GitPanelCtx, is_compact: Memo<bool>) -> impl IntoView {
 
             <div
                 node_ref=well_ref
-                class="bs-scroll-well flex-1 min-h-0"
+                class=format!("{SCROLL_WELL} flex-1 min-h-0")
                 data-scroll-fade="false"
             >
                 <div
                     node_ref=scroller_ref
-                    class="bs-scroll-inner flex-1 px-2 pb-3 flex flex-col gap-2"
+                    class=format!("{SCROLL_INNER} flex-1 px-2 pb-3 flex flex-col gap-2")
+                    data-scroll-inner="true"
                     on:scroll=move |_| sync_scroll_fade_refs(well_ref, scroller_ref)
                 >
                     <GitFileRailContent ctx=ctx />
                 </div>
-                <div class="bs-scroll-fade" aria-hidden="true"></div>
+                <div class=SCROLL_FADE aria-hidden="true"></div>
             </div>
         </div>
     }

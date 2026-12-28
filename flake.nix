@@ -358,7 +358,6 @@
           fileset = fs.unions [
             ./crates/web/index.html
             ./crates/web/style.css
-            ./crates/web/styles
             ./crates/web/lucide-icons.json
             ./crates/web/src
           ];

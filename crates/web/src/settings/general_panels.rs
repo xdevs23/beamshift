@@ -14,7 +14,7 @@ use crate::api;
 use crate::dom_events::update_rim_pointer;
 use crate::harness_auth::HarnessAuthCtx;
 use crate::settings::{SettingsCtx, SettingsErrorBanner, SettingsProgressRail, tw};
-use crate::styles::RimTone;
+use crate::styles::{RimTone, SCROLL_WELL};
 use crate::theme::ThemeMode;
 
 const CHECK_AUTH_BTN: &str = "inline-flex items-center gap-1.5 h-[26px] [@media(max-width:820px),(pointer:coarse)]:min-h-11 [@media(max-width:820px),(pointer:coarse)]:h-auto px-2 [@media(max-width:820px),(pointer:coarse)]:px-3 rounded-md text-[11.5px] [@media(max-width:820px),(pointer:coarse)]:text-[12.5px] font-medium whitespace-nowrap text-text-muted hover:text-text-strong hover:bg-hover cursor-pointer transition-[background-color,color,box-shadow] duration-150 motion-reduce:transition-none focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
@@ -40,8 +40,8 @@ pub(super) fn AppearancePanel(ctx: SettingsCtx) -> impl IntoView {
             <div class=tw::SETTINGS_INSPECTOR_HEAD>
                 <h2 class="font-display m-0 text-[16px] font-[650] text-text-strong">"Appearance"</h2>
             </div>
-            <div class="bs-scroll-well">
-                <div class=tw::SETTINGS_INSPECTOR_BODY>
+            <div class=SCROLL_WELL>
+                <div class=tw::SETTINGS_INSPECTOR_BODY data-scroll-inner="true">
                     <div class="flex flex-col gap-1 max-w-[620px]">
                         <div
                             class=tw::SETTINGS_ROW
@@ -165,8 +165,8 @@ pub(super) fn HarnessesPanel(ctx: SettingsCtx) -> impl IntoView {
 
             <SettingsProgressRail active=any_busy />
 
-            <div class="bs-scroll-well">
-                <div class=tw::SETTINGS_INSPECTOR_BODY>
+            <div class=SCROLL_WELL>
+                <div class=tw::SETTINGS_INSPECTOR_BODY data-scroll-inner="true">
                     <SettingsErrorBanner error=error class="max-w-[620px]" />
 
                     <div class="flex flex-col gap-1 max-w-[620px]">

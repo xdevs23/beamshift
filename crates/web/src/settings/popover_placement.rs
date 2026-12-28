@@ -240,7 +240,7 @@ fn measure_element_placement(
         right: viewport_w,
         bottom: viewport_h,
     };
-    if let Ok(Some(scroll_container)) = anchor.closest(".bs-scroll-inner") {
+    if let Ok(Some(scroll_container)) = anchor.closest("[data-scroll-inner]") {
         let scroll_rect = client_area_rect(&scroll_container);
         if scroll_rect.is_valid() {
             bounds = bounds.intersect(scroll_rect);
@@ -273,7 +273,7 @@ impl PopoverListenersGuard {
         {
             listeners.push(listener);
         }
-        if let Ok(Some(scroll_container)) = anchor.closest(".bs-scroll-inner")
+        if let Ok(Some(scroll_container)) = anchor.closest("[data-scroll-inner]")
             && let Some(listener) =
                 AttachedEventListener::attach(scroll_container.into(), "scroll", &callback)
         {

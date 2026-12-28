@@ -21,7 +21,7 @@ use crate::host_commands::HostCommandsCtx;
 use crate::icons::{IconRadar, IconRefreshCw, IconShield};
 use crate::live_clock::use_live_clock;
 use crate::scroll_restore::{ScrollRestoreAxis, setup_scroll_restore};
-use crate::styles::{BTN, RimTone, STAGE_CARD, STAGE_ICON_BOX};
+use crate::styles::{BTN, GLASS_CHASSIS, RimTone, STAGE_CARD, STAGE_ICON_BOX};
 use crate::url_state::{UrlState, sync_signal_with_url};
 
 use cards::{PendingApprovalsSection, SupervisionAgentsSection};
@@ -423,7 +423,7 @@ fn SupervisionHeader(
     });
 
     view! {
-        <header class="bs-glass-chassis px-4 py-3 max-md:px-3.5 max-md:py-2.5 flex items-center justify-between gap-3 flex-wrap">
+        <header class=format!("{GLASS_CHASSIS} px-4 py-3 max-md:px-3.5 max-md:py-2.5 flex items-center justify-between gap-3 flex-wrap")>
             <div class="flex items-center gap-2.5 min-w-0">
                 <span class="w-8 h-8 rounded-[9px] bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--border)] grid place-items-center text-info flex-none" aria-hidden="true">
                     <IconRadar class="!w-4 !h-4" />

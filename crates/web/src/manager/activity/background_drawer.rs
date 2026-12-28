@@ -7,7 +7,7 @@ use leptos::prelude::*;
 use crate::drawer_shell::setup_modal_drawer_focus_and_keys;
 use crate::icons::{IconClose, IconTerminal};
 use crate::manager::time_format::format_elapsed_ms;
-use crate::styles::{GLASS_SHEET, ICON_BTN};
+use crate::styles::{GLASS_SHEET, ICON_BTN, PROGRESS_BAR_INDETERMINATE, PROGRESS_RAIL};
 
 use super::model::ActivityBackgroundTask;
 
@@ -96,7 +96,10 @@ fn BackgroundDrawerBody(active_task: Memo<Option<ActivityBackgroundTask>>) -> im
                                 </span>
                                 <span class="bs-shimmer-live">"Command running in session\u{2026}"</span>
                             </div>
-                            <div class="bs-progress-rail is-indeterminate rounded-full" aria-hidden="true"></div>
+                            <div
+                                class=format!("{PROGRESS_RAIL} {PROGRESS_BAR_INDETERMINATE} rounded-full")
+                                aria-hidden="true"
+                            ></div>
                         </div>
                     }
                 })

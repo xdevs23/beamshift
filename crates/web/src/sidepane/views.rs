@@ -10,19 +10,20 @@ use crate::board_draft_modal::DraftReviewModal;
 use crate::board_inspector::{EditMilestonePane, EditTaskPane};
 use crate::board_state::BoardMenu;
 use crate::icons::IconPanelLeftOpen;
+use crate::styles::{GLASS_CHASSIS, PROGRESS_BAR_INDETERMINATE, PROGRESS_RAIL};
 
 use super::SidepaneCtx;
 use super::cross_project::CrossProjectStrip;
 use super::state::SidepaneTab;
 use super::tabbar::{QuickNewTaskButton, SidepaneTabBar};
 
-const GLOBAL_SIDEPANE_BASE: &str = "bs-glass-chassis fixed top-[72px] right-[var(--sidepane-gap)] bottom-[var(--sidepane-gap)] w-[var(--sidepane-w)] z-[35] flex flex-col overflow-hidden md:max-lg:top-[calc(var(--mobile-top-bar-h)+8px)] max-md:top-0 max-md:left-0 max-md:right-0 max-md:bottom-[var(--kb-inset,0px)] max-md:w-auto max-md:rounded-none max-md:z-[75] max-md:[background:var(--dock-fill-solid)] max-md:backdrop-blur-none max-md:shadow-none";
+const GLOBAL_SIDEPANE_BASE: &str = "fixed top-[72px] right-[var(--sidepane-gap)] bottom-[var(--sidepane-gap)] w-[var(--sidepane-w)] z-[35] flex flex-col overflow-hidden md:max-lg:top-[calc(var(--mobile-top-bar-h)+8px)] max-md:top-0 max-md:left-0 max-md:right-0 max-md:bottom-[var(--kb-inset,0px)] max-md:w-auto max-md:!rounded-none max-md:z-[75] max-md:[background:var(--dock-fill-solid)] max-md:backdrop-blur-none max-md:shadow-none";
 
 const GLOBAL_SIDEPANE_OPEN: &str = "[transform:translateX(0)] opacity-100 visible pointer-events-auto motion-safe:[transition:transform_200ms_cubic-bezier(0.2,0.8,0.2,1),opacity_180ms_ease,visibility_0ms_linear_0ms]";
 
 const GLOBAL_SIDEPANE_COLLAPSED: &str = "[transform:translateX(calc(100%+24px))] opacity-0 invisible pointer-events-none motion-safe:[transition:transform_200ms_cubic-bezier(0.2,0.8,0.2,1),opacity_180ms_ease,visibility_0ms_linear_200ms]";
 
-const SIDEPANE_DOCK_PILL_BASE: &str = "bs-glass-chassis fixed right-4 bottom-4 z-[42] h-[38px] rounded-[12px] inline-flex items-center gap-2 text-[12.5px] font-[560] text-text-strong cursor-pointer hover:[background:linear-gradient(180deg,var(--dock-popover)_0%,var(--dock-top)_100%)] focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 max-md:hidden [[data-kb=open]_&]:hidden motion-safe:transition-[background-color,transform] motion-safe:duration-[140ms] motion-safe:ease-[ease]";
+const SIDEPANE_DOCK_PILL_BASE: &str = "fixed right-4 bottom-4 z-[42] h-[38px] !rounded-[12px] inline-flex items-center gap-2 text-[12.5px] font-[560] text-text-strong cursor-pointer hover:[background:linear-gradient(180deg,var(--dock-popover)_0%,var(--dock-top)_100%)] focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 max-md:hidden [[data-kb=open]_&]:hidden motion-safe:transition-[background-color,transform] motion-safe:duration-[140ms] motion-safe:ease-[ease]";
 
 #[component]
 pub fn GlobalSidepane(sidepane: SidepaneCtx) -> impl IntoView {
@@ -37,7 +38,7 @@ pub fn GlobalSidepane(sidepane: SidepaneCtx) -> impl IntoView {
                 } else {
                     GLOBAL_SIDEPANE_COLLAPSED
                 };
-                format!("{GLOBAL_SIDEPANE_BASE} {open_cls}")
+                format!("{GLASS_CHASSIS} {GLOBAL_SIDEPANE_BASE} {open_cls}")
             }
             aria-label="Global workspace sidepane"
             aria-hidden=move || if sidepane.is_open() { "false" } else { "true" }
@@ -57,15 +58,16 @@ pub fn GlobalSidepane(sidepane: SidepaneCtx) -> impl IntoView {
         >
             <SidepaneTabBar sidepane=sidepane />
 
-            <div class=move || {
-                if sidepane.is_active_busy() {
-                    "bs-progress-rail is-indeterminate flex-none"
-                } else {
-                    "bs-progress-rail flex-none !bg-transparent"
+            <div
+                class=move || {
+                    if sidepane.is_active_busy() {
+                        format!("{PROGRESS_RAIL} {PROGRESS_BAR_INDETERMINATE} flex-none")
+                    } else {
+                        format!("{PROGRESS_RAIL} flex-none !bg-transparent")
+                    }
                 }
-            }>
-                <div class="bs-progress-fill"></div>
-            </div>
+                aria-hidden="true"
+            ></div>
 
             <CrossProjectStrip sidepane=sidepane />
 
@@ -166,9 +168,9 @@ pub fn SidepaneDockPill(sidepane: SidepaneCtx) -> impl IntoView {
                 type="button"
                 class=move || {
                     if count.get() > 0 {
-                        format!("{SIDEPANE_DOCK_PILL_BASE} px-3")
+                        format!("{GLASS_CHASSIS} {SIDEPANE_DOCK_PILL_BASE} px-3")
                     } else {
-                        format!("{SIDEPANE_DOCK_PILL_BASE} w-[38px] px-0 justify-center")
+                        format!("{GLASS_CHASSIS} {SIDEPANE_DOCK_PILL_BASE} w-[38px] px-0 justify-center")
                     }
                 }
                 title="Open sidepane"

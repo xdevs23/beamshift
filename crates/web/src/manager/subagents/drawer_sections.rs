@@ -19,7 +19,7 @@ use crate::icons::{
 };
 use crate::manager::spine::{ManagerThreadView, SpineCallbacks, SpineUiState};
 use crate::markdown::{MarkdownFileScope, render_markdown};
-use crate::styles::{ICON_BTN, RimTone};
+use crate::styles::{ICON_BTN, PROGRESS_BAR_INDETERMINATE, PROGRESS_RAIL, RimTone};
 
 use super::card::{CompactSubagentCard, CompactSubagentDisplay, SubagentStopButton};
 use super::{
@@ -369,7 +369,10 @@ pub(super) fn DrawerTranscriptSection(
                             <span class="text-review text-center select-none" aria-hidden="true">"\u{273b}"</span>
                             <span class="bs-shimmer-live">"Loading subagent transcript\u{2026}"</span>
                         </div>
-                        <div class="bs-progress-rail is-indeterminate rounded-full" aria-hidden="true"></div>
+                        <div
+                            class=format!("{PROGRESS_RAIL} {PROGRESS_BAR_INDETERMINATE} rounded-full")
+                            aria-hidden="true"
+                        ></div>
                     </div>
                 }
             >

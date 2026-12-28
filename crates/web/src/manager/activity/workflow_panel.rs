@@ -10,6 +10,10 @@ use web_sys::{HtmlElement, KeyboardEvent};
 use crate::icons::IconCheck;
 use crate::manager::subagents::CompactSubagentCard;
 use crate::scroll_fade::{install_scroll_fade_observer, sync_scroll_fade_refs};
+use crate::styles::{
+    PROGRESS_BAR_DETERMINATE, PROGRESS_BAR_INDETERMINATE, PROGRESS_RAIL, SCROLL_FADE, SCROLL_INNER,
+    SCROLL_WELL,
+};
 
 use super::model::{ActivitySubagentItem, ActivityWorkflow};
 
@@ -128,9 +132,9 @@ fn WorkflowSwitcherTab(
                         cur.as_ref().is_some_and(|item| item.progress_pct() == 0)
                     });
                     if indeterminate {
-                        "bs-progress-rail is-indeterminate !absolute left-2 right-2 bottom-[1.5px] !w-auto rounded-full"
+                        format!("{PROGRESS_RAIL} {PROGRESS_BAR_INDETERMINATE} !absolute left-2 right-2 bottom-[1.5px] !w-auto rounded-full")
                     } else {
-                        "bs-progress-rail !absolute left-2 right-2 bottom-[1.5px] !w-auto rounded-full"
+                        format!("{PROGRESS_RAIL} {PROGRESS_BAR_DETERMINATE} !absolute left-2 right-2 bottom-[1.5px] !w-auto rounded-full")
                     }
                 }
                 style=move || {
@@ -338,9 +342,9 @@ fn WorkflowPhaseStepper(
                     let indeterminate = active_workflow
                         .with(|cur| cur.as_ref().is_some_and(|wf| wf.progress_pct() == 0));
                     if indeterminate {
-                        "bs-progress-rail is-indeterminate flex-none"
+                        format!("{PROGRESS_RAIL} {PROGRESS_BAR_INDETERMINATE} flex-none")
                     } else {
-                        "bs-progress-rail flex-none"
+                        format!("{PROGRESS_RAIL} {PROGRESS_BAR_DETERMINATE} flex-none")
                     }
                 }
                 style=move || {
@@ -381,12 +385,13 @@ fn WorkflowPhaseAgentsPanel(
             role="tabpanel"
             aria-labelledby=move || active_phase_tab_id.get()
             node_ref=well_ref
-            class="bs-scroll-well flex-[0_1_auto]"
+            class=format!("{SCROLL_WELL} flex-[0_1_auto]")
             data-scroll-fade="false"
         >
             <div
                 node_ref=scroller_ref
-                class="bs-scroll-inner flex-[0_1_auto]"
+                class=format!("{SCROLL_INNER} flex-[0_1_auto]")
+                data-scroll-inner="true"
                 on:scroll=move |_| sync_scroll_fade_refs(well_ref, scroller_ref)
             >
                 <div class=grid_cls>
@@ -415,7 +420,7 @@ fn WorkflowPhaseAgentsPanel(
                     </For>
                 </div>
             </div>
-            <div class="bs-scroll-fade" aria-hidden="true"></div>
+            <div class=SCROLL_FADE aria-hidden="true"></div>
         </div>
     }
 }

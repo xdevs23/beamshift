@@ -5,6 +5,7 @@ use leptos::prelude::*;
 use web_sys::HtmlElement;
 
 use crate::icons::{IconBot, IconChevronDown, IconGitFork, IconTerminal};
+use crate::styles::{PROGRESS_BAR_DETERMINATE, PROGRESS_BAR_INDETERMINATE, PROGRESS_RAIL_STRIP};
 
 use super::model::{
     ActivityBackgroundTask, ActivityConcern, ActivitySubagentItem, ActivityWorkflow,
@@ -120,7 +121,10 @@ fn SubagentsStripSegment(
             <span class=move || caret_class(expanded.get()) aria-hidden="true">
                 <IconChevronDown class="!w-3.5 !h-3.5" />
             </span>
-            <span class="bs-progress-rail is-strip is-indeterminate" aria-hidden="true"></span>
+            <span
+                class=format!("{PROGRESS_RAIL_STRIP} {PROGRESS_BAR_INDETERMINATE}")
+                aria-hidden="true"
+            ></span>
         </button>
     }
 }
@@ -197,9 +201,9 @@ fn WorkflowsStripSegment(
             <span
                 class=move || {
                     if summary.with(|cur| cur.indeterminate) {
-                        "bs-progress-rail is-strip is-indeterminate"
+                        format!("{PROGRESS_RAIL_STRIP} {PROGRESS_BAR_INDETERMINATE}")
                     } else {
-                        "bs-progress-rail is-strip"
+                        format!("{PROGRESS_RAIL_STRIP} {PROGRESS_BAR_DETERMINATE}")
                     }
                 }
                 style=move || format!("--progress: {}%;", summary.with(|cur| cur.pct))
@@ -248,7 +252,7 @@ fn BackgroundStripSegment(
                 <IconChevronDown class="!w-3.5 !h-3.5" />
             </span>
             <span
-                class="bs-progress-rail is-strip is-indeterminate is-review"
+                class=format!("{PROGRESS_RAIL_STRIP} {PROGRESS_BAR_INDETERMINATE} [--rail-tone:var(--review)]")
                 aria-hidden="true"
             ></span>
         </button>

@@ -12,8 +12,13 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{Event, EventTarget, HtmlElement, MouseEvent, PointerEvent, ResizeObserver};
 
 use crate::dom_events::AttachedEventListener;
+use crate::styles::HSCROLL_ROW;
 
 const DRAG_THRESHOLD_PX: i32 = 4;
+
+const FADE_RIGHT_CLASS: &str = "[-webkit-mask-image:linear-gradient(to_right,black_0,black_calc(100%-28px),transparent_100%)] [mask-image:linear-gradient(to_right,black_0,black_calc(100%-28px),transparent_100%)]";
+const FADE_LEFT_CLASS: &str = "[-webkit-mask-image:linear-gradient(to_right,transparent_0,black_22px,black_100%)] [mask-image:linear-gradient(to_right,transparent_0,black_22px,black_100%)]";
+const FADE_BOTH_CLASS: &str = "[-webkit-mask-image:linear-gradient(to_right,transparent_0,black_22px,black_calc(100%-28px),transparent_100%)] [mask-image:linear-gradient(to_right,transparent_0,black_22px,black_calc(100%-28px),transparent_100%)]";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum ScrollFade {
@@ -28,9 +33,9 @@ impl ScrollFade {
     const fn class_name(self) -> &'static str {
         match self {
             Self::None => "",
-            Self::Right => "fade-right",
-            Self::Left => "fade-left",
-            Self::Both => "fade-both",
+            Self::Right => FADE_RIGHT_CLASS,
+            Self::Left => FADE_LEFT_CLASS,
+            Self::Both => FADE_BOTH_CLASS,
         }
     }
 }
@@ -443,9 +448,13 @@ pub fn HorizontalPillStrip(
             aria-label=aria_label
             aria-labelledby=aria_labelledby
             class=move || {
-                let drag_cls = if dragging.get() { "is-dragging" } else { "" };
+                let drag_cls = if dragging.get() {
+                    "!cursor-grabbing select-none"
+                } else {
+                    ""
+                };
                 let fade_cls = fade.get().class_name();
-                format!("board-hscroll-row {class} {fade_cls} {drag_cls}")
+                format!("{HSCROLL_ROW} {class} {fade_cls} {drag_cls}")
             }
             on:scroll=move |_| controller.sync_fade()
             on:pointerdown=move |event: PointerEvent| controller.on_pointerdown(&event)
@@ -455,7 +464,7 @@ pub fn HorizontalPillStrip(
             on:lostpointercapture=move |event: PointerEvent| controller.cancel_drag(Some(event.pointer_id()))
             on:click:capture=move |event: MouseEvent| controller.on_click_capture(&event)
         >
-            <div node_ref=content_ref class="board-hscroll-content">
+            <div node_ref=content_ref class="flex items-center flex-nowrap gap-1.5 flex-none">
                 {children()}
             </div>
         </div>

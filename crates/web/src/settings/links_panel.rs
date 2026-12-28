@@ -27,14 +27,14 @@ use crate::settings::{
     ConfirmAction, MintedLinkSecret, SettingsCtx, SettingsErrorBanner, SettingsPopover,
     SettingsProgressRail, SettingsSection, flash_saved_indicator,
 };
-use crate::styles::RimTone;
+use crate::styles::{HSCROLL_ROW, RimTone, SCROLL_WELL};
 
 const SETTINGS_SPLIT: &str = "flex-auto min-h-0 flex overflow-hidden";
 const SETTINGS_SUBLIST: &str = "flex-none w-[clamp(276px,29vw,326px)] border-r border-divider flex flex-col min-h-0 max-[820px]:w-full max-[820px]:border-r-0";
 const SETTINGS_SUBLIST_MOBILE_HIDDEN: &str = "flex-none w-[clamp(276px,29vw,326px)] border-r border-divider flex flex-col min-h-0 max-[820px]:w-full max-[820px]:border-r-0 max-[820px]:hidden";
 const SETTINGS_SUBLIST_TOOLBAR_STACKED: &str =
     "flex-none p-2.5 border-b border-divider flex flex-col items-stretch justify-between gap-2";
-const SETTINGS_SUBLIST_ITEMS: &str = "bs-scroll-inner flex-auto min-h-0 overflow-y-auto overscroll-contain p-2 flex flex-col gap-[3px] [scrollbar-width:thin]";
+const SETTINGS_SUBLIST_ITEMS: &str = "flex-auto min-h-0 overflow-y-auto overscroll-contain p-2 flex flex-col gap-[3px] [scrollbar-width:thin] [scrollbar-color:var(--border-strong)_transparent]";
 const SETTINGS_ITEM_ROW: &str = "bs-rim-row w-full py-[9px] px-2.5 rounded-[9px] flex flex-col gap-[3px] text-left cursor-pointer transition-[background-color,box-shadow] duration-[140ms] motion-reduce:transition-none hover:bg-dock-hover aria-[current=true]:bg-dock-active aria-[current=true]:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--dock-active-ring)] focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-[-2px]";
 const SETTINGS_ITEM_TOP: &str = "flex items-center justify-between gap-2";
 const SETTINGS_ITEM_TITLE: &str =
@@ -47,7 +47,7 @@ const SETTINGS_INSPECTOR: &str = "flex-auto min-w-0 min-h-0 flex flex-col overfl
 const SETTINGS_INSPECTOR_MOBILE_HIDDEN: &str =
     "flex-auto min-w-0 min-h-0 flex flex-col overflow-hidden max-[820px]:hidden";
 const SETTINGS_INSPECTOR_HEAD: &str = "flex-none py-3 px-4 border-b border-divider flex items-center justify-between gap-2.5 flex-wrap";
-const SETTINGS_INSPECTOR_BODY: &str = "bs-scroll-inner flex-auto min-h-0 overflow-y-auto overscroll-contain pt-3.5 px-[18px] pb-5 max-[820px]:pb-[calc(20px+env(safe-area-inset-bottom,0px))] flex flex-col gap-3 [scrollbar-width:thin] [&>*]:shrink-0";
+const SETTINGS_INSPECTOR_BODY: &str = "flex-auto min-h-0 overflow-y-auto overscroll-contain pt-3.5 px-[18px] pb-5 max-[820px]:pb-[calc(20px+env(safe-area-inset-bottom,0px))] flex flex-col gap-3 [scrollbar-width:thin] [scrollbar-color:var(--border-strong)_transparent] [&>*]:shrink-0";
 const SETTINGS_MOBILE_BACK: &str = "hidden max-[820px]:inline-flex items-center gap-1.5 h-[30px] pl-1.5 pr-2 rounded-[7px] text-[12.2px] font-[540] text-text-muted self-start cursor-pointer transition-[background-color,color] duration-[140ms] motion-reduce:transition-none hover:bg-dock-hover hover:text-text-strong";
 const SETTINGS_BTN: &str = "inline-flex items-center justify-center gap-1.5 h-[30px] px-[11px] rounded-lg text-[12.4px] font-[540] text-text-strong bg-surface-hi cursor-pointer shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] transition-[background-color,opacity] duration-[140ms] motion-reduce:transition-none enabled:hover:bg-active disabled:opacity-45 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
 const SETTINGS_BTN_BACK: &str = "inline-flex items-center justify-center gap-1.5 h-[30px] px-[9px] rounded-lg text-[12.4px] font-[540] text-text-strong bg-surface-hi cursor-pointer shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] transition-[background-color,opacity] duration-[140ms] motion-reduce:transition-none enabled:hover:bg-active disabled:opacity-45 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
@@ -215,7 +215,7 @@ fn LinksSublist(
                         </button>
                     </Show>
                 </div>
-                <div class="board-hscroll-row">
+                <div class=HSCROLL_ROW>
                     <div class=SEG_WELL role="group" aria-label="Filter links by status">
                         {AccessLinkStatusFilter::ALL.into_iter().map(|filter| {
                             view! {
@@ -233,8 +233,8 @@ fn LinksSublist(
                 </div>
             </div>
 
-            <div class="bs-scroll-well">
-                <div class=SETTINGS_SUBLIST_ITEMS>
+            <div class=SCROLL_WELL>
+                <div class=SETTINGS_SUBLIST_ITEMS data-scroll-inner="true">
                     <Show when=move || ctx.links_loading().get() && ctx.links.with(Vec::is_empty)>
                         <div class="p-4 text-center text-[12.4px] bs-shimmer-live">
                             "Loading access links…"
@@ -534,8 +534,8 @@ fn CreateLinkInspector(state: LinksPanelState, has_fallback_link: Memo<bool>) ->
 
         <SettingsProgressRail active=Signal::derive(move || state.mutating.get()) />
 
-        <div class="bs-scroll-well">
-            <div class=SETTINGS_INSPECTOR_BODY>
+        <div class=SCROLL_WELL>
+            <div class=SETTINGS_INSPECTOR_BODY data-scroll-inner="true">
                 <SettingsErrorBanner error=state.error class="max-w-[480px]" />
 
                 <div class="flex flex-col gap-3.5 max-w-[480px]">
@@ -1051,8 +1051,8 @@ fn LinkDetailInspector(
 
         <SettingsProgressRail active=Signal::derive(move || state.mutating.get()) />
 
-        <div class="bs-scroll-well">
-            <div class=SETTINGS_INSPECTOR_BODY>
+        <div class=SCROLL_WELL>
+            <div class=SETTINGS_INSPECTOR_BODY data-scroll-inner="true">
                 <SettingsErrorBanner error=state.error />
 
                 {move || minted_secret.get().map(|secret| {

@@ -27,13 +27,14 @@ use crate::session_import::logic::{
     SessionKey, available_harness_tabs, filter_sessions, finite_f64_to_i64,
     reconcile_harness_filter,
 };
+use crate::styles::{GLASS_SHEET, PROGRESS_BAR_INDETERMINATE, PROGRESS_RAIL};
 use crate::url_state::{UrlImportOverlay, UrlState};
 
 pub(crate) use logic::format_imported_origin_banner;
 
 const MOBILE_MEDIA_QUERY: &str = "(max-width: 767px)";
 const SCRIM: &str = "fixed inset-0 z-[75] bg-[color-mix(in_oklch,var(--canvas)_54%,transparent)] backdrop-blur-[4px] flex items-center justify-center pt-[76px] px-6 pb-7 max-md:p-0 max-md:items-stretch";
-const IMPORT_SHEET: &str = "bs-glass-sheet w-[min(860px,100%)] h-[min(600px,100%)] flex flex-col overflow-hidden max-md:w-full max-md:h-full max-md:rounded-none";
+const IMPORT_SHEET: &str = "w-[min(860px,100%)] h-[min(600px,100%)] flex flex-col overflow-hidden max-md:w-full max-md:h-full max-md:!rounded-none";
 const SPLIT: &str =
     "flex-1 min-h-0 grid grid-cols-[356px_minmax(0,1fr)] max-md:grid-cols-1 overflow-hidden";
 const SHEET_HEAD: &str = "px-[14px] py-3 flex items-center gap-2.5 flex-wrap border-b border-divider flex-none max-md:pt-[max(10px,env(safe-area-inset-top,0px))] max-md:px-3 max-md:pb-2.5 max-md:gap-2";
@@ -587,7 +588,7 @@ pub fn SessionImportModal(ctx: SessionImportCtx) -> impl IntoView {
                     aria-modal="true"
                     aria-labelledby="bs-import-sheet-title"
                     tabindex="-1"
-                    class=IMPORT_SHEET
+                    class=format!("{GLASS_SHEET} {IMPORT_SHEET}")
                     on:click=move |event| event.stop_propagation()
                 >
                     <SessionImportHeader
@@ -599,15 +600,13 @@ pub fn SessionImportModal(ctx: SessionImportCtx) -> impl IntoView {
                     <div
                         class=move || {
                             if state.progress_active.get() {
-                                "bs-progress-rail is-indeterminate"
+                                format!("{PROGRESS_RAIL} {PROGRESS_BAR_INDETERMINATE}")
                             } else {
-                                "bs-progress-rail opacity-0"
+                                format!("{PROGRESS_RAIL} opacity-0")
                             }
                         }
                         aria-hidden="true"
-                    >
-                        <div class="bs-progress-fill"></div>
-                    </div>
+                    ></div>
 
                     <div class=SPLIT>
                         <SessionImportListPane props=state.list_pane_props() />

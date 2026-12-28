@@ -13,7 +13,7 @@ use crate::session_import::logic::{
     ListPaneEmptyState, SessionKey, format_relative_age, group_sessions_by_recency,
     resolve_list_pane_empty_state, session_display_title,
 };
-use crate::styles::RimTone;
+use crate::styles::{RimTone, SCROLL_FADE, SCROLL_INNER, SCROLL_WELL};
 
 const LIST_PANE: &str = "flex flex-col min-h-0 border-r border-divider max-md:border-r-0";
 const LIST_PANE_HIDDEN_MOBILE: &str =
@@ -63,10 +63,11 @@ pub(super) fn SessionImportListPane(props: ListPaneProps) -> impl IntoView {
                 LIST_PANE
             }
         }>
-            <div node_ref=well_ref class="bs-scroll-well" data-scroll-fade="false">
+            <div node_ref=well_ref class=SCROLL_WELL data-scroll-fade="false">
                 <div
                     node_ref=scroller_ref
-                    class="bs-scroll-inner"
+                    class=SCROLL_INNER
+                    data-scroll-inner="true"
                     on:scroll=move |_| sync_scroll_fade_refs(well_ref, scroller_ref)
                 >
                     <div class=LIST_BODY>
@@ -122,7 +123,7 @@ pub(super) fn SessionImportListPane(props: ListPaneProps) -> impl IntoView {
                         }}
                     </div>
                 </div>
-                <div class="bs-scroll-fade" aria-hidden="true"></div>
+                <div class=SCROLL_FADE aria-hidden="true"></div>
             </div>
         </div>
     }

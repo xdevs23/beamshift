@@ -189,7 +189,10 @@ pub fn TaskCardWatermark(task_type: TaskTypeWire) -> impl IntoView {
         return ().into_any();
     }
     view! {
-        <span class="board-card-watermark" aria-hidden="true">
+        <span
+            class="absolute -right-[6px] -bottom-[9px] w-[54px] h-[54px] z-0 pointer-events-none text-[light-dark(color-mix(in_oklch,var(--card-tint)_5.5%,transparent),color-mix(in_oklch,var(--card-tint)_4.5%,transparent))] -rotate-10 origin-center [-webkit-mask-image:linear-gradient(135deg,transparent_20%,black_90%)] [mask-image:linear-gradient(135deg,transparent_20%,black_90%)] motion-safe:transition-[color,transform] motion-safe:duration-200 group-hover/card:text-[color-mix(in_oklch,var(--card-tint)_8.5%,transparent)] group-data-[selected=true]/card:text-[color-mix(in_oklch,var(--card-tint)_8.5%,transparent)] motion-safe:group-hover/card:-rotate-7 motion-safe:group-hover/card:scale-[1.03] motion-safe:group-data-[selected=true]/card:-rotate-7 motion-safe:group-data-[selected=true]/card:scale-[1.03] group-data-[done=true]/card:hidden [&_svg]:w-full [&_svg]:h-full [&_svg]:[stroke-width:1.3]"
+            aria-hidden="true"
+        >
             <TaskTypeIcon task_type=task_type class="!w-full !h-full" />
         </span>
     }

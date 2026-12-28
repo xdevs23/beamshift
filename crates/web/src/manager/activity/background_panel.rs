@@ -7,7 +7,7 @@ use crate::dom_events::update_rim_pointer;
 use crate::icons::{IconChevronRight, IconTerminal};
 use crate::manager::time_format::format_elapsed_ms;
 use crate::scroll_fade::{install_scroll_fade_observer, sync_scroll_fade_refs};
-use crate::styles::RimTone;
+use crate::styles::{RimTone, SCROLL_FADE, SCROLL_INNER, SCROLL_WELL};
 
 use super::filter_bar::TraySearchBar;
 use super::model::{ActivityBackgroundTask, filter_background_tasks};
@@ -104,10 +104,11 @@ pub fn BackgroundTrayPanel(
             search_aria="Filter background tasks"
             search_placeholder="Filter commands\u{2026}"
         />
-        <div node_ref=well_ref class="bs-scroll-well flex-[0_1_auto]" data-scroll-fade="false">
+        <div node_ref=well_ref class=format!("{SCROLL_WELL} flex-[0_1_auto]") data-scroll-fade="false">
             <div
                 node_ref=scroller_ref
-                class="bs-scroll-inner flex-[0_1_auto]"
+                class=format!("{SCROLL_INNER} flex-[0_1_auto]")
+                data-scroll-inner="true"
                 on:scroll=move |_| sync_scroll_fade_refs(well_ref, scroller_ref)
             >
                 <Show
@@ -134,7 +135,7 @@ pub fn BackgroundTrayPanel(
                     </div>
                 </Show>
             </div>
-            <div class="bs-scroll-fade" aria-hidden="true"></div>
+            <div class=SCROLL_FADE aria-hidden="true"></div>
         </div>
     }
 }

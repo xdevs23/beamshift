@@ -228,13 +228,10 @@ pub fn TopIslands(
                 </Show>
                 <SystemIsland ctx=ctx active_vm_id=active_vm_id />
             </div>
-            <div class=move || {
-                if sidepane.is_open() {
-                    "bs-top-aux-slot has-sidepane"
-                } else {
-                    "bs-top-aux-slot"
-                }
-            }>
+            <div
+                class="group/aux relative min-w-0 self-stretch flex items-center justify-start pr-[54px] @container/top-aux pointer-events-none"
+                data-sidepane=move || if sidepane.is_open() { "true" } else { "false" }
+            >
                 <Show when=move || show_sessions_attachment.get()>
                     <SessionsTopAttachment ctx=ctx />
                 </Show>
@@ -282,7 +279,10 @@ fn HostLoginReturnButton(
 #[component]
 fn SessionsTopAttachment(ctx: TopIslandsCtx) -> impl IntoView {
     view! {
-        <div class="bs-aux-capsule" aria-label="Sessions controls">
+        <div
+            class="pointer-events-auto inline-flex items-center gap-[5px] min-w-0 max-w-full p-1 rounded-[11.5px] bg-[color-mix(in_oklch,var(--dock-fill)_74%,var(--canvas-deep)_14%)] backdrop-blur-[20px] shadow-[inset_0_1px_0_0_color-mix(in_oklch,var(--dock-specular)_70%,transparent),inset_0_0_0_1px_var(--border),0_10px_26px_-18px_var(--shade)] @max-[124px]/top-aux:has-[[data-git-trigger]]:absolute @max-[124px]/top-aux:has-[[data-git-trigger]]:top-[calc(100%+8px)] @max-[124px]/top-aux:has-[[data-git-trigger]]:right-0 @max-[124px]/top-aux:has-[[data-git-trigger]]:w-max @max-[124px]/top-aux:has-[[data-git-trigger]]:max-w-[calc(100vw-32px)] @max-[124px]/top-aux:group-data-[sidepane=true]/aux:has-[[data-git-trigger]]:right-[calc(var(--sidepane-w)+var(--sidepane-gap))] @max-[88px]/top-aux:[&:not(:has([data-git-trigger]))]:absolute @max-[88px]/top-aux:[&:not(:has([data-git-trigger]))]:top-[calc(100%+8px)] @max-[88px]/top-aux:[&:not(:has([data-git-trigger]))]:right-0 @max-[88px]/top-aux:[&:not(:has([data-git-trigger]))]:w-max @max-[88px]/top-aux:[&:not(:has([data-git-trigger]))]:max-w-[calc(100vw-32px)] @max-[88px]/top-aux:group-data-[sidepane=true]/aux:[&:not(:has([data-git-trigger]))]:right-[calc(var(--sidepane-w)+var(--sidepane-gap))]"
+            aria-label="Sessions controls"
+        >
             <SessionsModeSwitcher
                 active_mode=ctx.sessions_mode
                 terminal_count=ctx.terminal_count

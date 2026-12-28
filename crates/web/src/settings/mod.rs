@@ -27,7 +27,7 @@ use crate::icons::{
     IconArrowLeft, IconBrain, IconClose, IconLink, IconSearch, IconSettings, IconShield,
     IconSlidersHorizontal, IconSunMoon,
 };
-use crate::styles::RimTone;
+use crate::styles::{GLASS_SHEET, HSCROLL_ROW, PROGRESS_BAR_INDETERMINATE, PROGRESS_RAIL, RimTone};
 use crate::theme::ThemeMode;
 use crate::url_state::{UrlSettingsOverlay, UrlState};
 
@@ -43,7 +43,7 @@ mod tw {
 
     pub(in crate::settings) const SETTINGS_SCRIM: &str = "fixed inset-0 z-[38] flex items-center justify-center pt-[72px] px-5 pb-16 bg-dock-scrim backdrop-blur-[6px] max-[820px]:z-[70] max-[820px]:p-0 max-[820px]:items-stretch max-[820px]:bg-dock-fill-solid max-[820px]:backdrop-blur-none";
 
-    pub(in crate::settings) const SETTINGS_SHEET: &str = "bs-glass-sheet relative w-[min(1140px,100%)] h-[min(740px,100%)] rounded-2xl flex flex-col overflow-hidden max-[820px]:w-full max-[820px]:h-full max-[820px]:rounded-none max-[820px]:border-0 max-[820px]:shadow-none max-[820px]:bg-dock-fill-solid max-[820px]:[--scroll-fade-bg:var(--dock-fill-solid)] max-[820px]:backdrop-blur-none";
+    pub(in crate::settings) const SETTINGS_SHEET: &str = "relative w-[min(1140px,100%)] h-[min(740px,100%)] !rounded-2xl flex flex-col overflow-hidden max-[820px]:w-full max-[820px]:h-full max-[820px]:!rounded-none max-[820px]:border-0 max-[820px]:shadow-none max-[820px]:bg-dock-fill-solid max-[820px]:[--scroll-fade-bg:var(--dock-fill-solid)] max-[820px]:backdrop-blur-none";
 
     pub(in crate::settings) const SETTINGS_HEAD: &str = "flex-none h-[52px] pr-[14px] pl-[18px] flex items-center justify-between gap-3 border-b border-divider bg-[color-mix(in_oklch,var(--dock-fill-solid)_65%,transparent)] max-[820px]:h-auto max-[820px]:min-h-[52px] max-[820px]:pt-[max(8px,env(safe-area-inset-top,0px))] max-[820px]:pb-2 max-[820px]:pl-[max(14px,env(safe-area-inset-left,0px))] max-[820px]:pr-[max(14px,env(safe-area-inset-right,0px))] max-[820px]:bg-dock-fill-solid";
 
@@ -70,7 +70,7 @@ mod tw {
 
     pub(in crate::settings) const SETTINGS_INSPECTOR_HEAD: &str = "flex-none py-3 px-4 border-b border-divider flex items-center justify-between gap-2.5 flex-wrap";
 
-    pub(in crate::settings) const SETTINGS_INSPECTOR_BODY: &str = "bs-scroll-inner flex-1 min-h-0 overflow-y-auto overscroll-contain pt-[14px] px-[18px] pb-5 max-[820px]:pb-[calc(20px+env(safe-area-inset-bottom,0px))] flex flex-col gap-3 [scrollbar-width:thin] [&>*]:shrink-0";
+    pub(in crate::settings) const SETTINGS_INSPECTOR_BODY: &str = "flex-1 min-h-0 overflow-y-auto overscroll-contain pt-[14px] px-[18px] pb-5 max-[820px]:pb-[calc(20px+env(safe-area-inset-bottom,0px))] flex flex-col gap-3 [scrollbar-width:thin] [scrollbar-color:var(--border-strong)_transparent] [&>*]:shrink-0";
 
     pub(in crate::settings) const SETTINGS_ROW: &str = "bs-rim-row flex-none flex items-center justify-between gap-[14px] py-3 px-[14px] rounded-[10px] bg-card-bg shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--card-border)]";
 
@@ -663,15 +663,16 @@ pub(super) fn flash_saved_indicator(signal: RwSignal<Option<i64>>, id: i64) {
 #[component]
 pub(super) fn SettingsProgressRail(active: Signal<bool>) -> impl IntoView {
     view! {
-        <div class=move || {
-            if active.get() {
-                "bs-progress-rail is-indeterminate flex-none"
-            } else {
-                "bs-progress-rail flex-none !bg-transparent"
+        <div
+            class=move || {
+                if active.get() {
+                    format!("{PROGRESS_RAIL} {PROGRESS_BAR_INDETERMINATE} flex-none")
+                } else {
+                    format!("{PROGRESS_RAIL} flex-none !bg-transparent")
+                }
             }
-        }>
-            <div class="bs-progress-fill"></div>
-        </div>
+            aria-hidden="true"
+        ></div>
     }
 }
 
@@ -996,7 +997,7 @@ pub fn SettingsModal(ctx: SettingsCtx) -> impl IntoView {
             <div class=tw::SETTINGS_SCRIM on:click=move |_| ctx.dismiss()>
                 <aside
                     node_ref=dialog_ref
-                    class=tw::SETTINGS_SHEET
+                    class=format!("{GLASS_SHEET} {}", tw::SETTINGS_SHEET)
                     data-settings-sheet="true"
                     role="dialog"
                     aria-modal="true"
@@ -1133,7 +1134,7 @@ fn SettingsMobileStrip(
                 tw::SETTINGS_MOBILE_STRIP
             }
         }>
-            <div class="board-hscroll-row">
+            <div class=HSCROLL_ROW>
                 <div class=tw::SEG_WELL role="tablist" aria-label="Settings sections">
                     {move || visible_sections.get().into_iter().map(|item| {
                         let target = item.section;

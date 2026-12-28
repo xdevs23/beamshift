@@ -14,7 +14,7 @@ use crate::icons::{
     IconShield, IconTerminal,
 };
 use crate::manager::{format_elapsed_ms, subagent_role_label};
-use crate::styles::RimTone;
+use crate::styles::{PROGRESS_BAR_INDETERMINATE, PROGRESS_RAIL, RimTone};
 use crate::tiles::{ScratchTile, TileSize, project_tile};
 
 use super::model::{
@@ -318,7 +318,10 @@ fn SupervisionAgentCard(
             </Show>
 
             <Show when=move || is_active.get()>
-                <div class="bs-progress-rail is-indeterminate" aria-hidden="true"></div>
+                <div
+                    class=format!("{PROGRESS_RAIL} {PROGRESS_BAR_INDETERMINATE}")
+                    aria-hidden="true"
+                ></div>
             </Show>
         </article>
     }

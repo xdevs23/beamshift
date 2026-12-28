@@ -12,7 +12,7 @@ use crate::settings::popover_placement::{
     PopoverPlacementConfig, use_popover_placement,
 };
 use crate::settings::{SettingsPopover, tw};
-use crate::styles::RimTone;
+use crate::styles::{HSCROLL_ROW, RimTone};
 
 use super::logic::{CustomModelFormMode, CustomModelSubmitRequest, effort_label};
 use super::state::ModelsPanelState;
@@ -288,7 +288,7 @@ fn FormSupportedEfforts(state: ModelsPanelState, disabled: Memo<bool>) -> impl I
             <span class="text-[11.8px] font-[560] text-text-muted">
                 "Supported reasoning efforts"
             </span>
-            <div class="board-hscroll-row">
+            <div class=HSCROLL_ROW>
                 <div class=tw::SEG_WELL role="group" aria-label="Supported reasoning efforts">
                     {ReasoningEffortLevel::ALL
                         .iter()

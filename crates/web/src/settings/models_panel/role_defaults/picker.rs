@@ -14,6 +14,7 @@ use crate::settings::popover_placement::{
     PopoverHorizontalAlign, PopoverPlacementConfig, use_popover_placement,
 };
 use crate::settings::{RolePickerSlot, SettingsPopover};
+use crate::styles::HSCROLL_ROW;
 
 use super::super::logic::effort_label;
 use super::super::state::ModelsPanelState;
@@ -430,7 +431,7 @@ fn render_effort_section(
         view! {
             <div class=tw::ROLE_PICKER_SEP aria-hidden="true"></div>
             <div class=tw::ROLE_PICKER_LABEL id=effort_label_id.clone()>"Effort"</div>
-            <div class="board-hscroll-row">
+            <div class=HSCROLL_ROW>
                 <div
                     class=tw::ROLE_EFFORT_ROW
                     role="radiogroup"

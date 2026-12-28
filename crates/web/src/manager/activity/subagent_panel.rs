@@ -7,6 +7,7 @@ use leptos::prelude::*;
 
 use crate::manager::subagents::CompactSubagentCard;
 use crate::scroll_fade::{install_scroll_fade_observer, sync_scroll_fade_refs};
+use crate::styles::{SCROLL_FADE, SCROLL_INNER, SCROLL_WELL};
 
 use super::filter_bar::TraySearchBar;
 use super::model::{ActivitySubagentItem, filter_subagents};
@@ -51,10 +52,11 @@ pub fn SubagentTrayPanel(
             search_aria="Filter subagents"
             search_placeholder="Filter subagents\u{2026}"
         />
-        <div node_ref=well_ref class="bs-scroll-well flex-[0_1_auto]" data-scroll-fade="false">
+        <div node_ref=well_ref class=format!("{SCROLL_WELL} flex-[0_1_auto]") data-scroll-fade="false">
             <div
                 node_ref=scroller_ref
-                class="bs-scroll-inner flex-[0_1_auto]"
+                class=format!("{SCROLL_INNER} flex-[0_1_auto]")
+                data-scroll-inner="true"
                 on:scroll=move |_| sync_scroll_fade_refs(well_ref, scroller_ref)
             >
                 <Show
@@ -95,7 +97,7 @@ pub fn SubagentTrayPanel(
                     </div>
                 </Show>
             </div>
-            <div class="bs-scroll-fade" aria-hidden="true"></div>
+            <div class=SCROLL_FADE aria-hidden="true"></div>
         </div>
     }
 }

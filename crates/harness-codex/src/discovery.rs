@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 
 use beamshift_contracts::ReasoningEffortLevel;
 use beamshift_harness::{
-    ChildProcess, DriverError, HarnessDiscovery, HarnessModel, parse_effort_token,
-    pick_preferred_effort, sort_and_dedup_efforts,
+    ChildProcess, DriverError, HarnessDiscovery, HarnessModel, HarnessModelAlias,
+    finalize_model_aliases, parse_effort_token, pick_preferred_effort, record_model_alias,
+    sort_and_dedup_efforts,
 };
 use tracing::warn;
 
@@ -62,7 +63,7 @@ async fn discover_codex_from_child(
         }
     }
 
-    let models = parse_discovered_models(raw_models);
+    let (models, model_aliases) = parse_discovered_codex(raw_models);
     let commands = match query_codex_skills(child, next_id, Vec::new()).await {
         Ok((commands, _)) => Some(commands),
         Err(err) => {
@@ -73,21 +74,34 @@ async fn discover_codex_from_child(
             None
         }
     };
-    Ok(HarnessDiscovery { models, commands })
+    Ok(HarnessDiscovery {
+        models,
+        commands,
+        model_aliases,
+    })
 }
 
 #[must_use]
-pub(crate) fn parse_discovered_models(models: Vec<CodexModel>) -> Vec<HarnessModel> {
+pub(crate) fn parse_discovered_codex(
+    models: Vec<CodexModel>,
+) -> (Vec<HarnessModel>, Vec<HarnessModelAlias>) {
     let mut seen_ids = BTreeSet::new();
+    let mut aliases = BTreeMap::new();
     let mut defaults = Vec::new();
     let mut others = Vec::new();
 
     for entry in models {
+        let entry_id = non_empty_trimmed(&entry.id);
+        let entry_model = non_empty_trimmed(&entry.model);
+        if let (Some(wire_alias), Some(resolved_model)) =
+            (entry_id.as_deref(), entry_model.as_deref())
+        {
+            record_model_alias(&mut aliases, wire_alias, resolved_model);
+        }
         if entry.hidden {
             continue;
         }
-        let Some(id) = non_empty_trimmed(&entry.model).or_else(|| non_empty_trimmed(&entry.id))
-        else {
+        let Some(id) = entry_model.or(entry_id) else {
             continue;
         };
         if !seen_ids.insert(id.clone()) {
@@ -130,5 +144,5 @@ pub(crate) fn parse_discovered_models(models: Vec<CodexModel>) -> Vec<HarnessMod
     }
 
     defaults.extend(others);
-    defaults
+    (defaults, finalize_model_aliases(aliases))
 }

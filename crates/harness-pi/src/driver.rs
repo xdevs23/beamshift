@@ -13,11 +13,13 @@ use beamshift_harness::{
     BoxFuture, CancelSessionPolicy, ChildProcess, CompactSupport, DriverError, DriverTurnEvent,
     ForkSupport, HarnessAuthCheckTarget, HarnessAuthSpec, HarnessAuthStatus, HarnessCapabilities,
     HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint, HarnessManifest,
-    HarnessModel, ImagePromptSupport, LiveSessionHandle, PreparedTurnAttachments, SessionCommand,
-    SessionStartSpec, SlashCommandRequest, StartedSession, SteerTurnRequest, TurnEventSink,
-    TurnRequest, apply_beamshift_mcp_config_env, compose_turn_text, format_slash_command_prompt,
-    normalize_slash_commands, pick_preferred_effort, prepare_turn_attachments, reply_oneshot,
-    resolve_harness_program, validate_advertised_command,
+    HarnessModel, HarnessModelAlias, ImagePromptSupport, LiveSessionHandle,
+    PreparedTurnAttachments, SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession,
+    SteerTurnRequest, TurnEventSink, TurnRequest, apply_beamshift_mcp_config_env,
+    compose_turn_text, finalize_model_aliases, format_slash_command_prompt,
+    normalize_slash_commands, normalize_wire_model_id, pick_preferred_effort,
+    prepare_turn_attachments, record_model_alias, reply_oneshot, resolve_harness_program,
+    validate_advertised_command,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -94,6 +96,9 @@ impl HarnessDriver for PiDriver {
 
     fn canonical_model_slug(&self, wire_model_id: &str) -> beamshift_harness::CanonicalModelSlug {
         let lowered = beamshift_harness::normalize_wire_model_id(wire_model_id);
+        if lowered.starts_with('~') {
+            return beamshift_harness::CanonicalModelSlug::new(lowered);
+        }
         let leaf = beamshift_harness::strip_provider_prefix(&lowered);
         let without_effort = beamshift_harness::strip_colon_effort_suffix(leaf);
         let without_ctx = beamshift_harness::strip_context_window_suffix(without_effort);
@@ -314,6 +319,10 @@ struct PiAssistantEvent {
 struct PiPartialMessage {
     #[serde(default)]
     content: Vec<PiPartialBlock>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -358,9 +367,39 @@ struct PiModelEntry {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct PiStateModel {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    provider: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PiReportedModel {
+    Object(PiStateModel),
+    Id(String),
+}
+
+impl PiReportedModel {
+    fn provider_and_id(&self) -> (Option<&str>, Option<&str>) {
+        match self {
+            Self::Object(model) => (
+                non_empty_trimmed(&model.provider),
+                non_empty_trimmed(&model.id),
+            ),
+            Self::Id(id) => (None, non_empty_trimmed(id)),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct PiStateData {
     #[serde(default)]
     session_id: String,
+    #[serde(default)]
+    model: Option<PiReportedModel>,
 }
 
 #[derive(Deserialize)]
@@ -569,6 +608,80 @@ async fn wait_pi_response(
     }
 }
 
+fn is_pi_rolling_alias(provider: Option<&str>, model_id: &str) -> bool {
+    let lowered_id = normalize_wire_model_id(model_id);
+    provider.is_some_and(|raw| raw.trim().starts_with('~'))
+        || lowered_id.starts_with('~')
+        || matches!(lowered_id.as_str(), "latest" | "default" | "auto")
+        || lowered_id.ends_with("-latest")
+        || lowered_id.ends_with(":latest")
+        || lowered_id.ends_with("/latest")
+}
+
+fn parse_pi_discovered_models(
+    entries: Vec<PiModelEntry>,
+) -> (Vec<HarnessModel>, Vec<HarnessModelAlias>) {
+    let mut aliases = BTreeMap::new();
+    let models = entries
+        .into_iter()
+        .map(|entry| {
+            let (supported_efforts, default_effort) = derive_pi_efforts(&entry);
+            let provider = non_empty_trimmed(&entry.provider).map(str::to_owned);
+            let trimmed_id = non_empty_trimmed(&entry.id);
+            let full_id = match provider.as_deref() {
+                Some(provider) => format!("{provider}/{}", entry.id),
+                None => entry.id.clone(),
+            };
+            if let (Some(provider_ref), Some(concrete_id)) = (provider.as_deref(), trimmed_id)
+                && !is_pi_rolling_alias(Some(provider_ref), concrete_id)
+            {
+                record_model_alias(&mut aliases, &full_id, concrete_id);
+            }
+            let name = if entry.name.is_empty() {
+                entry.id
+            } else {
+                entry.name
+            };
+            let context = format_context_window(entry.context_window);
+            HarnessModel {
+                id: full_id,
+                name,
+                provider,
+                context,
+                default_effort,
+                supported_efforts,
+            }
+        })
+        .collect();
+    (models, finalize_model_aliases(aliases))
+}
+
+fn collect_pi_runtime_aliases(
+    requested_model: &str,
+    provider: Option<&str>,
+    model_id: Option<&str>,
+) -> Vec<HarnessModelAlias> {
+    let Some(concrete_id) = model_id.and_then(non_empty_trimmed) else {
+        return Vec::new();
+    };
+    let provider = provider.and_then(non_empty_trimmed);
+    if is_pi_rolling_alias(provider, concrete_id) {
+        return Vec::new();
+    }
+    let concrete_wire = match provider {
+        Some(provider) => format!("{provider}/{concrete_id}"),
+        None => concrete_id.to_owned(),
+    };
+    let mut aliases = BTreeMap::new();
+    if let Some(requested) = non_empty_trimmed(requested_model) {
+        record_model_alias(&mut aliases, requested, &concrete_wire);
+    }
+    if provider.is_some() {
+        record_model_alias(&mut aliases, &concrete_wire, concrete_id);
+    }
+    finalize_model_aliases(aliases)
+}
+
 fn non_empty_trimmed(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then_some(trimmed)
@@ -626,33 +739,12 @@ async fn discover_pi(program: OsString) -> Result<HarnessDiscovery, DriverError>
         None => PiAvailableModelsData { models: Vec::new() },
     };
 
-    let models = parsed
-        .models
-        .into_iter()
-        .map(|entry| {
-            let (supported_efforts, default_effort) = derive_pi_efforts(&entry);
-            let provider = non_empty_trimmed(&entry.provider).map(str::to_owned);
-            let full_id = match provider.as_deref() {
-                Some(provider) => format!("{provider}/{}", entry.id),
-                None => entry.id.clone(),
-            };
-            let name = if entry.name.is_empty() {
-                entry.id
-            } else {
-                entry.name
-            };
-            let context = format_context_window(entry.context_window);
-            HarnessModel {
-                id: full_id,
-                name,
-                provider,
-                context,
-                default_effort,
-                supported_efforts,
-            }
-        })
-        .collect();
-    Ok(HarnessDiscovery { models, commands })
+    let (models, model_aliases) = parse_pi_discovered_models(parsed.models);
+    Ok(HarnessDiscovery {
+        models,
+        commands,
+        model_aliases,
+    })
 }
 
 fn build_pi_session_args(spec: &SessionStartSpec) -> Vec<String> {
@@ -707,6 +799,37 @@ fn build_pi_session_args(spec: &SessionStartSpec) -> Vec<String> {
     args
 }
 
+async fn query_pi_initial_state(
+    child: &mut ChildProcess,
+    rpc_ids: &mut PiRpcIdAllocator,
+) -> Result<PiStateData, DriverError> {
+    let state_id = rpc_ids.next("state");
+    let state_req = SimpleRpcCommand {
+        id: state_id.clone(),
+        kind: "get_state",
+    };
+    if let Err(err) = child.send_json(&state_req) {
+        child.terminate().await;
+        return Err(err);
+    }
+    let state_data = match wait_pi_response(child, &state_id).await {
+        Ok(data) => data,
+        Err(err) => {
+            child.terminate().await;
+            return Err(err);
+        }
+    };
+    match state_data {
+        Some(value) => {
+            serde_json::from_value(value).map_err(|source| DriverError::Deserialize { source })
+        }
+        None => Ok(PiStateData {
+            session_id: String::new(),
+            model: None,
+        }),
+    }
+}
+
 async fn start_pi_session(
     spec: SessionStartSpec,
     program: OsString,
@@ -720,31 +843,14 @@ async fn start_pi_session(
     let configured = apply_beamshift_mcp_config_env(configured, beamshift_mcp)?;
     let mut child = ChildProcess::spawn(PI_DESCRIPTOR.binary_name, configured, PI_DESCRIPTOR.id)?;
     let mut rpc_ids = PiRpcIdAllocator::new();
-
-    let state_id = rpc_ids.next("state");
-    let state_req = SimpleRpcCommand {
-        id: state_id.clone(),
-        kind: "get_state",
-    };
-    if let Err(err) = child.send_json(&state_req) {
-        child.terminate().await;
-        return Err(err);
+    let parsed_state = query_pi_initial_state(&mut child, &mut rpc_ids).await?;
+    if let Some(reported) = parsed_state.model.as_ref() {
+        let (provider, model_id) = reported.provider_and_id();
+        let startup_aliases = collect_pi_runtime_aliases(&spec.model, provider, model_id);
+        if !startup_aliases.is_empty() {
+            events.record_model_aliases(startup_aliases);
+        }
     }
-    let state_data = match wait_pi_response(&mut child, &state_id).await {
-        Ok(data) => data,
-        Err(err) => {
-            child.terminate().await;
-            return Err(err);
-        }
-    };
-    let parsed_state: PiStateData = match state_data {
-        Some(value) => {
-            serde_json::from_value(value).map_err(|source| DriverError::Deserialize { source })?
-        }
-        None => PiStateData {
-            session_id: String::new(),
-        },
-    };
     let should_fork = spec.fork_on_resume && spec.resume_session_id.is_some();
     let mut session_id = if !parsed_state.session_id.is_empty() {
         parsed_state.session_id
@@ -803,6 +909,7 @@ async fn start_pi_session(
         rpc_ids,
         active_turn: None,
         orphaned_steers: Vec::new(),
+        last_reported_model_alias: None,
     };
     let task = tokio::spawn(actor.run(cmd_rx));
     Ok(StartedSession {
@@ -853,6 +960,7 @@ async fn fork_or_clone_pi_session(
         }
         None => PiStateData {
             session_id: String::new(),
+            model: None,
         },
     };
     Ok((!state.session_id.is_empty()).then_some(state.session_id))
@@ -1190,6 +1298,7 @@ struct PiSessionActor {
     rpc_ids: PiRpcIdAllocator,
     active_turn: Option<ActivePiTurn>,
     orphaned_steers: Vec<PendingPiSteer>,
+    last_reported_model_alias: Option<(String, String)>,
 }
 
 impl PiSessionActor {
@@ -1301,6 +1410,12 @@ impl PiSessionActor {
             self.child.send_json(&cmd)?;
             let response = wait_pi_response(&mut self.child, &req_id).await?;
             debug!(?response, "pi model updated");
+            if let Some(reported) =
+                response.and_then(|value| serde_json::from_value::<PiReportedModel>(value).ok())
+            {
+                let (provider, model_id) = reported.provider_and_id();
+                self.observe_runtime_model(&model, provider, model_id);
+            }
             self.current_model = model;
         }
         if let Some(effort) = reasoning_effort
@@ -1557,7 +1672,36 @@ impl PiSessionActor {
         }
     }
 
+    fn observe_runtime_model(
+        &mut self,
+        requested_model: &str,
+        provider: Option<&str>,
+        model_id: Option<&str>,
+    ) {
+        let aliases = collect_pi_runtime_aliases(requested_model, provider, model_id);
+        if aliases.is_empty() {
+            return;
+        }
+        let key = (
+            aliases[0].wire_alias.clone(),
+            aliases[0].resolved_model_id.clone(),
+        );
+        if self.last_reported_model_alias.as_ref() == Some(&key) {
+            return;
+        }
+        self.last_reported_model_alias = Some(key);
+        self.events.record_model_aliases(aliases);
+    }
+
     fn handle_assistant_event(&mut self, event: PiAssistantEvent) {
+        if let Some(partial) = event.partial.as_ref()
+            && partial.model.is_some()
+        {
+            let requested = self.current_model.clone();
+            let provider = partial.provider.clone();
+            let model = partial.model.clone();
+            self.observe_runtime_model(&requested, provider.as_deref(), model.as_deref());
+        }
         let index = event.content_index.unwrap_or(0);
         match event.kind.as_str() {
             "text_start" | "text_delta" | "text_end" | "thinking_start" | "thinking_delta"
@@ -3061,6 +3205,90 @@ done
             driver.canonical_model_slug("openai/gpt-5:free").as_str(),
             "gpt-5:free"
         );
+        assert_eq!(
+            driver
+                .canonical_model_slug("~google/gemini-neon-latest")
+                .as_str(),
+            "~google/gemini-neon-latest"
+        );
         assert!(!driver.is_native_canonical_model(&driver.canonical_model_slug("claude-opus-5-5")));
+    }
+
+    #[test]
+    fn pi_discovery_emits_concrete_provider_edges_and_skips_rolling_aliases()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let entries: Vec<super::PiModelEntry> = serde_json::from_value(serde_json::json!([
+            {
+                "id": "gemini-4-argon",
+                "name": "Gemini 4 Argon",
+                "provider": "google",
+                "reasoning": true,
+                "contextWindow": 1_000_000
+            },
+            {
+                "id": "anthropic/claude-opus-5.5",
+                "name": "Claude Opus 5.5",
+                "provider": "openrouter",
+                "reasoning": true,
+                "contextWindow": 1_000_000
+            },
+            {
+                "id": "gemini-neon-latest",
+                "name": "Gemini Neon Latest",
+                "provider": "~google",
+                "reasoning": true,
+                "contextWindow": 1_000_000
+            },
+            {
+                "id": "gemini-neon-latest",
+                "name": "Gemini Neon Rolling",
+                "provider": "google",
+                "reasoning": true,
+                "contextWindow": 1_000_000
+            }
+        ]))?;
+
+        let (models, aliases) = super::parse_pi_discovered_models(entries);
+        assert_eq!(models.len(), 4);
+        assert_eq!(
+            aliases,
+            vec![
+                beamshift_harness::HarnessModelAlias {
+                    wire_alias: String::from("google/gemini-4-argon"),
+                    resolved_model_id: String::from("gemini-4-argon"),
+                },
+                beamshift_harness::HarnessModelAlias {
+                    wire_alias: String::from("openrouter/anthropic/claude-opus-5.5"),
+                    resolved_model_id: String::from("anthropic/claude-opus-5.5"),
+                },
+            ]
+        );
+
+        let runtime = super::collect_pi_runtime_aliases(
+            "~google/gemini-neon-latest",
+            Some("google"),
+            Some("gemini-4-neon"),
+        );
+        assert_eq!(
+            runtime,
+            vec![
+                beamshift_harness::HarnessModelAlias {
+                    wire_alias: String::from("google/gemini-4-neon"),
+                    resolved_model_id: String::from("gemini-4-neon"),
+                },
+                beamshift_harness::HarnessModelAlias {
+                    wire_alias: String::from("~google/gemini-neon-latest"),
+                    resolved_model_id: String::from("google/gemini-4-neon"),
+                },
+            ]
+        );
+
+        let unresolved_runtime = super::collect_pi_runtime_aliases(
+            "~google/gemini-neon-latest",
+            Some("~google"),
+            Some("gemini-neon-latest"),
+        );
+        assert!(unresolved_runtime.is_empty());
+        Ok(())
     }
 }

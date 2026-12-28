@@ -61,7 +61,7 @@ use crate::manager_runner::{
 };
 use crate::manager_vm::{ConversationWorkspaceKind, ManagerVmLeaseError, ManagerVmPool};
 use crate::mcp_auth::McpTokenBroker;
-use crate::model_identity::{CanonicalCatalogModel, ModelIdentityGraph};
+use crate::model_identity::{CanonicalCatalogModel, ModelAliasIndex, ModelIdentityGraph};
 
 pub use error::SubagentRuntimeError;
 
@@ -867,21 +867,53 @@ impl SubagentManager {
                     .map_err(SubagentRuntimeError::Store)?;
                 let data =
                     load_catalog_curation_data(&store).map_err(SubagentRuntimeError::Store)?;
+                let aliases = ModelAliasIndex::load(&store).map_err(SubagentRuntimeError::Store)?;
                 let models = filter_allowed_models(&harnesses, data.effective, &allowed);
-                Ok(ModelIdentityGraph::from_allowed_models(&harnesses, &models).into_models())
+                Ok(
+                    ModelIdentityGraph::from_allowed_models(&harnesses, &models, &aliases)
+                        .into_models(),
+                )
             },
         )
         .await
         .map_err(|source| SubagentRuntimeError::BlockingTask { source })?
     }
 
+    pub(crate) async fn load_model_aliases(&self) -> ModelAliasIndex {
+        let store = Arc::clone(&self.store);
+        match task::spawn_blocking(move || ModelAliasIndex::load(&store)).await {
+            Ok(Ok(aliases)) => aliases,
+            Ok(Err(err)) => {
+                warn!(
+                    error = &err as &dyn Error,
+                    "failed to load persisted model aliases"
+                );
+                ModelAliasIndex::default()
+            }
+            Err(err) => {
+                warn!(%err, "model alias load task failed");
+                ModelAliasIndex::default()
+            }
+        }
+    }
+
     #[must_use]
-    pub(crate) fn canonical_model_slug(
+    pub(crate) fn canonical_model_slug_with_aliases(
+        &self,
+        aliases: &ModelAliasIndex,
+        harness: &HarnessId,
+        wire_model: &str,
+    ) -> CanonicalModelSlug {
+        aliases.resolve_canonical_slug(&self.harnesses, harness, wire_model)
+    }
+
+    pub(crate) async fn canonical_model_slug(
         &self,
         harness: &HarnessId,
         wire_model: &str,
     ) -> CanonicalModelSlug {
-        self.harnesses.canonical_model_slug(harness, wire_model)
+        let aliases = self.load_model_aliases().await;
+        self.canonical_model_slug_with_aliases(&aliases, harness, wire_model)
     }
 
     pub async fn spawn_subagent(
@@ -1812,7 +1844,7 @@ impl SubagentManager {
             return;
         }
         if let Some(parent_sub_id) = run.parent_subagent_id {
-            let canonical_model = self.canonical_model_slug(&run.harness, &run.model);
+            let canonical_model = self.canonical_model_slug(&run.harness, &run.model).await;
             let delivered = match (format_terminal_notification_summary(run), run.finished_at) {
                 (Ok(summary), Some(notified_at)) => {
                     let steering_message = crate::skill_detect::append_model_guidance_section(
@@ -1987,6 +2019,7 @@ impl SubagentManager {
                     .map_err(SubagentRuntimeError::Store)?;
                 let data =
                     load_catalog_curation_data(&store).map_err(SubagentRuntimeError::Store)?;
+                let aliases = ModelAliasIndex::load(&store).map_err(SubagentRuntimeError::Store)?;
                 let allowed_models =
                     filter_allowed_models(&harnesses, data.effective.clone(), &allowed);
                 let parent_blocks = store
@@ -1999,6 +2032,7 @@ impl SubagentManager {
                         harnesses: &harnesses,
                         allowed: &allowed,
                         allowed_models: &allowed_models,
+                        aliases: &aliases,
                         data: &data,
                         parent_config: parent_config.as_ref(),
                     };
@@ -3003,6 +3037,7 @@ struct CanonicalSubagentModelContext<'a> {
     harnesses: &'a HarnessPolicy,
     allowed: &'a [HarnessId],
     allowed_models: &'a [CatalogModel],
+    aliases: &'a ModelAliasIndex,
     data: &'a CatalogCurationData,
     parent_config: Option<&'a ConversationConfig>,
 }
@@ -3024,7 +3059,8 @@ fn resolve_canonical_subagent_model(
         uncurated_models: &ctx.data.discovered,
         curation: &ctx.data.curation,
     };
-    let graph = ModelIdentityGraph::from_allowed_models(ctx.harnesses, ctx.allowed_models);
+    let graph =
+        ModelIdentityGraph::from_allowed_models(ctx.harnesses, ctx.allowed_models, ctx.aliases);
     if let Some(target) = graph.resolve(trimmed) {
         return resolve_config(
             &selection_ctx,
@@ -3045,8 +3081,8 @@ fn resolve_canonical_subagent_model(
             ctx.harnesses.is_registered(&model.harness)
                 && !ctx.allowed.contains(&model.harness)
                 && ctx
-                    .harnesses
-                    .canonical_model_slug(&model.harness, &model.id)
+                    .aliases
+                    .resolve_canonical_slug(ctx.harnesses, &model.harness, &model.id)
                     .as_str()
                     == trimmed
         })
@@ -3058,16 +3094,16 @@ fn resolve_canonical_subagent_model(
     let explicitly_disabled = ctx.data.curation.entries.iter().any(|entry| {
         entry.enabled == Some(false)
             && ctx
-                .harnesses
-                .canonical_model_slug(&entry.harness, &entry.model_id)
+                .aliases
+                .resolve_canonical_slug(ctx.harnesses, &entry.harness, &entry.model_id)
                 .as_str()
                 == trimmed
     });
     let curated_out_discovered = ctx.data.discovered.iter().any(|model| {
         ctx.allowed.contains(&model.harness)
             && ctx
-                .harnesses
-                .canonical_model_slug(&model.harness, &model.id)
+                .aliases
+                .resolve_canonical_slug(ctx.harnesses, &model.harness, &model.id)
                 .as_str()
                 == trimmed
     });

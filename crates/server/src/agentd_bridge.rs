@@ -14,12 +14,15 @@ use axum::response::{IntoResponse, Response};
 use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::{
     AGENT_PROTOCOL_VERSION, AgentCapability, AgentErrorCode, AgentdClientConfig, AgentdToHost,
-    AgentdToken, DiscoveredHarness, HarnessDiscoveryError, HarnessTurnEvent, HostToAgentd,
-    LiveSessionSnapshot, SessionKey, StartSessionSpec, TurnAttachment, extract_request_id,
+    AgentdToken, DiscoveredHarness, DiscoveredModelAlias, HarnessDiscoveryError, HarnessTurnEvent,
+    HostToAgentd, LiveSessionSnapshot, SessionKey, StartSessionSpec, TurnAttachment,
+    extract_request_id,
 };
 use beamshift_contracts::{HarnessId, ReasoningEffortLevel, SlashCommandDescriptor};
 use beamshift_core::ledger::ConversationId;
-use beamshift_core::manager_catalog::{CatalogModel, CatalogWriteGate, ManagerCatalogStore};
+use beamshift_core::manager_catalog::{
+    CatalogModel, CatalogWriteGate, HarnessModelAliasRecord, ManagerCatalogStore,
+};
 use beamshift_core::manager_session::{HarnessSessionId, TurnId};
 use beamshift_core::terminal::{TabId, TabMeta};
 use beamshift_store::{SqliteStore, StoreError};
@@ -227,6 +230,8 @@ pub type SessionReconnectListener =
 pub type UnsolicitedTurnListener =
     Arc<dyn Fn(ConversationId, Uuid, TurnId, mpsc::Receiver<SequencedTurnEvent>) + Send + Sync>;
 
+pub type ModelAliasesListener = Arc<dyn Fn(HarnessId, Vec<DiscoveredModelAlias>) + Send + Sync>;
+
 enum PendingReply {
     Message(AgentdToHost),
     MalformedFrame,
@@ -357,6 +362,7 @@ pub struct AgentdBroker {
     commands_listener: StdMutex<Option<SessionCommandsListener>>,
     reconnect_listener: StdMutex<Option<SessionReconnectListener>>,
     unsolicited_turn_listener: StdMutex<Option<UnsolicitedTurnListener>>,
+    model_aliases_listener: StdMutex<Option<ModelAliasesListener>>,
     peer_connected: Notify,
 }
 
@@ -370,6 +376,7 @@ impl AgentdBroker {
             commands_listener: StdMutex::new(None),
             reconnect_listener: StdMutex::new(None),
             unsolicited_turn_listener: StdMutex::new(None),
+            model_aliases_listener: StdMutex::new(None),
             peer_connected: Notify::new(),
         }
     }
@@ -384,6 +391,20 @@ impl AgentdBroker {
 
     pub fn set_unsolicited_turn_listener(&self, listener: UnsolicitedTurnListener) {
         *lock_unpoison(&self.unsolicited_turn_listener) = Some(listener);
+    }
+
+    pub fn set_model_aliases_listener(&self, listener: ModelAliasesListener) {
+        *lock_unpoison(&self.model_aliases_listener) = Some(listener);
+    }
+
+    fn notify_model_aliases(&self, harness: HarnessId, aliases: Vec<DiscoveredModelAlias>) {
+        if aliases.is_empty() {
+            return;
+        }
+        let listener = lock_unpoison(&self.model_aliases_listener).clone();
+        if let Some(callback) = listener {
+            callback(harness, aliases);
+        }
     }
 
     fn notify_session_commands(
@@ -1652,6 +1673,9 @@ impl AgentdBroker {
                     self.notify_session_commands(conversation_id, Some(commands));
                 }
             }
+            AgentdToHost::ModelAliasesObserved { harness, aliases } => {
+                self.notify_model_aliases(harness, aliases);
+            }
             AgentdToHost::TurnEvent {
                 session_key,
                 turn_id,
@@ -2204,7 +2228,13 @@ pub(crate) async fn persist_catalog_updates(
     let harnesses = Arc::clone(harnesses);
     task::spawn_blocking(move || -> Result<usize, AgentdBridgeError> {
         let mut updated_harnesses = 0usize;
-        for (harness, models, commands) in updates {
+        for update in updates {
+            let CatalogUpdate {
+                harness,
+                models,
+                commands,
+                aliases,
+            } = update;
             let gate = if harnesses.is_nonfree(&harness) {
                 CatalogWriteGate::RequireStoredConsent
             } else {
@@ -2223,7 +2253,14 @@ pub(crate) async fn persist_catalog_updates(
                     .map_err(AgentdBridgeError::Store)?,
                 None => false,
             };
-            if models_persisted || commands_persisted {
+            let aliases_persisted = if aliases.is_empty() {
+                false
+            } else {
+                store
+                    .upsert_harness_model_aliases_if_allowed(&harness, gate, &aliases)
+                    .map_err(AgentdBridgeError::Store)?
+            };
+            if models_persisted || commands_persisted || aliases_persisted {
                 updated_harnesses += 1;
             } else {
                 debug!(
@@ -2236,6 +2273,36 @@ pub(crate) async fn persist_catalog_updates(
     })
     .await
     .map_err(|source| AgentdBridgeError::StorageTaskFailed { source })?
+}
+
+pub(crate) fn spawn_persist_observed_model_aliases(
+    store: Arc<SqliteStore>,
+    harnesses: &HarnessPolicy,
+    harness: HarnessId,
+    aliases: Vec<DiscoveredModelAlias>,
+) {
+    if !harnesses.is_registered(&harness) {
+        return;
+    }
+    let records = normalize_alias_records(&harness, aliases);
+    if records.is_empty() {
+        return;
+    }
+    let gate = if harnesses.is_nonfree(&harness) {
+        CatalogWriteGate::RequireStoredConsent
+    } else {
+        CatalogWriteGate::Unconditional
+    };
+    let handle = task::spawn_blocking(move || {
+        if let Err(err) = store.upsert_harness_model_aliases_if_allowed(&harness, gate, &records) {
+            warn!(
+                harness = %harness,
+                error = &err as &dyn Error,
+                "failed to persist runtime-observed model aliases"
+            );
+        }
+    });
+    debug!(task_id = %handle.id(), "spawned runtime model alias persistence task");
 }
 
 async fn send_host_command(
@@ -2352,17 +2419,130 @@ async fn read_hello(
     }
 }
 
+struct CatalogUpdate {
+    harness: HarnessId,
+    models: Vec<CatalogModel>,
+    commands: Option<Vec<SlashCommandDescriptor>>,
+    aliases: Vec<HarnessModelAliasRecord>,
+}
+
+fn normalize_alias_records(
+    harness: &HarnessId,
+    raw_aliases: Vec<DiscoveredModelAlias>,
+) -> Vec<HarnessModelAliasRecord> {
+    let mut by_alias: BTreeMap<String, String> = BTreeMap::new();
+    for entry in raw_aliases {
+        let wire_alias = entry.wire_alias.trim().to_ascii_lowercase();
+        let resolved_model_id = entry.resolved_model_id.trim();
+        if wire_alias.is_empty()
+            || resolved_model_id.is_empty()
+            || wire_alias == resolved_model_id.to_ascii_lowercase()
+        {
+            continue;
+        }
+        drop(by_alias.insert(wire_alias, resolved_model_id.to_owned()));
+    }
+    by_alias
+        .into_iter()
+        .map(|(wire_alias, resolved_model_id)| HarnessModelAliasRecord {
+            harness: harness.clone(),
+            wire_alias,
+            resolved_model_id,
+        })
+        .collect()
+}
+
+fn normalize_discovered_model(
+    harness_id: &HarnessId,
+    model: beamshift_agent_protocol::DiscoveredModel,
+    seen_ids: &mut HashSet<String>,
+) -> Option<CatalogModel> {
+    let model_id = model.id.trim().to_owned();
+    let name = model.name.trim().to_owned();
+    if model_id.is_empty() || name.is_empty() {
+        warn!(
+            harness = %harness_id,
+            raw_id = %model.id,
+            "skipping discovered catalog model with blank id or name"
+        );
+        return None;
+    }
+    if !seen_ids.insert(model_id.clone()) {
+        warn!(
+            harness = %harness_id,
+            %model_id,
+            "skipping duplicate discovered catalog model id"
+        );
+        return None;
+    }
+    let mut seen_efforts = HashSet::new();
+    let mut supported_efforts = Vec::with_capacity(model.supported_efforts.len());
+    for raw_effort in model.supported_efforts {
+        match wire_to_effort(raw_effort) {
+            Ok(effort) => {
+                if seen_efforts.insert(effort) {
+                    supported_efforts.push(effort);
+                }
+            }
+            Err(_) => {
+                warn!(
+                    harness = %harness_id,
+                    %model_id,
+                    effort = ?raw_effort,
+                    "filtering unrecognized reasoning effort from discovered model"
+                );
+            }
+        }
+    }
+    let Some(&fallback_effort) = supported_efforts.first() else {
+        warn!(
+            harness = %harness_id,
+            %model_id,
+            "skipping discovered catalog model without valid supported reasoning efforts"
+        );
+        return None;
+    };
+    let default_effort = match wire_to_effort(model.default_effort) {
+        Ok(effort) if supported_efforts.contains(&effort) => effort,
+        other => {
+            warn!(
+                harness = %harness_id,
+                %model_id,
+                requested_default = ?model.default_effort,
+                parsed = ?other,
+                fallback = ?fallback_effort,
+                "discovered default reasoning effort is invalid or unsupported; deriving from supported efforts"
+            );
+            fallback_effort
+        }
+    };
+    let provider = model
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    Some(CatalogModel {
+        harness: harness_id.clone(),
+        id: model_id,
+        name,
+        provider,
+        context: model.context,
+        default_effort,
+        supported_efforts,
+    })
+}
+
 fn build_catalog_updates(
     harnesses: &HarnessPolicy,
     discovered: Vec<DiscoveredHarness>,
-) -> Vec<(
-    HarnessId,
-    Vec<CatalogModel>,
-    Option<Vec<SlashCommandDescriptor>>,
-)> {
+) -> Vec<CatalogUpdate> {
     let mut updates = Vec::new();
     for harness in discovered {
-        if harness.models.is_empty() && harness.commands.is_none() {
+        if harness.models.is_empty()
+            && harness.commands.is_none()
+            && harness.model_aliases.is_empty()
+        {
             continue;
         }
         let harness_id = harness.id;
@@ -2371,86 +2551,20 @@ fn build_catalog_updates(
             continue;
         }
         let commands = harness.commands;
+        let aliases = normalize_alias_records(&harness_id, harness.model_aliases);
         let mut seen_ids = HashSet::new();
-        let mut models = Vec::with_capacity(harness.models.len());
-        for model in harness.models {
-            let model_id = model.id.trim().to_owned();
-            let name = model.name.trim().to_owned();
-            if model_id.is_empty() || name.is_empty() {
-                warn!(
-                    harness = %harness_id,
-                    raw_id = %model.id,
-                    "skipping discovered catalog model with blank id or name"
-                );
-                continue;
-            }
-            if !seen_ids.insert(model_id.clone()) {
-                warn!(
-                    harness = %harness_id,
-                    %model_id,
-                    "skipping duplicate discovered catalog model id"
-                );
-                continue;
-            }
-            let mut seen_efforts = HashSet::new();
-            let mut supported_efforts = Vec::with_capacity(model.supported_efforts.len());
-            for raw_effort in model.supported_efforts {
-                match wire_to_effort(raw_effort) {
-                    Ok(effort) => {
-                        if seen_efforts.insert(effort) {
-                            supported_efforts.push(effort);
-                        }
-                    }
-                    Err(_) => {
-                        warn!(
-                            harness = %harness_id,
-                            %model_id,
-                            effort = ?raw_effort,
-                            "filtering unrecognized reasoning effort from discovered model"
-                        );
-                    }
-                }
-            }
-            let Some(&fallback_effort) = supported_efforts.first() else {
-                warn!(
-                    harness = %harness_id,
-                    %model_id,
-                    "skipping discovered catalog model without valid supported reasoning efforts"
-                );
-                continue;
-            };
-            let default_effort = match wire_to_effort(model.default_effort) {
-                Ok(effort) if supported_efforts.contains(&effort) => effort,
-                other => {
-                    warn!(
-                        harness = %harness_id,
-                        %model_id,
-                        requested_default = ?model.default_effort,
-                        parsed = ?other,
-                        fallback = ?fallback_effort,
-                        "discovered default reasoning effort is invalid or unsupported; deriving from supported efforts"
-                    );
-                    fallback_effort
-                }
-            };
-            let provider = model
-                .provider
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned);
-            models.push(CatalogModel {
-                harness: harness_id.clone(),
-                id: model_id,
-                name,
-                provider,
-                context: model.context,
-                default_effort,
-                supported_efforts,
+        let models: Vec<CatalogModel> = harness
+            .models
+            .into_iter()
+            .filter_map(|model| normalize_discovered_model(&harness_id, model, &mut seen_ids))
+            .collect();
+        if !models.is_empty() || commands.is_some() || !aliases.is_empty() {
+            updates.push(CatalogUpdate {
+                harness: harness_id,
+                models,
+                commands,
+                aliases,
             });
-        }
-        if !models.is_empty() || commands.is_some() {
-            updates.push((harness_id, models, commands));
         }
     }
     updates
@@ -2469,6 +2583,7 @@ fn reply_request_id(message: &AgentdToHost) -> Option<&str> {
         AgentdToHost::Hello { .. }
         | AgentdToHost::ActiveSessionsSnapshot { .. }
         | AgentdToHost::SessionCommandsUpdated { .. }
+        | AgentdToHost::ModelAliasesObserved { .. }
         | AgentdToHost::TurnEvent { .. } => None,
     }
 }
@@ -3997,7 +4112,7 @@ mod tests {
 
     #[test]
     fn build_catalog_updates_normalizes_discovered_provider() -> Result<(), Box<dyn Error>> {
-        use beamshift_agent_protocol::{DiscoveredHarness, DiscoveredModel};
+        use beamshift_agent_protocol::{DiscoveredHarness, DiscoveredModel, DiscoveredModelAlias};
 
         let harnesses = crate::harness_policy::test_support::test_harness_policy()?;
         let pi = HarnessId::parse("pi")?;
@@ -4026,12 +4141,25 @@ mod tests {
                     },
                 ],
                 commands: None,
+                model_aliases: vec![DiscoveredModelAlias {
+                    wire_alias: String::from("  OpenRouter/MiniMax/MiniMax-M2.5 "),
+                    resolved_model_id: String::from("minimax/minimax-m2.5"),
+                }],
             }],
         );
         assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0].1.len(), 2);
-        assert_eq!(updates[0].1[0].provider.as_deref(), Some("openrouter"));
-        assert_eq!(updates[0].1[1].provider, None);
+        assert_eq!(updates[0].models.len(), 2);
+        assert_eq!(updates[0].models[0].provider.as_deref(), Some("openrouter"));
+        assert_eq!(updates[0].models[1].provider, None);
+        assert_eq!(updates[0].aliases.len(), 1);
+        assert_eq!(
+            updates[0].aliases[0].wire_alias,
+            "openrouter/minimax/minimax-m2.5"
+        );
+        assert_eq!(
+            updates[0].aliases[0].resolved_model_id,
+            "minimax/minimax-m2.5"
+        );
         Ok(())
     }
 }

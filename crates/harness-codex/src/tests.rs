@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use crate::approvals::encode_server_request_reply;
 use crate::descriptor::{CODEX_DESCRIPTOR, CodexDriver};
-use crate::discovery::parse_discovered_models;
+use crate::discovery::parse_discovered_codex;
 use crate::events::{ActiveCodexTurn, TurnNotificationOutcome};
 use crate::mcp::{build_thread_config_from_path, parse_mcp_servers_json};
 use crate::protocol::{
@@ -159,6 +159,10 @@ impl TurnEventSink for ChannelSink {
             "codex test sink received command update"
         );
     }
+}
+
+fn parse_discovered_models(models: Vec<CodexModel>) -> Vec<beamshift_harness::HarnessModel> {
+    parse_discovered_codex(models).0
 }
 
 fn drain_events(rx: &mut mpsc::UnboundedReceiver<DriverTurnEvent>) -> Vec<HarnessTurnEvent> {
@@ -2213,5 +2217,55 @@ async fn steer_turn_flushes_open_text_and_thinking_without_duplicating_item_comp
     .await?;
 
     started.handle.close().await?;
+    Ok(())
+}
+
+#[test]
+fn parse_discovered_codex_emits_id_to_model_alias_edges() -> Result<(), TestError> {
+    let raw: Vec<CodexModel> = serde_json::from_value(json!([
+        {
+            "id": "codex-default",
+            "model": "gpt-6.1-sol",
+            "displayName": "Codex Default",
+            "hidden": false,
+            "isDefault": true,
+            "defaultReasoningEffort": "high",
+            "supportedReasoningEfforts": [{ "reasoningEffort": "high" }]
+        },
+        {
+            "id": "legacy-hidden-id",
+            "model": "gpt-6-astra",
+            "displayName": "Legacy Hidden",
+            "hidden": true,
+            "isDefault": false,
+            "defaultReasoningEffort": "medium",
+            "supportedReasoningEfforts": [{ "reasoningEffort": "medium" }]
+        },
+        {
+            "id": "gpt-6-astra",
+            "model": "gpt-6-astra",
+            "displayName": "GPT-6 Astra",
+            "hidden": false,
+            "isDefault": false,
+            "defaultReasoningEffort": "medium",
+            "supportedReasoningEfforts": [{ "reasoningEffort": "medium" }]
+        }
+    ]))?;
+
+    let (models, aliases) = parse_discovered_codex(raw);
+    assert_eq!(models.len(), 2);
+    assert_eq!(
+        aliases,
+        vec![
+            beamshift_harness::HarnessModelAlias {
+                wire_alias: String::from("codex-default"),
+                resolved_model_id: String::from("gpt-6.1-sol"),
+            },
+            beamshift_harness::HarnessModelAlias {
+                wire_alias: String::from("legacy-hidden-id"),
+                resolved_model_id: String::from("gpt-6-astra"),
+            },
+        ]
+    );
     Ok(())
 }

@@ -17,6 +17,7 @@ use tracing::warn;
 use crate::api::ApiError;
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_catalog::{effort_to_wire, wire_to_effort};
+use crate::model_identity::ModelAliasIndex;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedRoleTarget {
@@ -51,6 +52,7 @@ pub(crate) struct RoleResolutionContext<'a> {
     pub(crate) harnesses: &'a HarnessPolicy,
     pub(crate) allowed: &'a [HarnessId],
     pub(crate) allowed_models: &'a [CatalogModel],
+    pub(crate) aliases: &'a ModelAliasIndex,
     pub(crate) curation: &'a ModelCurationConfig,
 }
 
@@ -219,9 +221,11 @@ pub(crate) fn resolve_role_chain(
         };
         match resolved {
             Ok(target) => {
-                let canonical = ctx
-                    .harnesses
-                    .canonical_model_slug(&target.harness, &target.model_id);
+                let canonical = ctx.aliases.resolve_canonical_slug(
+                    ctx.harnesses,
+                    &target.harness,
+                    &target.model_id,
+                );
                 let is_new_wire =
                     seen_wire.insert((target.harness.clone(), target.model_id.clone()));
                 let is_new_canonical = canonical.is_empty()
@@ -275,13 +279,15 @@ fn resolve_concrete_target(
         });
     }
 
-    let canonical_slug = ctx.harnesses.canonical_model_slug(harness, model_id);
+    let canonical_slug = ctx
+        .aliases
+        .resolve_canonical_slug(ctx.harnesses, harness, model_id);
     if !canonical_slug.is_empty()
         && let Some(canonical_match) = ctx.allowed_models.iter().find(|model| {
             model.harness == *harness
                 && ctx
-                    .harnesses
-                    .canonical_model_slug(&model.harness, &model.id)
+                    .aliases
+                    .resolve_canonical_slug(ctx.harnesses, &model.harness, &model.id)
                     == canonical_slug
         })
     {

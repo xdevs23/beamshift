@@ -195,11 +195,21 @@ fn write_stored_consent_tx(
                 operation: "prune revoked harness catalog commands",
                 source,
             })?;
+        let deleted_aliases = tx
+            .execute(
+                "DELETE FROM harness_model_aliases WHERE harness = ?1;",
+                params![harness.as_str()],
+            )
+            .map_err(|source| StoreError::Query {
+                operation: "prune revoked harness model aliases",
+                source,
+            })?;
         debug!(
             harness = harness.as_str(),
             deleted_models,
             deleted_commands,
-            "pruned cached catalog models and commands for revoked harness"
+            deleted_aliases,
+            "pruned cached catalog models, commands, and aliases for revoked harness"
         );
     }
     Ok(())
@@ -487,7 +497,7 @@ mod tests {
         seed_v23_database(&dir.path.join("state.db"))?;
 
         let store = SqliteStore::open(&dir.path)?;
-        assert_eq!(store.status()?.schema_version, SchemaVersion::new(54));
+        assert_eq!(store.status()?.schema_version, SchemaVersion::new(55));
 
         let cc = HarnessId::parse("cc")?;
         let codex = HarnessId::parse("codex")?;

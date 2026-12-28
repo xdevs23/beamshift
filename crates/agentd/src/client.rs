@@ -11,7 +11,8 @@ use std::time::Duration;
 use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::{
     AGENTD_MAX_RECONNECT_DELAY, AgentErrorCode, AgentdClientConfig, AgentdToHost,
-    DiscoveredHarness, DiscoveredModel, HarnessDiscoveryError, HostToAgentd, extract_request_id,
+    DiscoveredHarness, DiscoveredModel, DiscoveredModelAlias, HarnessDiscoveryError, HostToAgentd,
+    extract_request_id,
 };
 use beamshift_harness::{
     HarnessId, HarnessLayer, SlashCommandRequest, SteerTurnRequest, TurnRequest,
@@ -113,10 +114,19 @@ async fn discover_protocol_harnesses(
                     supported_efforts: model.supported_efforts,
                 })
                 .collect();
+            let model_aliases = entry
+                .model_aliases
+                .into_iter()
+                .map(|alias| DiscoveredModelAlias {
+                    wire_alias: alias.wire_alias,
+                    resolved_model_id: alias.resolved_model_id,
+                })
+                .collect();
             DiscoveredHarness {
                 id,
                 models,
                 commands: entry.commands,
+                model_aliases,
             }
         })
         .collect();
@@ -909,6 +919,7 @@ mod tests {
                         ],
                     }],
                     commands: None,
+                    model_aliases: Vec::new(),
                 })
             })
         }

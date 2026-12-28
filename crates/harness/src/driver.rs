@@ -20,7 +20,7 @@ use tracing::warn;
 use crate::auth::{HarnessAuthCheckTarget, HarnessAuthSpec, HarnessAuthStatus};
 use crate::descriptor::HarnessDescriptor;
 use crate::manifest::HarnessManifest;
-use crate::model_identity::{CanonicalModelSlug, normalize_wire_model_id};
+use crate::model_identity::{CanonicalModelSlug, HarnessModelAlias, normalize_wire_model_id};
 use crate::process::{is_descriptor_available, validate_beamshift_mcp_config_path};
 #[cfg(feature = "terminal-session-import")]
 use crate::terminal_sessions::TerminalSessionStore;
@@ -201,6 +201,7 @@ pub struct HarnessModel {
 pub struct HarnessDiscovery {
     pub models: Vec<HarnessModel>,
     pub commands: Option<Vec<SlashCommandDescriptor>>,
+    pub model_aliases: Vec<HarnessModelAlias>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -263,6 +264,9 @@ pub struct DriverTurnEvent {
 pub trait TurnEventSink: Send + Sync {
     fn emit(&self, event: DriverTurnEvent);
     fn update_commands(&self, commands: Vec<SlashCommandDescriptor>);
+    fn record_model_aliases(&self, aliases: Vec<HarnessModelAlias>) {
+        drop(aliases);
+    }
     fn current_event_seq(&self, _turn_id: &str) -> Option<u64> {
         None
     }

@@ -13,12 +13,13 @@ use beamshift_harness::{
     BoxFuture, CancelSessionPolicy, ChildProcess, CompactSupport, DriverError, DriverTurnEvent,
     ForkSupport, HarnessAuthCheckTarget, HarnessAuthSpec, HarnessAuthStatus, HarnessCapabilities,
     HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint, HarnessManifest,
-    HarnessModel, ImagePromptSupport, LiveSessionHandle, PreparedTurnAttachments, SessionCommand,
-    SessionStartSpec, SlashCommandRequest, StartedSession, SteerTurnRequest, TurnEventSink,
-    TurnRequest, apply_beamshift_mcp_config_env, compose_turn_text, format_slash_command_prompt,
-    normalize_slash_commands, parse_effort_token, pick_preferred_effort, prepare_turn_attachments,
-    reply_oneshot, resolve_harness_program, resolve_mcp_config_path, sort_and_dedup_efforts,
-    validate_advertised_command,
+    HarnessModel, HarnessModelAlias, ImagePromptSupport, LiveSessionHandle,
+    PreparedTurnAttachments, SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession,
+    SteerTurnRequest, TurnEventSink, TurnRequest, apply_beamshift_mcp_config_env,
+    compose_turn_text, finalize_model_aliases, format_slash_command_prompt,
+    normalize_slash_commands, normalize_wire_model_id, parse_effort_token, pick_preferred_effort,
+    prepare_turn_attachments, record_model_alias, reply_oneshot, resolve_harness_program,
+    resolve_mcp_config_path, sort_and_dedup_efforts, validate_advertised_command,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -235,6 +236,8 @@ struct ClaudeIncoming {
     #[serde(default)]
     session_id: Option<String>,
     #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
     response: Option<ControlResponseEnvelope>,
     #[serde(default)]
     event: Option<ClaudeStreamEvent>,
@@ -311,6 +314,12 @@ struct ClaudeModelInfo {
 }
 
 #[derive(Deserialize)]
+struct ClaudeStreamMessageMeta {
+    #[serde(default)]
+    model: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct ClaudeStreamEvent {
     #[serde(rename = "type")]
     kind: String,
@@ -320,6 +329,8 @@ struct ClaudeStreamEvent {
     content_block: Option<ClaudeContentBlock>,
     #[serde(default)]
     delta: Option<ClaudeDelta>,
+    #[serde(default)]
+    message: Option<ClaudeStreamMessageMeta>,
 }
 
 #[derive(Deserialize)]
@@ -386,6 +397,8 @@ impl ClaudeMessageContent {
 
 #[derive(Deserialize)]
 struct ClaudeMessageBody {
+    #[serde(default)]
+    model: Option<String>,
     #[serde(default)]
     content: ClaudeMessageContent,
 }
@@ -455,17 +468,18 @@ async fn discover_claude(program: OsString) -> Result<HarnessDiscovery, DriverEr
 
     let response = wait_control_response(&mut child, &init_id).await;
     child.terminate().await;
-    let (payload, _) = response?;
+    let outcome = response?;
 
-    let (raw_models, raw_commands) = match payload {
+    let (raw_models, raw_commands) = match outcome.payload {
         Some(data) => (data.models, data.commands),
         None => (Vec::new(), Vec::new()),
     };
-    let models = parse_claude_models(raw_models);
+    let (models, model_aliases) = parse_claude_discovery(raw_models);
     let commands = parse_claude_commands(raw_commands);
     Ok(HarnessDiscovery {
         models,
         commands: Some(commands),
+        model_aliases,
     })
 }
 
@@ -594,13 +608,19 @@ fn resolve_claude_display_name(
     (id.to_owned(), ClaudeDisplayNameQuality::SlugFallback)
 }
 
-fn parse_claude_models(raw_models: Vec<ClaudeModelInfo>) -> Vec<HarnessModel> {
+fn parse_claude_discovery(
+    raw_models: Vec<ClaudeModelInfo>,
+) -> (Vec<HarnessModel>, Vec<HarnessModelAlias>) {
     let mut discovered_by_id: BTreeMap<String, DiscoveredClaudeModel> = BTreeMap::new();
+    let mut aliases: BTreeMap<String, String> = BTreeMap::new();
     let mut next_order = 0usize;
 
     for info in raw_models {
         let trimmed_value = non_empty_trimmed(&info.value);
         let trimmed_resolved = info.resolved_model.as_deref().and_then(non_empty_trimmed);
+        if let (Some(wire_alias), Some(resolved_model)) = (trimmed_value, trimmed_resolved) {
+            record_model_alias(&mut aliases, wire_alias, resolved_model);
+        }
         let Some(canonical_id) = trimmed_resolved.or(trimmed_value) else {
             continue;
         };
@@ -638,7 +658,31 @@ fn parse_claude_models(raw_models: Vec<ClaudeModelInfo>) -> Vec<HarnessModel> {
 
     let mut discovered: Vec<DiscoveredClaudeModel> = discovered_by_id.into_values().collect();
     discovered.sort_by_key(|entry| (!entry.is_default, entry.order));
-    discovered.into_iter().map(finalize_claude_model).collect()
+    let models = discovered.into_iter().map(finalize_claude_model).collect();
+    (models, finalize_model_aliases(aliases))
+}
+
+fn collect_claude_init_aliases(
+    raw_models: &[ClaudeModelInfo],
+    requested_model: &str,
+    init_model: Option<&str>,
+) -> Vec<HarnessModelAlias> {
+    let mut aliases: BTreeMap<String, String> = BTreeMap::new();
+    for info in raw_models {
+        if let (Some(wire_alias), Some(resolved_model)) = (
+            non_empty_trimmed(&info.value),
+            info.resolved_model.as_deref().and_then(non_empty_trimmed),
+        ) {
+            record_model_alias(&mut aliases, wire_alias, resolved_model);
+        }
+    }
+    if let (Some(requested), Some(resolved)) = (
+        non_empty_trimmed(requested_model),
+        init_model.and_then(non_empty_trimmed),
+    ) {
+        record_model_alias(&mut aliases, requested, resolved);
+    }
+    finalize_model_aliases(aliases)
 }
 
 fn finalize_claude_model(entry: DiscoveredClaudeModel) -> HarnessModel {
@@ -662,11 +706,18 @@ fn finalize_claude_model(entry: DiscoveredClaudeModel) -> HarnessModel {
     }
 }
 
+struct WaitControlOutcome {
+    payload: Option<ControlResponsePayload>,
+    session_id: Option<String>,
+    init_model: Option<String>,
+}
+
 async fn wait_control_response(
     child: &mut ChildProcess,
     request_id: &str,
-) -> Result<(Option<ControlResponsePayload>, Option<String>), DriverError> {
+) -> Result<WaitControlOutcome, DriverError> {
     let mut seen_session_id = None;
+    let mut seen_init_model = None;
     loop {
         let Some(line_result) = child.recv_line().await else {
             return Err(DriverError::Protocol {
@@ -684,6 +735,12 @@ async fn wait_control_response(
         if let Some(sid) = incoming.session_id {
             seen_session_id = Some(sid);
         }
+        if incoming.kind == "system"
+            && incoming.subtype.as_deref() == Some("init")
+            && let Some(model) = incoming.model.as_deref().and_then(non_empty_trimmed)
+        {
+            seen_init_model = Some(model.to_owned());
+        }
         if incoming.kind == "control_response"
             && let Some(envelope) = incoming.response
             && envelope.request_id == request_id
@@ -694,7 +751,11 @@ async fn wait_control_response(
                     .unwrap_or_else(|| "claude control request failed".to_owned());
                 return Err(DriverError::Protocol { message });
             }
-            return Ok((envelope.response, seen_session_id));
+            return Ok(WaitControlOutcome {
+                payload: envelope.response,
+                session_id: seen_session_id,
+                init_model: seen_init_model,
+            });
         }
     }
 }
@@ -806,17 +867,26 @@ async fn start_claude_session(
         return Err(err);
     }
 
-    let (init_payload, seen_session_id) = match wait_control_response(&mut child, &init_id).await {
+    let outcome = match wait_control_response(&mut child, &init_id).await {
         Ok(res) => res,
         Err(err) => {
             child.terminate().await;
             return Err(err);
         }
     };
-    let commands =
-        parse_claude_commands(init_payload.map(|data| data.commands).unwrap_or_default());
+    let (init_models, init_commands) = match outcome.payload {
+        Some(data) => (data.models, data.commands),
+        None => (Vec::new(), Vec::new()),
+    };
+    let startup_aliases =
+        collect_claude_init_aliases(&init_models, &spec.model, outcome.init_model.as_deref());
+    if !startup_aliases.is_empty() {
+        events.record_model_aliases(startup_aliases);
+    }
+    let commands = parse_claude_commands(init_commands);
 
-    let session_id = seen_session_id
+    let session_id = outcome
+        .session_id
         .filter(|sid| !sid.is_empty())
         .or_else(|| spec.resume_session_id.clone())
         .or(generated_session_id)
@@ -835,6 +905,7 @@ async fn start_claude_session(
         allow_inline_images,
         next_control_id: 2,
         active_turn: None,
+        last_reported_model_alias: None,
     };
     let task = tokio::spawn(actor.run(cmd_rx));
     Ok(StartedSession {
@@ -1187,6 +1258,7 @@ struct ClaudeSessionActor {
     allow_inline_images: bool,
     next_control_id: u64,
     active_turn: Option<ActiveClaudeTurn>,
+    last_reported_model_alias: Option<(String, String)>,
 }
 
 impl ClaudeSessionActor {
@@ -1300,11 +1372,12 @@ impl ClaudeSessionActor {
                 },
             };
             self.child.send_json(&control)?;
-            let (_, seen_sid) = wait_control_response(&mut self.child, &req_id).await?;
-            if let Some(sid) = seen_sid {
+            let outcome = wait_control_response(&mut self.child, &req_id).await?;
+            if let Some(sid) = outcome.session_id {
                 self.update_session_id(sid, Some(turn_id));
             }
             self.spec.model = model;
+            self.observe_runtime_model(outcome.init_model.as_deref());
         }
         Ok(())
     }
@@ -1465,7 +1538,7 @@ impl ClaudeSessionActor {
             new_child.terminate().await;
             return Err(err);
         }
-        let (init_payload, seen_sid) = match wait_control_response(&mut new_child, &req_id).await {
+        let outcome = match wait_control_response(&mut new_child, &req_id).await {
             Ok(res) => res,
             Err(err) => {
                 new_child.terminate().await;
@@ -1475,13 +1548,24 @@ impl ClaudeSessionActor {
         let mut old_child = std::mem::replace(&mut self.child, new_child);
         old_child.terminate().await;
         self.spec = next_spec;
-        let updated_commands =
-            parse_claude_commands(init_payload.map(|data| data.commands).unwrap_or_default());
+        let (init_models, init_commands) = match outcome.payload {
+            Some(data) => (data.models, data.commands),
+            None => (Vec::new(), Vec::new()),
+        };
+        let startup_aliases = collect_claude_init_aliases(
+            &init_models,
+            &self.spec.model,
+            outcome.init_model.as_deref(),
+        );
+        if !startup_aliases.is_empty() {
+            self.events.record_model_aliases(startup_aliases);
+        }
+        let updated_commands = parse_claude_commands(init_commands);
         if updated_commands != self.known_commands {
             self.known_commands.clone_from(&updated_commands);
             self.events.update_commands(updated_commands);
         }
-        if let Some(sid) = seen_sid {
+        if let Some(sid) = outcome.session_id {
             self.update_session_id(sid, turn_id);
         }
         Ok(())
@@ -1605,6 +1689,9 @@ impl ClaudeSessionActor {
 
         match incoming.kind.as_str() {
             "system" => {
+                if incoming.subtype.as_deref() == Some("init") {
+                    self.observe_runtime_model(incoming.model.as_deref());
+                }
                 emit_claude_compaction_event(
                     &incoming,
                     self.active_turn.as_mut(),
@@ -1613,6 +1700,13 @@ impl ClaudeSessionActor {
             }
             "stream_event" => {
                 if let Some(event) = incoming.event {
+                    if event.kind == "message_start" {
+                        let resolved = event
+                            .message
+                            .as_ref()
+                            .and_then(|meta| meta.model.as_deref());
+                        self.observe_runtime_model(resolved);
+                    }
                     self.handle_stream_event(event);
                 }
             }
@@ -1623,6 +1717,7 @@ impl ClaudeSessionActor {
             }
             "assistant" => {
                 if let Some(message) = incoming.message {
+                    self.observe_runtime_model(message.model.as_deref());
                     self.handle_assistant_fallback(message);
                 }
             }
@@ -1733,6 +1828,25 @@ impl ClaudeSessionActor {
                 HarnessTurnEvent::TurnFailed { message },
             );
         }
+    }
+
+    fn observe_runtime_model(&mut self, resolved_model: Option<&str>) {
+        let Some(resolved) = resolved_model.and_then(non_empty_trimmed) else {
+            return;
+        };
+        let requested = normalize_wire_model_id(&self.spec.model);
+        if requested.is_empty() || requested == normalize_wire_model_id(resolved) {
+            return;
+        }
+        let pair = (requested.clone(), resolved.to_owned());
+        if self.last_reported_model_alias.as_ref() == Some(&pair) {
+            return;
+        }
+        self.last_reported_model_alias = Some(pair);
+        self.events.record_model_aliases(vec![HarnessModelAlias {
+            wire_alias: requested,
+            resolved_model_id: resolved.to_owned(),
+        }]);
     }
 
     fn alloc_control_id(&mut self) -> String {
@@ -1898,10 +2012,15 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        ActiveClaudeTurn, ClaudeContentBlock, ClaudeDelta, ClaudeIncoming, ClaudeStreamEvent,
-        ControlResponsePayload, build_user_message, discover_claude, emit_claude_compaction_event,
-        emit_claude_user_message_events, parse_claude_commands, parse_claude_models,
+        ActiveClaudeTurn, ClaudeContentBlock, ClaudeDelta, ClaudeIncoming, ClaudeModelInfo,
+        ClaudeStreamEvent, ControlResponsePayload, build_user_message, discover_claude,
+        emit_claude_compaction_event, emit_claude_user_message_events, parse_claude_commands,
+        parse_claude_discovery,
     };
+
+    fn parse_claude_models(raw_models: Vec<ClaudeModelInfo>) -> Vec<HarnessModel> {
+        parse_claude_discovery(raw_models).0
+    }
 
     fn write_executable_test_script(path: &Path, content: &str) -> io::Result<()> {
         let mut child = Command::new("/bin/sh")
@@ -1978,6 +2097,7 @@ mod tests {
                 input: None,
             }),
             delta: None,
+            message: None,
         }
     }
 
@@ -1992,6 +2112,7 @@ mod tests {
                 thinking: Some(text.to_owned()),
                 partial_json: None,
             }),
+            message: None,
         }
     }
 
@@ -2006,6 +2127,7 @@ mod tests {
                 thinking: None,
                 partial_json: None,
             }),
+            message: None,
         }
     }
 
@@ -2015,6 +2137,7 @@ mod tests {
             index: Some(index),
             content_block: None,
             delta: None,
+            message: None,
         }
     }
 
@@ -3285,5 +3408,188 @@ done
         );
         assert!(driver.is_native_canonical_model(&driver.canonical_model_slug("claude-opus-5-5")));
         assert!(!driver.is_native_canonical_model(&driver.canonical_model_slug("gemini-4-neon")));
+    }
+
+    #[test]
+    fn parse_claude_discovery_emits_authoritative_alias_edges_from_initialize()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let raw: Vec<super::ClaudeModelInfo> = serde_json::from_value(serde_json::json!([
+            {
+                "value": "default",
+                "resolvedModel": "claude-opus-5-6",
+                "displayName": "Default (recommended)",
+                "description": "Opus 5.6 · Most capable",
+                "supportsEffort": true,
+                "supportedEffortLevels": ["high"]
+            },
+            {
+                "value": "opus",
+                "resolvedModel": "claude-opus-5-6",
+                "displayName": "Opus",
+                "description": "Opus 5.6 · Most capable",
+                "supportsEffort": true,
+                "supportedEffortLevels": ["high"]
+            },
+            {
+                "value": "claude-fable-5-1[1m]",
+                "resolvedModel": "claude-fable-5-1",
+                "displayName": "Fable 5.1",
+                "description": "1M context",
+                "supportsEffort": true,
+                "supportedEffortLevels": ["medium"]
+            },
+            {
+                "value": "sonnet",
+                "resolvedModel": "claude-sonnet-5-6",
+                "displayName": "Sonnet",
+                "description": "Sonnet 5.6 · Balanced",
+                "supportsEffort": true,
+                "supportedEffortLevels": ["medium"]
+            },
+            {
+                "value": "haiku",
+                "resolvedModel": "claude-haiku-5-5",
+                "displayName": "Haiku",
+                "description": "Haiku 5.5 · Fast",
+                "supportsEffort": false,
+                "supportedEffortLevels": []
+            },
+            {
+                "value": "claude-opus-5-6",
+                "resolvedModel": "claude-opus-5-6",
+                "displayName": "Opus 5.6",
+                "description": "Direct entry",
+                "supportsEffort": true,
+                "supportedEffortLevels": ["high"]
+            }
+        ]))?;
+
+        let (_, aliases) = super::parse_claude_discovery(raw);
+        assert_eq!(
+            aliases,
+            vec![
+                beamshift_harness::HarnessModelAlias {
+                    wire_alias: String::from("claude-fable-5-1[1m]"),
+                    resolved_model_id: String::from("claude-fable-5-1"),
+                },
+                beamshift_harness::HarnessModelAlias {
+                    wire_alias: String::from("default"),
+                    resolved_model_id: String::from("claude-opus-5-6"),
+                },
+                beamshift_harness::HarnessModelAlias {
+                    wire_alias: String::from("haiku"),
+                    resolved_model_id: String::from("claude-haiku-5-5"),
+                },
+                beamshift_harness::HarnessModelAlias {
+                    wire_alias: String::from("opus"),
+                    resolved_model_id: String::from("claude-opus-5-6"),
+                },
+                beamshift_harness::HarnessModelAlias {
+                    wire_alias: String::from("sonnet"),
+                    resolved_model_id: String::from("claude-sonnet-5-6"),
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn claude_runtime_reports_init_and_message_resolved_model_aliases()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingSink {
+            events: mpsc::UnboundedSender<DriverTurnEvent>,
+            aliases: Arc<Mutex<Vec<beamshift_harness::HarnessModelAlias>>>,
+        }
+
+        impl TurnEventSink for RecordingSink {
+            fn emit(&self, event: DriverTurnEvent) {
+                drop(self.events.send(event));
+            }
+
+            fn update_commands(&self, commands: Vec<SlashCommandDescriptor>) {
+                drop(commands);
+            }
+
+            fn record_model_aliases(&self, aliases: Vec<beamshift_harness::HarnessModelAlias>) {
+                if let Ok(mut guard) = self.aliases.lock() {
+                    guard.extend(aliases);
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("beamshift-cc-alias-rt-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let script = dir.join("fake-claude-alias");
+        let body = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      printf '%s\n' '{"type":"control_response","session_id":"cc-alias-1","response":{"subtype":"success","request_id":"init-1","response":{"models":[{"value":"opus","resolvedModel":"claude-opus-5-6","displayName":"Opus","supportsEffort":true,"supportedEffortLevels":["high"]}],"commands":[]}}}'
+      ;;
+    *'"type":"user"'*)
+      printf '%s\n' '{"type":"system","subtype":"init","session_id":"cc-alias-1","model":"claude-opus-5-6"}'
+      printf '%s\n' '{"type":"assistant","message":{"model":"claude-opus-5-6","content":[{"type":"text","text":"ok"}]}}'
+      printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
+      ;;
+  esac
+done
+"#;
+        write_executable_test_script(&script, body)?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let sink: Arc<dyn TurnEventSink> = Arc::new(RecordingSink {
+            events: tx,
+            aliases: Arc::clone(&observed),
+        });
+        let spec = beamshift_harness::SessionStartSpec {
+            harness: HarnessId::parse("cc")?,
+            cwd: dir.to_string_lossy().into_owned(),
+            session_dir: dir.to_string_lossy().into_owned(),
+            resume_session_id: None,
+            fork_on_resume: false,
+            model: String::from("legacy-custom-alias"),
+            reasoning_effort: ReasoningEffortLevel::High,
+            system_prompt_append: None,
+            mcp_config_path: None,
+            beamshift_mcp_config_path: None,
+            disable_subagents: true,
+            disable_tools: false,
+        };
+        let started =
+            super::start_claude_session(spec, script.into_os_string(), sink, false).await?;
+        started
+            .handle
+            .run_turn(beamshift_harness::TurnRequest {
+                turn_id: String::from("t-alias-1"),
+                prompt: String::from("hi"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev.event, HarnessTurnEvent::TurnCompleted { .. }) {
+                break;
+            }
+        }
+        started.handle.close().await?;
+        fs::remove_dir_all(&dir)?;
+
+        let recorded = observed
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        assert!(recorded.contains(&beamshift_harness::HarnessModelAlias {
+            wire_alias: String::from("opus"),
+            resolved_model_id: String::from("claude-opus-5-6"),
+        }));
+        assert!(recorded.contains(&beamshift_harness::HarnessModelAlias {
+            wire_alias: String::from("legacy-custom-alias"),
+            resolved_model_id: String::from("claude-opus-5-6"),
+        }));
+        Ok(())
     }
 }

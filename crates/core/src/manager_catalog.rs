@@ -63,6 +63,13 @@ pub struct CatalogCommand {
     pub argument_hint: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarnessModelAliasRecord {
+    pub harness: HarnessId,
+    pub wire_alias: String,
+    pub resolved_model_id: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatalogWriteGate {
     Unconditional,
@@ -93,5 +100,14 @@ pub trait ManagerCatalogStore: Send + Sync {
         harness: &HarnessId,
         gate: CatalogWriteGate,
         commands: &[SlashCommandDescriptor],
+    ) -> Result<bool, Self::Error>;
+
+    fn list_harness_model_aliases(&self) -> Result<Vec<HarnessModelAliasRecord>, Self::Error>;
+
+    fn upsert_harness_model_aliases_if_allowed(
+        &self,
+        harness: &HarnessId,
+        gate: CatalogWriteGate,
+        aliases: &[HarnessModelAliasRecord],
     ) -> Result<bool, Self::Error>;
 }

@@ -64,7 +64,7 @@ use uuid::Uuid;
 
 use crate::agentd_bridge::{
     AgentdBridgeError, AgentdBroker, RunCommandParams, RunTurnParams, SequencedTurnEvent,
-    SteerTurnParams,
+    SteerTurnParams, spawn_persist_observed_model_aliases,
 };
 use crate::board_events_api::pm_flush::{FlushOutcome, flush_board_notifications_for_conversation};
 use crate::bus::{ChangeHub, push_conversation_ledger, spawn_push_conversation_ledger};
@@ -79,6 +79,7 @@ use crate::manager_vm::{
     BootStatusSink, ConversationDirScope, EvictMatchingVmOutcome, ManagerVmLease,
     ManagerVmLeaseError, ManagerVmPool, VmLaunchMode, VmOwnership,
 };
+use crate::model_identity::ModelAliasIndex;
 use crate::scratch_cleanup::ScratchCleanup;
 use crate::title_generator::is_title_gen_session_key;
 
@@ -595,6 +596,20 @@ impl ManagerRunner {
                             spawn_push_conversation_ledger(&store, &bus, conv_id);
                         }
                     }
+                }));
+        }
+        {
+            let store = Arc::clone(&config.store);
+            let harnesses = Arc::clone(&config.harnesses);
+            config
+                .agentd
+                .set_model_aliases_listener(Arc::new(move |harness, aliases| {
+                    spawn_persist_observed_model_aliases(
+                        Arc::clone(&store),
+                        &harnesses,
+                        harness,
+                        aliases,
+                    );
                 }));
         }
         let runner = Arc::new(Self {
@@ -4361,12 +4376,23 @@ impl ManagerRunner {
         let harnesses = Arc::clone(&self.harnesses);
         let owned_ids = ids.to_vec();
         match tokio::task::spawn_blocking(move || {
+            let aliases = match ModelAliasIndex::load(&store) {
+                Ok(aliases) => aliases,
+                Err(err) => {
+                    warn!(%err, "failed to load model aliases for subagent guidance");
+                    ModelAliasIndex::default()
+                }
+            };
             let mut models = Vec::new();
             for id in owned_ids {
                 if let Ok(Some(run)) = store.get_subagent(id)
                     && run.status != beamshift_core::subagent::SubagentStatus::Running
                 {
-                    models.push(harnesses.canonical_model_slug(&run.harness, &run.model));
+                    models.push(aliases.resolve_canonical_slug(
+                        &harnesses,
+                        &run.harness,
+                        &run.model,
+                    ));
                 }
             }
             models
@@ -4594,13 +4620,21 @@ impl ManagerRunner {
         let store = Arc::clone(&self.store);
         let harnesses = Arc::clone(&self.harnesses);
         task::spawn_blocking(move || {
+            let aliases = match ModelAliasIndex::load(&store) {
+                Ok(aliases) => aliases,
+                Err(err) => {
+                    warn!(%err, "failed to load model aliases for direct subagent prompt");
+                    ModelAliasIndex::default()
+                }
+            };
             let runs = store
                 .list_direct_subagents_for_conversation(conv_id)
                 .map_err(|source| ManagerRunnerError::LoadSubagents { source })?;
             Ok(runs
                 .into_iter()
                 .map(|run| {
-                    let canonical_model = harnesses.canonical_model_slug(&run.harness, &run.model);
+                    let canonical_model =
+                        aliases.resolve_canonical_slug(&harnesses, &run.harness, &run.model);
                     DirectSubagentStatus::from_run(run, canonical_model)
                 })
                 .collect())

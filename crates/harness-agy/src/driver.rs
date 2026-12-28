@@ -15,12 +15,13 @@ use beamshift_harness::{
     BoxFuture, CancelSessionPolicy, ChildProcess, CompactSupport, DriverError, DriverTurnEvent,
     ForkSupport, HarnessAuthCheckTarget, HarnessAuthSpec, HarnessAuthStatus, HarnessCapabilities,
     HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint, HarnessId,
-    HarnessManifest, HarnessModel, ImagePromptSupport, LiveSessionHandle, PreparedTurnAttachments,
-    SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession, SteerTurnRequest,
-    TurnEventSink, TurnRequest, apply_beamshift_mcp_config_env, compose_turn_text,
-    format_slash_command_prompt, inject_beamshift_mcp_config_env, is_beamshift_mcp_server_entry,
-    is_beamshift_mcp_server_name, is_scoped_beamshift_mcp_server_name, normalize_slash_commands,
-    parse_effort_token, pick_preferred_effort, prepare_turn_attachments, reply_oneshot,
+    HarnessManifest, HarnessModel, HarnessModelAlias, ImagePromptSupport, LiveSessionHandle,
+    PreparedTurnAttachments, SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession,
+    SteerTurnRequest, TurnEventSink, TurnRequest, apply_beamshift_mcp_config_env,
+    compose_turn_text, finalize_model_aliases, format_slash_command_prompt,
+    inject_beamshift_mcp_config_env, is_beamshift_mcp_server_entry, is_beamshift_mcp_server_name,
+    is_scoped_beamshift_mcp_server_name, normalize_slash_commands, parse_effort_token,
+    pick_preferred_effort, prepare_turn_attachments, record_model_alias, reply_oneshot,
     resolve_harness_program, resolve_mcp_config_path, scoped_beamshift_mcp_server_name,
     sort_and_dedup_efforts, validate_advertised_command, validate_beamshift_mcp_config_path,
 };
@@ -505,7 +506,20 @@ struct SessionNewResult {
 #[serde(rename_all = "camelCase")]
 struct AcpModelsSection {
     #[serde(default)]
+    current_model_id: Option<String>,
+    #[serde(default)]
     available_models: Vec<AcpAvailableModel>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AcpSetConfigResponse {
+    #[serde(default)]
+    config_options: Vec<AcpConfigOption>,
+    #[serde(default)]
+    models: Option<AcpModelsSection>,
+    #[serde(default)]
+    current_model_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -563,6 +577,7 @@ enum SessionUpdateKind {
     UsageUpdate,
     StateUpdate,
     AvailableCommandsUpdate,
+    ConfigOptionUpdate,
     #[serde(other)]
     Unknown,
 }
@@ -625,6 +640,8 @@ struct SessionUpdateBody {
     raw_output: Option<Value>,
     #[serde(default)]
     available_commands: Option<Vec<AcpAvailableCommand>>,
+    #[serde(default)]
+    config_options: Option<Vec<AcpConfigOption>>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     state: Option<AcpSessionState>,
     #[serde(default, deserialize_with = "deserialize_background_items")]
@@ -1086,14 +1103,105 @@ async fn discover_agy(program: OsString) -> Result<HarnessDiscovery, DriverError
 
     let parsed: SessionNewResult =
         serde_json::from_value(raw_value).map_err(|source| DriverError::Deserialize { source })?;
-    let models = parse_discovered_agy_models(&parsed);
+    let (models, model_aliases) = parse_discovered_agy_models_and_aliases(&parsed);
     Ok(HarnessDiscovery {
         models,
         commands: captured_commands,
+        model_aliases,
     })
 }
 
-fn parse_discovered_agy_models(session: &SessionNewResult) -> Vec<HarnessModel> {
+fn strip_agy_effort_variant<'a>(model_id: &'a str, base_value: &str) -> Option<&'a str> {
+    if model_id.len() <= base_value.len() {
+        return None;
+    }
+    let (prefix, rest) = model_id.split_at_checked(base_value.len())?;
+    if !prefix.eq_ignore_ascii_case(base_value) {
+        return None;
+    }
+    rest.strip_prefix('-')
+        .or_else(|| rest.strip_prefix('/'))
+        .or_else(|| rest.strip_prefix(':'))
+}
+
+fn collect_agy_section_aliases(
+    models_section: Option<&AcpModelsSection>,
+    config_options: &[AcpConfigOption],
+    aliases: &mut BTreeMap<String, String>,
+) {
+    let Some(model_option) = config_options.iter().find(|option| option.id == "model") else {
+        return;
+    };
+    if let Some(section) = models_section {
+        for choice in &model_option.options {
+            let value = choice.value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            for entry in &section.available_models {
+                if let Some(tail) = strip_agy_effort_variant(entry.model_id.trim(), value)
+                    && parse_effort_token(tail).is_some()
+                {
+                    record_model_alias(aliases, &entry.model_id, value);
+                }
+            }
+        }
+        if let (Some(current_model_id), Some(current_value)) = (
+            section.current_model_id.as_deref(),
+            model_option.current_value.as_deref(),
+        ) {
+            record_model_alias(aliases, current_model_id, current_value);
+        }
+    }
+}
+
+fn collect_agy_set_config_aliases(
+    requested_model: &str,
+    response: &Value,
+) -> Vec<HarnessModelAlias> {
+    let Ok(parsed) = serde_json::from_value::<AcpSetConfigResponse>(response.clone()) else {
+        return Vec::new();
+    };
+    let mut aliases = BTreeMap::new();
+    collect_agy_section_aliases(parsed.models.as_ref(), &parsed.config_options, &mut aliases);
+
+    let config_current = parsed
+        .config_options
+        .iter()
+        .find(|option| option.id == "model")
+        .and_then(|option| option.current_value.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let models_current = parsed
+        .models
+        .as_ref()
+        .and_then(|section| section.current_model_id.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let top_current = parsed
+        .current_model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    if let (Some(model_id), Some(config_value)) = (top_current, config_current) {
+        record_model_alias(&mut aliases, model_id, config_value);
+    }
+    if let Some(resolved) = config_current.or(models_current).or(top_current) {
+        record_model_alias(&mut aliases, requested_model, resolved);
+    }
+    finalize_model_aliases(aliases)
+}
+
+fn parse_discovered_agy_models_and_aliases(
+    session: &SessionNewResult,
+) -> (Vec<HarnessModel>, Vec<HarnessModelAlias>) {
+    let mut aliases = BTreeMap::new();
+    collect_agy_section_aliases(
+        session.models.as_ref(),
+        &session.config_options,
+        &mut aliases,
+    );
     let model_option = session
         .config_options
         .iter()
@@ -1130,16 +1238,14 @@ fn parse_discovered_agy_models(session: &SessionNewResult) -> Vec<HarnessModel> 
         .unwrap_or_default();
 
     let Some(model_option) = model_option else {
-        return Vec::new();
+        return (Vec::new(), finalize_model_aliases(aliases));
     };
 
     let mut models = Vec::with_capacity(model_option.options.len());
     for choice in &model_option.options {
         let mut supported_efforts = Vec::new();
         for model_id in &available_ids {
-            if let Some(rest) = model_id
-                .strip_prefix(choice.value.as_str())
-                .and_then(|tail| tail.strip_prefix('-').or_else(|| tail.strip_prefix('/')))
+            if let Some(rest) = strip_agy_effort_variant(model_id, choice.value.as_str())
                 && let Some(level) = parse_effort_token(rest)
             {
                 supported_efforts.push(level);
@@ -1174,7 +1280,7 @@ fn parse_discovered_agy_models(session: &SessionNewResult) -> Vec<HarnessModel> 
             supported_efforts,
         });
     }
-    models
+    (models, finalize_model_aliases(aliases))
 }
 
 struct LoadedMcpServers {
@@ -1452,6 +1558,7 @@ async fn configure_agy_session(
     initial_effort: Option<ReasoningEffortLevel>,
     next_rpc_id: &mut u64,
     captured_commands: &mut Option<Vec<SlashCommandDescriptor>>,
+    observed_aliases: &mut Vec<HarnessModelAlias>,
 ) -> Result<Option<ReasoningEffortLevel>, DriverError> {
     if !spec.model.is_empty() {
         let set_model_id = *next_rpc_id;
@@ -1470,6 +1577,7 @@ async fn configure_agy_session(
         )
         .await?;
         debug!(?response, "agy initial model configured");
+        observed_aliases.extend(collect_agy_set_config_aliases(&spec.model, &response));
     }
 
     let mut applied_effort = initial_effort;
@@ -1533,6 +1641,7 @@ struct AgyHandshakeResult {
     supports_image_prompt: bool,
     current_effort: Option<ReasoningEffortLevel>,
     commands: Vec<SlashCommandDescriptor>,
+    observed_aliases: Vec<HarnessModelAlias>,
     next_rpc_id: u64,
 }
 
@@ -1565,6 +1674,13 @@ async fn setup_agy_session_handshake(
 
     let parsed: SessionNewResult = serde_json::from_value(session_value)
         .map_err(|source| DriverError::Deserialize { source })?;
+    let mut initial_aliases = BTreeMap::new();
+    collect_agy_section_aliases(
+        parsed.models.as_ref(),
+        &parsed.config_options,
+        &mut initial_aliases,
+    );
+    let mut observed_aliases = finalize_model_aliases(initial_aliases);
     let initial_effort = parsed
         .config_options
         .iter()
@@ -1607,6 +1723,7 @@ async fn setup_agy_session_handshake(
         initial_effort,
         &mut next_rpc_id,
         &mut captured_commands,
+        &mut observed_aliases,
     )
     .await?;
 
@@ -1619,6 +1736,7 @@ async fn setup_agy_session_handshake(
         supports_image_prompt: init_caps.supports_image_prompt,
         current_effort,
         commands,
+        observed_aliases,
         next_rpc_id,
     })
 }
@@ -1664,6 +1782,10 @@ async fn start_agy_session_with_brain_dir(
             return Err(err);
         }
     };
+
+    if !handshake.observed_aliases.is_empty() {
+        events.record_model_aliases(handshake.observed_aliases);
+    }
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let actor = AgySessionActor {
@@ -1948,6 +2070,7 @@ fn is_substantive_out_of_turn_update(update: &SessionUpdateBody) -> bool {
         | SessionUpdateKind::UsageUpdate
         | SessionUpdateKind::StateUpdate
         | SessionUpdateKind::AvailableCommandsUpdate
+        | SessionUpdateKind::ConfigOptionUpdate
         | SessionUpdateKind::Unknown => false,
     }
 }
@@ -1979,6 +2102,7 @@ fn should_cancel_transcript_check(update: &SessionUpdateBody) -> bool {
         SessionUpdateKind::ToolCallUpdate => is_terminal_tool_status(update.status.as_deref()),
         SessionUpdateKind::UsageUpdate
         | SessionUpdateKind::AvailableCommandsUpdate
+        | SessionUpdateKind::ConfigOptionUpdate
         | SessionUpdateKind::Unknown => false,
     }
 }
@@ -2260,6 +2384,7 @@ impl ActiveAgyTurn {
             }
             SessionUpdateKind::UserMessageChunk
             | SessionUpdateKind::AvailableCommandsUpdate
+            | SessionUpdateKind::ConfigOptionUpdate
             | SessionUpdateKind::Unknown => {}
         }
         SessionUpdateOutcome::Continue
@@ -2652,6 +2777,10 @@ impl AgySessionActor {
                 .actor_rpc_call("session/set_config_option", params)
                 .await?;
             debug!(?response, "agy model config updated");
+            let observed = collect_agy_set_config_aliases(&model, &response);
+            if !observed.is_empty() {
+                self.events.record_model_aliases(observed);
+            }
             self.current_model = model;
         }
         if let Some(effort) = reasoning_effort
@@ -3155,6 +3284,22 @@ impl AgySessionActor {
             }
             return;
         }
+        if update.session_update == SessionUpdateKind::ConfigOptionUpdate {
+            if let Some(config_options) = update.config_options
+                && let Some(resolved) = config_options
+                    .iter()
+                    .find(|option| option.id == "model")
+                    .and_then(|option| option.current_value.as_deref())
+            {
+                let mut aliases = BTreeMap::new();
+                record_model_alias(&mut aliases, &self.current_model, resolved);
+                let finalized = finalize_model_aliases(aliases);
+                if !finalized.is_empty() {
+                    self.events.record_model_aliases(finalized);
+                }
+            }
+            return;
+        }
         if should_cancel_transcript_check(&update) {
             self.cancel_pending_transcript_check();
         }
@@ -3235,6 +3380,7 @@ fn apply_compact_session_update(params: Value, compact_session_id: &str, summary
         | SessionUpdateKind::UsageUpdate
         | SessionUpdateKind::StateUpdate
         | SessionUpdateKind::AvailableCommandsUpdate
+        | SessionUpdateKind::ConfigOptionUpdate
         | SessionUpdateKind::Unknown => {}
     }
 }
@@ -6811,5 +6957,78 @@ done
         );
         assert!(driver.is_native_canonical_model(&driver.canonical_model_slug("gemini-4-neon")));
         assert!(!driver.is_native_canonical_model(&driver.canonical_model_slug("claude-opus-5-5")));
+    }
+
+    #[test]
+    fn agy_discovery_and_set_config_extract_authoritative_alias_edges()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let session: super::SessionNewResult = serde_json::from_value(serde_json::json!({
+            "sessionId": "agy-disc-1",
+            "models": {
+                "currentModelId": "MODEL_PLACEHOLDER_M37",
+                "availableModels": [
+                    { "modelId": "gemini-4-neon-low" },
+                    { "modelId": "gemini-4-neon-high" },
+                    { "modelId": "gemini-helium" }
+                ]
+            },
+            "configOptions": [
+                {
+                    "id": "model",
+                    "currentValue": "gemini-4-neon",
+                    "options": [
+                        { "value": "gemini-4-neon", "name": "Gemini Neon" },
+                        { "value": "gemini-helium", "name": "Gemini Helium" }
+                    ]
+                }
+            ]
+        }))?;
+
+        let (models, aliases) = super::parse_discovered_agy_models_and_aliases(&session);
+        assert_eq!(models.len(), 2);
+        assert_eq!(
+            aliases,
+            vec![
+                beamshift_harness::HarnessModelAlias {
+                    wire_alias: String::from("gemini-4-neon-high"),
+                    resolved_model_id: String::from("gemini-4-neon"),
+                },
+                beamshift_harness::HarnessModelAlias {
+                    wire_alias: String::from("gemini-4-neon-low"),
+                    resolved_model_id: String::from("gemini-4-neon"),
+                },
+                beamshift_harness::HarnessModelAlias {
+                    wire_alias: String::from("model_placeholder_m37"),
+                    resolved_model_id: String::from("gemini-4-neon"),
+                },
+            ]
+        );
+
+        let set_config_response = serde_json::json!({
+            "models": { "currentModelId": "gemini-4-neon-xhigh" },
+            "configOptions": [
+                {
+                    "id": "model",
+                    "currentValue": "gemini-4-neon",
+                    "options": []
+                }
+            ]
+        });
+        let runtime_aliases =
+            super::collect_agy_set_config_aliases("custom-agy-alias", &set_config_response);
+        assert_eq!(
+            runtime_aliases,
+            vec![
+                beamshift_harness::HarnessModelAlias {
+                    wire_alias: String::from("custom-agy-alias"),
+                    resolved_model_id: String::from("gemini-4-neon"),
+                },
+                beamshift_harness::HarnessModelAlias {
+                    wire_alias: String::from("gemini-4-neon-xhigh"),
+                    resolved_model_id: String::from("gemini-4-neon"),
+                },
+            ]
+        );
+        Ok(())
     }
 }

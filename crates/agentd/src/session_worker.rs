@@ -6,11 +6,13 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use beamshift_actor::lock_unpoison;
-use beamshift_agent_protocol::{AgentErrorCode, AgentdToHost, SessionKey, StartSessionSpec};
+use beamshift_agent_protocol::{
+    AgentErrorCode, AgentdToHost, DiscoveredModelAlias, SessionKey, StartSessionSpec,
+};
 use beamshift_harness::{
-    DriverError, DriverTurnEvent, HarnessLayer, LiveSessionHandle, SessionCommand,
-    SessionStartSpec, SlashCommandDescriptor, SlashCommandRequest, SteerTurnRequest, TurnEventSink,
-    TurnRequest,
+    DriverError, DriverTurnEvent, HarnessId, HarnessLayer, HarnessModelAlias, LiveSessionHandle,
+    SessionCommand, SessionStartSpec, SlashCommandDescriptor, SlashCommandRequest,
+    SteerTurnRequest, TurnEventSink, TurnRequest,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{Id as TaskId, JoinError, JoinSet};
@@ -24,6 +26,7 @@ type ActiveRequestId = Arc<StdMutex<Option<String>>>;
 
 struct OutboundTurnSink {
     session_key: SessionKey,
+    harness: HarnessId,
     instance_id: u64,
     relay: Arc<OutboundRelay>,
 }
@@ -37,6 +40,18 @@ impl TurnEventSink for OutboundTurnSink {
     fn update_commands(&self, commands: Vec<SlashCommandDescriptor>) {
         self.relay
             .update_commands(&self.session_key, self.instance_id, commands);
+    }
+
+    fn record_model_aliases(&self, aliases: Vec<HarnessModelAlias>) {
+        let wire_aliases = aliases
+            .into_iter()
+            .map(|alias| DiscoveredModelAlias {
+                wire_alias: alias.wire_alias,
+                resolved_model_id: alias.resolved_model_id,
+            })
+            .collect();
+        self.relay
+            .emit_model_aliases(self.harness.clone(), wire_aliases);
     }
 
     fn current_event_seq(&self, turn_id: &str) -> Option<u64> {
@@ -1094,6 +1109,7 @@ async fn handle_start_session(
     };
     let sink: Arc<dyn TurnEventSink> = Arc::new(OutboundTurnSink {
         session_key: session_key.clone(),
+        harness: harness.clone(),
         instance_id,
         relay: Arc::clone(relay),
     });

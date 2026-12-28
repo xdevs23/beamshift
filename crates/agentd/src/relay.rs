@@ -9,8 +9,8 @@ use std::task::{Context, Poll};
 
 use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::{
-    AGENT_PROTOCOL_VERSION, AgentCapability, AgentErrorCode, AgentdToHost, HarnessTurnEvent,
-    LiveSessionSnapshot, LiveTurnSnapshot, SessionKey, TurnOrigin,
+    AGENT_PROTOCOL_VERSION, AgentCapability, AgentErrorCode, AgentdToHost, DiscoveredModelAlias,
+    HarnessTurnEvent, LiveSessionSnapshot, LiveTurnSnapshot, SessionKey, TurnOrigin,
 };
 use beamshift_contracts::{HarnessId, SlashCommandDescriptor};
 use beamshift_harness::{DriverError, DriverTurnEvent};
@@ -797,6 +797,21 @@ impl OutboundRelay {
         }
     }
 
+    pub(crate) fn emit_model_aliases(
+        &self,
+        harness: HarnessId,
+        aliases: Vec<DiscoveredModelAlias>,
+    ) {
+        if aliases.is_empty() {
+            return;
+        }
+        let mut state = lock_unpoison(&self.state);
+        let msg = AgentdToHost::ModelAliasesObserved { harness, aliases };
+        if state.try_send_now(msg).is_err() {
+            debug!("dropped observed model aliases while host disconnected");
+        }
+    }
+
     pub(crate) fn resume_turn_stream(
         &self,
         request_id: String,
@@ -921,6 +936,7 @@ fn reply_request_id(message: &AgentdToHost) -> Option<&str> {
         AgentdToHost::Hello { .. }
         | AgentdToHost::ActiveSessionsSnapshot { .. }
         | AgentdToHost::SessionCommandsUpdated { .. }
+        | AgentdToHost::ModelAliasesObserved { .. }
         | AgentdToHost::TurnEvent { .. } => None,
     }
 }

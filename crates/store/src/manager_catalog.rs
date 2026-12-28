@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use beamshift_core::HarnessId;
 use beamshift_core::ledger::ReasoningEffort;
 use beamshift_core::manager_catalog::{
-    CatalogCommand, CatalogModel, CatalogWriteGate, ManagerCatalogStore, SlashCommandDescriptor,
-    normalize_slash_commands,
+    CatalogCommand, CatalogModel, CatalogWriteGate, HarnessModelAliasRecord, ManagerCatalogStore,
+    SlashCommandDescriptor, normalize_slash_commands,
 };
 use rusqlite::{Transaction, params};
 use tracing::debug;
@@ -70,6 +70,30 @@ impl ManagerCatalogStore for SqliteStore {
                 return Ok(false);
             }
             replace_harness_commands_tx(tx, &harness, &commands, now)?;
+            Ok(true)
+        })
+    }
+
+    fn list_harness_model_aliases(&self) -> Result<Vec<HarnessModelAliasRecord>, Self::Error> {
+        self.transact(crate::model_aliases::query_harness_model_aliases)
+    }
+
+    fn upsert_harness_model_aliases_if_allowed(
+        &self,
+        harness: &HarnessId,
+        gate: CatalogWriteGate,
+        aliases: &[HarnessModelAliasRecord],
+    ) -> Result<bool, Self::Error> {
+        let harness = harness.clone();
+        let aliases = aliases.to_vec();
+        let now = unix_millis_now()?;
+        self.transact(move |tx| {
+            if gate == CatalogWriteGate::RequireStoredConsent
+                && !crate::harness_consent::is_stored_harness_allowed_tx(tx, &harness)?
+            {
+                return Ok(false);
+            }
+            crate::model_aliases::upsert_harness_model_aliases_tx(tx, &harness, &aliases, now)?;
             Ok(true)
         })
     }
@@ -620,7 +644,7 @@ mod tests {
         }
 
         let store = SqliteStore::open(&dir.path)?;
-        assert_eq!(store.status()?.schema_version, SchemaVersion::new(54));
+        assert_eq!(store.status()?.schema_version, SchemaVersion::new(55));
 
         let models = store.list_catalog_models()?;
         let by_key = |harness: &str, id: &str| {

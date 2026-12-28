@@ -2459,4 +2459,16 @@ pub const MIGRATIONS: &[Migration] = &[
           AND length(trim(t.model)) > 0;",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(55),
+        name: "create_harness_model_aliases",
+        sql: "CREATE TABLE harness_model_aliases (
+            harness TEXT NOT NULL CHECK (length(trim(harness)) > 0),
+            wire_alias TEXT NOT NULL CHECK (length(trim(wire_alias)) > 0),
+            resolved_model_id TEXT NOT NULL CHECK (length(trim(resolved_model_id)) > 0),
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (harness, wire_alias)
+        ) STRICT;",
+        disables_foreign_keys: false,
+    },
 ];

@@ -19,6 +19,7 @@ use super::{
     execute_role_chain, resolve_role_chain, wire_to_entry,
 };
 use crate::harness_policy::HarnessPolicy;
+use crate::model_identity::ModelAliasIndex;
 
 fn real_harness_policy() -> Result<HarnessPolicy, Box<dyn std::error::Error>> {
     let manifest = HarnessManifest::from_nonfree_flags(BTreeMap::new(), BTreeMap::new());
@@ -58,10 +59,12 @@ fn resolve_role_chain_canonicalizes_within_harness_in_open_mode_and_deduplicates
         enforce_allowlist: false,
         entries: Vec::new(),
     };
+    let aliases = ModelAliasIndex::default();
     let ctx = RoleResolutionContext {
         harnesses: &harnesses,
         allowed: &allowed,
         allowed_models: &allowed_models,
+        aliases: &aliases,
         curation: &curation,
     };
     let conv = ResolvedRoleTarget {
@@ -99,15 +102,13 @@ fn resolve_role_chain_canonicalizes_within_harness_in_open_mode_and_deduplicates
 #[test]
 fn resolve_role_chain_never_reroutes_across_harnesses_on_revoked_consent_or_explicit_disable()
 -> Result<(), Box<dyn std::error::Error>> {
-    let manifest = HarnessManifest::from_nonfree_flags(
-        BTreeMap::from([(String::from("cc"), true)]),
-        BTreeMap::new(),
-    );
-    let layer = beamshift_harnesses::load_harness_layer(manifest)?;
-    let harnesses = HarnessPolicy::new(Arc::new(layer));
     let cc = HarnessId::parse("cc")?;
     let pi = HarnessId::parse("pi")?;
     let agy = HarnessId::parse("agy")?;
+    let manifest =
+        HarnessManifest::from_nonfree_flags(BTreeMap::from([(cc.clone(), true)]), BTreeMap::new());
+    let layer = beamshift_harnesses::load_harness_layer(manifest)?;
+    let harnesses = HarnessPolicy::new(Arc::new(layer));
 
     let allowed = vec![pi.clone(), agy.clone()];
     let allowed_models = vec![
@@ -133,10 +134,12 @@ fn resolve_role_chain_never_reroutes_across_harnesses_on_revoked_consent_or_expl
             updated_at: 1,
         }],
     };
+    let aliases = ModelAliasIndex::default();
     let ctx = RoleResolutionContext {
         harnesses: &harnesses,
         allowed: &allowed,
         allowed_models: &allowed_models,
+        aliases: &aliases,
         curation: &curation,
     };
     let entries = vec![

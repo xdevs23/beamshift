@@ -9,7 +9,8 @@ use beamshift_contracts::SlashCommandDescriptor;
 use beamshift_harness::{
     ChildProcess, DriverError, LiveSessionHandle, SessionCommand, SessionStartSpec,
     SlashCommandRequest, StartedSession, SteerTurnRequest, TurnEventSink, TurnRequest,
-    normalize_slash_command_name, prepare_turn_local_images, reply_oneshot,
+    finalize_model_aliases, normalize_slash_command_name, prepare_turn_local_images,
+    record_model_alias, reply_oneshot,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
@@ -22,13 +23,14 @@ use crate::mcp::{CodexThreadConfig, build_thread_config};
 use crate::pending_op::{PendingOperation, TurnSteerTracker};
 use crate::protocol::{
     APPROVAL_POLICY_NEVER, CODEX_COMPACT_PREFIX, CodexUserInput, IncomingMessage,
-    JsonRpcRequestOut, REASONING_SUMMARY_AUTO, REVIEW_COMMAND_NAME, RpcErrorPayload, RpcRequestId,
-    SANDBOX_MODE_DANGER_FULL_ACCESS, SANDBOX_POLICY_DANGER_FULL_ACCESS, SANDBOX_POLICY_READ_ONLY,
-    SandboxPolicyOut, SkillsListParams, ThreadCompactStartParams, ThreadForkParams,
-    TurnInterruptParams, TurnStartParams, TurnSteerParams, build_review_start_params,
-    build_skill_turn_input, build_turn_input, codex_builtin_commands, format_effort,
-    non_empty_trimmed, open_initial_thread, parse_codex_skills, parse_incoming_message,
-    query_codex_skills, spawn_codex_app_server,
+    JsonRpcRequestOut, ModelReroutedNotification, REASONING_SUMMARY_AUTO, REVIEW_COMMAND_NAME,
+    RpcErrorPayload, RpcRequestId, SANDBOX_MODE_DANGER_FULL_ACCESS,
+    SANDBOX_POLICY_DANGER_FULL_ACCESS, SANDBOX_POLICY_READ_ONLY, SandboxPolicyOut,
+    SkillsListParams, ThreadCompactStartParams, ThreadForkParams, TurnInterruptParams,
+    TurnStartParams, TurnSteerParams, build_review_start_params, build_skill_turn_input,
+    build_turn_input, codex_builtin_commands, format_effort, non_empty_trimmed,
+    open_initial_thread, parse_codex_skills, parse_incoming_message, query_codex_skills,
+    spawn_codex_app_server,
 };
 
 pub(crate) async fn start_codex_session(
@@ -39,7 +41,7 @@ pub(crate) async fn start_codex_session(
     let thread_config = build_thread_config(&spec)?;
     let beamshift_mcp = spec.effective_beamshift_mcp_config_path()?;
     let mut child = spawn_codex_app_server(&program, Some(&spec.cwd), beamshift_mcp)?;
-    let (thread_id, mut next_rpc_id) =
+    let (thread_id, resolved_model, mut next_rpc_id) =
         match open_initial_thread(&mut child, &spec, thread_config.clone()).await {
             Ok(opened) => opened,
             Err(err) => {
@@ -47,6 +49,14 @@ pub(crate) async fn start_codex_session(
                 return Err(err);
             }
         };
+    if let Some(resolved) = resolved_model.as_deref() {
+        let mut aliases = BTreeMap::new();
+        record_model_alias(&mut aliases, &spec.model, resolved);
+        let finalized = finalize_model_aliases(aliases);
+        if !finalized.is_empty() {
+            events.record_model_aliases(finalized);
+        }
+    }
 
     let (known_commands, skill_paths) = if spec.disable_tools {
         (codex_builtin_commands(), BTreeMap::new())
@@ -724,6 +734,23 @@ impl CodexSessionActor {
     fn handle_notification(&mut self, method: &str, params: Option<Value>) {
         if method == "skills/changed" {
             self.request_skills_refresh();
+            return;
+        }
+        if method == "model/rerouted" {
+            if let Some(value) = params
+                && let Ok(rerouted) = serde_json::from_value::<ModelReroutedNotification>(value)
+                && let Some(to_model) = rerouted.to_model.as_deref().and_then(non_empty_trimmed)
+            {
+                let mut aliases = BTreeMap::new();
+                if let Some(from_model) = rerouted.from_model.as_deref() {
+                    record_model_alias(&mut aliases, from_model, &to_model);
+                }
+                record_model_alias(&mut aliases, &self.spec.model, &to_model);
+                let finalized = finalize_model_aliases(aliases);
+                if !finalized.is_empty() {
+                    self.events.record_model_aliases(finalized);
+                }
+            }
             return;
         }
         if self

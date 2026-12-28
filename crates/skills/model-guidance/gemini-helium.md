@@ -1,5 +1,5 @@
 +++
-models = ["gemini-helium", "gemini-4-helium"]
+models = ["gemini-helium"]
 +++
 
 - **Best suited for:** fast, tightly scoped mechanical tasks, title generation, narrow targeted code edits, and applying well-defined review fixes inside an already sound diff.

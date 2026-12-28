@@ -281,12 +281,20 @@ pub struct DiscoveredModel {
     pub supported_efforts: Vec<ReasoningEffortLevel>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct DiscoveredModelAlias {
+    pub wire_alias: String,
+    pub resolved_model_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredHarness {
     pub id: HarnessId,
     pub models: Vec<DiscoveredModel>,
     #[serde(default)]
     pub commands: Option<Vec<SlashCommandDescriptor>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_aliases: Vec<DiscoveredModelAlias>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -588,6 +596,10 @@ pub enum AgentdToHost {
         session_key: SessionKey,
         commands: Vec<SlashCommandDescriptor>,
     },
+    ModelAliasesObserved {
+        harness: HarnessId,
+        aliases: Vec<DiscoveredModelAlias>,
+    },
     TurnAccepted {
         request_id: String,
         #[serde(default = "SessionKey::primary")]
@@ -645,9 +657,10 @@ mod tests {
     };
 
     use super::{
-        AgentCapability, AgentErrorCode, AgentdToHost, DiscoveredHarness, HarnessTurnEvent,
-        HostToAgentd, InvalidSessionKey, LiveSessionSnapshot, LiveTurnSnapshot, SessionKey,
-        StartSessionSpec, TurnAttachment, TurnOrigin, UnknownAgentCapability, extract_request_id,
+        AgentCapability, AgentErrorCode, AgentdToHost, DiscoveredHarness, DiscoveredModelAlias,
+        HarnessTurnEvent, HostToAgentd, InvalidSessionKey, LiveSessionSnapshot, LiveTurnSnapshot,
+        SessionKey, StartSessionSpec, TurnAttachment, TurnOrigin, UnknownAgentCapability,
+        extract_request_id,
     };
 
     #[derive(Debug)]
@@ -1005,14 +1018,29 @@ mod tests {
         let catalog = AgentdToHost::CatalogResult {
             request_id: String::from("cat-1"),
             harnesses: vec![DiscoveredHarness {
-                id: harness,
+                id: harness.clone(),
                 models: Vec::new(),
                 commands: Some(vec![command.clone()]),
+                model_aliases: vec![DiscoveredModelAlias {
+                    wire_alias: String::from("default"),
+                    resolved_model_id: String::from("model-v2"),
+                }],
             }],
             errors: Vec::new(),
         };
         let decoded_cat: AgentdToHost = serde_json::from_str(&serde_json::to_string(&catalog)?)?;
         assert_eq!(decoded_cat, catalog);
+
+        let observed = AgentdToHost::ModelAliasesObserved {
+            harness,
+            aliases: vec![DiscoveredModelAlias {
+                wire_alias: String::from("alias-x"),
+                resolved_model_id: String::from("model-v2"),
+            }],
+        };
+        let decoded_observed: AgentdToHost =
+            serde_json::from_str(&serde_json::to_string(&observed)?)?;
+        assert_eq!(decoded_observed, observed);
 
         let legacy_catalog: AgentdToHost = serde_json::from_str(
             r#"{"type":"catalog_result","request_id":"cat-2","harnesses":[{"id":"pi","models":[]}],"errors":[]}"#,
@@ -1020,7 +1048,9 @@ mod tests {
         assert!(matches!(
             legacy_catalog,
             AgentdToHost::CatalogResult { harnesses, .. }
-                if harnesses.len() == 1 && harnesses[0].commands.is_none()
+                if harnesses.len() == 1
+                    && harnesses[0].commands.is_none()
+                    && harnesses[0].model_aliases.is_empty()
         ));
 
         let updated = AgentdToHost::SessionCommandsUpdated {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use beamshift_contracts::ReasoningEffortLevel;
@@ -43,6 +44,39 @@ impl fmt::Display for CanonicalModelSlug {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.0)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct HarnessModelAlias {
+    pub wire_alias: String,
+    pub resolved_model_id: String,
+}
+
+pub fn record_model_alias(
+    aliases: &mut BTreeMap<String, String>,
+    wire_alias: &str,
+    resolved_model_id: &str,
+) {
+    let normalized_alias = normalize_wire_model_id(wire_alias);
+    let trimmed_resolved = resolved_model_id.trim();
+    if normalized_alias.is_empty() || trimmed_resolved.is_empty() {
+        return;
+    }
+    if normalized_alias == normalize_wire_model_id(trimmed_resolved) {
+        return;
+    }
+    drop(aliases.insert(normalized_alias, trimmed_resolved.to_owned()));
+}
+
+#[must_use]
+pub fn finalize_model_aliases(aliases: BTreeMap<String, String>) -> Vec<HarnessModelAlias> {
+    aliases
+        .into_iter()
+        .map(|(wire_alias, resolved_model_id)| HarnessModelAlias {
+            wire_alias,
+            resolved_model_id,
+        })
+        .collect()
 }
 
 #[must_use]
@@ -138,13 +172,42 @@ pub fn strip_claude_date_suffix(id: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use beamshift_contracts::ReasoningEffortLevel;
 
     use super::{
-        normalize_claude_slug_version, normalize_wire_model_id, split_trailing_effort_suffix,
+        HarnessModelAlias, finalize_model_aliases, normalize_claude_slug_version,
+        normalize_wire_model_id, record_model_alias, split_trailing_effort_suffix,
         strip_claude_date_suffix, strip_colon_effort_suffix, strip_context_window_suffix,
         strip_provider_prefix,
     };
+
+    #[test]
+    fn records_normalized_model_aliases_and_skips_blank_or_self_edges() {
+        let mut map = BTreeMap::new();
+        record_model_alias(&mut map, "  Default ", " model-v2 ");
+        record_model_alias(&mut map, "alias-a", "model-v1");
+        record_model_alias(&mut map, "ALIAS-A", "model-v2");
+        record_model_alias(&mut map, "same-id", "SAME-ID");
+        record_model_alias(&mut map, "   ", "model-v2");
+        record_model_alias(&mut map, "blank-target", "   ");
+
+        let aliases = finalize_model_aliases(map);
+        assert_eq!(
+            aliases,
+            vec![
+                HarnessModelAlias {
+                    wire_alias: String::from("alias-a"),
+                    resolved_model_id: String::from("model-v2"),
+                },
+                HarnessModelAlias {
+                    wire_alias: String::from("default"),
+                    resolved_model_id: String::from("model-v2"),
+                },
+            ]
+        );
+    }
 
     #[test]
     fn normalizes_wire_ids_and_strips_context_and_provider_wrappers() {

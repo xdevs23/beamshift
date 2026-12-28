@@ -27,6 +27,7 @@ use crate::manager_catalog::{
     validate_selection,
 };
 use crate::manager_records::stored_config_to_conversation_config;
+use crate::model_identity::ModelAliasIndex;
 use crate::model_roles::{RoleResolutionContext, resolve_role_chain};
 
 pub(crate) const MAX_CAS_ATTEMPTS: usize = 8;
@@ -349,10 +350,12 @@ fn configured_orchestrator_candidates(
     else {
         return Ok(Vec::new());
     };
+    let aliases = ModelAliasIndex::load(store).map_err(ConversationServiceError::Store)?;
     let role_ctx = RoleResolutionContext {
         harnesses: catalog.harnesses,
         allowed: catalog.allowed,
         allowed_models: catalog.models,
+        aliases: &aliases,
         curation: catalog.curation,
     };
     let chain = resolve_role_chain(ModelRole::SessionOrchestrator, &role_ctx, &entries, None);

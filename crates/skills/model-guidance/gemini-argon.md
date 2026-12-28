@@ -1,5 +1,5 @@
 +++
-models = ["gemini-argon"]
+models = ["gemini-4-argon"]
 +++
 
 - **Strongest premature-guessing risk in the Gemini lineup:** Argon is the most prone of the Gemini models to guessing, assuming code or external systems behave a specific way when they do not, and jumping to conclusions far too early.

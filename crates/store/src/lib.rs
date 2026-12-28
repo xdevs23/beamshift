@@ -24,6 +24,7 @@ mod ledger;
 mod manager_catalog;
 mod manager_sessions;
 mod migrations;
+mod model_aliases;
 mod model_curation;
 mod model_roles;
 mod namespaces;

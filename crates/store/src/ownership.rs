@@ -232,6 +232,7 @@ fn resolve_single_table_change(
         ))),
         "manager_catalog_models"
         | "manager_catalog_model_efforts"
+        | "harness_model_aliases"
         | "harness_consent"
         | "model_curation_settings"
         | "model_curation_entries"

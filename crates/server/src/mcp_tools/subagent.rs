@@ -247,7 +247,10 @@ pub(super) async fn handle_subagent_spawn(
         .spawn_subagent(principal, request)
         .await
         .map_err(|err| ToolCallError::Subagent(SubagentToolError::Runtime(err)))?;
-    let canonical_model = ctx.subagents.canonical_model_slug(&run.harness, &run.model);
+    let canonical_model = ctx
+        .subagents
+        .canonical_model_slug(&run.harness, &run.model)
+        .await;
     encode_json_result(&SubagentSpawnOutput::from_run(&run, canonical_model))
 }
 
@@ -262,7 +265,10 @@ pub(super) async fn handle_subagent_send_message(
         .send_message(principal, SubagentId::new(args.subagent_id), &args.message)
         .await
         .map_err(|err| ToolCallError::Subagent(SubagentToolError::Runtime(err)))?;
-    let canonical_model = ctx.subagents.canonical_model_slug(&run.harness, &run.model);
+    let canonical_model = ctx
+        .subagents
+        .canonical_model_slug(&run.harness, &run.model)
+        .await;
     encode_json_result(&SendSubagentMessageOutput {
         subagent_id: run.id.as_i64(),
         status: run.status.as_str(),
@@ -282,7 +288,10 @@ pub(super) async fn handle_subagent_stop(
         .stop_owned_subagent(principal, SubagentId::new(args.subagent_id))
         .await
         .map_err(|err| ToolCallError::Subagent(SubagentToolError::Runtime(err)))?;
-    let canonical_model = ctx.subagents.canonical_model_slug(&run.harness, &run.model);
+    let canonical_model = ctx
+        .subagents
+        .canonical_model_slug(&run.harness, &run.model)
+        .await;
     encode_json_result(&SubagentSummaryOutput::from_run(&run, canonical_model))
 }
 
@@ -303,10 +312,13 @@ pub(super) async fn handle_subagent_list(
         .list_subagents(principal, status_filter)
         .await
         .map_err(|err| ToolCallError::Subagent(SubagentToolError::Runtime(err)))?;
+    let aliases = ctx.subagents.load_model_aliases().await;
     let subagents = runs
         .iter()
         .map(|run| {
-            let canonical_model = ctx.subagents.canonical_model_slug(&run.harness, &run.model);
+            let canonical_model =
+                ctx.subagents
+                    .canonical_model_slug_with_aliases(&aliases, &run.harness, &run.model);
             SubagentSummaryOutput::from_run(run, canonical_model)
         })
         .collect();
@@ -359,7 +371,10 @@ pub(super) async fn handle_subagent_get_result(
             StrPageError::ByteCountOverflow => SubagentToolError::ByteCountOverflow,
         })
     })?;
-    let canonical_model = ctx.subagents.canonical_model_slug(&run.harness, &run.model);
+    let canonical_model = ctx
+        .subagents
+        .canonical_model_slug(&run.harness, &run.model)
+        .await;
     let model_guidance = if page.offset_bytes == 0 {
         model_guidance_outputs_for(&canonical_model)
     } else {

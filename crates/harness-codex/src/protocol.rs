@@ -231,13 +231,28 @@ pub(crate) struct ThreadForkParams {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ThreadEnvelopeResponse {
     pub(crate) thread: ThreadIdentity,
+    #[serde(default)]
+    pub(crate) model: Option<String>,
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ThreadIdentity {
     pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ModelReroutedNotification {
+    #[serde(default)]
+    pub(crate) from_model: Option<String>,
+    #[serde(default)]
+    pub(crate) to_model: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -535,7 +550,7 @@ pub(crate) async fn open_initial_thread(
     child: &mut ChildProcess,
     spec: &SessionStartSpec,
     config: Option<CodexThreadConfig>,
-) -> Result<(String, u64), DriverError> {
+) -> Result<(String, Option<String>, u64), DriverError> {
     initialize_app_server(child, 1).await?;
 
     let request_id = 2_u64;
@@ -607,7 +622,12 @@ pub(crate) async fn open_initial_thread(
             message: "codex thread start/resume returned an empty thread id".to_owned(),
         });
     };
-    Ok((thread_id, request_id + 1))
+    let resolved_model = envelope
+        .model
+        .as_deref()
+        .and_then(non_empty_trimmed)
+        .or_else(|| envelope.thread.model.as_deref().and_then(non_empty_trimmed));
+    Ok((thread_id, resolved_model, request_id + 1))
 }
 
 pub(crate) async fn wait_for_rpc_response(

@@ -15,6 +15,7 @@ use crate::auth::{HarnessAuthCheckTarget, HarnessAuthSpec, HarnessAuthStatus};
 use crate::descriptor::HarnessDescriptor;
 use crate::driver::{HarnessDriver, HarnessModel};
 use crate::manifest::HarnessManifest;
+use crate::model_identity::HarnessModelAlias;
 #[cfg(feature = "terminal-session-import")]
 use crate::terminal_sessions::{
     DiscoveredTerminalSession, ImportedSessionVmMount, ImportedSessionVmMountRequest,
@@ -65,6 +66,7 @@ pub struct DiscoveredHarnessModels {
     pub id: HarnessId,
     pub models: Vec<HarnessModel>,
     pub commands: Option<Vec<SlashCommandDescriptor>>,
+    pub model_aliases: Vec<HarnessModelAlias>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -330,6 +332,7 @@ impl HarnessLayer {
                         id: harness_id,
                         models: discovery.models,
                         commands: discovery.commands,
+                        model_aliases: discovery.model_aliases,
                     }),
                     Err(err) => Err(HarnessProbeError {
                         harness: harness_id,
@@ -562,6 +565,7 @@ mod tests {
                         supported_efforts: vec![ReasoningEffortLevel::Medium],
                     }],
                     commands: None,
+                    model_aliases: Vec::new(),
                 })
             })
         }
@@ -663,6 +667,7 @@ mod tests {
                         supported_efforts: vec![ReasoningEffortLevel::Medium],
                     }],
                     commands: None,
+                    model_aliases: Vec::new(),
                 })
             })
         }

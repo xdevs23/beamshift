@@ -51,6 +51,7 @@ use crate::manager_conversation::{
 use crate::manager_records::active_conversation_config;
 use crate::manager_runner::ManagerRunnerError;
 use crate::manager_vm::ManagerVmLeaseError;
+use crate::model_identity::ModelAliasIndex;
 use crate::model_roles::{
     ResolvedRoleTarget, RoleResolutionContext, RoleSkipReason, execute_role_chain,
     is_model_permitted_by_curation, resolve_role_chain,
@@ -1206,10 +1207,12 @@ fn resolve_derivation_targets(
         && !entries.is_empty()
     {
         let conv_target = resolve_conversation_title_target(store, catalog, conv_id, blocks)?;
+        let aliases = ModelAliasIndex::load(store).map_err(TitleRegenerateError::Store)?;
         let role_ctx = RoleResolutionContext {
             harnesses: catalog.harnesses,
             allowed: catalog.allowed,
             allowed_models: catalog.allowed_models,
+            aliases: &aliases,
             curation: catalog.curation,
         };
         let chain = resolve_role_chain(

@@ -15,9 +15,7 @@ pub const PILL_ROOMY: &str = "h-7 max-md:h-9 px-[9px] rounded-[7px] text-[12px]"
 pub fn DraftKindIcon(kind: DraftKindWire, #[prop(optional)] class: &'static str) -> impl IntoView {
     match kind {
         DraftKindWire::Design => view! { <IconLayout class=class /> }.into_any(),
-        DraftKindWire::Technical | DraftKindWire::Unknown => {
-            view! { <IconFileText class=class /> }.into_any()
-        }
+        DraftKindWire::Unknown => view! { <IconFileText class=class /> }.into_any(),
     }
 }
 

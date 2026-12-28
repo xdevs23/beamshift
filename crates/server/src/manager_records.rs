@@ -998,13 +998,13 @@ mod tests {
             json!([{"type": "content", "content": {"type": "text", "text": design_output}}])
                 .to_string(),
         );
-        let tech_blocks = make_tool_pair(
+        let legacy_tech_blocks = make_tool_pair(
             22,
-            "c-tech-draft",
+            "c-legacy-draft",
             "mcp__beamshift__board_attach_draft",
             json!({
                 "task_id": 148,
-                "kind": DraftKind::Technical.as_str(),
+                "kind": "technical",
                 "title": "Endpoint spec",
                 "file_path": "specs/endpoint.html"
             })
@@ -1012,7 +1012,7 @@ mod tests {
             json!({
                 "id": 78,
                 "task_id": 148,
-                "kind": DraftKind::Technical.as_str(),
+                "kind": "technical",
                 "title": "Endpoint spec",
                 "file_path": "specs/endpoint.html"
             })
@@ -1020,7 +1020,10 @@ mod tests {
         );
 
         let dtos = blocks_to_dtos(
-            design_blocks.into_iter().chain(tech_blocks).collect(),
+            design_blocks
+                .into_iter()
+                .chain(legacy_tech_blocks)
+                .collect(),
             &[],
             &[],
             false,
@@ -1047,17 +1050,20 @@ mod tests {
         assert_eq!(draft_path.as_deref(), Some("drafts/mockup.html"));
 
         let ManagerBlockPayloadDto::ToolCall {
-            name: tech_name,
-            presentation: tech_pres,
+            name: legacy_name,
+            presentation: legacy_pres,
             ..
         } = &dtos[2].payload
         else {
-            return Err("expected technical draft ToolCall DTO");
+            return Err("expected legacy draft ToolCall DTO");
         };
-        assert_eq!(tech_name, "board_attach_draft");
-        assert_eq!(tech_pres.draft_id, Some(78));
-        assert_eq!(tech_pres.draft_kind, Some(DraftKindWire::Technical));
-        assert_eq!(tech_pres.draft_path.as_deref(), Some("specs/endpoint.html"));
+        assert_eq!(legacy_name, "board_attach_draft");
+        assert_eq!(legacy_pres.draft_id, Some(78));
+        assert_eq!(legacy_pres.draft_kind, None);
+        assert_eq!(
+            legacy_pres.draft_path.as_deref(),
+            Some("specs/endpoint.html")
+        );
         Ok(())
     }
 }

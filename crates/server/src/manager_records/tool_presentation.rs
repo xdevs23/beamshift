@@ -1959,51 +1959,48 @@ mod tests {
         assert_eq!(design_pres.draft_kind, Some(DraftKindWire::Design));
         assert_eq!(design_pres.draft_path.as_deref(), Some("drafts/card.html"));
 
-        let technical_input = json!({
+        let legacy_technical_input = json!({
             "task_id": 148,
-            "kind": DraftKind::Technical.as_str(),
+            "kind": "technical",
             "title": "Storage architecture",
             "file_path": "specs/storage.html"
         })
         .to_string();
-        let technical_pending =
-            build_tool_presentation("board_attach_draft", &technical_input, None, &[]);
-        assert_eq!(technical_pending.draft_id, None);
-        assert_eq!(technical_pending.draft_kind, Some(DraftKindWire::Technical));
+        let legacy_technical_pending =
+            build_tool_presentation("board_attach_draft", &legacy_technical_input, None, &[]);
+        assert_eq!(legacy_technical_pending.draft_id, None);
+        assert_eq!(legacy_technical_pending.draft_kind, None);
         assert_eq!(
-            technical_pending.draft_path.as_deref(),
+            legacy_technical_pending.draft_path.as_deref(),
             Some("specs/storage.html")
         );
 
-        let extracted_technical = extract_result_fields(
+        let extracted_legacy_technical = extract_result_fields(
             Some("board_attach_draft"),
             &json!({
                 "id": 23,
                 "task_id": 148,
-                "kind": DraftKind::Technical.as_str(),
+                "kind": "technical",
                 "title": "Storage architecture",
                 "file_path": "specs/storage.html"
             })
             .to_string(),
         );
-        assert_eq!(extracted_technical.draft_id, Some(23));
+        assert_eq!(extracted_legacy_technical.draft_id, Some(23));
+        assert_eq!(extracted_legacy_technical.draft_kind, None);
         assert_eq!(
-            extracted_technical.draft_kind,
-            Some(DraftKindWire::Technical)
-        );
-        assert_eq!(
-            extracted_technical.draft_path.as_deref(),
+            extracted_legacy_technical.draft_path.as_deref(),
             Some("specs/storage.html")
         );
 
-        let technical_pres = build_tool_presentation(
+        let legacy_technical_pres = build_tool_presentation(
             "board_attach_draft",
-            &technical_input,
-            extracted_technical.to_enrichment().as_ref(),
+            &legacy_technical_input,
+            extracted_legacy_technical.to_enrichment().as_ref(),
             &[],
         );
-        assert_eq!(technical_pres.draft_id, Some(23));
-        assert_eq!(technical_pres.draft_kind, Some(DraftKindWire::Technical));
+        assert_eq!(legacy_technical_pres.draft_id, Some(23));
+        assert_eq!(legacy_technical_pres.draft_kind, None);
     }
 
     #[test]

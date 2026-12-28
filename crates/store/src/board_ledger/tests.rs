@@ -601,7 +601,7 @@ fn populate_rich_drafts(
             },
             BoardFact::DraftKind {
                 draft_id: ids.draft_milestone,
-                kind: DraftKind::Technical,
+                kind: DraftKind::Design,
             },
             BoardFact::DraftTitle {
                 draft_id: ids.draft_milestone,
@@ -1844,6 +1844,14 @@ fn assert_v47_migrated_board_contents(
         rejected_draft.last_touched_conversation_id,
         Some(ConversationId::new(40))
     );
+    let migrated_legacy = board
+        .drafts
+        .iter()
+        .find(|draft| draft.id == DraftId::new(81))
+        .ok_or("missing migrated draft 81")?;
+    assert_eq!(migrated_legacy.kind, DraftKind::Design);
+    assert_eq!(migrated_legacy.title, "Arch Spec");
+    assert_eq!(migrated_legacy.file_path, "arch.md");
 
     assert_eq!(board.evidence.len(), 1);
     assert_eq!(board.evidence[0].id, TaskEvidenceId::new(90));
@@ -2362,7 +2370,7 @@ fn bookkeeping_entries_use_non_user_automated_actor() -> Result<(), Box<dyn Erro
 
     let _draft_2 = store.create_board_draft(
         DraftTarget::Task(task.id),
-        &NewBoardDraft::new(DraftKind::Technical, "D2", "d2.md", "PM")?
+        &NewBoardDraft::new(DraftKind::Design, "D2", "d2.html", "PM")?
             .with_touched_conversation(conv_b.id),
         &BoardEventActor::agent("PM"),
     )?;

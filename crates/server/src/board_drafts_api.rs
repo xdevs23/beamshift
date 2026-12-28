@@ -446,18 +446,26 @@ pub(crate) fn board_draft_to_record(draft: BoardDraft) -> BoardDraftRecord {
 fn wire_to_kind(wire: DraftKindWire) -> Result<DraftKind, BoardApiError> {
     match wire {
         DraftKindWire::Design => Ok(DraftKind::Design),
-        DraftKindWire::Technical => Ok(DraftKind::Technical),
-        DraftKindWire::Unknown => Err(BoardApiError::bad_request(
-            "invalid_draft_kind",
-            "Draft kind must be one of: design, technical.",
-        )),
+        DraftKindWire::Unknown => {
+            let message = match DraftKind::ALL {
+                [only] => format!("Draft kind must be {only}."),
+                kinds => {
+                    let allowed = kinds
+                        .iter()
+                        .map(|kind| kind.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("Draft kind must be one of: {allowed}.")
+                }
+            };
+            Err(BoardApiError::bad_request("invalid_draft_kind", message))
+        }
     }
 }
 
 pub(crate) const fn draft_kind_to_wire(kind: DraftKind) -> DraftKindWire {
     match kind {
         DraftKind::Design => DraftKindWire::Design,
-        DraftKind::Technical => DraftKindWire::Technical,
     }
 }
 

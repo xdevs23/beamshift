@@ -8,7 +8,7 @@ use web_sys::KeyboardEvent;
 use crate::api;
 use crate::board_draft_badge::DraftKindIcon;
 use crate::board_draft_decision::DraftDecisionFooter;
-use crate::board_draft_index::{find_draft, kind_label};
+use crate::board_draft_index::{find_draft, kind_phrase};
 use crate::board_state::{BoardCtx, StatusIcon, find_milestone, status_label, top_level_tasks};
 use crate::icons::{IconClose, IconExternalLink};
 use crate::styles::{BTN, ICON_BTN, RISE, TEXT_LINK};
@@ -156,7 +156,7 @@ fn DraftDialogFrame(ctx: BoardCtx, draft: Memo<Option<BoardDraftRecord>>) -> imp
                             {move || read(|draft| draft.title.clone())}
                         </h2>
                         <p class="flex items-center gap-1.5 min-w-0 text-[12.5px] text-text-muted whitespace-nowrap">
-                            <span class="flex-none">{move || kind.get().map(|kind| format!("{} draft for", kind_label(kind)))}</span>
+                            <span class="flex-none">{move || kind.get().map(|kind| format!("{} for", kind_phrase(kind)))}</span>
                             {move || unit.get().map(|unit| view! { <UnitLink ctx=ctx unit=unit /> })}
                         </p>
                     </div>

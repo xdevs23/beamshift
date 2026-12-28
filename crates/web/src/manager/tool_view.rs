@@ -752,14 +752,11 @@ fn draft_card_href(
 }
 
 fn draft_card_subtitle(draft_kind: Option<DraftKindWire>, task_id: Option<i64>) -> String {
-    let kind_label = match draft_kind {
-        Some(DraftKindWire::Design) => "Design draft",
-        Some(DraftKindWire::Technical) => "Technical draft",
-        Some(DraftKindWire::Unknown) | None => "Draft",
-    };
+    let phrase =
+        crate::board_draft_index::kind_phrase(draft_kind.unwrap_or(DraftKindWire::Unknown));
     match task_id {
-        Some(id) => format!("{kind_label} · attached to #{id}"),
-        None => kind_label.to_owned(),
+        Some(id) => format!("{phrase} · attached to #{id}"),
+        None => phrase.to_owned(),
     }
 }
 
@@ -1233,10 +1230,6 @@ pub(super) mod tests {
             "Design draft"
         );
         assert_eq!(
-            draft_card_subtitle(Some(DraftKindWire::Technical), None),
-            "Technical draft"
-        );
-        assert_eq!(
             draft_card_subtitle(Some(DraftKindWire::Unknown), None),
             "Draft"
         );
@@ -1245,10 +1238,6 @@ pub(super) mod tests {
         assert_eq!(
             draft_card_subtitle(Some(DraftKindWire::Design), Some(148)),
             "Design draft · attached to #148"
-        );
-        assert_eq!(
-            draft_card_subtitle(Some(DraftKindWire::Technical), Some(148)),
-            "Technical draft · attached to #148"
         );
         assert_eq!(
             draft_card_subtitle(Some(DraftKindWire::Unknown), Some(148)),

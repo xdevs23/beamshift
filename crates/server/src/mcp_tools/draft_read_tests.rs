@@ -552,7 +552,7 @@ fn seed_draft_set(fx: &DraftFixture) -> Result<SeededDraftSet, DraftReadTestErro
     let sub = create_local_draft(
         fx,
         DraftTarget::Task(fx.orch_sub),
-        DraftKind::Technical,
+        DraftKind::Design,
         "Sub Spec",
         "drafts/sub.md",
         b"# Sub",
@@ -560,7 +560,7 @@ fn seed_draft_set(fx: &DraftFixture) -> Result<SeededDraftSet, DraftReadTestErro
     let other_orch = create_local_draft(
         fx,
         DraftTarget::Task(fx.orch_other),
-        DraftKind::Technical,
+        DraftKind::Design,
         "Other Orch",
         "drafts/other.md",
         b"# Other",
@@ -584,7 +584,7 @@ fn seed_draft_set(fx: &DraftFixture) -> Result<SeededDraftSet, DraftReadTestErro
     let beta_milestone = create_local_draft(
         fx,
         DraftTarget::Milestone(fx.milestone_beta),
-        DraftKind::Technical,
+        DraftKind::Design,
         "Milestone Beta Plan",
         "drafts/ms-beta.md",
         b"# MS Beta",
@@ -594,7 +594,7 @@ fn seed_draft_set(fx: &DraftFixture) -> Result<SeededDraftSet, DraftReadTestErro
         &ManagedDraftInput {
             project_id: &fx.other_project_id,
             target: DraftTarget::Task(fx.other_project_task),
-            kind: DraftKind::Technical,
+            kind: DraftKind::Design,
             title: "Foreign",
             display_path: "foreign.md",
             bytes: b"# Foreign",
@@ -625,7 +625,7 @@ async fn draft_read_tools_require_board_drafts_read_permission() -> Result<(), D
     let draft_id = create_local_draft(
         &fx,
         DraftTarget::Task(fx.orch_parent),
-        DraftKind::Technical,
+        DraftKind::Design,
         "Spec",
         "docs/spec.md",
         b"# Spec\n",
@@ -742,16 +742,26 @@ async fn board_list_drafts_returns_full_metadata_and_validates_filters()
     assert!(rejected_ms.updated_at >= rejected_ms.created_at);
     assert!(rejected_ms.decided_at.is_some());
 
-    let approved_tech: ListDraftsPayload = call_ok_json(
+    let approved_only: ListDraftsPayload = call_ok_json(
         &fx.store,
         &fx.dir.path,
         &pm,
         BoardTool::ListDrafts,
-        json!({ "status": "approved", "kind": "technical" }),
+        json!({ "status": "approved" }),
     )
     .await?;
-    assert_eq!(approved_tech.drafts.len(), 1);
-    assert_eq!(approved_tech.drafts[0].id, seeded.sub.as_i64());
+    assert_eq!(approved_only.drafts.len(), 1);
+    assert_eq!(approved_only.drafts[0].id, seeded.sub.as_i64());
+
+    let rejected_technical_filter = call_err_text(
+        &fx.store,
+        &fx.dir.path,
+        &pm,
+        BoardTool::ListDrafts,
+        json!({ "kind": "technical" }),
+    )
+    .await?;
+    assert!(rejected_technical_filter.contains("unknown field `kind`"));
 
     let by_task: ListDraftsPayload = call_ok_json(
         &fx.store,
@@ -784,7 +794,7 @@ async fn board_list_drafts_returns_full_metadata_and_validates_filters()
             "not both",
         ),
         (json!({ "status": "bogus" }), "Draft status must be one of"),
-        (json!({ "kind": "bogus" }), "Draft kind must be one of"),
+        (json!({ "kind": "bogus" }), "unknown field `kind`"),
         (
             json!({ "task_id": fx.other_project_task.as_i64() }),
             "Task not found",
@@ -899,7 +909,7 @@ async fn board_get_overview_reports_accurate_task_and_milestone_draft_counts()
     let d2 = create_local_draft(
         &fx,
         DraftTarget::Task(fx.orch_parent),
-        DraftKind::Technical,
+        DraftKind::Design,
         "D2",
         "d2.md",
         b"# 2",
@@ -999,7 +1009,7 @@ async fn board_get_draft_paginates_utf8_across_multibyte_boundaries()
         &ManagedDraftInput {
             project_id: &fx.project_id,
             target: DraftTarget::Task(fx.orch_parent),
-            kind: DraftKind::Technical,
+            kind: DraftKind::Design,
             title: "Managed UTF-8",
             display_path: "notes/utf8.md",
             bytes: utf8_body.as_bytes(),
@@ -1026,7 +1036,7 @@ async fn board_get_draft_paginates_utf8_across_multibyte_boundaries()
         assert_eq!(page.id, managed_id.as_i64());
         assert_eq!(page.task_id, Some(fx.orch_parent.as_i64()));
         assert_eq!(page.milestone_id, None);
-        assert_eq!(page.kind, "technical");
+        assert_eq!(page.kind, "design");
         assert_eq!(page.title, "Managed UTF-8");
         assert_eq!(page.file_path, "notes/utf8.md");
         assert_eq!(page.media_type, "text/markdown");
@@ -1089,7 +1099,7 @@ async fn board_get_draft_rejects_bad_pagination_params_and_local_symlinks()
         &ManagedDraftInput {
             project_id: &fx.project_id,
             target: DraftTarget::Task(fx.orch_parent),
-            kind: DraftKind::Technical,
+            kind: DraftKind::Design,
             title: "Bounds UTF-8",
             display_path: "notes/bounds.md",
             bytes: utf8_body.as_bytes(),
@@ -1155,12 +1165,8 @@ async fn board_get_draft_rejects_bad_pagination_params_and_local_symlinks()
     let outside_secret = fx.dir.path.join("outside-secret.txt");
     fs::write(&outside_secret, b"TOP SECRET")?;
     symlink(&outside_secret, fx.project_root.join("legacy/link.txt"))?;
-    let symlink_input = NewBoardDraft::new(
-        DraftKind::Technical,
-        "Symlink Draft",
-        "legacy/link.txt",
-        "PM",
-    )?;
+    let symlink_input =
+        NewBoardDraft::new(DraftKind::Design, "Symlink Draft", "legacy/link.txt", "PM")?;
     let symlink_draft_id = fx
         .store
         .create_board_draft(
@@ -1282,7 +1288,7 @@ async fn board_get_draft_returns_metadata_for_oversized_image_and_pdf()
     let pdf_id = create_local_draft(
         &fx,
         DraftTarget::Task(fx.orch_parent),
-        DraftKind::Technical,
+        DraftKind::Design,
         "Spec PDF",
         "media/spec.pdf",
         pdf_bytes,
@@ -1341,7 +1347,7 @@ async fn board_get_draft_treats_later_page_invalid_utf8_and_nul_as_binary()
     let invalid_page2_id = create_local_draft(
         &fx,
         DraftTarget::Task(fx.orch_parent),
-        DraftKind::Technical,
+        DraftKind::Design,
         "Invalid Page 2",
         "edge/invalid-page2.txt",
         invalid_page2_bytes,
@@ -1381,7 +1387,7 @@ async fn board_get_draft_treats_later_page_invalid_utf8_and_nul_as_binary()
     let nul_page2_id = create_local_draft(
         &fx,
         DraftTarget::Task(fx.orch_parent),
-        DraftKind::Technical,
+        DraftKind::Design,
         "NUL Page 2",
         "edge/nul-page2.txt",
         &nul_page2_bytes,
@@ -1427,7 +1433,7 @@ async fn board_get_draft_treats_broken_lead_byte_and_truncated_eof_as_binary()
     let broken_lead_id = create_local_draft(
         &fx,
         DraftTarget::Task(fx.orch_parent),
-        DraftKind::Technical,
+        DraftKind::Design,
         "Broken Lead",
         "edge/broken-lead.txt",
         b"\xC3\x28",
@@ -1449,7 +1455,7 @@ async fn board_get_draft_treats_broken_lead_byte_and_truncated_eof_as_binary()
     let truncated_eof_id = create_local_draft(
         &fx,
         DraftTarget::Task(fx.orch_parent),
-        DraftKind::Technical,
+        DraftKind::Design,
         "Truncated EOF",
         "edge/truncated-eof.txt",
         b"\xF0\x9F\x9A",

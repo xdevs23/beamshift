@@ -1880,6 +1880,24 @@ async fn exercise_snippet_and_draft_attribution(
         StatusCode::NO_CONTENT
     );
 
+    let rejected_draft_resp = server
+        .req_json(
+            "POST",
+            &format!("/api/tasks/{task_id}/drafts"),
+            Some(cookie),
+            &serde_json::json!({
+                "kind": "technical",
+                "title": "Rejected Legacy Draft",
+                "file_path": "drafts/legacy.md",
+                "author": "Operator",
+            }),
+        )
+        .await?;
+    assert_eq!(rejected_draft_resp.status, StatusCode::BAD_REQUEST);
+    let rejected_err: ApiErrorResponse = rejected_draft_resp.json()?;
+    assert_eq!(rejected_err.code, "invalid_draft_kind");
+    assert_eq!(rejected_err.message, "Draft kind must be design.");
+
     let draft_resp = server
         .req_json(
             "POST",

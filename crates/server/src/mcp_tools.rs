@@ -210,7 +210,7 @@ impl BoardTool {
         BoardToolSpec {
             tool: Self::AttachDraft,
             name: "board_attach_draft",
-            description: "Attach a design or technical draft file from the Project Manager workspace to an authorized task for review.",
+            description: "Attach a visual design draft file from the Project Manager workspace to an authorized task for review.",
             reply_only_description: None,
         },
         BoardToolSpec {
@@ -264,7 +264,7 @@ impl BoardTool {
         BoardToolSpec {
             tool: Self::ListDrafts,
             name: "board_list_drafts",
-            description: "List board drafts on tasks and milestones in this project, optionally filtered by task_id, milestone_id, status, or kind.",
+            description: "List board drafts on tasks and milestones in this project, optionally filtered by task_id, milestone_id, or status.",
             reply_only_description: None,
         },
         BoardToolSpec {
@@ -878,8 +878,15 @@ fn format_allowed_values<'a>(
     label: &str,
     values: impl Iterator<Item = &'a str>,
 ) -> fmt::Result {
-    let allowed = values.collect::<Vec<_>>().join(", ");
-    write!(formatter, "{err}. {label} must be one of: {allowed}.")
+    let allowed: Vec<&str> = values.collect();
+    match allowed.as_slice() {
+        [only] => write!(formatter, "{err}. {label} must be {only}."),
+        _ => write!(
+            formatter,
+            "{err}. {label} must be one of: {}.",
+            allowed.join(", ")
+        ),
+    }
 }
 
 fn format_text_rejection(

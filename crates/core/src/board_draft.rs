@@ -38,17 +38,15 @@ impl fmt::Display for DraftId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DraftKind {
     Design,
-    Technical,
 }
 
 impl DraftKind {
-    pub const ALL: &'static [Self] = &[Self::Design, Self::Technical];
+    pub const ALL: &'static [Self] = &[Self::Design];
 
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Design => "design",
-            Self::Technical => "technical",
         }
     }
 }
@@ -78,7 +76,6 @@ impl FromStr for DraftKind {
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw {
             "design" => Ok(Self::Design),
-            "technical" => Ok(Self::Technical),
             other => Err(DraftKindParseError {
                 raw: other.to_owned(),
             }),

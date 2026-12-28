@@ -25,6 +25,7 @@ use crate::access::parse_stored_optional_link_id;
 use crate::{StoreError, StoredValueError};
 
 use super::error::BoardLedgerStoreError;
+use super::fact_kind::parse_draft_kind;
 use super::service::LEGACY_CURSOR_CEILING_META_KEY;
 use super::write::append_entry_in_tx;
 
@@ -1637,11 +1638,7 @@ fn plan_draft_row(
             return Err(StoredValueError::DraftTarget { id: row.id }.into());
         }
     };
-    let kind = DraftKind::from_str(&row.kind).map_err(|_| {
-        StoreError::from(StoredValueError::DraftKind {
-            raw: row.kind.clone(),
-        })
-    })?;
+    let kind = parse_draft_kind(row.kind.clone())?;
     let status = DraftStatus::from_str(&row.status).map_err(|_| {
         StoreError::from(StoredValueError::DraftStatus {
             raw: row.status.clone(),

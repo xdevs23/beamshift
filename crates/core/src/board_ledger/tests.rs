@@ -565,7 +565,7 @@ fn milestone_deletion_clears_projected_task_link_and_hides_milestone_drafts()
             },
             BoardFact::DraftKind {
                 draft_id,
-                kind: DraftKind::Technical,
+                kind: DraftKind::Design,
             },
             BoardFact::DraftTitle {
                 draft_id,
@@ -827,7 +827,7 @@ fn sparse_clear_works_on_drafts() -> Result<(), Box<dyn Error>> {
             },
             BoardFact::DraftKind {
                 draft_id,
-                kind: DraftKind::Technical,
+                kind: DraftKind::Design,
             },
             BoardFact::DraftTitle {
                 draft_id,

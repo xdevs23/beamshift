@@ -1341,7 +1341,6 @@ pub struct CreateTaskSnippetRequest {
 #[serde(rename_all = "snake_case")]
 pub enum DraftKindWire {
     Design,
-    Technical,
     #[serde(other)]
     Unknown,
 }

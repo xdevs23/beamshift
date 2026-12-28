@@ -93,10 +93,9 @@ pub fn find_draft(snapshot: &BoardSnapshot, id: i64) -> Option<&BoardDraftRecord
     snapshot.drafts.iter().find(|draft| draft.id == id)
 }
 
-pub const fn kind_label(kind: DraftKindWire) -> &'static str {
+pub const fn kind_phrase(kind: DraftKindWire) -> &'static str {
     match kind {
-        DraftKindWire::Design => "Design",
-        DraftKindWire::Technical => "Technical",
+        DraftKindWire::Design => "Design draft",
         DraftKindWire::Unknown => "Draft",
     }
 }
@@ -123,8 +122,8 @@ pub const fn status_phrase(status: DraftStatusWire) -> &'static str {
 
 pub fn describe_draft(draft: &BoardDraftRecord) -> String {
     format!(
-        "{} draft {}, {}",
-        kind_label(draft.kind),
+        "{} {}, {}",
+        kind_phrase(draft.kind),
         draft.title,
         status_phrase(draft.status)
     )

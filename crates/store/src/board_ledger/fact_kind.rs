@@ -317,7 +317,12 @@ pub(super) fn parse_board_author(
     ))
 }
 
+const RETIRED_TECHNICAL_DRAFT_KIND: &str = "technical";
+
 pub(super) fn parse_draft_kind(raw: String) -> Result<DraftKind, StoreError> {
+    if raw == RETIRED_TECHNICAL_DRAFT_KIND {
+        return Ok(DraftKind::Design);
+    }
     DraftKind::from_str(&raw).map_err(|_| StoredValueError::DraftKind { raw }.into())
 }
 

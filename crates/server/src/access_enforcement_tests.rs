@@ -786,7 +786,7 @@ fn seed_board_entities(
     )?;
     let snippet_input = NewTaskSnippet::new(String::from("Secret quote"), "PM")?;
     let snippet = store.create_task_snippet(t1.id, &snippet_input, None)?;
-    let draft_input = NewBoardDraft::new(DraftKind::Technical, "Secret draft", "draft.md", "User")?;
+    let draft_input = NewBoardDraft::new(DraftKind::Design, "Secret draft", "draft.html", "User")?;
     let draft = store.create_board_draft(DraftTarget::Task(t1.id), &draft_input, &actor)?;
     let author = BoardAuthor::new(AuthorKind::User, "User")?;
     let comment_input = NewTaskComment::new(None, author.clone(), String::from("Secret comment"))?;

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use beamshift_contracts::is_model_inline_image;
 use beamshift_core::board::{BoardStore, MilestoneId, ProjectBoard, TaskId};
-use beamshift_core::board_draft::{BoardDraft, DraftId, DraftKind, DraftStatus, DraftTarget};
+use beamshift_core::board_draft::{BoardDraft, DraftId, DraftStatus, DraftTarget};
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal};
 use beamshift_store::SqliteStore;
 use serde::Serialize;
@@ -105,12 +105,6 @@ pub(super) async fn handle_list_drafts(
         .map(DraftStatus::from_str)
         .transpose()
         .map_err(ToolCallError::InvalidDraftStatus)?;
-    let kind_filter = args
-        .kind
-        .as_deref()
-        .map(DraftKind::from_str)
-        .transpose()
-        .map_err(ToolCallError::InvalidDraftKind)?;
     let task_filter = args.task_id.map(TaskId::new);
     let milestone_filter = args.milestone_id.map(MilestoneId::new);
 
@@ -148,7 +142,6 @@ pub(super) async fn handle_list_drafts(
             milestone_filter.is_none_or(|wanted| draft.target == DraftTarget::Milestone(wanted))
         })
         .filter(|draft| status_filter.is_none_or(|wanted| draft.status == wanted))
-        .filter(|draft| kind_filter.is_none_or(|wanted| draft.kind == wanted))
         .map(DraftOutput::from)
         .collect();
 

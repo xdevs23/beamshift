@@ -13,13 +13,11 @@ use web_sys::{Event, KeyboardEvent};
 use crate::access::{AccessCtx, can_project_memo};
 use crate::api::{self, ClientApiError};
 use crate::board_draft_badge::{DraftKindIcon, DraftStatusButton, PILL_COMPACT};
-use crate::board_draft_index::{DraftIndex, describe_draft, kind_label};
+use crate::board_draft_index::{DraftIndex, describe_draft};
 use crate::board_fields::{SaveError, SaveFailure, SaveIndicator, SaveState, run_save};
 use crate::board_state::BoardCtx;
 use crate::icons::{IconPlus, IconTrash};
-use crate::styles::{BTN, BTN_PRIMARY, FIELD, ROW_ACTION, SEGMENT_GROUP, SEGMENT_OPTION};
-
-const DRAFT_KINDS: [DraftKindWire; 2] = [DraftKindWire::Design, DraftKindWire::Technical];
+use crate::styles::{BTN, BTN_PRIMARY, FIELD, ROW_ACTION};
 
 const INPUT: &str = "w-full h-9 max-md:h-11 px-[11px] rounded-[9px]";
 
@@ -183,12 +181,10 @@ fn DraftRowItem(
                     <span class="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap text-[13.5px] font-medium text-text-strong" title=draft.title.clone()>{draft.title.clone()}</span>
                 </p>
                 <p class="flex items-center gap-1.5 min-w-0 text-[12px] text-text-muted whitespace-nowrap">
-                    <span class="flex-none">{kind_label(draft.kind)}</span>
                     {author.map(|author| view! {
-                        <span class="flex-none" aria-hidden="true">"·"</span>
                         <span class="flex-none max-w-[40%] overflow-hidden text-ellipsis">{author}</span>
+                        <span class="flex-none" aria-hidden="true">"·"</span>
                     })}
-                    <span class="flex-none" aria-hidden="true">"·"</span>
                     <span class="min-w-0 overflow-hidden text-ellipsis font-mono text-[11.5px]" title=draft.file_path.clone()>{draft.file_path.clone()}</span>
                 </p>
             </div>
@@ -222,7 +218,6 @@ fn AttachDraftForm(
     unit: Signal<Option<DraftUnit>>,
     attaching: RwSignal<bool>,
 ) -> impl IntoView {
-    let kind = RwSignal::new(DraftKindWire::Design);
     let title = RwSignal::new(String::new());
     let file_path = RwSignal::new(String::new());
     let author = RwSignal::new(String::new());
@@ -252,7 +247,7 @@ fn AttachDraftForm(
         };
         ctx.mark_edited();
         let request = CreateBoardDraftRequest {
-            kind: kind.get_untracked(),
+            kind: DraftKindWire::Design,
             title: title.get_untracked(),
             file_path: file_path.get_untracked(),
             author: author.get_untracked(),
@@ -295,23 +290,6 @@ fn AttachDraftForm(
 
     view! {
         <div class="flex flex-col gap-2">
-            <div class=SEGMENT_GROUP role="radiogroup" aria-label="Draft kind">
-                {DRAFT_KINDS.into_iter().map(|option| view! {
-                    <button
-                        type="button"
-                        role="radio"
-                        class=format!("{SEGMENT_OPTION} inline-flex items-center justify-center gap-1.5")
-                        aria-checked=move || if kind.get() == option { "true" } else { "false" }
-                        on:click=move |_| {
-                            ctx.mark_edited();
-                            kind.set(option);
-                        }
-                    >
-                        <DraftKindIcon kind=option class="!w-3.5 !h-3.5" />
-                        {kind_label(option)}
-                    </button>
-                }).collect_view()}
-            </div>
             <input
                 type="text"
                 class=format!("{INPUT} {FIELD}")

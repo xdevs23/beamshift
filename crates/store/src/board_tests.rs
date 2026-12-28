@@ -780,7 +780,7 @@ fn guarded_draft_rejects_done_subtask_paused_under_recorded_parent() -> Result<(
         String::from("PM"),
     );
     let guard = principal.draft_write_guard();
-    let draft_input = NewBoardDraft::new(DraftKind::Technical, "Spec", "docs/spec.md", "PM")?;
+    let draft_input = NewBoardDraft::new(DraftKind::Design, "Spec", "docs/spec.html", "PM")?;
 
     assert!(matches!(
         store.create_board_draft_guarded(done_sub.id, &draft_input, &guard),

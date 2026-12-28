@@ -398,7 +398,7 @@ fn rejecting_draft_queues_pending_notification_and_approve_or_dismiss_clears_it(
     let pm_draft = attach_draft(
         &store,
         DraftTarget::Milestone(milestone.id),
-        DraftKind::Technical,
+        DraftKind::Design,
         "Arch spec",
         "spec.md",
         Some(second_conv.id),
@@ -683,7 +683,7 @@ fn moving_or_deleting_conversation_clears_draft_links_and_pending_rejections()
     let cross_draft = attach_draft(
         &store,
         DraftTarget::Task(cross_task_id),
-        DraftKind::Technical,
+        DraftKind::Design,
         "Cross conv",
         "cross.md",
         Some(conv_move.id),
@@ -795,5 +795,54 @@ fn latest_conversation_block_id_tracks_appended_tail() -> Result<(), DraftTestEr
         store.latest_conversation_block_id(conv.id)?,
         Some(second_ids[0])
     );
+    Ok(())
+}
+
+#[test]
+fn retired_technical_draft_ledger_row_loads_as_design_without_rewriting_ledger()
+-> Result<(), DraftTestError> {
+    let dir = TempDirGuard::new("beamshift-legacy-technical-draft")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_id = create_project(&store, &dir.path, "proj-legacy-tech")?;
+    let task_id = create_task(&store, &project_id, None, "Legacy draft task")?;
+    let draft = attach_draft(
+        &store,
+        DraftTarget::Task(task_id),
+        DraftKind::Design,
+        "Legacy spec",
+        "specs/legacy.md",
+        None,
+    )?;
+
+    let conn = Connection::open(dir.path.join("state.db"))?;
+    let updated = conn.execute(
+        "UPDATE board_fact_draft_kind SET kind = 'technical' WHERE draft_id = ?1;",
+        [draft.id.as_i64()],
+    )?;
+    assert_eq!(updated, 1);
+    drop(conn);
+
+    let reloaded = SqliteStore::open(&dir.path)?;
+    let loaded = reloaded
+        .get_board_draft(draft.id)?
+        .ok_or(DraftTestError::MissingDraft(draft.id))?;
+    assert_eq!(loaded.id, draft.id);
+    assert_eq!(loaded.kind, DraftKind::Design);
+    assert_eq!(loaded.title, "Legacy spec");
+    assert_eq!(loaded.file_path, "specs/legacy.md");
+    assert_eq!(loaded.status, DraftStatus::Waiting);
+
+    let board = reloaded.load_board(&project_id)?;
+    assert_eq!(board.drafts.len(), 1);
+    assert_eq!(board.drafts[0].id, draft.id);
+    assert_eq!(board.drafts[0].kind, DraftKind::Design);
+
+    let verify_conn = Connection::open(dir.path.join("state.db"))?;
+    let stored_kind: String = verify_conn.query_row(
+        "SELECT kind FROM board_fact_draft_kind WHERE draft_id = ?1;",
+        [draft.id.as_i64()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(stored_kind, "technical");
     Ok(())
 }

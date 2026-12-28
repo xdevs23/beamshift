@@ -150,7 +150,6 @@ pub(crate) struct ListDraftsArgs {
     pub task_id: Option<i64>,
     pub milestone_id: Option<i64>,
     pub status: Option<String>,
-    pub kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -878,10 +877,6 @@ pub(crate) fn schema_list_drafts() -> Value {
             "status": {
                 "type": "string",
                 "enum": draft_status_names()
-            },
-            "kind": {
-                "type": "string",
-                "enum": draft_kind_names()
             }
         },
         "additionalProperties": false

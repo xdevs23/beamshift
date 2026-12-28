@@ -770,7 +770,7 @@ async fn revoked_session_blocked_across_relations_drafts_snippets_and_subtasks()
         ),
         (
             BoardTool::AttachDraft,
-            json!({ "task_id": p, "kind": "technical", "title": "Plan", "file_path": "plan.md" }),
+            json!({ "task_id": p, "kind": "design", "title": "Plan", "file_path": "plan.html" }),
         ),
         (
             BoardTool::AddSnippet,

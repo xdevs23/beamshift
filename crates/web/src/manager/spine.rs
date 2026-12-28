@@ -4021,7 +4021,7 @@ mod tests {
         );
         ok_pres.task_id = Some(148);
         ok_pres.draft_id = Some(77);
-        ok_pres.draft_kind = Some(DraftKindWire::Technical);
+        ok_pres.draft_kind = Some(DraftKindWire::Design);
         ok_pres.draft_path = Some(String::from("/workspace/drafts/mockup.html"));
 
         let mut err_pres = presentation(
@@ -4097,7 +4097,7 @@ mod tests {
             return Err("expected two milestone tool nodes");
         };
         assert_eq!(ok_tool.draft_id, Some(77));
-        assert_eq!(ok_tool.draft_kind, Some(DraftKindWire::Technical));
+        assert_eq!(ok_tool.draft_kind, Some(DraftKindWire::Design));
         assert_eq!(ok_tool.draft_path.as_deref(), Some("drafts/mockup.html"));
         assert_eq!(err_tool.draft_id, None);
         assert_eq!(err_tool.draft_kind, None);

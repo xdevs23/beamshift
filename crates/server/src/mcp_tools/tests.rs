@@ -1604,13 +1604,30 @@ async fn project_manager_attaches_draft_from_manager_workspace() -> Result<(), T
         &pm,
         Some(json!({
             "task_id": task.id.as_i64(),
-            "kind": "technical",
+            "kind": "design",
             "title": "Absolute in workspace",
             "file_path": draft_source.to_string_lossy()
         })),
     )
     .await;
     assert!(abs_ok.is_ok());
+
+    let rejected_technical = handle_attach_draft(
+        &store,
+        &dir.path,
+        &pm,
+        Some(json!({
+            "task_id": task.id.as_i64(),
+            "kind": "technical",
+            "title": "Rejected technical draft",
+            "file_path": "design/landing.html"
+        })),
+    )
+    .await;
+    assert!(matches!(
+        rejected_technical,
+        Err(ToolCallError::InvalidDraftKind(_))
+    ));
 
     Ok(())
 }

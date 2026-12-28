@@ -430,6 +430,7 @@ impl PtyRuntime {
                 cmd.args(launcher.args);
 
                 cmd.cwd(workdir);
+                cmd.env_remove("BEAMSHIFT_HEADLESS_ISOLATE_MOUNTS");
                 cmd.env("TERM", "xterm-256color");
                 cmd.env("COLORTERM", "truecolor");
                 for host_file in host_files {
@@ -476,6 +477,7 @@ impl PtyRuntime {
                 let mut cmd = CommandBuilder::new(program);
                 cmd.args(args);
                 cmd.cwd(workdir);
+                cmd.env_remove("BEAMSHIFT_HEADLESS_ISOLATE_MOUNTS");
                 cmd.env("TERM", "xterm-256color");
                 cmd.env("COLORTERM", "truecolor");
                 Ok((cmd, label.clone()))

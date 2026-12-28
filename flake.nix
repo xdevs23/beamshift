@@ -47,6 +47,7 @@
         "registry"
         "registry-build"
         "server"
+        "skills"
         "store"
         "voice"
         "web"
@@ -215,6 +216,7 @@
           beamshift_isolated_vm beamshift-isolated-vm \
           beamshift_voice beamshift-voice \
           beamshift_server beamshift-server \
+          beamshift_skills beamshift-skills \
           beamshift_web beamshift-web \
           beamshift_clipboard_shim beamshift-clipboard-shim \
           beamshift_icon_tools beamshift-icon-tools \
@@ -238,9 +240,6 @@
           mkdir -p "$out/crates/${name}/src/bin"
           printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/beamshift_ctl.rs"
           printf 'fn main() {}\n' > "$out/crates/${name}/build.rs"
-        '' else if name == "web" then ''
-          : > "$out/crates/${name}/src/lib.rs"
-          printf 'fn main() {}\n' > "$out/crates/${name}/build.rs"
         '' else if name == "clipboard-shim" then ''
           : > "$out/crates/${name}/src/lib.rs"
           mkdir -p "$out/crates/${name}/src/bin"
@@ -251,9 +250,6 @@
           printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/beamshift_board_notify.rs"
         '' else if name == "agentd" then ''
           printf 'fn main() {}\n' > "$out/crates/${name}/src/main.rs"
-        '' else if name == "harnesses" then ''
-          : > "$out/crates/${name}/src/lib.rs"
-          printf 'fn main() {}\n' > "$out/crates/${name}/build.rs"
         '' else if name == "icon-tools" then ''
           printf 'fn main() {}\n' > "$out/crates/${name}/src/main.rs"
         '' else if name == "daemon" then ''
@@ -261,6 +257,9 @@
           printf 'fn main() {}\n' > "$out/crates/${name}/build.rs"
         '' else ''
           : > "$out/crates/${name}/src/lib.rs"
+          ${nixpkgs.lib.optionalString (builtins.pathExists (./crates + "/${name}/build.rs")) ''
+            printf 'fn main() {}\n' > "$out/crates/${name}/build.rs"
+          ''}
         ''}
       '';
 
@@ -1075,7 +1074,9 @@ font.save(sys.argv[2])
                 PI_HOST_MCP="$PI_AGENT_DIR/mcp.json"
                 PI_MERGED_MCP="$DATA_DIR/pi-mcp.json"
                 PI_BEAMSHIFT_ENTRY='{"beamshift":{"command":"beamshift-mcp-stdio","exposure":"direct","description":"Beamshift project board tools"}}'
-                if [ -r "$PI_HOST_MCP" ]; then
+                if [ "''${BEAMSHIFT_HEADLESS_ISOLATE_MOUNTS-}" = "1" ]; then
+                  jq -n --argjson entry "$PI_BEAMSHIFT_ENTRY" '{mcpServers: $entry}' > "$PI_MERGED_MCP"
+                elif [ -r "$PI_HOST_MCP" ]; then
                   if jq -e 'type == "object" and ((.mcpServers == null) or (.mcpServers | type == "object"))' "$PI_HOST_MCP" >/dev/null 2>&1; then
                     jq --argjson entry "$PI_BEAMSHIFT_ENTRY" \
                       '.mcpServers = ((.mcpServers // {}) + $entry)' \
@@ -1442,17 +1443,71 @@ font.save(sys.argv[2])
               };
               environment.systemPackages = [ binAlias ];
             };
+          agenticNixpkgs = import agentic-vm.inputs.nixpkgs { inherit system; };
+          harnessPkgs = import agentic-vm.inputs.nixpkgs {
+            inherit system;
+            config.allowUnfree = true;
+          };
+          harnessNames = builtins.attrNames vmLib.harnesses;
+          supportedIsolatedHarnesses = [
+            "agy"
+            "cc"
+            "codex"
+            "pi"
+          ];
+          unsupportedHarnesses = builtins.filter
+            (name: !(builtins.elem name supportedIsolatedHarnesses))
+            harnessNames;
+          harnessDefs =
+            if unsupportedHarnesses != [ ] then
+              throw "beamshift headless isolation missing handler for upstream harness(es): ${builtins.concatStringsSep ", " unsupportedHarnesses}"
+            else
+              map (name: import "${agentic-vm}/harnesses/${name}" { pkgs = agenticNixpkgs; }) harnessNames;
+          rawLaunchExtensions =
+            pkgs.lib.catAttrs "launchExtension" harnessDefs
+            ++ [
+              guestHostFilesLaunchExt
+              gitRepoLaunchExt
+              managerLaunchExt
+            ];
+          expectedHarnessesArg = builtins.concatStringsSep "," harnessNames;
+          combinedLaunchExtension = pkgs.writeShellApplication {
+            name = "beamshift-vm-launch-ext";
+            runtimeInputs = [ pkgs.python3 ];
+            text = ''
+              DATA_DIR="$3"
+              if [ "''${BEAMSHIFT_HEADLESS_ISOLATE_MOUNTS-}" != "1" ]; then
+              ${pkgs.lib.concatMapStrings (ext: ''
+                ${pkgs.lib.getExe ext} "$@"
+              '') rawLaunchExtensions}
+              else
+                {
+              ${pkgs.lib.concatMapStrings (ext: ''
+                  ${pkgs.lib.getExe ext} "$@"
+              '') rawLaunchExtensions}
+                } | python3 ${./guest/headless-isolation-filter.py} "$DATA_DIR" --expected-harnesses "${expectedHarnessesArg}"
+              fi
+            '';
+          };
         in
-        (vmLib.agentVm {
+        (vmLib.toolset.stack {
           name = "beamshift-agentic-vm";
-          harnesses = builtins.attrNames vmLib.harnesses;
+          specialArgs = {
+            inherit harnessPkgs;
+          };
           guestModules = [
+            "${agentic-vm}/common/guest.nix"
+            { agenticVm.entrypoint = null; }
+          ]
+          ++ pkgs.lib.concatMap (def: def.guestModules) harnessDefs
+          ++ [
             clipboardGuestModule
             agentdGuestModule
             beamshiftPromptGuestModule
             mcpGuestModule
-          ] ++ pkgs.lib.optional (cc10xBase != null) cc10xGuestModule;
-          launchExtensions = [ guestHostFilesLaunchExt gitRepoLaunchExt managerLaunchExt ];
+          ]
+          ++ pkgs.lib.optional (cc10xBase != null) cc10xGuestModule;
+          launchExtension = combinedLaunchExtension;
         }).launcher;
 
       beamshiftCheckWebDepsFor = pkgs:

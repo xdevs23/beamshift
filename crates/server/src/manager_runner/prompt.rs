@@ -91,14 +91,19 @@ const RESUME_CONTINUATION_PROMPT: &str =
 pub(super) struct DirectSubagentStatus {
     pub(super) id: SubagentId,
     pub(super) role: String,
+    pub(super) model: beamshift_harness::CanonicalModelSlug,
     pub(super) status: SubagentStatus,
 }
 
-impl From<SubagentRun> for DirectSubagentStatus {
-    fn from(run: SubagentRun) -> Self {
+impl DirectSubagentStatus {
+    pub(super) fn from_run(
+        run: SubagentRun,
+        canonical_model: beamshift_harness::CanonicalModelSlug,
+    ) -> Self {
         Self {
             id: run.id,
             role: run.role,
+            model: canonical_model,
             status: run.status,
         }
     }
@@ -111,8 +116,19 @@ pub(super) struct TrailingUserPrompt {
     attachments: Vec<StoredAttachment>,
     focus: TrailingTriggerFocus,
     has_subagent_notification: bool,
+    notified_subagent_ids: Vec<SubagentId>,
     had_partial_assistant_output: bool,
     completed_attempt_tools: Vec<String>,
+}
+
+impl TrailingUserPrompt {
+    pub(super) fn latest_prompt(&self) -> &str {
+        &self.latest_prompt
+    }
+
+    pub(super) fn notified_subagent_ids(&self) -> &[SubagentId] {
+        &self.notified_subagent_ids
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -587,6 +603,7 @@ pub(super) fn extract_trailing_user_prompt(blocks: &[Block]) -> Option<TrailingU
         attachments: trailing.attachments,
         focus: trailing.focus,
         has_subagent_notification: trailing.has_subagent_notification,
+        notified_subagent_ids: trailing.notified_subagent_ids,
         had_partial_assistant_output: trailing.had_partial_assistant_output,
         completed_attempt_tools: trailing.completed_attempt_tools,
     })
@@ -630,6 +647,34 @@ fn format_direct_subagent_status(
     ))
 }
 
+pub(super) fn append_embedded_skills(
+    base: String,
+    resolved: &beamshift_skills::ResolvedSkills<'_>,
+) -> String {
+    let rendered = beamshift_skills::render_skills_prompt(resolved);
+    crate::skill_detect::append_markdown_block(base, &rendered)
+}
+
+fn append_direct_subagent_model_guidance(
+    prompt: String,
+    direct_subagents: &[DirectSubagentStatus],
+    trailing: &TrailingUserPrompt,
+) -> String {
+    if !trailing.has_subagent_notification || trailing.notified_subagent_ids.is_empty() {
+        return prompt;
+    }
+    crate::skill_detect::append_model_guidance_section(
+        prompt,
+        direct_subagents
+            .iter()
+            .filter(|sub| {
+                sub.status != SubagentStatus::Running
+                    && trailing.notified_subagent_ids.contains(&sub.id)
+            })
+            .map(|sub| sub.model.as_str()),
+    )
+}
+
 pub(super) fn build_turn_prompt_for_mode(
     blocks: &[Block],
     trailing: &TrailingUserPrompt,
@@ -637,7 +682,7 @@ pub(super) fn build_turn_prompt_for_mode(
     recovery_mode: Option<RecoverManagerTurnMode>,
     direct_subagents: &[DirectSubagentStatus],
 ) -> String {
-    let base = if should_use_resume_continuation(trailing, seed, recovery_mode) {
+    let prompt = if should_use_resume_continuation(trailing, seed, recovery_mode) {
         if trailing.post_failure_prompt.trim().is_empty() {
             String::from(RESUME_CONTINUATION_PROMPT)
         } else {
@@ -649,13 +694,14 @@ pub(super) fn build_turn_prompt_for_mode(
     } else {
         build_turn_prompt(blocks, trailing, seed)
     };
+    let prompt = append_direct_subagent_model_guidance(prompt, direct_subagents, trailing);
     let Some(status_line) = format_direct_subagent_status(direct_subagents, trailing, seed) else {
-        return base;
+        return prompt;
     };
-    if base.trim().is_empty() {
+    if prompt.trim().is_empty() {
         status_line
     } else {
-        format!("{base}\n\n{status_line}")
+        format!("{prompt}\n\n{status_line}")
     }
 }
 
@@ -784,6 +830,7 @@ struct TrailingTriggerSegments {
     attachments: Vec<StoredAttachment>,
     focus: TrailingTriggerFocus,
     has_subagent_notification: bool,
+    notified_subagent_ids: Vec<SubagentId>,
     had_partial_assistant_output: bool,
     completed_attempt_tools: Vec<String>,
 }
@@ -826,6 +873,7 @@ enum TrailingTriggerItem {
     },
     SubagentNotification {
         index: usize,
+        subagent_id: Option<SubagentId>,
         formatted: String,
     },
 }
@@ -902,6 +950,7 @@ fn extract_trigger_item(index: usize, payload: &BlockPayload) -> Option<Trailing
             notified_at,
         } => Some(TrailingTriggerItem::SubagentNotification {
             index,
+            subagent_id: *subagent_id,
             formatted: format_subagent_notification(
                 *subagent_id,
                 role,
@@ -1146,6 +1195,7 @@ fn trailing_trigger_segments(blocks: &[Block]) -> Option<TrailingTriggerSegments
     let mut has_scheduled_wake = false;
     let mut has_board_notification = false;
     let mut has_subagent_notification = false;
+    let mut notified_subagent_ids = Vec::new();
     for (pos, item) in iter {
         let is_post_failure = in_retry_recovery && pos >= post_failure_start;
         match item {
@@ -1171,9 +1221,16 @@ fn trailing_trigger_segments(blocks: &[Block]) -> Option<TrailingTriggerSegments
                 segments.push(formatted);
                 has_board_notification = true;
             }
-            TrailingTriggerItem::SubagentNotification { formatted, .. } => {
+            TrailingTriggerItem::SubagentNotification {
+                subagent_id,
+                formatted,
+                ..
+            } => {
                 if is_post_failure {
                     post_failure_segments.push(formatted.clone());
+                }
+                if let Some(id) = subagent_id {
+                    notified_subagent_ids.push(id);
                 }
                 segments.push(formatted);
                 has_subagent_notification = true;
@@ -1209,6 +1266,7 @@ fn trailing_trigger_segments(blocks: &[Block]) -> Option<TrailingTriggerSegments
         attachments,
         focus,
         has_subagent_notification,
+        notified_subagent_ids,
         had_partial_assistant_output,
         completed_attempt_tools,
     })
@@ -2042,6 +2100,7 @@ mod tests {
             }],
             focus: TrailingTriggerFocus::UserMessage,
             has_subagent_notification: false,
+            notified_subagent_ids: Vec::new(),
             had_partial_assistant_output: false,
             completed_attempt_tools: Vec::new(),
         };
@@ -3543,6 +3602,7 @@ mod tests {
         super::DirectSubagentStatus {
             id: beamshift_core::subagent::SubagentId::new(id),
             role: role.to_owned(),
+            model: beamshift_harness::CanonicalModelSlug::new(""),
             status,
         }
     }
@@ -3640,6 +3700,99 @@ mod tests {
                 build_turn_prompt_for_mode(blocks, trailing, &seed, None, &finished_roster);
             assert!(prompt.ends_with(&expected_finished));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn subagent_wake_injects_model_guidance_only_for_notified_terminal_subagents()
+    -> Result<(), PromptTestError> {
+        use beamshift_core::ledger::{BlockPayload, Role};
+        use beamshift_core::subagent::{SubagentId, SubagentStatus};
+
+        use super::{SessionSeed, build_turn_prompt_for_mode, extract_trailing_user_prompt};
+
+        let wake_blocks = vec![
+            make_text_block(1, Role::User, "Implement the parser"),
+            make_text_block(2, Role::Assistant, "Spawned implementer."),
+            make_visible_block(
+                3,
+                BlockPayload::SubagentNotification {
+                    subagent_id: Some(SubagentId::new(7)),
+                    role: String::from("implementer"),
+                    status: SubagentStatus::Completed,
+                    summary: String::from("Finished."),
+                    notified_at: 1_765_831_358_000,
+                },
+            ),
+        ];
+        let wake_trailing = extract_trailing_user_prompt(&wake_blocks)
+            .ok_or(PromptTestError::MissingTrailingPrompt)?;
+
+        let notified_opus_roster = vec![super::DirectSubagentStatus {
+            id: SubagentId::new(7),
+            role: String::from("implementer"),
+            model: beamshift_harness::CanonicalModelSlug::new("claude-opus-5-6"),
+            status: SubagentStatus::Completed,
+        }];
+        let prompt_with_opus = build_turn_prompt_for_mode(
+            &wake_blocks,
+            &wake_trailing,
+            &SessionSeed::ContinueNative,
+            None,
+            &notified_opus_roster,
+        );
+        assert!(prompt_with_opus.contains("# Model Guidance"));
+        assert!(prompt_with_opus.contains("## claude-opus"));
+
+        let older_opus_plus_new_untracked = vec![
+            super::DirectSubagentStatus {
+                id: SubagentId::new(5),
+                role: String::from("implementer"),
+                model: beamshift_harness::CanonicalModelSlug::new("claude-opus-5-6"),
+                status: SubagentStatus::Completed,
+            },
+            super::DirectSubagentStatus {
+                id: SubagentId::new(7),
+                role: String::from("implementer"),
+                model: beamshift_harness::CanonicalModelSlug::new("custom-unknown-model"),
+                status: SubagentStatus::Completed,
+            },
+        ];
+        let prompt_older_ignored = build_turn_prompt_for_mode(
+            &wake_blocks,
+            &wake_trailing,
+            &SessionSeed::ContinueNative,
+            None,
+            &older_opus_plus_new_untracked,
+        );
+        assert!(!prompt_older_ignored.contains("# Model Guidance"));
+
+        let running_opus_roster = vec![super::DirectSubagentStatus {
+            id: SubagentId::new(7),
+            role: String::from("implementer"),
+            model: beamshift_harness::CanonicalModelSlug::new("claude-opus-5-6"),
+            status: SubagentStatus::Running,
+        }];
+        let prompt_running_ignored = build_turn_prompt_for_mode(
+            &wake_blocks,
+            &wake_trailing,
+            &SessionSeed::ContinueNative,
+            None,
+            &running_opus_roster,
+        );
+        assert!(!prompt_running_ignored.contains("# Model Guidance"));
+
+        let user_blocks = vec![make_text_block(1, Role::User, "Continue")];
+        let user_trailing = extract_trailing_user_prompt(&user_blocks)
+            .ok_or(PromptTestError::MissingTrailingPrompt)?;
+        let prompt_not_wake = build_turn_prompt_for_mode(
+            &user_blocks,
+            &user_trailing,
+            &SessionSeed::ContinueNative,
+            None,
+            &notified_opus_roster,
+        );
+        assert!(!prompt_not_wake.contains("# Model Guidance"));
         Ok(())
     }
 }

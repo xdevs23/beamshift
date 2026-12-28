@@ -11,6 +11,7 @@ mod get_attachment;
 mod media;
 mod schedule;
 mod scope;
+mod skills;
 #[cfg(test)]
 mod snippet_tests;
 mod snippets;
@@ -134,6 +135,7 @@ pub(crate) enum BoardTool {
     ClaimTask,
     ReleaseClaim,
     ForceUnclaimTask,
+    SkillLoad,
 }
 
 struct BoardToolSpec {
@@ -276,7 +278,7 @@ impl BoardTool {
         BoardToolSpec {
             tool: Self::SubagentListModels,
             name: "subagent_list_models",
-            description: "List consented harnesses and discovered models available for spawning subagents.",
+            description: "List available canonical models for spawning subagents.",
             reply_only_description: None,
         },
         BoardToolSpec {
@@ -345,6 +347,12 @@ impl BoardTool {
             description: "Force-release a manual-track task claim if and only if the holding session is no longer running.",
             reply_only_description: None,
         },
+        BoardToolSpec {
+            tool: Self::SkillLoad,
+            name: "skill_load",
+            description: "Load an optional on-demand built-in Beamshift skill by ID.",
+            reply_only_description: None,
+        },
     ];
 
     fn spec(self) -> &'static BoardToolSpec {
@@ -382,6 +390,7 @@ impl BoardTool {
             Self::ClaimTask => &Self::SPECS[30],
             Self::ReleaseClaim => &Self::SPECS[31],
             Self::ForceUnclaimTask => &Self::SPECS[32],
+            Self::SkillLoad => &Self::SPECS[33],
         }
     }
 
@@ -458,6 +467,7 @@ impl BoardTool {
                 principal.has_permission(McpPermission::BoardTasksClaim)
                     && principal.allows_track(TaskTrack::Manual)
             }
+            Self::SkillLoad => skills::can_load_skills(principal),
         }
     }
 
@@ -514,6 +524,7 @@ impl BoardTool {
             Self::ClaimTask => schema_claim_task(),
             Self::ReleaseClaim => schema_release_claim(),
             Self::ForceUnclaimTask => schema_force_unclaim_task(),
+            Self::SkillLoad => skills::schema_skill_load(principal),
         };
         ToolDefinition {
             name: spec.name,
@@ -582,6 +593,8 @@ enum ToolCallError {
     OpenDraftFile(OpenDraftFileError),
     DraftReadIo(io::Error),
     DraftRequiresManagerSession,
+    SkillLoadUnavailable,
+    InvalidSkillId(String),
     Schedule(schedule::ScheduleToolError),
     Subagent(subagent::SubagentToolError),
     NoFieldsToUpdate,
@@ -740,12 +753,12 @@ impl fmt::Display for ToolCallError {
             Self::DraftFile(err) => err.fmt(formatter),
             Self::OpenDraftFile(err) => err.fmt(formatter),
             Self::DraftReadIo(_) => formatter.write_str("Failed to read draft file."),
-            Self::DraftRequiresManagerSession => formatter.write_str(
-                "Permission denied: draft attachment is only available in Project Manager sessions.",
-            ),
             Self::Schedule(err) => err.fmt(formatter),
             Self::Subagent(err) => err.fmt(formatter),
-            Self::NoFieldsToUpdate
+            Self::DraftRequiresManagerSession
+            | Self::SkillLoadUnavailable
+            | Self::InvalidSkillId(_)
+            | Self::NoFieldsToUpdate
             | Self::ReplyRequiresParentComment
             | Self::TrackNotAllowedForCreate(_)
             | Self::CreateStatusNotAllowed(_)
@@ -767,6 +780,16 @@ impl fmt::Display for ToolCallError {
 impl ToolCallError {
     fn format_policy_or_store_error(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::DraftRequiresManagerSession => formatter.write_str(
+                "Permission denied: draft attachment is only available in Project Manager sessions.",
+            ),
+            Self::SkillLoadUnavailable => formatter.write_str(
+                "Permission denied: this session has no optional on-demand skills available.",
+            ),
+            Self::InvalidSkillId(raw) => write!(
+                formatter,
+                "Unknown or disallowed on-demand skill_id '{raw}'."
+            ),
             Self::NoFieldsToUpdate => formatter.write_str("No fields specified to update."),
             Self::ReplyRequiresParentComment => formatter.write_str(
                 "Your session may only reply to existing comments (provide parent_comment_id).",
@@ -938,6 +961,8 @@ impl Error for ToolCallError {
             | Self::Title(_)
             | Self::Description(_)
             | Self::DraftRequiresManagerSession
+            | Self::SkillLoadUnavailable
+            | Self::InvalidSkillId(_)
             | Self::NoFieldsToUpdate
             | Self::ReplyRequiresParentComment
             | Self::TrackNotAllowedForCreate(_)
@@ -1154,6 +1179,7 @@ async fn dispatch_board_tool(
         BoardTool::ForceUnclaimTask => {
             claims::handle_force_unclaim_task(ctx, principal, arguments).await
         }
+        BoardTool::SkillLoad => skills::handle_skill_load(principal, arguments),
     }
 }
 

@@ -153,6 +153,8 @@ impl ActiveTurnHandle {
 struct StartedPeerSession {
     conv_id: ConversationId,
     harness: HarnessId,
+    system_skill_ids: std::collections::BTreeSet<&'static str>,
+    turn_skill_ids: std::collections::BTreeSet<&'static str>,
 }
 
 struct StartedTurn {
@@ -2645,6 +2647,7 @@ impl ManagerRunner {
         let harness = primary.harness.clone();
         {
             let mut guard = lock_unpoison(&self.peer_sessions);
+            let preserved_skills = session::reconnect_preserved_skills(&guard, conv_id, &harness);
             guard.retain(|_, existing| existing.conv_id != conv_id);
             if guard
                 .insert(
@@ -2652,6 +2655,8 @@ impl ManagerRunner {
                     StartedPeerSession {
                         conv_id,
                         harness: harness.clone(),
+                        system_skill_ids: preserved_skills.system,
+                        turn_skill_ids: preserved_skills.turn,
                     },
                 )
                 .is_some()
@@ -3270,9 +3275,26 @@ impl ManagerRunner {
             return;
         };
 
-        let pending = collect_pending_waiting_work(&conversation, &blocks, &snapshot);
+        let mut pending = collect_pending_waiting_work(&conversation, &blocks, &snapshot);
         if pending.is_empty() {
             return;
+        }
+        if !pending.notified_subagent_ids.is_empty() {
+            let models = self
+                .load_subagent_models(&pending.notified_subagent_ids)
+                .await;
+            let model_refs: Vec<&str> = models
+                .iter()
+                .map(beamshift_harness::CanonicalModelSlug::as_str)
+                .collect();
+            pending.prompt = crate::skill_detect::append_model_guidance_section(
+                pending.prompt,
+                model_refs.iter().copied(),
+            );
+            pending.notification_prompt = crate::skill_detect::append_model_guidance_section(
+                pending.notification_prompt,
+                model_refs,
+            );
         }
 
         let mut queued_guards = Vec::with_capacity(pending.queued_record_ids.len());
@@ -3889,6 +3911,10 @@ impl ManagerRunner {
                 lease,
                 session_id,
                 prepared.discovered_commands,
+                Some(session::RecordedPeerSkills {
+                    system: prepared.initial_skill_ids,
+                    turn: std::collections::BTreeSet::new(),
+                }),
             )
             .await;
         }
@@ -4134,6 +4160,7 @@ impl ManagerRunner {
             Ok(_) => {
                 self.commit_prepared_session(conv_id, &config, &lease, prepared)
                     .await;
+                self.clear_turn_injected_skills(conv_id);
                 let recorded = self
                     .record_context_compacted(conv_id, CompactionCause::Manual)
                     .await?;
@@ -4158,6 +4185,29 @@ impl ManagerRunner {
         }
     }
 
+    async fn append_orphan_subagent_guidance(
+        &self,
+        prompt: String,
+        notified_ids: &[beamshift_core::subagent::SubagentId],
+        direct_subagents: &[DirectSubagentStatus],
+    ) -> String {
+        let orphan_ids: Vec<beamshift_core::subagent::SubagentId> = notified_ids
+            .iter()
+            .copied()
+            .filter(|id| !direct_subagents.iter().any(|sub| sub.id == *id))
+            .collect();
+        if orphan_ids.is_empty() {
+            return prompt;
+        }
+        let orphan_models = self.load_subagent_models(&orphan_ids).await;
+        crate::skill_detect::append_model_guidance_section(
+            prompt,
+            orphan_models
+                .iter()
+                .map(beamshift_harness::CanonicalModelSlug::as_str),
+        )
+    }
+
     async fn dispatch_prepared_turn(
         &self,
         conv_id: ConversationId,
@@ -4180,13 +4230,23 @@ impl ManagerRunner {
         }
 
         let direct_subagents = self.load_direct_subagents_for_prompt(conv_id).await?;
-        let prompt = build_turn_prompt_for_mode(
+        let base_prompt = build_turn_prompt_for_mode(
             &dispatch.ctx.blocks,
             &dispatch.trailing_prompt,
             &dispatch.prepared.seed,
             dispatch.recovery_mode,
             &direct_subagents,
         );
+        let mut prompt = self
+            .append_orphan_subagent_guidance(
+                base_prompt,
+                dispatch.trailing_prompt.notified_subagent_ids(),
+                &direct_subagents,
+            )
+            .await;
+        let newly_injected_skill_ids = self
+            .append_turn_skill_addendum(&dispatch, &mut prompt)
+            .await?;
         let turn_attachments = if should_use_resume_continuation(
             &dispatch.trailing_prompt,
             &dispatch.prepared.seed,
@@ -4237,16 +4297,14 @@ impl ManagerRunner {
                 )
             })?;
 
-        if let Some(session_id) = dispatch.prepared.commit_session_id {
-            self.record_peer_session(
-                conv_id,
-                &dispatch.config.harness,
-                &dispatch.lease,
-                session_id,
-                dispatch.prepared.discovered_commands,
-            )
-            .await;
-        }
+        self.commit_turn_session_skills(
+            conv_id,
+            &dispatch.config.harness,
+            &dispatch.lease,
+            dispatch.prepared,
+            newly_injected_skill_ids,
+        )
+        .await;
 
         Ok(Some(StartedTurn {
             harness: dispatch.config.harness,
@@ -4255,6 +4313,130 @@ impl ManagerRunner {
             event_rx,
             dispatch_kind: TurnDispatchKind::Prompt,
         }))
+    }
+
+    async fn commit_turn_session_skills(
+        &self,
+        conv_id: ConversationId,
+        harness: &HarnessId,
+        lease: &ManagerVmLease,
+        prepared: PreparedPeerSession,
+        newly_injected_skill_ids: Vec<&'static str>,
+    ) {
+        if let Some(session_id) = prepared.commit_session_id {
+            self.record_peer_session(
+                conv_id,
+                harness,
+                lease,
+                session_id,
+                prepared.discovered_commands,
+                Some(session::RecordedPeerSkills {
+                    system: prepared.initial_skill_ids,
+                    turn: newly_injected_skill_ids.into_iter().collect(),
+                }),
+            )
+            .await;
+        } else if !newly_injected_skill_ids.is_empty() {
+            let mut guard = lock_unpoison(&self.peer_sessions);
+            if let Some(started) = guard.get_mut(&lease.peer_id) {
+                started.turn_skill_ids.extend(newly_injected_skill_ids);
+            }
+        }
+    }
+
+    pub(super) fn clear_turn_injected_skills(&self, conv_id: ConversationId) {
+        let mut guard = lock_unpoison(&self.peer_sessions);
+        for started in guard.values_mut() {
+            if started.conv_id == conv_id {
+                started.turn_skill_ids.clear();
+            }
+        }
+    }
+
+    async fn load_subagent_models(
+        &self,
+        ids: &[beamshift_core::subagent::SubagentId],
+    ) -> Vec<beamshift_harness::CanonicalModelSlug> {
+        let store = Arc::clone(&self.store);
+        let harnesses = Arc::clone(&self.harnesses);
+        let owned_ids = ids.to_vec();
+        match tokio::task::spawn_blocking(move || {
+            let mut models = Vec::new();
+            for id in owned_ids {
+                if let Ok(Some(run)) = store.get_subagent(id)
+                    && run.status != beamshift_core::subagent::SubagentStatus::Running
+                {
+                    models.push(harnesses.canonical_model_slug(&run.harness, &run.model));
+                }
+            }
+            models
+        })
+        .await
+        {
+            Ok(models) => models,
+            Err(err) => {
+                warn!(%err, "failed to load subagent models for guidance injection");
+                Vec::new()
+            }
+        }
+    }
+
+    async fn append_turn_skill_addendum(
+        &self,
+        dispatch: &PreparedTurnDispatch,
+        prompt: &mut String,
+    ) -> Result<Vec<&'static str>, ManagerRunnerError> {
+        if dispatch.ctx.conversation.kind != ConversationKind::Coding
+            || !dispatch.prepared.initial_skill_ids.is_empty()
+        {
+            return Ok(Vec::new());
+        }
+        let Some(project_dir) = dispatch.lease.mounted_project_dir.clone() else {
+            return Ok(Vec::new());
+        };
+        let already_injected: std::collections::BTreeSet<&'static str> = {
+            let guard = lock_unpoison(&self.peer_sessions);
+            guard
+                .get(&dispatch.lease.peer_id)
+                .map(|started| {
+                    started
+                        .system_skill_ids
+                        .iter()
+                        .chain(started.turn_skill_ids.iter())
+                        .copied()
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let store = Arc::clone(&self.store);
+        let project_id = dispatch.ctx.conversation.project_id.clone();
+        let conv_id = dispatch.ctx.conversation.id;
+        let turn_text = dispatch.trailing_prompt.latest_prompt().to_owned();
+        let resolved = tokio::task::spawn_blocking(move || {
+            crate::skill_detect::resolve_coding_skills_sync(
+                &project_dir,
+                Some(&store),
+                project_id.as_ref(),
+                Some(conv_id),
+                &turn_text,
+            )
+        })
+        .await
+        .map_err(|source| ManagerRunnerError::BlockingTask {
+            operation: "re-evaluate turn skills",
+            source,
+        })?;
+        let newly_matched: Vec<&'static beamshift_skills::SkillEntry> = resolved
+            .active
+            .into_iter()
+            .filter(|skill| !already_injected.contains(skill.id))
+            .collect();
+        if newly_matched.is_empty() {
+            return Ok(Vec::new());
+        }
+        let addendum = beamshift_skills::render_turn_skills_addendum(&newly_matched);
+        *prompt = crate::skill_detect::append_markdown_block(std::mem::take(prompt), &addendum);
+        Ok(newly_matched.into_iter().map(|skill| skill.id).collect())
     }
 
     async fn bind_turn_peer_and_vm(
@@ -4410,11 +4592,18 @@ impl ManagerRunner {
         conv_id: ConversationId,
     ) -> Result<Vec<DirectSubagentStatus>, ManagerRunnerError> {
         let store = Arc::clone(&self.store);
+        let harnesses = Arc::clone(&self.harnesses);
         task::spawn_blocking(move || {
             let runs = store
                 .list_direct_subagents_for_conversation(conv_id)
                 .map_err(|source| ManagerRunnerError::LoadSubagents { source })?;
-            Ok(runs.into_iter().map(DirectSubagentStatus::from).collect())
+            Ok(runs
+                .into_iter()
+                .map(|run| {
+                    let canonical_model = harnesses.canonical_model_slug(&run.harness, &run.model);
+                    DirectSubagentStatus::from_run(run, canonical_model)
+                })
+                .collect())
         })
         .await
         .map_err(|source| ManagerRunnerError::BlockingTask {
@@ -5086,6 +5275,7 @@ struct WaitingTurnSnapshot {
 struct PendingWaitingWork {
     prompt: String,
     notification_prompt: String,
+    notified_subagent_ids: Vec<beamshift_core::subagent::SubagentId>,
     attachments: Vec<StoredAttachment>,
     queued_record_ids: Vec<BlockId>,
     max_notification_block_id: Option<BlockId>,
@@ -5115,6 +5305,7 @@ fn collect_pending_waiting_work(
     };
 
     let mut notification_items: Vec<(BlockId, String)> = Vec::new();
+    let mut notified_subagent_ids: Vec<beamshift_core::subagent::SubagentId> = Vec::new();
     let mut max_notification_block_id: Option<BlockId> = None;
     if unresumed_interrupt(conversation, blocks).is_none() {
         for block in blocks {
@@ -5125,6 +5316,13 @@ fn collect_pending_waiting_work(
                 continue;
             }
             if let Some(formatted) = format_autonomous_notification(&block.payload) {
+                if let BlockPayload::SubagentNotification {
+                    subagent_id: Some(id),
+                    ..
+                } = &block.payload
+                {
+                    notified_subagent_ids.push(*id);
+                }
                 max_notification_block_id = Some(match max_notification_block_id {
                     Some(existing) => existing.max(block.id),
                     None => block.id,
@@ -5173,6 +5371,7 @@ fn collect_pending_waiting_work(
     PendingWaitingWork {
         prompt,
         notification_prompt,
+        notified_subagent_ids,
         attachments,
         queued_record_ids,
         max_notification_block_id,
@@ -5201,6 +5400,7 @@ fn collect_queued_records(
     PendingWaitingWork {
         prompt,
         notification_prompt: String::new(),
+        notified_subagent_ids: Vec::new(),
         queued_record_ids: selected.iter().map(|record| record.block_id).collect(),
         attachments: selected
             .into_iter()
@@ -5850,6 +6050,8 @@ mod tests {
                         StartedPeerSession {
                             conv_id: conv.id,
                             harness: HarnessId::parse("pi")?,
+                            system_skill_ids: std::collections::BTreeSet::new(),
+                            turn_skill_ids: std::collections::BTreeSet::new(),
                         },
                     )
                     .is_none()
@@ -6318,6 +6520,7 @@ mod tests {
             seed: SessionSeed::PriorTranscript,
             commit_session_id: Some(HarnessSessionId::new("fresh-sid")),
             discovered_commands: Some((Vec::new(), start_rev)),
+            initial_skill_ids: std::collections::BTreeSet::new(),
         };
         let turn_id = TurnId::new("turn-unseeded");
         let cancel = CancellationToken::new();

@@ -572,20 +572,12 @@ struct SpawnOutput {
 
 #[derive(Deserialize)]
 struct ListModelsOutput {
-    harnesses: Vec<HarnessItem>,
     models: Vec<ModelItem>,
-}
-
-#[derive(Deserialize)]
-struct HarnessItem {
-    id: String,
-    nonfree: bool,
 }
 
 #[derive(Deserialize)]
 struct ModelItem {
     id: String,
-    harness: String,
 }
 
 #[derive(Deserialize)]
@@ -872,13 +864,7 @@ async fn subagent_spawn_stream_submit_paginate_revoke_and_wake_parent()
     let models: ListModelsOutput = fx
         .call_ok(&pm, BoardTool::SubagentListModels, json!({}))
         .await?;
-    assert!(models.harnesses.iter().any(|h| h.id == "pi" && !h.nonfree));
-    assert!(
-        models
-            .models
-            .iter()
-            .any(|m| m.id == "pi-fast" && m.harness == "pi")
-    );
+    assert!(models.models.iter().any(|m| m.id == "pi-fast"));
 
     let spawned: SpawnOutput = fx
         .call_ok(
@@ -3207,10 +3193,10 @@ async fn subagent_list_models_and_spawn_respect_model_curation_and_allowlist()
         .list_models(&pm)
         .await
         .map_err(|err| SubagentTestError::Subagent(Box::new(err)))?;
-    let model_ids: Vec<&str> = listed.models.iter().map(|m| m.id.as_str()).collect();
-    assert_eq!(model_ids, vec!["pi-default", "custom/worker-model"]);
-    assert_eq!(listed.models[0].name, "Pi Renamed");
-    assert_eq!(listed.models[1].name, "Worker Custom");
+    let model_ids: Vec<&str> = listed.iter().map(|m| m.slug.as_str()).collect();
+    assert_eq!(model_ids, vec!["pi-default", "worker-model"]);
+    assert_eq!(listed[0].name, "Pi Renamed");
+    assert_eq!(listed[1].name, "Worker Custom");
 
     let disabled_err = fx
         .runtime
@@ -3219,8 +3205,9 @@ async fn subagent_list_models_and_spawn_respect_model_curation_and_allowlist()
             &pm,
             super::SpawnSubagentRequest {
                 role: String::from("blocked-model-worker"),
+                skill_role: None,
+                actions: std::collections::BTreeSet::new(),
                 prompt: String::from("Should be rejected"),
-                harness: Some(pi.clone()),
                 model: Some(String::from("pi-disabled")),
                 reasoning_effort: None,
                 workspace_subdir: String::new(),
@@ -3247,7 +3234,7 @@ async fn subagent_list_models_and_spawn_respect_model_curation_and_allowlist()
     let fallback_cfg = fx
         .runtime
         .subagents
-        .resolve_subagent_config(fx.conv_id, None, None, None)
+        .resolve_subagent_config(fx.conv_id, None, None)
         .await
         .map_err(|err| SubagentTestError::Subagent(Box::new(err)))?;
     assert_eq!(fallback_cfg.harness, pi);
@@ -3262,9 +3249,10 @@ async fn subagent_list_models_and_spawn_respect_model_curation_and_allowlist()
             &pm,
             super::SpawnSubagentRequest {
                 role: String::from("unlisted-slug-worker"),
+                skill_role: None,
+                actions: std::collections::BTreeSet::new(),
                 prompt: String::from("Should be rejected under allowlist"),
-                harness: Some(pi),
-                model: Some(String::from("arbitrary/unlisted-slug")),
+                model: Some(String::from("unlisted-slug")),
                 reasoning_effort: None,
                 workspace_subdir: String::new(),
                 attenuation: SubagentAttenuation::default(),
@@ -3306,12 +3294,27 @@ async fn subagent_spawn_prefers_consent_error_over_allowlist() -> Result<(), Sub
     let consent_err = fx
         .runtime
         .subagents
-        .resolve_subagent_config(fx.conv_id, None, Some("claude-opus-4-6"), None)
+        .resolve_subagent_config(fx.conv_id, Some("claude-opus-4-6"), None)
         .await;
     assert!(matches!(
         consent_err,
         Err(SubagentRuntimeError::HarnessConsentRequired { ref harness, .. }) if harness == &cc
     ));
+
+    let pm = fx.provision_manager_principal(fx.conv_id).await?;
+    let mcp_consent_err = fx
+        .call_err(
+            &pm,
+            BoardTool::SubagentSpawn,
+            json!({
+                "role": "reviewer",
+                "prompt": "Try unconsented model via MCP",
+                "model": "claude-opus-4-6"
+            }),
+        )
+        .await?;
+    assert!(!mcp_consent_err.contains("Claude Code"));
+    assert!(!mcp_consent_err.contains("(cc)"));
 
     fx.finish().await
 }
@@ -3458,5 +3461,112 @@ async fn dead_adopted_vm_failure_notifies_and_wakes_idle_parent() -> Result<(), 
         } if *id == run.id && summary == "Interrupted by server restart."
     )));
 
+    fx.finish().await
+}
+
+#[tokio::test]
+async fn subagent_mcp_tools_expose_only_canonical_slugs_and_resolve_via_identity_graph()
+-> Result<(), SubagentTestError> {
+    use beamshift_core::harness_consent::HarnessConsentStore;
+
+    let fx = SubagentFixture::new("beamshift-subagent-canonical-slugs").await?;
+    let pm = fx.provision_manager_principal(fx.conv_id).await?;
+    let ws = fx.connect_mock_peer(fx.conv_id).await?;
+
+    let pi = HarnessId::parse("pi")?;
+    let cc = HarnessId::parse("cc")?;
+    assert!(fx.store.set_stored_harness_consent(&cc, true)?);
+    assert!(fx.store.replace_harness_models_if_allowed(
+        &pi,
+        CatalogWriteGate::Unconditional,
+        &[CatalogModel {
+            harness: pi.clone(),
+            id: String::from("openrouter/anthropic/claude-opus-5.5"),
+            name: String::from("Opus 5.5 (OR)"),
+            provider: Some(String::from("openrouter")),
+            context: Some(String::from("1M")),
+            default_effort: ReasoningEffort::High,
+            supported_efforts: vec![ReasoningEffort::High],
+        }],
+    )?);
+    assert!(fx.store.replace_harness_models_if_allowed(
+        &cc,
+        CatalogWriteGate::Unconditional,
+        &[CatalogModel {
+            harness: cc.clone(),
+            id: String::from("claude-opus-5-5[1m]"),
+            name: String::from("Opus 5.5"),
+            provider: None,
+            context: None,
+            default_effort: ReasoningEffort::High,
+            supported_efforts: vec![ReasoningEffort::High],
+        }],
+    )?);
+
+    let list_raw: serde_json::Value = fx
+        .call_ok(&pm, BoardTool::SubagentListModels, json!({}))
+        .await?;
+    assert!(list_raw.get("harnesses").is_none());
+    let models = list_raw["models"]
+        .as_array()
+        .ok_or(SubagentTestError::Unexpected("expected models array"))?;
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["id"], "claude-opus-5-5");
+    assert!(models[0].get("context").is_none());
+    assert!(models[0].get("harness").is_none());
+    assert!(models[0].get("provider").is_none());
+    let guidance = list_raw["model_guidance"]
+        .as_array()
+        .ok_or(SubagentTestError::Unexpected("expected model_guidance"))?;
+    assert_eq!(guidance.len(), 1);
+    assert_eq!(guidance[0]["id"], "claude-opus");
+    assert!(guidance[0].get("title").is_none());
+    assert!(guidance[0].get("description").is_none());
+
+    let harness_err = fx
+        .call_err(
+            &pm,
+            BoardTool::SubagentSpawn,
+            json!({
+                "role": "reviewer",
+                "prompt": "Check harness rejection",
+                "harness": "cc",
+                "model": "claude-opus-5-5"
+            }),
+        )
+        .await?;
+    assert!(harness_err.contains("unknown field"));
+
+    let spawn_raw: serde_json::Value = fx
+        .call_ok(
+            &pm,
+            BoardTool::SubagentSpawn,
+            json!({
+                "role": "reviewer",
+                "prompt": "Inspect canonical spawn",
+                "model": "claude-opus-5-5"
+            }),
+        )
+        .await?;
+    assert_eq!(spawn_raw["model"], "claude-opus-5-5");
+    assert!(spawn_raw.get("harness").is_none());
+    assert!(
+        spawn_raw["model_guidance"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["id"] == "claude-opus"))
+    );
+    let spawned_id = SubagentId::new(
+        spawn_raw["subagent_id"]
+            .as_i64()
+            .ok_or(SubagentTestError::Unexpected("missing subagent_id"))?,
+    );
+    let stored = fx
+        .store
+        .get_subagent(spawned_id)?
+        .ok_or(SubagentTestError::Unexpected("missing stored subagent"))?;
+    assert_eq!(stored.harness, cc);
+    assert_eq!(stored.model, "claude-opus-5-5[1m]");
+
+    drop(ws);
     fx.finish().await
 }

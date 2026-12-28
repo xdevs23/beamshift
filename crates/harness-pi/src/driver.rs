@@ -92,6 +92,16 @@ impl HarnessDriver for PiDriver {
         Some(PI_AUTH_SPEC)
     }
 
+    fn canonical_model_slug(&self, wire_model_id: &str) -> beamshift_harness::CanonicalModelSlug {
+        let lowered = beamshift_harness::normalize_wire_model_id(wire_model_id);
+        let leaf = beamshift_harness::strip_provider_prefix(&lowered);
+        let without_effort = beamshift_harness::strip_colon_effort_suffix(leaf);
+        let without_ctx = beamshift_harness::strip_context_window_suffix(without_effort);
+        let normalized = beamshift_harness::normalize_claude_slug_version(without_ctx);
+        let without_date = beamshift_harness::strip_claude_date_suffix(&normalized);
+        beamshift_harness::CanonicalModelSlug::new(without_date)
+    }
+
     fn login_args_for(&self, provider: Option<&str>) -> Option<Vec<String>> {
         pi_login_args_for(provider)
     }
@@ -571,6 +581,8 @@ async fn discover_pi(program: OsString) -> Result<HarnessDiscovery, DriverError>
         "rpc",
         "--no-session",
         "--no-tools",
+        "--no-skills",
+        "--no-prompt-templates",
         "--no-themes",
         "--no-mcp",
     ]);
@@ -648,6 +660,9 @@ fn build_pi_session_args(spec: &SessionStartSpec) -> Vec<String> {
         "--mode".to_owned(),
         "rpc".to_owned(),
         "--approve".to_owned(),
+        "--no-skills".to_owned(),
+        "--no-prompt-templates".to_owned(),
+        "--no-themes".to_owned(),
     ];
     if !spec.session_dir.is_empty() {
         args.push("--session-dir".to_owned());
@@ -667,9 +682,6 @@ fn build_pi_session_args(spec: &SessionStartSpec) -> Vec<String> {
         args.extend([
             "--no-tools".to_owned(),
             "--no-extensions".to_owned(),
-            "--no-skills".to_owned(),
-            "--no-prompt-templates".to_owned(),
-            "--no-themes".to_owned(),
             "--no-mcp".to_owned(),
         ]);
     }
@@ -2509,6 +2521,13 @@ done
         fs::remove_dir_all(&dir)?;
 
         assert_eq!(recorded_env.as_str(), subagent_creds.to_string_lossy());
+        assert!(recorded_args.lines().any(|line| line == "--no-skills"));
+        assert!(
+            recorded_args
+                .lines()
+                .any(|line| line == "--no-prompt-templates")
+        );
+        assert!(recorded_args.lines().any(|line| line == "--no-themes"));
         assert!(recorded_args.contains("--append-system-prompt"));
         assert!(recorded_args.contains("run_workflow"));
         assert!(recorded_args.contains("subagent_*"));
@@ -3015,5 +3034,33 @@ done
         started.handle.close().await?;
         fs::remove_dir_all(&dir)?;
         Ok(())
+    }
+
+    #[test]
+    fn pi_driver_strips_provider_prefixes_and_stays_non_native() {
+        use beamshift_harness::HarnessDriver;
+
+        let driver = super::PiDriver::new();
+        assert_eq!(
+            driver
+                .canonical_model_slug("openrouter/anthropic/claude-opus-5.5")
+                .as_str(),
+            "claude-opus-5-5"
+        );
+        assert_eq!(
+            driver
+                .canonical_model_slug("openrouter/anthropic/claude-opus-5.5[1m]:high")
+                .as_str(),
+            "claude-opus-5-5"
+        );
+        assert_eq!(
+            driver.canonical_model_slug("minimax/MiniMax-M4").as_str(),
+            "minimax-m4"
+        );
+        assert_eq!(
+            driver.canonical_model_slug("openai/gpt-5:free").as_str(),
+            "gpt-5:free"
+        );
+        assert!(!driver.is_native_canonical_model(&driver.canonical_model_slug("claude-opus-5-5")));
     }
 }

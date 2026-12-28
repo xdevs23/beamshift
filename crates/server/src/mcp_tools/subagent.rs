@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod schema;
 pub(crate) mod types;
 
 use std::collections::BTreeSet;
@@ -7,7 +8,6 @@ use std::error::Error;
 use std::fmt;
 use std::str::FromStr;
 
-use beamshift_contracts::{HarnessId, InvalidHarnessId};
 use beamshift_core::board::{
     TaskId, TaskStatus, TaskStatusParseError, TaskTrack, TaskTrackParseError,
 };
@@ -15,6 +15,7 @@ use beamshift_core::mcp_auth::{McpPermission, McpPermissionParseError, McpPrinci
 use beamshift_core::subagent::{
     SubagentAttenuation, SubagentId, SubagentStatus, SubagentStatusParseError,
 };
+use beamshift_skills::{SkillAction, SkillActionParseError, SkillRole, SkillRoleParseError};
 use serde_json::Value;
 
 use crate::subagent_manager::{SpawnSubagentRequest, SubagentRuntimeError};
@@ -25,11 +26,11 @@ use super::{McpToolContext, ToolCallError, encode_json_result, parse_args, requi
 use types::{
     GetSubagentResultArgs, ListModelsArgs, ListModelsOutput, ListSubagentsArgs,
     SendSubagentMessageArgs, SendSubagentMessageOutput, SpawnSubagentArgs, StopSubagentArgs,
-    SubagentListOutput, SubagentResultOutput, SubagentSummaryOutput, SubmitSubagentResultArgs,
-    SubmitSubagentResultOutput,
+    SubagentListOutput, SubagentResultOutput, SubagentSpawnOutput, SubagentSummaryOutput,
+    SubmitSubagentResultArgs, SubmitSubagentResultOutput, model_guidance_outputs_for,
 };
 
-pub(super) use types::{
+pub(super) use schema::{
     schema_subagent_get_result, schema_subagent_list, schema_subagent_list_models,
     schema_subagent_send_message, schema_subagent_spawn, schema_subagent_stop,
     schema_subagent_submit_result,
@@ -38,7 +39,8 @@ pub(super) use types::{
 #[derive(Debug)]
 pub(super) enum SubagentToolError {
     RequiresSubagentSession,
-    InvalidHarness(InvalidHarnessId),
+    InvalidSkillRole(SkillRoleParseError),
+    InvalidSkillAction(SkillActionParseError),
     InvalidPermission(McpPermissionParseError),
     InvalidTrack(TaskTrackParseError),
     InvalidStatus(TaskStatusParseError),
@@ -70,7 +72,22 @@ impl fmt::Display for SubagentToolError {
             Self::RequiresSubagentSession => formatter.write_str(
                 "Permission denied: subagent_submit_result may only be called by a subagent session.",
             ),
-            Self::InvalidHarness(err) => write!(formatter, "Invalid harness ID: {err}"),
+            Self::InvalidSkillRole(err) => {
+                let allowed = SkillRole::SUBAGENT_ROLES
+                    .iter()
+                    .map(|role| role.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(formatter, "{err}. skill_role must be one of: {allowed}.")
+            }
+            Self::InvalidSkillAction(err) => {
+                let allowed = SkillAction::ALL
+                    .iter()
+                    .map(|action| action.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(formatter, "{err}. actions entries must be one of: {allowed}.")
+            }
             Self::InvalidPermission(err) => write!(formatter, "Invalid permission: {err}"),
             Self::InvalidTrack(err) => write!(
                 formatter,
@@ -129,6 +146,11 @@ impl fmt::Display for SubagentToolError {
                 formatter,
                 "Subagent #{id} does not have a submitted result (status: '{status}')."
             ),
+            Self::Runtime(SubagentRuntimeError::HarnessConsentRequired { .. }) => formatter
+                .write_str("Requested model is not enabled for use in Beamshift settings."),
+            Self::Runtime(SubagentRuntimeError::UnknownHarness { .. }) => {
+                formatter.write_str("Requested model is not available in Beamshift.")
+            }
             Self::Runtime(err) => err.fmt(formatter),
         }
     }
@@ -137,7 +159,8 @@ impl fmt::Display for SubagentToolError {
 impl Error for SubagentToolError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::InvalidHarness(err) => Some(err),
+            Self::InvalidSkillRole(err) => Some(err),
+            Self::InvalidSkillAction(err) => Some(err),
             Self::InvalidPermission(err) => Some(err),
             Self::InvalidTrack(err) => Some(err),
             Self::InvalidStatus(err) => Some(err),
@@ -174,12 +197,24 @@ pub(super) async fn handle_subagent_spawn(
     arguments: Option<Value>,
 ) -> Result<CallToolResult, ToolCallError> {
     let args: SpawnSubagentArgs = parse_args(arguments)?;
-    let harness = args
-        .harness
-        .as_deref()
-        .map(HarnessId::parse)
-        .transpose()
-        .map_err(|err| ToolCallError::Subagent(SubagentToolError::InvalidHarness(err)))?;
+    let skill_role = match args.skill_role.as_deref() {
+        Some(raw) => {
+            let parsed = SkillRole::from_str(raw.trim())
+                .map_err(|err| ToolCallError::Subagent(SubagentToolError::InvalidSkillRole(err)))?;
+            if !SkillRole::SUBAGENT_ROLES.contains(&parsed) {
+                return Err(ToolCallError::Subagent(
+                    SubagentToolError::InvalidSkillRole(SkillRoleParseError {
+                        value: raw.trim().to_owned(),
+                    }),
+                ));
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+    let actions = parse_opt_set(args.actions, SkillAction::from_str)
+        .map_err(|err| ToolCallError::Subagent(SubagentToolError::InvalidSkillAction(err)))?
+        .unwrap_or_default();
     let allowed_permissions = parse_opt_set(args.allowed_permissions, McpPermission::from_str)
         .map_err(|err| ToolCallError::Subagent(SubagentToolError::InvalidPermission(err)))?;
     let allowed_tracks = parse_opt_set(args.allowed_tracks, TaskTrack::from_str)
@@ -192,8 +227,9 @@ pub(super) async fn handle_subagent_spawn(
 
     let request = SpawnSubagentRequest {
         role: args.role,
+        skill_role,
+        actions,
         prompt: args.prompt,
-        harness,
         model: args.model,
         reasoning_effort: args.reasoning_effort,
         workspace_subdir: args.workspace_subdir,
@@ -211,7 +247,8 @@ pub(super) async fn handle_subagent_spawn(
         .spawn_subagent(principal, request)
         .await
         .map_err(|err| ToolCallError::Subagent(SubagentToolError::Runtime(err)))?;
-    encode_json_result(&SubagentSummaryOutput::from(&run))
+    let canonical_model = ctx.subagents.canonical_model_slug(&run.harness, &run.model);
+    encode_json_result(&SubagentSpawnOutput::from_run(&run, canonical_model))
 }
 
 pub(super) async fn handle_subagent_send_message(
@@ -225,10 +262,12 @@ pub(super) async fn handle_subagent_send_message(
         .send_message(principal, SubagentId::new(args.subagent_id), &args.message)
         .await
         .map_err(|err| ToolCallError::Subagent(SubagentToolError::Runtime(err)))?;
+    let canonical_model = ctx.subagents.canonical_model_slug(&run.harness, &run.model);
     encode_json_result(&SendSubagentMessageOutput {
         subagent_id: run.id.as_i64(),
         status: run.status.as_str(),
         queued: true,
+        model_guidance: model_guidance_outputs_for(&canonical_model),
     })
 }
 
@@ -243,7 +282,8 @@ pub(super) async fn handle_subagent_stop(
         .stop_owned_subagent(principal, SubagentId::new(args.subagent_id))
         .await
         .map_err(|err| ToolCallError::Subagent(SubagentToolError::Runtime(err)))?;
-    encode_json_result(&SubagentSummaryOutput::from(&run))
+    let canonical_model = ctx.subagents.canonical_model_slug(&run.harness, &run.model);
+    encode_json_result(&SubagentSummaryOutput::from_run(&run, canonical_model))
 }
 
 pub(super) async fn handle_subagent_list(
@@ -263,9 +303,14 @@ pub(super) async fn handle_subagent_list(
         .list_subagents(principal, status_filter)
         .await
         .map_err(|err| ToolCallError::Subagent(SubagentToolError::Runtime(err)))?;
-    encode_json_result(&SubagentListOutput {
-        subagents: runs.iter().map(SubagentSummaryOutput::from).collect(),
-    })
+    let subagents = runs
+        .iter()
+        .map(|run| {
+            let canonical_model = ctx.subagents.canonical_model_slug(&run.harness, &run.model);
+            SubagentSummaryOutput::from_run(run, canonical_model)
+        })
+        .collect();
+    encode_json_result(&SubagentListOutput { subagents })
 }
 
 pub(super) async fn handle_subagent_get_result(
@@ -314,9 +359,16 @@ pub(super) async fn handle_subagent_get_result(
             StrPageError::ByteCountOverflow => SubagentToolError::ByteCountOverflow,
         })
     })?;
+    let canonical_model = ctx.subagents.canonical_model_slug(&run.harness, &run.model);
+    let model_guidance = if page.offset_bytes == 0 {
+        model_guidance_outputs_for(&canonical_model)
+    } else {
+        Vec::new()
+    };
     encode_json_result(&SubagentResultOutput {
         subagent_id: run.id.as_i64(),
         role: &run.role,
+        model: canonical_model.as_str(),
         status: run.status.as_str(),
         summary: &result.summary,
         submitted_at: result.submitted_at,
@@ -325,6 +377,7 @@ pub(super) async fn handle_subagent_get_result(
         truncated: page.truncated,
         next_offset_bytes: page.next_offset_bytes,
         content: page.content,
+        model_guidance,
     })
 }
 

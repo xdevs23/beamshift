@@ -10,6 +10,7 @@ mod driver;
 mod effort;
 mod layer;
 mod manifest;
+mod model_identity;
 mod process;
 #[cfg(feature = "terminal-session-import")]
 mod terminal_sessions;
@@ -45,6 +46,11 @@ pub use effort::{parse_effort_token, pick_preferred_effort, sort_and_dedup_effor
 pub use layer::{DiscoveredHarnessModels, HarnessLayer, HarnessLayerError, HarnessProbeError};
 pub use manifest::{
     HARNESS_MANIFEST_ENV, HarnessManifest, HarnessManifestEntry, HarnessManifestError,
+};
+pub use model_identity::{
+    CanonicalModelSlug, normalize_claude_slug_version, normalize_wire_model_id,
+    split_trailing_effort_suffix, strip_claude_date_suffix, strip_colon_effort_suffix,
+    strip_context_window_suffix, strip_provider_prefix,
 };
 pub use process::{
     BEAMSHIFT_MCP_CONFIG_ENV_VAR, apply_beamshift_mcp_config_env, inject_beamshift_mcp_config_env,

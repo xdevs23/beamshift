@@ -399,6 +399,7 @@ pub enum ConversationWorkspaceKind {
     Manager {
         has_git_mount: bool,
         has_project_mount: bool,
+        project_dir: Option<PathBuf>,
     },
     Coding {
         project_dir: PathBuf,
@@ -562,6 +563,7 @@ impl ValidatedLaunchMode {
             } => ConversationWorkspaceKind::Manager {
                 has_git_mount: git_dir.is_some(),
                 has_project_mount: project_dir.is_some(),
+                project_dir: project_dir.clone(),
             },
             Self::Coding { project_dir, .. } => ConversationWorkspaceKind::Coding {
                 project_dir: project_dir.clone(),
@@ -1780,6 +1782,7 @@ impl ManagerVmPool {
                 ConversationWorkspaceKind::Manager {
                     has_git_mount: false,
                     has_project_mount: false,
+                    project_dir: None,
                 },
                 default_session_dir,
             ));
@@ -4261,6 +4264,7 @@ fn apply_launcher_env<'a>(
 ) -> Result<&'a mut Command, ManagerVmLeaseError> {
     let command = command
         .env("ISOLATED_VM_DETACH", "1")
+        .env("BEAMSHIFT_HEADLESS_ISOLATE_MOUNTS", "1")
         .env("BEAMSHIFT_AGENTD_HOST_FILE", env.agentd_host_file)
         .env_remove("BEAMSHIFT_CLIPBOARD_HOST_FILE");
     let command = match env.session_dir {
@@ -5540,6 +5544,10 @@ mod launch_mode_tests {
         let expected_attachments = workspace_dir.join(super::WORKSPACE_ATTACHMENTS_DIR);
         assert_eq!(
             coding_envs.get(OsStr::new("ISOLATED_VM_DETACH")),
+            Some(&Some(OsString::from("1")))
+        );
+        assert_eq!(
+            coding_envs.get(OsStr::new("BEAMSHIFT_HEADLESS_ISOLATE_MOUNTS")),
             Some(&Some(OsString::from("1")))
         );
         assert_eq!(

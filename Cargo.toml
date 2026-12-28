@@ -27,6 +27,7 @@ members = [
     "crates/registry-build",
     "crates/daemon",
     "crates/server",
+    "crates/skills",
     "crates/voice",
     "crates/web",
     "crates/icon-tools",
@@ -59,6 +60,7 @@ beamshift-host-memory = { path = "crates/host-memory" }
 beamshift-pty = { path = "crates/pty" }
 beamshift-registry = { path = "crates/registry" }
 beamshift-registry-build = { path = "crates/registry-build" }
+beamshift-skills = { path = "crates/skills" }
 beamshift-voice = { path = "crates/voice" }
 
 alacritty_terminal = "=0.26.0"

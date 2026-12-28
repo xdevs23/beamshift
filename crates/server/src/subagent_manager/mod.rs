@@ -8,7 +8,7 @@ pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -34,6 +34,7 @@ use beamshift_core::subagent::{
     SubagentRun, SubagentStatus, SubagentStore, normalize_workspace_subdir,
     validate_result_submission,
 };
+use beamshift_harness::CanonicalModelSlug;
 use beamshift_store::{
     SqliteStore, StoreError, SubagentStoreError, format_terminal_notification_summary,
 };
@@ -49,8 +50,9 @@ use crate::agentd_bridge::AgentdBroker;
 use crate::bus::{ChangeHub, push_conversation_ledger};
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_catalog::{
-    CatalogSelectionContext, CatalogSelectionError, ConversationConfig, config_block,
-    effort_to_wire, filter_allowed_models, load_catalog_curation_data, resolve_config,
+    CatalogCurationData, CatalogSelectionContext, CatalogSelectionError, ConversationConfig,
+    config_block, effort_to_wire, filter_allowed_models, load_catalog_curation_data,
+    resolve_config,
 };
 use crate::manager_records::active_conversation_config;
 use crate::manager_runner::{
@@ -59,6 +61,7 @@ use crate::manager_runner::{
 };
 use crate::manager_vm::{ConversationWorkspaceKind, ManagerVmLeaseError, ManagerVmPool};
 use crate::mcp_auth::McpTokenBroker;
+use crate::model_identity::{CanonicalCatalogModel, ModelIdentityGraph};
 
 pub use error::SubagentRuntimeError;
 
@@ -108,23 +111,11 @@ const RESTART_FAILED_SUBAGENT_REASON: &str = "Interrupted by server restart.";
 const EMPTY_TURN_FAILURE_MESSAGE: &str = "Harness turn failed without an error message.";
 
 #[derive(Debug, Clone)]
-pub struct ConsentedHarnessInfo {
-    pub id: HarnessId,
-    pub display_name: String,
-    pub nonfree: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct CatalogListing {
-    pub harnesses: Vec<ConsentedHarnessInfo>,
-    pub models: Vec<CatalogModel>,
-}
-
-#[derive(Debug, Clone)]
 pub struct SpawnSubagentRequest {
     pub role: String,
+    pub skill_role: Option<beamshift_skills::SkillRole>,
+    pub actions: BTreeSet<beamshift_skills::SkillAction>,
     pub prompt: String,
-    pub harness: Option<HarnessId>,
     pub model: Option<String>,
     pub reasoning_effort: Option<ReasoningEffortLevel>,
     pub workspace_subdir: String,
@@ -865,33 +856,32 @@ impl SubagentManager {
     pub async fn list_models(
         &self,
         principal: &McpPrincipal,
-    ) -> Result<CatalogListing, SubagentRuntimeError> {
+    ) -> Result<Vec<CanonicalCatalogModel>, SubagentRuntimeError> {
         require_manage_access(principal)?;
         let store = Arc::clone(&self.store);
         let harnesses = Arc::clone(&self.harnesses);
-        task::spawn_blocking(move || -> Result<CatalogListing, SubagentRuntimeError> {
-            let allowed = harnesses
-                .allowed_harnesses(&store)
-                .map_err(SubagentRuntimeError::Store)?;
-            let data = load_catalog_curation_data(&store).map_err(SubagentRuntimeError::Store)?;
-            let models = filter_allowed_models(&harnesses, data.effective, &allowed);
-            let consented_harnesses = harnesses
-                .manager_harness_dtos(&allowed, &[])
-                .into_iter()
-                .filter(|entry| entry.allowed)
-                .map(|entry| ConsentedHarnessInfo {
-                    id: entry.id,
-                    display_name: entry.display_name,
-                    nonfree: entry.nonfree,
-                })
-                .collect();
-            Ok(CatalogListing {
-                harnesses: consented_harnesses,
-                models,
-            })
-        })
+        task::spawn_blocking(
+            move || -> Result<Vec<CanonicalCatalogModel>, SubagentRuntimeError> {
+                let allowed = harnesses
+                    .allowed_harnesses(&store)
+                    .map_err(SubagentRuntimeError::Store)?;
+                let data =
+                    load_catalog_curation_data(&store).map_err(SubagentRuntimeError::Store)?;
+                let models = filter_allowed_models(&harnesses, data.effective, &allowed);
+                Ok(ModelIdentityGraph::from_allowed_models(&harnesses, &models).into_models())
+            },
+        )
         .await
         .map_err(|source| SubagentRuntimeError::BlockingTask { source })?
+    }
+
+    #[must_use]
+    pub(crate) fn canonical_model_slug(
+        &self,
+        harness: &HarnessId,
+        wire_model: &str,
+    ) -> CanonicalModelSlug {
+        self.harnesses.canonical_model_slug(harness, wire_model)
     }
 
     pub async fn spawn_subagent(
@@ -944,6 +934,7 @@ impl SubagentManager {
             validated.parent_conversation_kind,
             &vm_paths.kind,
         )?;
+        let skills_section = render_subagent_skills_section(&validated, &vm_paths.kind).await;
 
         let (run, mut spawn_guard) = self
             .create_subagent_record(validated.new_run, validated.config.clone())
@@ -984,6 +975,7 @@ impl SubagentManager {
             prepared,
             prompt_mounts,
             validated.can_spawn_nested,
+            &skills_section,
         );
 
         let (cancel, steering_rx, done_tx) =
@@ -1054,7 +1046,6 @@ impl SubagentManager {
         let config = self
             .resolve_subagent_config(
                 caller.parent_conversation_id,
-                request.harness.as_ref(),
                 request.model.as_deref(),
                 request.reasoning_effort,
             )
@@ -1097,6 +1088,8 @@ impl SubagentManager {
 
         Ok(ValidatedSpawnPlan {
             new_run,
+            skill_role: request.skill_role,
+            actions: request.actions,
             parent_conversation_kind: caller.parent_conversation_kind,
             config,
             attenuation: request.attenuation,
@@ -1819,14 +1812,18 @@ impl SubagentManager {
             return;
         }
         if let Some(parent_sub_id) = run.parent_subagent_id {
+            let canonical_model = self.canonical_model_slug(&run.harness, &run.model);
             let delivered = match (format_terminal_notification_summary(run), run.finished_at) {
                 (Ok(summary), Some(notified_at)) => {
-                    let steering_message = format_subagent_notification(
-                        Some(run.id),
-                        &run.role,
-                        run.status,
-                        &summary,
-                        notified_at,
+                    let steering_message = crate::skill_detect::append_model_guidance_section(
+                        format_subagent_notification(
+                            Some(run.id),
+                            &run.role,
+                            run.status,
+                            &summary,
+                            notified_at,
+                        ),
+                        [canonical_model.as_str()],
                     );
                     let state = lock_unpoison(&self.state);
                     state
@@ -1977,22 +1974,17 @@ impl SubagentManager {
     async fn resolve_subagent_config(
         &self,
         parent_conv_id: ConversationId,
-        harness: Option<&HarnessId>,
         model: Option<&str>,
         reasoning_effort: Option<ReasoningEffortLevel>,
     ) -> Result<ConversationConfig, SubagentRuntimeError> {
         let store = Arc::clone(&self.store);
         let harnesses = Arc::clone(&self.harnesses);
-        let req_harness = harness.cloned();
         let req_model = model.map(str::to_owned);
         task::spawn_blocking(
             move || -> Result<ConversationConfig, SubagentRuntimeError> {
                 let allowed = harnesses
                     .allowed_harnesses(&store)
                     .map_err(SubagentRuntimeError::Store)?;
-                if let Some(ref requested) = req_harness {
-                    ensure_harness_usable(&harnesses, &allowed, requested)?;
-                }
                 let data =
                     load_catalog_curation_data(&store).map_err(SubagentRuntimeError::Store)?;
                 let allowed_models =
@@ -2001,28 +1993,20 @@ impl SubagentManager {
                     .list_blocks(parent_conv_id)
                     .map_err(SubagentRuntimeError::Store)?;
                 let parent_config = active_conversation_config(&parent_blocks);
-                if req_harness.is_none() {
-                    if let Some(raw_model) = req_model.as_deref()
-                        && let Some(slug) =
-                            beamshift_contracts::normalize_custom_model_slug(raw_model)
-                        && !allowed_models.iter().any(|model| model.id == slug)
-                        && let Some(unconsented) = data
-                            .effective
-                            .iter()
-                            .chain(data.discovered.iter())
-                            .find(|model| {
-                                model.id == slug
-                                    && harnesses.is_registered(&model.harness)
-                                    && !allowed.contains(&model.harness)
-                            })
-                            .map(|model| &model.harness)
-                    {
-                        ensure_harness_usable(&harnesses, &allowed, unconsented)?;
-                    } else if req_model.is_none()
-                        && let Some(ref parent) = parent_config
-                    {
-                        ensure_harness_usable(&harnesses, &allowed, &parent.harness)?;
-                    }
+
+                if let Some(raw_model) = req_model.as_deref() {
+                    let ctx = CanonicalSubagentModelContext {
+                        harnesses: &harnesses,
+                        allowed: &allowed,
+                        allowed_models: &allowed_models,
+                        data: &data,
+                        parent_config: parent_config.as_ref(),
+                    };
+                    return resolve_canonical_subagent_model(&ctx, raw_model, reasoning_effort);
+                }
+
+                if let Some(ref parent) = parent_config {
+                    ensure_harness_usable(&harnesses, &allowed, &parent.harness)?;
                 }
                 let selection_ctx = CatalogSelectionContext {
                     harnesses: &harnesses,
@@ -2033,15 +2017,13 @@ impl SubagentManager {
                 let resolved = match resolve_config(
                     &selection_ctx,
                     parent_config.as_ref(),
-                    req_harness.as_ref(),
-                    req_model.as_deref(),
+                    None,
+                    None,
                     reasoning_effort,
                 ) {
                     Ok(config) => config,
                     Err(CatalogSelectionError::ModelNotAllowed)
-                        if req_harness.is_none()
-                            && req_model.is_none()
-                            && let Some(ref parent) = parent_config =>
+                        if let Some(ref parent) = parent_config =>
                     {
                         resolve_config(
                             &selection_ctx,
@@ -2742,6 +2724,8 @@ struct ReconnectSubagentPartition {
 
 struct ValidatedSpawnPlan {
     new_run: NewSubagentRun,
+    skill_role: Option<beamshift_skills::SkillRole>,
+    actions: BTreeSet<beamshift_skills::SkillAction>,
     parent_conversation_kind: ConversationKind,
     config: ConversationConfig,
     attenuation: SubagentAttenuation,
@@ -2755,12 +2739,64 @@ struct PreparedSubagentEnvStrings {
     mcp_config_path: String,
 }
 
+async fn render_subagent_skills_section(
+    validated: &ValidatedSpawnPlan,
+    workspace_kind: &ConversationWorkspaceKind,
+) -> String {
+    let raw_role = validated.new_run.role.clone();
+    let skill_role = validated
+        .skill_role
+        .unwrap_or_else(|| beamshift_skills::SkillRole::from_subagent_role(&raw_role));
+    let needs_scan = beamshift_skills::role_uses_language_skills(skill_role)
+        || beamshift_skills::role_uses_context_triggers(skill_role);
+    let scan_root = match workspace_kind {
+        ConversationWorkspaceKind::Coding { project_dir } => Some(project_dir.clone()),
+        ConversationWorkspaceKind::Manager { project_dir, .. } => project_dir.clone(),
+        ConversationWorkspaceKind::Scratch { .. } => None,
+    };
+    let workspace_subdir = validated.new_run.workspace_subdir.clone();
+    let task_prompt = validated.new_run.task_prompt.clone();
+    let actions = validated.actions.clone();
+    match task::spawn_blocking(move || {
+        let mut scan = if needs_scan && let Some(root) = scan_root {
+            crate::skill_detect::scan_workspace_paths_hardened(&root)
+        } else {
+            beamshift_skills::WorkspacePathScan::default()
+        };
+        if !workspace_subdir.trim().is_empty() {
+            scan.touched_paths.push(workspace_subdir.trim().to_owned());
+        }
+        let resolved = beamshift_skills::resolve_skills(
+            &beamshift_skills::SkillResolutionRequest::for_role(skill_role)
+                .with_extensions(scan.extensions)
+                .with_repo_paths(scan.repo_paths)
+                .with_touched_paths(scan.touched_paths)
+                .with_context_text(task_prompt)
+                .with_actions(actions),
+        );
+        beamshift_skills::render_skills_prompt(&resolved)
+    })
+    .await
+    {
+        Ok(rendered) => rendered,
+        Err(err) => {
+            warn!(
+                role = %validated.new_run.role,
+                %err,
+                "subagent workspace skill detection task ended abnormally"
+            );
+            String::new()
+        }
+    }
+}
+
 fn build_subagent_start_spec(
     run: &SubagentRun,
     config: &ConversationConfig,
     prepared: PreparedSubagentEnvStrings,
     prompt_mounts: SubagentPromptMounts,
     can_spawn_nested: bool,
+    skills_section: &str,
 ) -> StartSessionSpec {
     StartSessionSpec {
         harness: config.harness.clone(),
@@ -2775,6 +2811,7 @@ fn build_subagent_start_spec(
             &run.workspace_subdir,
             prompt_mounts,
             can_spawn_nested,
+            skills_section,
         )),
         mcp_config_path: None,
         beamshift_mcp_config_path: Some(prepared.mcp_config_path),
@@ -2805,6 +2842,7 @@ fn resolve_subagent_prompt_mounts(
             ConversationWorkspaceKind::Manager {
                 has_git_mount,
                 has_project_mount,
+                ..
             },
         ) => Ok(SubagentPromptMounts::Manager {
             has_git_repo: *has_git_mount,
@@ -2959,6 +2997,96 @@ fn is_owned_by_principal(run: &SubagentRun, principal: &McpPrincipal) -> bool {
         McpSubject::Subagent(caller_id) => run.parent_subagent_id == Some(caller_id),
         McpSubject::Tab(_) | McpSubject::Vm(_) => false,
     }
+}
+
+struct CanonicalSubagentModelContext<'a> {
+    harnesses: &'a HarnessPolicy,
+    allowed: &'a [HarnessId],
+    allowed_models: &'a [CatalogModel],
+    data: &'a CatalogCurationData,
+    parent_config: Option<&'a ConversationConfig>,
+}
+
+fn resolve_canonical_subagent_model(
+    ctx: &CanonicalSubagentModelContext<'_>,
+    raw_model: &str,
+    reasoning_effort: Option<ReasoningEffortLevel>,
+) -> Result<ConversationConfig, SubagentRuntimeError> {
+    let trimmed = raw_model.trim();
+    if trimmed.is_empty() {
+        return Err(SubagentRuntimeError::ConfigSelection {
+            source: CatalogSelectionError::InvalidModel,
+        });
+    }
+    let selection_ctx = CatalogSelectionContext {
+        harnesses: ctx.harnesses,
+        models: ctx.allowed_models,
+        uncurated_models: &ctx.data.discovered,
+        curation: &ctx.data.curation,
+    };
+    let graph = ModelIdentityGraph::from_allowed_models(ctx.harnesses, ctx.allowed_models);
+    if let Some(target) = graph.resolve(trimmed) {
+        return resolve_config(
+            &selection_ctx,
+            ctx.parent_config,
+            Some(&target.harness),
+            Some(&target.id),
+            reasoning_effort,
+        )
+        .map_err(|source| SubagentRuntimeError::ConfigSelection { source });
+    }
+
+    if let Some(unconsented) = ctx
+        .data
+        .effective
+        .iter()
+        .chain(ctx.data.discovered.iter())
+        .find(|model| {
+            ctx.harnesses.is_registered(&model.harness)
+                && !ctx.allowed.contains(&model.harness)
+                && ctx
+                    .harnesses
+                    .canonical_model_slug(&model.harness, &model.id)
+                    .as_str()
+                    == trimmed
+        })
+        .map(|model| &model.harness)
+    {
+        ensure_harness_usable(ctx.harnesses, ctx.allowed, unconsented)?;
+    }
+
+    let explicitly_disabled = ctx.data.curation.entries.iter().any(|entry| {
+        entry.enabled == Some(false)
+            && ctx
+                .harnesses
+                .canonical_model_slug(&entry.harness, &entry.model_id)
+                .as_str()
+                == trimmed
+    });
+    let curated_out_discovered = ctx.data.discovered.iter().any(|model| {
+        ctx.allowed.contains(&model.harness)
+            && ctx
+                .harnesses
+                .canonical_model_slug(&model.harness, &model.id)
+                .as_str()
+                == trimmed
+    });
+    if ctx.data.curation.enforce_allowlist || explicitly_disabled || curated_out_discovered {
+        return Err(SubagentRuntimeError::ConfigSelection {
+            source: CatalogSelectionError::ModelNotAllowed,
+        });
+    }
+    if ctx.allowed_models.is_empty() {
+        let source = if ctx.data.discovered.is_empty() {
+            CatalogSelectionError::CatalogUnavailable
+        } else {
+            CatalogSelectionError::ModelNotAllowed
+        };
+        return Err(SubagentRuntimeError::ConfigSelection { source });
+    }
+    Err(SubagentRuntimeError::ConfigSelection {
+        source: CatalogSelectionError::UnknownModel,
+    })
 }
 
 fn ensure_harness_usable(

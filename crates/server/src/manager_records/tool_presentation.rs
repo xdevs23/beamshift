@@ -607,7 +607,8 @@ fn classify_tool(
             | BoardTool::ScheduleList
             | BoardTool::SubagentListModels
             | BoardTool::SubagentList
-            | BoardTool::SubagentGetResult => ManagerToolKind::BoardRead,
+            | BoardTool::SubagentGetResult
+            | BoardTool::SkillLoad => ManagerToolKind::BoardRead,
             BoardTool::CreateTask
             | BoardTool::UpdateTask
             | BoardTool::MoveTaskStatus
@@ -1007,6 +1008,10 @@ fn build_tool_label(ctx: &PresentationContext<'_>) -> String {
                     Some(id) => format!("Subagent #{id} result"),
                     None => String::from("Subagent result"),
                 },
+                (Some(BoardTool::SkillLoad), _) => match ctx.title {
+                    Some(title) => format!("Skill {title}"),
+                    None => String::from("Load skill"),
+                },
                 _ => String::from("Board overview"),
             }
         }
@@ -1128,7 +1133,8 @@ fn build_milestone_label(ctx: &PresentationContext<'_>) -> String {
                 | BoardTool::ScheduleList
                 | BoardTool::SubagentListModels
                 | BoardTool::SubagentList
-                | BoardTool::SubagentGetResult,
+                | BoardTool::SubagentGetResult
+                | BoardTool::SkillLoad,
             )
             | None,
             _,
@@ -1182,6 +1188,10 @@ fn build_tool_summary(ctx: &PresentationContext<'_>) -> String {
                 (Some(BoardTool::SubagentGetResult), _) => match ctx.subagent_id {
                     Some(id) => format!("Subagent #{id} result"),
                     None => String::from("Subagent result"),
+                },
+                (Some(BoardTool::SkillLoad), _) => match ctx.title {
+                    Some(title) => format!("Skill {title}"),
+                    None => String::from("Skill"),
                 },
                 _ => match (ctx.status_label, ctx.task_type_label) {
                     (Some(status), Some(task_type)) => {

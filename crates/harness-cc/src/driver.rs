@@ -92,6 +92,22 @@ impl HarnessDriver for CcDriver {
         Some(CC_AUTH_SPEC)
     }
 
+    fn canonical_model_slug(&self, wire_model_id: &str) -> beamshift_harness::CanonicalModelSlug {
+        let lowered = beamshift_harness::normalize_wire_model_id(wire_model_id);
+        let without_ctx = beamshift_harness::strip_context_window_suffix(&lowered);
+        let leaf = beamshift_harness::strip_provider_prefix(without_ctx);
+        let normalized = beamshift_harness::normalize_claude_slug_version(leaf);
+        let without_date = beamshift_harness::strip_claude_date_suffix(&normalized);
+        beamshift_harness::CanonicalModelSlug::new(without_date)
+    }
+
+    fn is_native_canonical_model(
+        &self,
+        canonical_slug: &beamshift_harness::CanonicalModelSlug,
+    ) -> bool {
+        canonical_slug.as_str().starts_with("claude-")
+    }
+
     fn check_auth_with_command<'a>(
         &'a self,
         program: &'a OsStr,
@@ -703,6 +719,8 @@ fn spawn_claude_live(
         "--dangerously-skip-permissions".to_owned(),
         "--permission-mode".to_owned(),
         "bypassPermissions".to_owned(),
+        "--setting-sources".to_owned(),
+        "project,local".to_owned(),
     ];
     if !spec.model.is_empty() {
         args.push("--model".to_owned());
@@ -2765,6 +2783,17 @@ done
         let recorded_env = fs::read_to_string(&env_log)?;
         fs::remove_dir_all(&dir)?;
 
+        let setting_sources_idx = recorded_args
+            .iter()
+            .position(|arg| arg == "--setting-sources")
+            .ok_or("missing --setting-sources")?;
+        assert_eq!(
+            recorded_args
+                .get(setting_sources_idx + 1)
+                .map(String::as_str),
+            Some("project,local")
+        );
+
         let disallowed_idx = recorded_args
             .iter()
             .position(|arg| arg == "--disallowedTools")
@@ -3221,5 +3250,40 @@ done
         started.handle.close().await?;
         fs::remove_dir_all(&dir)?;
         Ok(())
+    }
+
+    #[test]
+    fn cc_driver_canonicalizes_wire_slugs_and_marks_claude_native() {
+        use beamshift_harness::HarnessDriver;
+
+        let driver = super::CcDriver::new();
+        assert_eq!(
+            driver.canonical_model_slug("claude-opus-5-5").as_str(),
+            "claude-opus-5-5"
+        );
+        assert_eq!(
+            driver.canonical_model_slug("claude-opus-5-5[1m]").as_str(),
+            "claude-opus-5-5"
+        );
+        assert_eq!(
+            driver
+                .canonical_model_slug("anthropic/claude-opus-5.5")
+                .as_str(),
+            "claude-opus-5-5"
+        );
+        assert_eq!(
+            driver
+                .canonical_model_slug("openrouter/anthropic/claude-opus-5.5")
+                .as_str(),
+            "claude-opus-5-5"
+        );
+        assert_eq!(
+            driver
+                .canonical_model_slug("claude-opus-5-5-20270101")
+                .as_str(),
+            "claude-opus-5-5"
+        );
+        assert!(driver.is_native_canonical_model(&driver.canonical_model_slug("claude-opus-5-5")));
+        assert!(!driver.is_native_canonical_model(&driver.canonical_model_slug("gemini-4-neon")));
     }
 }

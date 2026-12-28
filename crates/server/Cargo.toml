@@ -31,6 +31,7 @@ beamshift-host-memory.workspace = true
 beamshift-http-range.workspace = true
 beamshift-isolated-vm.workspace = true
 beamshift-ledger.workspace = true
+beamshift-skills.workspace = true
 beamshift-store.workspace = true
 beamshift-voice.workspace = true
 flate2.workspace = true

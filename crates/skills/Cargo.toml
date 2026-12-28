@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "beamshift-skills"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+walkdir.workspace = true
+
+[build-dependencies]
+serde = { workspace = true, features = ["derive"] }
+toml.workspace = true

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::BTreeSet;
 use std::error::Error;
+use std::sync::Arc;
 
 use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::{SessionKey, StartSessionSpec};
@@ -8,9 +10,13 @@ use beamshift_contracts::{HarnessId, SlashCommandDescriptor};
 use beamshift_core::imported_terminal_session::{
     ImportedTerminalSessionStore, TerminalSessionImportMode,
 };
-use beamshift_core::ledger::{CompactionCause, ConversationId, ConversationKind};
+use beamshift_core::ledger::{
+    Block, BlockPayload, CompactionCause, ConversationId, ConversationKind, Role,
+};
 use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionStore, VmId};
+use beamshift_core::project::ProjectId;
 use beamshift_harness::ForkSupport;
+use beamshift_store::SqliteStore;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -21,8 +27,9 @@ use crate::manager_vm::ManagerVmLease;
 
 use super::error::ManagerRunnerError;
 use super::prompt::{
-    ResolvedTurnConfig, SessionSeed, coding_system_prompt, first_trailing_user_block_id,
-    manager_system_prompt, resolve_prior_harness_config, scratch_system_prompt,
+    ResolvedTurnConfig, SessionSeed, append_embedded_skills, coding_system_prompt,
+    first_trailing_user_block_id, manager_system_prompt, resolve_prior_harness_config,
+    scratch_system_prompt,
 };
 use super::{
     ManagerRunner, StartedPeerSession, TurnContext, TurnId, compacting_history_status,
@@ -35,6 +42,7 @@ pub(super) struct PreparedPeerSession {
     pub(super) seed: SessionSeed,
     pub(super) commit_session_id: Option<HarnessSessionId>,
     pub(super) discovered_commands: Option<(Vec<SlashCommandDescriptor>, u64)>,
+    pub(super) initial_skill_ids: BTreeSet<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -130,6 +138,7 @@ struct SessionPaths<'a> {
     cwd: &'a str,
     session_dir: &'a str,
     system_prompt: String,
+    initial_skill_ids: BTreeSet<&'static str>,
 }
 
 struct SessionLaunch<'a> {
@@ -140,16 +149,79 @@ struct SessionLaunch<'a> {
     cancel: &'a CancellationToken,
 }
 
-fn resolve_peer_session_paths(
+struct CodingSkillContext {
+    store: Arc<SqliteStore>,
+    project_id: Option<ProjectId>,
+    conv_id: ConversationId,
+    history_text: String,
+}
+
+struct ResolvedSessionPaths {
+    session_dir: String,
+    cwd: String,
+    system_prompt: String,
+    initial_skill_ids: BTreeSet<&'static str>,
+}
+
+fn collect_conversation_user_text(blocks: &[Block]) -> String {
+    blocks
+        .iter()
+        .filter_map(|block| match &block.payload {
+            BlockPayload::Text {
+                role: Role::User,
+                content,
+                ..
+            } if !content.trim().is_empty() => Some(content.trim()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn collect_active_skill_ids(
+    resolved: &beamshift_skills::ResolvedSkills<'_>,
+) -> BTreeSet<&'static str> {
+    resolved.active.iter().map(|skill| skill.id).collect()
+}
+
+async fn resolve_coding_session_prompt(
+    project_dir: &std::path::Path,
+    cwd: &str,
+    attachments_str: &str,
+    coding_context: Option<CodingSkillContext>,
+) -> Result<(String, BTreeSet<&'static str>), ManagerRunnerError> {
+    let scan_dir = project_dir.to_path_buf();
+    let resolved = tokio::task::spawn_blocking(move || match coding_context {
+        Some(ctx) => crate::skill_detect::resolve_coding_skills_sync(
+            &scan_dir,
+            Some(&ctx.store),
+            ctx.project_id.as_ref(),
+            Some(ctx.conv_id),
+            &ctx.history_text,
+        ),
+        None => crate::skill_detect::resolve_coding_skills_sync(&scan_dir, None, None, None, ""),
+    })
+    .await
+    .map_err(|source| ManagerRunnerError::BlockingTask {
+        operation: "detect workspace skills",
+        source,
+    })?;
+    let injected = collect_active_skill_ids(&resolved);
+    let prompt = append_embedded_skills(coding_system_prompt(cwd, attachments_str), &resolved);
+    Ok((prompt, injected))
+}
+
+async fn resolve_peer_session_paths(
     kind: ConversationKind,
     lease: &ManagerVmLease,
-) -> Result<(String, String, String), ManagerRunnerError> {
+    coding_context: Option<CodingSkillContext>,
+) -> Result<ResolvedSessionPaths, ManagerRunnerError> {
     let session_dir = lease
         .session_dir
         .to_str()
         .ok_or(ManagerRunnerError::InvalidPathEncoding { kind: "session" })?
         .to_owned();
-    let (cwd, system_prompt) = match kind {
+    let (cwd, system_prompt, initial_skill_ids) = match kind {
         ConversationKind::Coding => {
             let project_dir = lease
                 .mounted_project_dir
@@ -166,8 +238,10 @@ fn resolve_peer_session_paths(
                     .ok_or(ManagerRunnerError::InvalidPathEncoding {
                         kind: "attachments",
                     })?;
-            let prompt = coding_system_prompt(&cwd, attachments_str);
-            (cwd, prompt)
+            let (prompt, injected) =
+                resolve_coding_session_prompt(project_dir, &cwd, attachments_str, coding_context)
+                    .await?;
+            (cwd, prompt, injected)
         }
         ConversationKind::Scratch => {
             let scratch_dir = lease
@@ -185,8 +259,15 @@ fn resolve_peer_session_paths(
                     .ok_or(ManagerRunnerError::InvalidPathEncoding {
                         kind: "attachments",
                     })?;
-            let prompt = scratch_system_prompt(&cwd, attachments_str);
-            (cwd, prompt)
+            let resolved = beamshift_skills::resolve_skills(
+                &beamshift_skills::SkillResolutionRequest::for_role(
+                    beamshift_skills::SkillRole::Scratch,
+                ),
+            );
+            let injected = collect_active_skill_ids(&resolved);
+            let prompt =
+                append_embedded_skills(scratch_system_prompt(&cwd, attachments_str), &resolved);
+            (cwd, prompt, injected)
         }
         ConversationKind::Manager | ConversationKind::Subagent => {
             let cwd = lease
@@ -194,11 +275,25 @@ fn resolve_peer_session_paths(
                 .to_str()
                 .ok_or(ManagerRunnerError::InvalidPathEncoding { kind: "workspace" })?
                 .to_owned();
-            let prompt = manager_system_prompt(lease.has_git_dir(), lease.has_project_dir());
-            (cwd, prompt)
+            let resolved = beamshift_skills::resolve_skills(
+                &beamshift_skills::SkillResolutionRequest::for_role(
+                    beamshift_skills::SkillRole::ProjectManager,
+                ),
+            );
+            let injected = collect_active_skill_ids(&resolved);
+            let prompt = append_embedded_skills(
+                manager_system_prompt(lease.has_git_dir(), lease.has_project_dir()),
+                &resolved,
+            );
+            (cwd, prompt, injected)
         }
     };
-    Ok((session_dir, cwd, system_prompt))
+    Ok(ResolvedSessionPaths {
+        session_dir,
+        cwd,
+        system_prompt,
+        initial_skill_ids,
+    })
 }
 
 impl ManagerRunner {
@@ -231,16 +326,25 @@ impl ManagerRunner {
                     seed: SessionSeed::ContinueNative,
                     commit_session_id: None,
                     discovered_commands: None,
+                    initial_skill_ids: BTreeSet::new(),
                 });
             }
         }
 
-        let (session_dir, cwd, system_prompt) =
-            resolve_peer_session_paths(ctx.conversation.kind, lease)?;
+        let coding_context =
+            (ctx.conversation.kind == ConversationKind::Coding).then(|| CodingSkillContext {
+                store: Arc::clone(&self.store),
+                project_id: ctx.conversation.project_id.clone(),
+                conv_id,
+                history_text: collect_conversation_user_text(&ctx.blocks),
+            });
+        let resolved_paths =
+            resolve_peer_session_paths(ctx.conversation.kind, lease, coding_context).await?;
         let paths = SessionPaths {
-            cwd: &cwd,
-            session_dir: &session_dir,
-            system_prompt,
+            cwd: &resolved_paths.cwd,
+            session_dir: &resolved_paths.session_dir,
+            system_prompt: resolved_paths.system_prompt,
+            initial_skill_ids: resolved_paths.initial_skill_ids,
         };
         let launch = SessionLaunch {
             conv_id,
@@ -413,6 +517,8 @@ impl ManagerRunner {
                     StartedPeerSession {
                         conv_id,
                         harness: config.harness.clone(),
+                        system_skill_ids: launch.paths.initial_skill_ids.clone(),
+                        turn_skill_ids: BTreeSet::new(),
                     },
                 )
                 .is_some()
@@ -434,6 +540,7 @@ impl ManagerRunner {
             seed: SessionSeed::ContinueNative,
             commit_session_id: None,
             discovered_commands: None,
+            initial_skill_ids: launch.paths.initial_skill_ids.clone(),
         })
     }
 
@@ -465,6 +572,7 @@ impl ManagerRunner {
                 seed: SessionSeed::ContinueNative,
                 commit_session_id: Some(started.session_id),
                 discovered_commands: Some((started.commands, start_rev)),
+                initial_skill_ids: launch.paths.initial_skill_ids.clone(),
             }),
             Err(AgentdBridgeError::Cancelled) => {
                 self.abort_cancelled_peer_session(launch.peer_id);
@@ -517,6 +625,7 @@ impl ManagerRunner {
             seed,
             commit_session_id: Some(started.session_id),
             discovered_commands: Some((started.commands, start_rev)),
+            initial_skill_ids: launch.paths.initial_skill_ids.clone(),
         })
     }
 
@@ -714,6 +823,7 @@ impl ManagerRunner {
                         seed: SessionSeed::ContinueNative,
                         commit_session_id: Some(forked_sid),
                         discovered_commands: Some((commands, start_rev)),
+                        initial_skill_ids: launch.paths.initial_skill_ids.clone(),
                     });
                 }
                 Err(AgentdBridgeError::Cancelled) => {
@@ -770,7 +880,47 @@ impl ManagerRunner {
             );
         }
     }
+}
 
+pub(super) struct RecordedPeerSkills {
+    pub(super) system: BTreeSet<&'static str>,
+    pub(super) turn: BTreeSet<&'static str>,
+}
+
+pub(super) fn reconnect_preserved_skills(
+    peer_sessions: &std::collections::HashMap<Uuid, StartedPeerSession>,
+    conv_id: ConversationId,
+    harness: &HarnessId,
+) -> RecordedPeerSkills {
+    peer_sessions
+        .values()
+        .find(|existing| existing.conv_id == conv_id && existing.harness == *harness)
+        .map_or_else(
+            || {
+                let baseline = beamshift_skills::BUILTIN_SKILLS
+                    .iter()
+                    .filter(|skill| {
+                        matches!(
+                            skill.tier,
+                            beamshift_skills::SkillTier::Universal
+                                | beamshift_skills::SkillTier::CodingCore
+                        )
+                    })
+                    .map(|skill| skill.id)
+                    .collect();
+                RecordedPeerSkills {
+                    system: baseline,
+                    turn: BTreeSet::new(),
+                }
+            },
+            |existing| RecordedPeerSkills {
+                system: existing.system_skill_ids.clone(),
+                turn: existing.turn_skill_ids.clone(),
+            },
+        )
+}
+
+impl ManagerRunner {
     pub(super) async fn record_peer_session(
         &self,
         conv_id: ConversationId,
@@ -778,9 +928,25 @@ impl ManagerRunner {
         lease: &ManagerVmLease,
         session_id: HarnessSessionId,
         discovered_commands: Option<(Vec<SlashCommandDescriptor>, u64)>,
+        recorded_skills: Option<RecordedPeerSkills>,
     ) {
         {
             let mut guard = lock_unpoison(&self.peer_sessions);
+            let skills = recorded_skills.unwrap_or_else(|| {
+                guard
+                    .get(&lease.peer_id)
+                    .filter(|existing| existing.conv_id == conv_id && existing.harness == *harness)
+                    .map_or_else(
+                        || RecordedPeerSkills {
+                            system: BTreeSet::new(),
+                            turn: BTreeSet::new(),
+                        },
+                        |existing| RecordedPeerSkills {
+                            system: existing.system_skill_ids.clone(),
+                            turn: existing.turn_skill_ids.clone(),
+                        },
+                    )
+            });
             guard.retain(|_, existing| existing.conv_id != conv_id);
             if guard
                 .insert(
@@ -788,6 +954,8 @@ impl ManagerRunner {
                     StartedPeerSession {
                         conv_id,
                         harness: harness.clone(),
+                        system_skill_ids: skills.system,
+                        turn_skill_ids: skills.turn,
                     },
                 )
                 .is_some()
@@ -1942,8 +2110,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn resolve_peer_session_paths_for_coding_uses_project_cwd_and_disables_native_subagents()
+    #[tokio::test]
+    async fn resolve_peer_session_paths_for_coding_uses_project_cwd_and_disables_native_subagents()
     -> Result<(), SessionTestError> {
         let harness = HarnessId::parse("pi")?;
         let config = ResolvedTurnConfig {
@@ -1960,23 +2128,37 @@ mod tests {
             mounted_project_dir: Some(PathBuf::from("/work/wt-1")),
             scratch_dir_recreated: false,
         };
-        let (session_dir, cwd, system_prompt) = super::resolve_peer_session_paths(
+        let coding_paths = super::resolve_peer_session_paths(
             beamshift_core::ledger::ConversationKind::Coding,
             &lease,
-        )?;
-        assert_eq!(cwd, "/work/wt-1");
-        assert_eq!(session_dir, "/data/sessions/conv-7");
-        assert!(system_prompt.contains("subagent_list_models"));
-        assert!(system_prompt.contains("subagent_spawn"));
-        assert!(system_prompt.contains("subagent_send_message"));
-        assert!(system_prompt.contains("subagent_stop"));
-        assert!(system_prompt.contains("subagent_list"));
-        assert!(system_prompt.contains("subagent_get_result"));
+            None,
+        )
+        .await?;
+        assert_eq!(coding_paths.cwd, "/work/wt-1");
+        assert_eq!(coding_paths.session_dir, "/data/sessions/conv-7");
+        assert!(coding_paths.system_prompt.contains("subagent_list_models"));
+        assert!(coding_paths.system_prompt.contains("subagent_spawn"));
+        assert!(coding_paths.system_prompt.contains("subagent_send_message"));
+        assert!(coding_paths.system_prompt.contains("subagent_stop"));
+        assert!(coding_paths.system_prompt.contains("subagent_list"));
+        assert!(coding_paths.system_prompt.contains("subagent_get_result"));
+        assert!(!coding_paths.initial_skill_ids.is_empty());
+        assert!(!coding_paths.system_prompt.contains("skill_load"));
+
+        let manager_paths = super::resolve_peer_session_paths(
+            beamshift_core::ledger::ConversationKind::Manager,
+            &lease,
+            None,
+        )
+        .await?;
+        assert!(manager_paths.initial_skill_ids.len() < coding_paths.initial_skill_ids.len());
+        assert!(manager_paths.system_prompt.contains("skill_load"));
 
         let paths = super::SessionPaths {
-            cwd: &cwd,
-            session_dir: &session_dir,
-            system_prompt: system_prompt.clone(),
+            cwd: &coding_paths.cwd,
+            session_dir: &coding_paths.session_dir,
+            system_prompt: coding_paths.system_prompt.clone(),
+            initial_skill_ids: coding_paths.initial_skill_ids,
         };
         let spec = super::build_start_session_spec(&config, &paths, None, false);
         assert_eq!(spec.harness, harness);
@@ -1986,7 +2168,7 @@ mod tests {
         assert!(!spec.disable_tools);
         assert_eq!(spec.mcp_config_path, None);
         assert_eq!(spec.beamshift_mcp_config_path, None);
-        assert_eq!(spec.system_prompt_append, Some(system_prompt));
+        assert_eq!(spec.system_prompt_append, Some(coding_paths.system_prompt));
         Ok(())
     }
 

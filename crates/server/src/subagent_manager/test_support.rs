@@ -16,7 +16,6 @@ use crate::agentd_bridge::AgentdBroker;
 use crate::bus::ChangeHub;
 use crate::dashboard::HostMemorySample;
 use crate::guest_credentials::{GuestCredentials, GuestCredentialsError};
-use crate::harness_policy::test_support::test_harness_policy;
 use crate::manager_runner::{BackgroundWorkController, ManagerRunner, ManagerRunnerConfig};
 use crate::manager_vm::{ManagerVmPool, ManagerVmPoolConfig};
 use crate::mcp_auth::{McpAuthError, McpTokenBroker, load_or_create_signing_key};
@@ -87,7 +86,18 @@ impl TestSubagentRuntime {
         store: Arc<SqliteStore>,
         bus: Arc<ChangeHub>,
     ) -> Result<Self, TestSubagentRuntimeError> {
-        let harnesses = test_harness_policy()?;
+        let packages = std::collections::BTreeMap::from([
+            (String::from("pi-coding-agent"), false),
+            (String::from("claude-code"), true),
+            (String::from("antigravity-cli"), true),
+            (String::from("codex"), false),
+        ]);
+        let manifest = beamshift_harness::HarnessManifest::from_nonfree_flags(
+            std::collections::BTreeMap::new(),
+            packages,
+        );
+        let layer = beamshift_harnesses::load_harness_layer(manifest)?;
+        let harnesses = Arc::new(crate::harness_policy::HarnessPolicy::new(Arc::new(layer)));
         let credentials = GuestCredentials::start(data_dir.join("guest-credentials")).await?;
         let cred_handle = credentials.handle();
         let agentd = Arc::new(AgentdBroker::new(

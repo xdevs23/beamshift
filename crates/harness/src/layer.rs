@@ -161,6 +161,32 @@ impl HarnessLayer {
             .and_then(|driver| driver.login_args_for(provider))
     }
 
+    #[must_use]
+    pub fn canonical_model_slug(
+        &self,
+        id: &HarnessId,
+        wire_model_id: &str,
+    ) -> crate::model_identity::CanonicalModelSlug {
+        self.get(id).map_or_else(
+            || {
+                crate::model_identity::CanonicalModelSlug::new(
+                    crate::model_identity::normalize_wire_model_id(wire_model_id),
+                )
+            },
+            |driver| driver.canonical_model_slug(wire_model_id),
+        )
+    }
+
+    #[must_use]
+    pub fn is_native_canonical_model(
+        &self,
+        id: &HarnessId,
+        canonical_slug: &crate::model_identity::CanonicalModelSlug,
+    ) -> bool {
+        self.get(id)
+            .is_some_and(|driver| driver.is_native_canonical_model(canonical_slug))
+    }
+
     pub async fn check_auth_with_command(
         &self,
         id: &HarnessId,

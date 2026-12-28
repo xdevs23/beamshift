@@ -91,6 +91,23 @@ impl HarnessDriver for AgyDriver {
         Some(AGY_AUTH_SPEC)
     }
 
+    fn canonical_model_slug(&self, wire_model_id: &str) -> beamshift_harness::CanonicalModelSlug {
+        let lowered = beamshift_harness::normalize_wire_model_id(wire_model_id);
+        let without_ctx = beamshift_harness::strip_context_window_suffix(&lowered);
+        let (without_effort, _) = beamshift_harness::split_trailing_effort_suffix(without_ctx);
+        let leaf = beamshift_harness::strip_provider_prefix(without_effort);
+        let normalized = beamshift_harness::normalize_claude_slug_version(leaf);
+        let without_date = beamshift_harness::strip_claude_date_suffix(&normalized);
+        beamshift_harness::CanonicalModelSlug::new(without_date)
+    }
+
+    fn is_native_canonical_model(
+        &self,
+        canonical_slug: &beamshift_harness::CanonicalModelSlug,
+    ) -> bool {
+        canonical_slug.as_str().starts_with("gemini-")
+    }
+
     fn check_auth_with_command<'a>(
         &'a self,
         program: &'a OsStr,
@@ -6761,5 +6778,38 @@ done
         started.handle.close().await?;
         fs::remove_dir_all(&dir)?;
         Ok(())
+    }
+
+    #[test]
+    fn agy_driver_canonicalizes_effort_variants_and_marks_gemini_native() {
+        use beamshift_harness::HarnessDriver;
+
+        let driver = super::AgyDriver::new();
+        assert_eq!(
+            driver.canonical_model_slug("gemini-4-neon-high").as_str(),
+            "gemini-4-neon"
+        );
+        assert_eq!(
+            driver.canonical_model_slug("gemini-4-neon/high").as_str(),
+            "gemini-4-neon"
+        );
+        assert_eq!(
+            driver
+                .canonical_model_slug("google/gemini-4-neon:xhigh")
+                .as_str(),
+            "gemini-4-neon"
+        );
+        assert_eq!(
+            driver
+                .canonical_model_slug("claude-opus-5-5-medium")
+                .as_str(),
+            "claude-opus-5-5"
+        );
+        assert_eq!(
+            driver.canonical_model_slug("claude-opus-5-5[1m]").as_str(),
+            "claude-opus-5-5"
+        );
+        assert!(driver.is_native_canonical_model(&driver.canonical_model_slug("gemini-4-neon")));
+        assert!(!driver.is_native_canonical_model(&driver.canonical_model_slug("claude-opus-5-5")));
     }
 }

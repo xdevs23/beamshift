@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
-use beamshift_core::board::{TaskStatus, TaskTrack};
-use beamshift_core::subagent::{SubagentRun, SubagentStatus};
+use beamshift_contracts::ReasoningEffortLevel;
+use beamshift_core::subagent::SubagentRun;
+use beamshift_harness::CanonicalModelSlug;
+use beamshift_skills::{ModelGuidanceEntry, resolve_guidance_for_models, resolve_model_guidance};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
 use crate::manager_catalog::effort_to_wire;
-use crate::mcp_tools::media::MAX_MCP_TEXT_BYTES;
-use crate::subagent_manager::CatalogListing;
+use crate::model_identity::CanonicalCatalogModel;
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,8 +17,9 @@ pub(super) struct ListModelsArgs {}
 #[serde(deny_unknown_fields)]
 pub(super) struct SpawnSubagentArgs {
     pub(super) role: String,
+    pub(super) skill_role: Option<String>,
+    pub(super) actions: Option<Vec<String>>,
     pub(super) prompt: String,
-    pub(super) harness: Option<String>,
     pub(super) model: Option<String>,
     pub(super) reasoning_effort: Option<ReasoningEffortLevel>,
     #[serde(default)]
@@ -69,59 +69,90 @@ pub(super) struct SubmitSubagentResultArgs {
 }
 
 #[derive(Serialize)]
-pub(super) struct SubagentHarnessOutput {
-    id: HarnessId,
-    display_name: String,
-    nonfree: bool,
-}
-
-#[derive(Serialize)]
 pub(super) struct SubagentModelOutput {
-    id: String,
+    id: CanonicalModelSlug,
     name: String,
-    harness: HarnessId,
     #[serde(skip_serializing_if = "Option::is_none")]
-    provider: Option<String>,
     context: Option<String>,
     default_effort: ReasoningEffortLevel,
     supported_efforts: Vec<ReasoningEffortLevel>,
 }
 
 #[derive(Serialize)]
-pub(super) struct ListModelsOutput {
-    harnesses: Vec<SubagentHarnessOutput>,
-    models: Vec<SubagentModelOutput>,
+pub(super) struct ModelGuidanceOutput {
+    id: &'static str,
+    models: &'static [&'static str],
+    content: &'static str,
 }
 
-impl From<CatalogListing> for ListModelsOutput {
-    fn from(listing: CatalogListing) -> Self {
+impl From<&ModelGuidanceEntry> for ModelGuidanceOutput {
+    fn from(entry: &ModelGuidanceEntry) -> Self {
         Self {
-            harnesses: listing
-                .harnesses
+            id: entry.id,
+            models: entry.models,
+            content: entry.body,
+        }
+    }
+}
+
+pub(super) fn model_guidance_outputs_for(
+    canonical_model: &CanonicalModelSlug,
+) -> Vec<ModelGuidanceOutput> {
+    resolve_model_guidance(canonical_model.as_str())
+        .into_iter()
+        .map(ModelGuidanceOutput::from)
+        .collect()
+}
+
+#[derive(Serialize)]
+pub(super) struct ListModelsOutput {
+    models: Vec<SubagentModelOutput>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    model_guidance: Vec<ModelGuidanceOutput>,
+}
+
+impl From<Vec<CanonicalCatalogModel>> for ListModelsOutput {
+    fn from(models: Vec<CanonicalCatalogModel>) -> Self {
+        let model_guidance: Vec<ModelGuidanceOutput> =
+            resolve_guidance_for_models(models.iter().map(|model| model.slug.as_str()))
                 .into_iter()
-                .map(|harness| SubagentHarnessOutput {
-                    id: harness.id,
-                    display_name: harness.display_name,
-                    nonfree: harness.nonfree,
-                })
-                .collect(),
-            models: listing
-                .models
+                .map(ModelGuidanceOutput::from)
+                .collect();
+        Self {
+            models: models
                 .into_iter()
                 .map(|model| SubagentModelOutput {
-                    id: model.id,
+                    id: model.slug,
                     name: model.name,
-                    harness: model.harness,
-                    provider: model.provider,
-                    context: model.context,
-                    default_effort: effort_to_wire(model.default_effort),
+                    context: model.target.context,
+                    default_effort: effort_to_wire(model.target.default_effort),
                     supported_efforts: model
+                        .target
                         .supported_efforts
                         .into_iter()
                         .map(effort_to_wire)
                         .collect(),
                 })
                 .collect(),
+            model_guidance,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct SubagentSpawnOutput {
+    #[serde(flatten)]
+    subagent: SubagentSummaryOutput,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    model_guidance: Vec<ModelGuidanceOutput>,
+}
+
+impl SubagentSpawnOutput {
+    pub(super) fn from_run(run: &SubagentRun, canonical_model: CanonicalModelSlug) -> Self {
+        let model_guidance = model_guidance_outputs_for(&canonical_model);
+        Self {
+            subagent: SubagentSummaryOutput::from_run(run, canonical_model),
+            model_guidance,
         }
     }
 }
@@ -131,8 +162,7 @@ pub(crate) struct SubagentSummaryOutput {
     subagent_id: i64,
     role: String,
     status: &'static str,
-    harness: HarnessId,
-    model: String,
+    model: CanonicalModelSlug,
     reasoning_effort: ReasoningEffortLevel,
     workspace_subdir: String,
     depth: u32,
@@ -145,14 +175,13 @@ pub(crate) struct SubagentSummaryOutput {
     finished_at: Option<i64>,
 }
 
-impl From<&SubagentRun> for SubagentSummaryOutput {
-    fn from(run: &SubagentRun) -> Self {
+impl SubagentSummaryOutput {
+    pub(crate) fn from_run(run: &SubagentRun, canonical_model: CanonicalModelSlug) -> Self {
         Self {
             subagent_id: run.id.as_i64(),
             role: run.role.clone(),
             status: run.status.as_str(),
-            harness: run.harness.clone(),
-            model: run.model.clone(),
+            model: canonical_model,
             reasoning_effort: effort_to_wire(run.reasoning_effort),
             workspace_subdir: run.workspace_subdir.clone(),
             depth: run.depth,
@@ -177,12 +206,15 @@ pub(super) struct SendSubagentMessageOutput {
     pub(super) subagent_id: i64,
     pub(super) status: &'static str,
     pub(super) queued: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) model_guidance: Vec<ModelGuidanceOutput>,
 }
 
 #[derive(Serialize)]
 pub(super) struct SubagentResultOutput<'a> {
     pub(super) subagent_id: i64,
     pub(super) role: &'a str,
+    pub(super) model: &'a str,
     pub(super) status: &'static str,
     pub(super) summary: &'a str,
     pub(super) submitted_at: i64,
@@ -191,6 +223,8 @@ pub(super) struct SubagentResultOutput<'a> {
     pub(super) truncated: bool,
     pub(super) next_offset_bytes: Option<u64>,
     pub(super) content: &'a str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) model_guidance: Vec<ModelGuidanceOutput>,
 }
 
 #[derive(Serialize)]
@@ -200,196 +234,25 @@ pub(super) struct SubmitSubagentResultOutput {
     pub(super) submitted_at: i64,
 }
 
-pub(in crate::mcp_tools) fn schema_subagent_list_models() -> Value {
-    json!({
-        "type": "object",
-        "properties": {},
-        "additionalProperties": false
-    })
-}
-
-pub(in crate::mcp_tools) fn schema_subagent_spawn() -> Value {
-    let efforts: Vec<&str> = ReasoningEffortLevel::ALL
-        .iter()
-        .map(|effort| effort.as_str())
-        .collect();
-    let tracks: Vec<&str> = TaskTrack::ALL.iter().map(|track| track.as_str()).collect();
-    let statuses: Vec<&str> = TaskStatus::ALL
-        .iter()
-        .map(|status| status.as_str())
-        .collect();
-    json!({
-        "type": "object",
-        "required": ["role", "prompt"],
-        "properties": {
-            "role": {
-                "type": "string",
-                "description": "Short descriptive role for the subagent (e.g. researcher, reviewer, drafter)."
-            },
-            "prompt": {
-                "type": "string",
-                "description": "Complete task prompt for the subagent."
-            },
-            "harness": {
-                "type": "string",
-                "description": "Optional consented harness ID. Defaults to the parent conversation harness."
-            },
-            "model": {
-                "type": "string",
-                "description": "Optional discovered model ID or custom model slug (requires harness when using a custom slug). Defaults to the parent conversation model."
-            },
-            "reasoning_effort": {
-                "type": "string",
-                "enum": efforts,
-                "description": "Optional reasoning effort level."
-            },
-            "workspace_subdir": {
-                "type": "string",
-                "description": "Optional relative subdirectory inside the conversation workspace."
-            },
-            "allowed_permissions": {
-                "type": "array",
-                "items": { "type": "string" },
-                "description": "Optional subset of parent MCP permissions to delegate (strict attenuation only)."
-            },
-            "allow_nested_subagents": {
-                "type": "boolean",
-                "description": "Whether this subagent may spawn nested child subagents (subject to maximum depth)."
-            },
-            "allowed_tracks": {
-                "type": "array",
-                "items": { "type": "string", "enum": tracks },
-                "description": "Optional subset of parent board task tracks."
-            },
-            "allowed_target_statuses": {
-                "type": "array",
-                "items": { "type": "string", "enum": statuses },
-                "description": "Optional subset of parent allowed target task statuses."
-            },
-            "allowed_subtask_target_statuses": {
-                "type": "array",
-                "items": { "type": "string", "enum": statuses },
-                "description": "Optional subset of parent allowed subtask target statuses."
-            },
-            "scoped_task_id": {
-                "type": "integer",
-                "description": "Optional task ID to restrict board access to a single task and its subtree."
-            }
-        },
-        "additionalProperties": false
-    })
-}
-
-pub(in crate::mcp_tools) fn schema_subagent_send_message() -> Value {
-    json!({
-        "type": "object",
-        "required": ["subagent_id", "message"],
-        "properties": {
-            "subagent_id": {
-                "type": "integer",
-                "description": "ID of the running subagent to steer."
-            },
-            "message": {
-                "type": "string",
-                "description": "Follow-up steering message for the running subagent."
-            }
-        },
-        "additionalProperties": false
-    })
-}
-
-pub(in crate::mcp_tools) fn schema_subagent_stop() -> Value {
-    json!({
-        "type": "object",
-        "required": ["subagent_id"],
-        "properties": {
-            "subagent_id": {
-                "type": "integer",
-                "description": "ID of the running subagent to stop permanently."
-            }
-        },
-        "additionalProperties": false
-    })
-}
-
-pub(in crate::mcp_tools) fn schema_subagent_list() -> Value {
-    let statuses: Vec<&str> = SubagentStatus::ALL
-        .iter()
-        .map(|status| status.as_str())
-        .collect();
-    json!({
-        "type": "object",
-        "properties": {
-            "status": {
-                "type": "string",
-                "enum": statuses,
-                "description": "Optional status filter."
-            }
-        },
-        "additionalProperties": false
-    })
-}
-
-pub(in crate::mcp_tools) fn schema_subagent_get_result() -> Value {
-    json!({
-        "type": "object",
-        "required": ["subagent_id"],
-        "properties": {
-            "subagent_id": {
-                "type": "integer",
-                "description": "ID of the completed subagent."
-            },
-            "offset_bytes": {
-                "type": "integer",
-                "minimum": 0,
-                "description": "UTF-8 byte offset into the submitted result content (default 0)."
-            },
-            "max_bytes": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": MAX_MCP_TEXT_BYTES,
-                "description": "Maximum UTF-8 bytes to return per page."
-            }
-        },
-        "additionalProperties": false
-    })
-}
-
-pub(in crate::mcp_tools) fn schema_subagent_submit_result() -> Value {
-    json!({
-        "type": "object",
-        "required": ["summary", "content"],
-        "properties": {
-            "summary": {
-                "type": "string",
-                "description": "Concise summary of the completed work delivered directly to the parent."
-            },
-            "content": {
-                "type": "string",
-                "description": "Complete deliverable output stored durably for the parent to read."
-            }
-        },
-        "additionalProperties": false
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use beamshift_contracts::HarnessId;
     use beamshift_core::ledger::ReasoningEffort;
     use beamshift_core::manager_catalog::CatalogModel;
+    use beamshift_harness::CanonicalModelSlug;
 
     use super::ListModelsOutput;
-    use crate::subagent_manager::CatalogListing;
+    use crate::model_identity::CanonicalCatalogModel;
 
     #[test]
-    fn list_models_output_serializes_present_provider_and_omits_none()
+    fn list_models_output_serializes_exact_agent_facing_key_set()
     -> Result<(), Box<dyn std::error::Error>> {
         let pi = HarnessId::parse("pi")?;
-        let output = ListModelsOutput::from(CatalogListing {
-            harnesses: Vec::new(),
-            models: vec![
-                CatalogModel {
+        let output = ListModelsOutput::from(vec![
+            CanonicalCatalogModel {
+                slug: CanonicalModelSlug::new("minimax-m2.5"),
+                name: String::from("MiniMax M2.5"),
+                target: CatalogModel {
                     harness: pi.clone(),
                     id: String::from("openrouter/minimax/minimax-m2.5"),
                     name: String::from("MiniMax M2.5"),
@@ -398,7 +261,11 @@ mod tests {
                     default_effort: ReasoningEffort::High,
                     supported_efforts: vec![ReasoningEffort::High],
                 },
-                CatalogModel {
+            },
+            CanonicalCatalogModel {
+                slug: CanonicalModelSlug::new("standalone"),
+                name: String::from("Standalone"),
+                target: CatalogModel {
                     harness: pi,
                     id: String::from("standalone"),
                     name: String::from("Standalone"),
@@ -407,11 +274,35 @@ mod tests {
                     default_effort: ReasoningEffort::Medium,
                     supported_efforts: vec![ReasoningEffort::Medium],
                 },
-            ],
-        });
+            },
+        ]);
         let value = serde_json::to_value(&output)?;
-        assert_eq!(value["models"][0]["provider"], "openrouter");
-        assert!(value["models"][1].get("provider").is_none());
+        let top_keys: Vec<&str> = value
+            .as_object()
+            .ok_or("expected object")?
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(top_keys, vec!["models"]);
+
+        let first_keys: Vec<&str> = value["models"][0]
+            .as_object()
+            .ok_or("expected model object")?
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            first_keys,
+            vec![
+                "context",
+                "default_effort",
+                "id",
+                "name",
+                "supported_efforts"
+            ]
+        );
+        assert_eq!(value["models"][0]["id"], "minimax-m2.5");
+        assert!(value["models"][1].get("context").is_none());
         Ok(())
     }
 }

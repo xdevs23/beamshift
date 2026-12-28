@@ -19,6 +19,7 @@ pub(super) fn build_subagent_system_prompt(
     workspace_subdir: &str,
     mounts: SubagentPromptMounts,
     can_spawn_nested: bool,
+    skills_section: &str,
 ) -> String {
     let mut prompt = format!(
         "You are a focused Beamshift subagent assigned the role '{role}'. Complete the delegated task directly in your working directory",
@@ -52,7 +53,7 @@ pub(super) fn build_subagent_system_prompt(
             );
         }
     }
-    prompt
+    crate::skill_detect::append_markdown_block(prompt, skills_section)
 }
 
 #[must_use]

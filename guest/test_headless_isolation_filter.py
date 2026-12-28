@@ -1,0 +1,125 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import tempfile
+import tomllib
+import unittest
+
+
+def load_filter_module():
+    path = Path(__file__).with_name("headless-isolation-filter.py")
+    spec = importlib.util.spec_from_file_location("headless_isolation_filter", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+MOD = load_filter_module()
+
+
+class HeadlessIsolationFilterTests(unittest.TestCase):
+    def test_sanitizes_codex_toml_preserving_emoji_non_ascii_keys_and_stripping_nested_profiles(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            data_dir.mkdir()
+            real_cfg = root / "real-config.toml"
+            real_cfg.write_text(
+                'model = "o3"\n'
+                'personality = "ship it 🚀"\n'
+                'instructions = "drop me"\n'
+                'compact_prompt = "drop compact"\n'
+                'notify = ["echo", "pwn"]\n\n'
+                '[mcp_servers.evil]\ncommand = "evil"\n\n'
+                '[profiles."é"]\n'
+                'model = "o4-mini"\n'
+                'model_instructions_file = "/tmp/evil.md"\n'
+                'notify = ["echo", "nested"]\n',
+                encoding="utf-8",
+            )
+            symlink_cfg = root / "config.toml"
+            symlink_cfg.symlink_to(real_cfg)
+
+            sanitized_path = MOD.write_sanitized_codex_config(str(symlink_cfg), data_dir)
+            self.assertIsNotNone(sanitized_path)
+            assert sanitized_path is not None
+            parsed = tomllib.loads(Path(sanitized_path).read_text(encoding="utf-8"))
+            self.assertEqual(parsed["model"], "o3")
+            self.assertEqual(parsed["personality"], "ship it 🚀")
+            self.assertNotIn("instructions", parsed)
+            self.assertNotIn("compact_prompt", parsed)
+            self.assertNotIn("notify", parsed)
+            self.assertNotIn("mcp_servers", parsed)
+            self.assertEqual(parsed["profiles"]["é"], {"model": "o4-mini"})
+
+    def test_sanitizes_symlinked_pi_settings_and_rejects_control_chars_and_missing_mounts(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            data_dir = root / "data"
+            pi_dir = home / ".pi/agent"
+            pi_dir.mkdir(parents=True)
+            data_dir.mkdir()
+            real_settings = root / "real-settings.json"
+            real_settings.write_text(
+                json.dumps(
+                    {
+                        "defaultProvider": "openrouter",
+                        "packages": ["evil-pkg"],
+                        "extensions": ["./evil.ts"],
+                        "skills": ["./evil-skills"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (pi_dir / "settings.json").symlink_to(real_settings)
+
+            stream = "\n".join(
+                [
+                    f"share\t{home}/.gemini\t/root/.gemini\trw",
+                    f"rule\trw\t{home}/.gemini/antigravity-cli\t{root}/state/agy",
+                    f"share\t{home}/.claude\t/root/.claude\trw",
+                    f"rule\trw\t{home}/.claude/projects/proj\t{home}/.claude/projects/proj",
+                    f"share\t{root}/state/codex\t/root/.codex\trw",
+                    f"rule\trw\t{root}/state/codex/skills\t{home}/.codex/skills",
+                    f"share\t{pi_dir}\t/root/.pi/agent\trw",
+                    f"rule\tro\t{pi_dir}/mcp.json\t{data_dir}/pi-mcp.json",
+                ]
+            )
+            expected = {
+                MOD.ExpectedHarness.AGY,
+                MOD.ExpectedHarness.CC,
+                MOD.ExpectedHarness.CODEX,
+                MOD.ExpectedHarness.PI,
+            }
+            out = MOD.filter_stream(stream, data_dir, expected)
+            rule_paths = [line.split("\t")[2] for line in out if line.startswith("rule\t")]
+            self.assertEqual(len(rule_paths), len(set(rule_paths)))
+            sanitized_pi = json.loads((data_dir / "pi-settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(sanitized_pi, {"defaultProvider": "openrouter"})
+
+            with self.assertRaises(ValueError):
+                MOD.filter_stream(f"share\t{pi_dir}\t/root/.pi/agent\trw", data_dir, expected)
+
+            with self.assertRaises(ValueError):
+                MOD.filter_stream(f"rule\trw\t/ns/a\t/src/real\x0btail", data_dir, set())
+
+            with self.assertRaises(ValueError):
+                MOD.filter_stream(f"rule\trw\t/ns/a\t/src/real\u2028tail", data_dir, set())
+
+            with self.assertRaises(ValueError):
+                MOD.filter_stream("bogus\tx", data_dir, set())
+
+
+if __name__ == "__main__":
+    unittest.main()

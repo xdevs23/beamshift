@@ -1178,8 +1178,9 @@ async fn stop_live_parent_subagent_via_ui_route_cancels_parent_and_child()
             &pm_principal,
             SpawnSubagentRequest {
                 role: String::from("coordinator"),
+                skill_role: None,
+                actions: std::collections::BTreeSet::new(),
                 prompt: String::from("Delegate to child"),
-                harness: None,
                 model: None,
                 reasoning_effort: None,
                 workspace_subdir: String::new(),
@@ -1200,8 +1201,9 @@ async fn stop_live_parent_subagent_via_ui_route_cancels_parent_and_child()
             &parent_principal,
             SpawnSubagentRequest {
                 role: String::from("leaf"),
+                skill_role: None,
+                actions: std::collections::BTreeSet::new(),
                 prompt: String::from("Run nested task"),
-                harness: None,
                 model: None,
                 reasoning_effort: None,
                 workspace_subdir: String::new(),
@@ -1274,7 +1276,10 @@ async fn prefixed_mcp_subagent_spawn_normalizes_and_preserves_summary_output()
         "researcher",
         "Inspect API contract",
     )?;
-    let wire_json = serde_json::to_string(&SubagentSummaryOutput::from(&run))?;
+    let wire_json = serde_json::to_string(&SubagentSummaryOutput::from_run(
+        &run,
+        beamshift_harness::CanonicalModelSlug::new(run.model.clone()),
+    ))?;
     let appended = server.store.append_blocks(
         server.primary_chat,
         &[

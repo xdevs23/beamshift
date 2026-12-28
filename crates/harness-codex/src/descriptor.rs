@@ -71,6 +71,26 @@ impl HarnessDriver for CodexDriver {
         Some(CODEX_AUTH_SPEC)
     }
 
+    fn canonical_model_slug(&self, wire_model_id: &str) -> beamshift_harness::CanonicalModelSlug {
+        let lowered = beamshift_harness::normalize_wire_model_id(wire_model_id);
+        let leaf = beamshift_harness::strip_provider_prefix(&lowered);
+        let without_ctx = beamshift_harness::strip_context_window_suffix(leaf);
+        beamshift_harness::CanonicalModelSlug::new(without_ctx)
+    }
+
+    fn is_native_canonical_model(
+        &self,
+        canonical_slug: &beamshift_harness::CanonicalModelSlug,
+    ) -> bool {
+        let slug = canonical_slug.as_str();
+        slug.starts_with("gpt-")
+            || slug.starts_with("codex-")
+            || matches!(slug, "o1" | "o3" | "o4")
+            || slug.starts_with("o1-")
+            || slug.starts_with("o3-")
+            || slug.starts_with("o4-")
+    }
+
     fn check_auth_with_command<'a>(
         &'a self,
         program: &'a OsStr,
@@ -101,5 +121,26 @@ impl HarnessDriver for CodexDriver {
     #[cfg(feature = "terminal-session-import")]
     fn terminal_session_store(&self) -> Option<&dyn TerminalSessionStore> {
         Some(&CODEX_TERMINAL_SESSION_STORE)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use beamshift_harness::HarnessDriver;
+
+    use super::CodexDriver;
+
+    #[test]
+    fn canonicalizes_wire_slugs_and_identifies_native_models() {
+        let driver = CodexDriver::new();
+        let gpt = driver.canonical_model_slug("openai/gpt-5.4");
+        assert_eq!(gpt.as_str(), "gpt-5.4");
+        assert!(driver.is_native_canonical_model(&gpt));
+        let o4 = driver.canonical_model_slug("o4-mini");
+        assert_eq!(o4.as_str(), "o4-mini");
+        assert!(driver.is_native_canonical_model(&o4));
+        let non_native = driver.canonical_model_slug("vendor/claude-opus-5-5");
+        assert_eq!(non_native.as_str(), "claude-opus-5-5");
+        assert!(!driver.is_native_canonical_model(&non_native));
     }
 }

@@ -20,6 +20,7 @@ use tracing::warn;
 use crate::auth::{HarnessAuthCheckTarget, HarnessAuthSpec, HarnessAuthStatus};
 use crate::descriptor::HarnessDescriptor;
 use crate::manifest::HarnessManifest;
+use crate::model_identity::{CanonicalModelSlug, normalize_wire_model_id};
 use crate::process::{is_descriptor_available, validate_beamshift_mcp_config_path};
 #[cfg(feature = "terminal-session-import")]
 use crate::terminal_sessions::TerminalSessionStore;
@@ -179,14 +180,7 @@ impl Error for DriverError {
             Self::Serialize { source } | Self::Deserialize { source } => Some(source),
             Self::InvalidUtf8 { source } => Some(source),
             Self::SignalFailed { source } => Some(source),
-            Self::Protocol { .. }
-            | Self::InvalidConfiguration { .. }
-            | Self::SessionClosed
-            | Self::TurnAlreadyRunning
-            | Self::NoActiveTurn
-            | Self::ForkUnsupported { .. }
-            | Self::SteerUnsupported { .. }
-            | Self::CommandUnsupported { .. } => None,
+            _ => None,
         }
     }
 }
@@ -268,9 +262,7 @@ pub struct DriverTurnEvent {
 
 pub trait TurnEventSink: Send + Sync {
     fn emit(&self, event: DriverTurnEvent);
-
     fn update_commands(&self, commands: Vec<SlashCommandDescriptor>);
-
     fn current_event_seq(&self, _turn_id: &str) -> Option<u64> {
         None
     }
@@ -471,7 +463,12 @@ pub trait HarnessDriver: Send + Sync {
     fn is_available(&self, manifest: &HarnessManifest) -> bool {
         is_descriptor_available(self.descriptor(), manifest)
     }
-
+    fn canonical_model_slug(&self, wire_model_id: &str) -> CanonicalModelSlug {
+        CanonicalModelSlug::new(normalize_wire_model_id(wire_model_id))
+    }
+    fn is_native_canonical_model(&self, _canonical_slug: &CanonicalModelSlug) -> bool {
+        false
+    }
     fn discover(
         &self,
         manifest: &HarnessManifest,

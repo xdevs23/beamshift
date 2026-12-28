@@ -103,6 +103,24 @@ impl HarnessPolicy {
     }
 
     #[must_use]
+    pub fn canonical_model_slug(
+        &self,
+        id: &HarnessId,
+        wire_model_id: &str,
+    ) -> beamshift_harness::CanonicalModelSlug {
+        self.layer.canonical_model_slug(id, wire_model_id)
+    }
+
+    #[must_use]
+    pub fn is_native_canonical_model(
+        &self,
+        id: &HarnessId,
+        canonical_slug: &beamshift_harness::CanonicalModelSlug,
+    ) -> bool {
+        self.layer.is_native_canonical_model(id, canonical_slug)
+    }
+
+    #[must_use]
     pub fn is_available_on_host(&self, id: &HarnessId) -> bool {
         self.descriptor(id)
             .is_some_and(|desc| is_descriptor_available(desc, self.layer.manifest()))

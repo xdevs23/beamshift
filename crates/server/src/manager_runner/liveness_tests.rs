@@ -819,6 +819,8 @@ async fn cancel_turns_for_harness_stops_background_work_and_clears_stale_peer_wi
                     StartedPeerSession {
                         conv_id: conv.id,
                         harness: cc.clone(),
+                        system_skill_ids: std::collections::BTreeSet::new(),
+                        turn_skill_ids: std::collections::BTreeSet::new(),
                     },
                 )
                 .is_none()

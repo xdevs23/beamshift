@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::{HashMap, HashSet};
+use std::str::FromStr;
 use std::sync::Arc;
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::header::CACHE_CONTROL;
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -15,14 +16,18 @@ use beamshift_contracts::{
     CuratedModelEntryDto, DeleteCustomModelRequest, DeleteDiscoveredModelOverrideRequest,
     HarnessId, ModelEntrySourceWire, ModelsSettingsHarnessDto, ModelsSettingsResponse,
     ReasoningEffortLevel, UpdateCustomModelRequest, UpdateDiscoveredModelRequest,
-    UpdateModelsPolicyRequest, UpsertCustomModelRequest, normalize_custom_model_slug,
+    UpdateModelRoleDefaultRequest, UpdateModelsPolicyRequest, UpsertCustomModelRequest,
+    normalize_custom_model_slug,
 };
 use beamshift_core::access::Permission;
 use beamshift_core::ledger::ReasoningEffort;
 use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
 use beamshift_core::model_curation::{
     CustomModelEntrySpec, DiscoveredModelOverrideSpec, ModelCurationConfig, ModelCurationEntry,
-    ModelCurationSource, ModelCurationStore,
+    ModelCurationSource, ModelCurationStore, apply_model_curation,
+};
+use beamshift_core::model_roles::{
+    ModelRole, ModelRoleValidationError, ModelRolesStore, RoleModelEntry, validate_role_entries,
 };
 use beamshift_store::SqliteStore;
 use tokio::task;
@@ -31,13 +36,20 @@ use crate::api::ApiError;
 use crate::auth::AuthenticatedSession;
 use crate::harness_policy::HarnessPolicy;
 use crate::http_ranges::set_header;
-use crate::manager_catalog::{effort_to_wire, wire_to_effort};
+use crate::manager_catalog::{
+    effort_to_wire, filter_allowed_models, load_catalog_curation_data, wire_to_effort,
+};
+use crate::model_roles::{build_role_default_dtos, is_model_permitted_by_curation, wire_to_entry};
 use crate::routes::ServerContext;
 
 pub fn routes() -> Router<Arc<ServerContext>> {
     Router::new()
         .route("/api/settings/models", get(get_models_settings))
         .route("/api/settings/models/policy", put(set_models_policy))
+        .route(
+            "/api/settings/models/roles/{role}",
+            put(set_model_role_default),
+        )
         .route(
             "/api/settings/models/discovered",
             put(update_discovered_model).delete(delete_discovered_model_override),
@@ -90,6 +102,122 @@ pub async fn set_models_policy(
     })
     .await?;
     Ok(Json(snapshot))
+}
+
+pub async fn set_model_role_default(
+    session: AuthenticatedSession,
+    State(context): State<Arc<ServerContext>>,
+    Path(raw_role): Path<String>,
+    Json(payload): Json<UpdateModelRoleDefaultRequest>,
+) -> Result<Json<ModelsSettingsResponse>, ApiError> {
+    session.require_untargeted(Permission::HostHarnessesManage)?;
+    let role = ModelRole::from_str(&raw_role)
+        .map_err(|_| ApiError::bad_request("unknown_role", "Unknown model role."))?;
+    let parsed: Vec<RoleModelEntry> = payload
+        .entries
+        .into_iter()
+        .map(wire_to_entry)
+        .collect::<Result<_, _>>()?;
+    let validated =
+        validate_role_entries(role, &parsed).map_err(|err| map_role_validation_error(&err))?;
+    let harnesses = Arc::clone(&context.harnesses);
+    let snapshot = run_storage(&context.store, move |store| {
+        validate_role_entries_against_catalog(store, &harnesses, role, &validated)?;
+        store
+            .set_model_role_default(role, &validated)
+            .map_err(ApiError::from_store)?;
+        build_snapshot(store, &harnesses)
+    })
+    .await?;
+    Ok(Json(snapshot))
+}
+
+fn map_role_validation_error(err: &ModelRoleValidationError) -> ApiError {
+    match err {
+        ModelRoleValidationError::EmptyEntries { .. } => {
+            ApiError::bad_request("empty_role_entries", "Role must define at least one model.")
+        }
+        ModelRoleValidationError::SameAsConversationDisallowed { .. } => ApiError::bad_request(
+            "same_as_conversation_not_allowed",
+            "Session / Orchestrator cannot use Same as conversation.",
+        ),
+        ModelRoleValidationError::DuplicateEntry { .. } => ApiError::bad_request(
+            "duplicate_role_entry",
+            "Role preference list cannot contain duplicate entries.",
+        ),
+        ModelRoleValidationError::InvalidModelId { .. } => {
+            ApiError::bad_request("invalid_model", "Invalid model identifier.")
+        }
+    }
+}
+
+fn validate_role_entries_against_catalog(
+    store: &SqliteStore,
+    harnesses: &HarnessPolicy,
+    role: ModelRole,
+    entries: &[RoleModelEntry],
+) -> Result<(), ApiError> {
+    let allowed = harnesses
+        .allowed_harnesses(store)
+        .map_err(ApiError::from_store)?;
+    let data = load_catalog_curation_data(store).map_err(ApiError::from_store)?;
+    let existing_keys: HashSet<(HarnessId, String)> = store
+        .get_model_role_default(role)
+        .map_err(ApiError::from_store)?
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|entry| match entry {
+            RoleModelEntry::Specific {
+                harness, model_id, ..
+            } => Some((harness, model_id)),
+            RoleModelEntry::SameAsConversation => None,
+        })
+        .collect();
+
+    for entry in entries {
+        let RoleModelEntry::Specific {
+            harness,
+            model_id,
+            reasoning_effort,
+        } = entry
+        else {
+            continue;
+        };
+        if !harnesses.is_registered(harness) {
+            return Err(ApiError::bad_request("unknown_harness", "Unknown harness."));
+        }
+        if harnesses.is_nonfree(harness) && !allowed.contains(harness) {
+            return Err(ApiError::forbidden(
+                "harness_consent_required",
+                format!(
+                    "{} requires consent before selecting",
+                    harnesses.display_name(harness)
+                ),
+            ));
+        }
+        if let Some(catalog_model) = data
+            .effective
+            .iter()
+            .find(|model| model.harness == *harness && model.id == *model_id)
+            && !catalog_model.supported_efforts.is_empty()
+            && !catalog_model.supported_efforts.contains(reasoning_effort)
+        {
+            return Err(ApiError::bad_request(
+                "unsupported_reasoning_effort",
+                "Selected reasoning effort is not supported by this model.",
+            ));
+        }
+        if existing_keys.contains(&(harness.clone(), model_id.clone())) {
+            continue;
+        }
+        if !is_model_permitted_by_curation(&data.effective, &data.curation, harness, model_id) {
+            return Err(ApiError::bad_request(
+                "model_not_allowed",
+                "Selected model is disabled or not allowed by global model settings.",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub async fn update_discovered_model(
@@ -396,6 +524,11 @@ fn build_snapshot_with_curation(
         .allowed_harnesses(store)
         .map_err(ApiError::from_store)?;
     let discovered = store.list_catalog_models().map_err(ApiError::from_store)?;
+    let effective = apply_model_curation(&discovered, curation);
+    let allowed_models = filter_allowed_models(harnesses, effective, &allowed);
+    let stored_roles = store
+        .list_model_role_defaults()
+        .map_err(ApiError::from_store)?;
 
     let harness_dtos = harnesses
         .manager_harness_dtos(&allowed, &[])
@@ -409,10 +542,12 @@ fn build_snapshot_with_curation(
         .collect();
 
     let models = assemble_settings_models(harnesses, &discovered, curation);
+    let role_defaults = build_role_default_dtos(&stored_roles, &allowed_models);
     Ok(ModelsSettingsResponse {
         enforce_allowlist: curation.enforce_allowlist,
         harnesses: harness_dtos,
         models,
+        role_defaults,
     })
 }
 
@@ -634,9 +769,9 @@ mod tests {
     use axum::http::StatusCode;
     use beamshift_contracts::{
         ApiErrorResponse, DeleteCustomModelRequest, DeleteDiscoveredModelOverrideRequest,
-        HarnessId, ManagerCatalogResponse, ModelEntrySourceWire, ModelsSettingsResponse,
-        ReasoningEffortLevel, SetTitleGenerationSettingsRequest, TitleGenerationTargetDto,
-        UpdateCustomModelRequest, UpdateDiscoveredModelRequest, UpdateModelsPolicyRequest,
+        HarnessId, ManagerCatalogResponse, ModelEntrySourceWire, ModelRoleWire,
+        ModelsSettingsResponse, ReasoningEffortLevel, RoleModelEntryWire, UpdateCustomModelRequest,
+        UpdateDiscoveredModelRequest, UpdateModelRoleDefaultRequest, UpdateModelsPolicyRequest,
         UpsertCustomModelRequest,
     };
     use beamshift_core::access::{
@@ -1102,16 +1237,15 @@ mod tests {
             let title_resp = http_request(
                 addr,
                 "PUT",
-                "/api/settings/title-generation",
+                "/api/settings/models/roles/title_generation",
                 Some(manager_cookie),
-                Some(&serde_json::to_string(
-                    &SetTitleGenerationSettingsRequest {
-                        target: Some(TitleGenerationTargetDto {
-                            harness: pi.clone(),
-                            model: target_model.to_owned(),
-                        }),
-                    },
-                )?),
+                Some(&serde_json::to_string(&UpdateModelRoleDefaultRequest {
+                    entries: vec![RoleModelEntryWire::Specific {
+                        harness: pi.clone(),
+                        model_id: target_model.to_owned(),
+                        reasoning_effort: ReasoningEffortLevel::Low,
+                    }],
+                })?),
             )
             .await?;
             assert_eq!(title_resp.status, StatusCode::BAD_REQUEST);
@@ -1482,6 +1616,226 @@ mod tests {
         )
         .await?;
         assert_eq!(patch_deleted.status, StatusCode::NOT_FOUND);
+
+        server.finish().await
+    }
+
+    async fn assert_role_default_validation_rejections(
+        addr: SocketAddr,
+        viewer_cookie: &str,
+        manager_cookie: &str,
+        cc: &HarnessId,
+    ) -> Result<(), Box<dyn Error>> {
+        let viewer_put = http_request(
+            addr,
+            "PUT",
+            "/api/settings/models/roles/title_generation",
+            Some(viewer_cookie),
+            Some(&serde_json::to_string(&UpdateModelRoleDefaultRequest {
+                entries: vec![RoleModelEntryWire::SameAsConversation],
+            })?),
+        )
+        .await?;
+        assert_eq!(viewer_put.status, StatusCode::FORBIDDEN);
+
+        let orch_same = http_request(
+            addr,
+            "PUT",
+            "/api/settings/models/roles/session_orchestrator",
+            Some(manager_cookie),
+            Some(&serde_json::to_string(&UpdateModelRoleDefaultRequest {
+                entries: vec![RoleModelEntryWire::SameAsConversation],
+            })?),
+        )
+        .await?;
+        assert_eq!(orch_same.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            serde_json::from_str::<ApiErrorResponse>(&orch_same.body)?.code,
+            "same_as_conversation_not_allowed"
+        );
+
+        let empty_resp = http_request(
+            addr,
+            "PUT",
+            "/api/settings/models/roles/implementer",
+            Some(manager_cookie),
+            Some(&serde_json::to_string(&UpdateModelRoleDefaultRequest {
+                entries: Vec::new(),
+            })?),
+        )
+        .await?;
+        assert_eq!(empty_resp.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            serde_json::from_str::<ApiErrorResponse>(&empty_resp.body)?.code,
+            "empty_role_entries"
+        );
+
+        let unconsented = http_request(
+            addr,
+            "PUT",
+            "/api/settings/models/roles/code_reviewer",
+            Some(manager_cookie),
+            Some(&serde_json::to_string(&UpdateModelRoleDefaultRequest {
+                entries: vec![RoleModelEntryWire::Specific {
+                    harness: cc.clone(),
+                    model_id: String::from("claude-opus-5-6"),
+                    reasoning_effort: ReasoningEffortLevel::High,
+                }],
+            })?),
+        )
+        .await?;
+        assert_eq!(unconsented.status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            serde_json::from_str::<ApiErrorResponse>(&unconsented.body)?.code,
+            "harness_consent_required"
+        );
+
+        let unknown_role = http_request(
+            addr,
+            "PUT",
+            "/api/settings/models/roles/nonexistent_role",
+            Some(manager_cookie),
+            Some(&serde_json::to_string(&UpdateModelRoleDefaultRequest {
+                entries: vec![RoleModelEntryWire::SameAsConversation],
+            })?),
+        )
+        .await?;
+        assert_eq!(unknown_role.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            serde_json::from_str::<ApiErrorResponse>(&unknown_role.body)?.code,
+            "unknown_role"
+        );
+
+        let pi = HarnessId::parse("pi")?;
+        let unsupported_effort = http_request(
+            addr,
+            "PUT",
+            "/api/settings/models/roles/title_generation",
+            Some(manager_cookie),
+            Some(&serde_json::to_string(&UpdateModelRoleDefaultRequest {
+                entries: vec![RoleModelEntryWire::Specific {
+                    harness: pi,
+                    model_id: String::from("pi-fast"),
+                    reasoning_effort: ReasoningEffortLevel::Maximum,
+                }],
+            })?),
+        )
+        .await?;
+        assert_eq!(unsupported_effort.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            serde_json::from_str::<ApiErrorResponse>(&unsupported_effort.body)?.code,
+            "unsupported_reasoning_effort"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn models_settings_api_persists_validates_and_preserves_hidden_role_defaults()
+    -> Result<(), Box<dyn Error>> {
+        let server = ModelsSettingsTestServer::start("bs-models-roles").await?;
+        let pi = HarnessId::parse("pi")?;
+        let cc = HarnessId::parse("cc")?;
+        seed_pi_discovered_models(&server.fixture.context.store, &pi)?;
+        let (_, viewer_cookie, manager_cookie) = setup_roles(&server).await?;
+
+        let initial_resp = http_request(
+            server.addr,
+            "GET",
+            "/api/settings/models",
+            Some(&manager_cookie),
+            None,
+        )
+        .await?;
+        assert_eq!(initial_resp.status, StatusCode::OK);
+        let initial: ModelsSettingsResponse = serde_json::from_str(&initial_resp.body)?;
+        assert_eq!(initial.role_defaults.len(), 7);
+        assert!(!initial.role_defaults[0].allow_same_as_conversation);
+        assert_eq!(
+            initial.role_defaults[6].role,
+            ModelRoleWire::TitleGeneration
+        );
+        assert_eq!(
+            initial.role_defaults[6].entries,
+            vec![RoleModelEntryWire::SameAsConversation]
+        );
+
+        assert_role_default_validation_rejections(
+            server.addr,
+            &viewer_cookie,
+            &manager_cookie,
+            &cc,
+        )
+        .await?;
+
+        let saved_resp = send_json_ok(
+            server.addr,
+            "PUT",
+            "/api/settings/models/roles/title_generation",
+            &manager_cookie,
+            &UpdateModelRoleDefaultRequest {
+                entries: vec![
+                    RoleModelEntryWire::Specific {
+                        harness: pi.clone(),
+                        model_id: String::from("pi-fast"),
+                        reasoning_effort: ReasoningEffortLevel::Low,
+                    },
+                    RoleModelEntryWire::SameAsConversation,
+                ],
+            },
+        )
+        .await?;
+        let saved: ModelsSettingsResponse = serde_json::from_str(&saved_resp.body)?;
+        assert_eq!(
+            saved
+                .role_defaults
+                .iter()
+                .find(|item| item.role == ModelRoleWire::TitleGeneration)
+                .map(|item| item.entries.len()),
+            Some(2)
+        );
+
+        drop(
+            send_json_ok(
+                server.addr,
+                "PUT",
+                "/api/settings/models/discovered",
+                &manager_cookie,
+                &UpdateDiscoveredModelRequest {
+                    harness: pi.clone(),
+                    model_id: String::from("pi-fast"),
+                    enabled: Some(false),
+                    display_name: None,
+                },
+            )
+            .await?,
+        );
+
+        let reordered_resp = send_json_ok(
+            server.addr,
+            "PUT",
+            "/api/settings/models/roles/title_generation",
+            &manager_cookie,
+            &UpdateModelRoleDefaultRequest {
+                entries: vec![
+                    RoleModelEntryWire::SameAsConversation,
+                    RoleModelEntryWire::Specific {
+                        harness: pi,
+                        model_id: String::from("pi-fast"),
+                        reasoning_effort: ReasoningEffortLevel::Low,
+                    },
+                ],
+            },
+        )
+        .await?;
+        let reordered: ModelsSettingsResponse = serde_json::from_str(&reordered_resp.body)?;
+        assert_eq!(
+            reordered
+                .role_defaults
+                .iter()
+                .find(|item| item.role == ModelRoleWire::TitleGeneration)
+                .and_then(|item| item.entries.first()),
+            Some(&RoleModelEntryWire::SameAsConversation)
+        );
 
         server.finish().await
     }

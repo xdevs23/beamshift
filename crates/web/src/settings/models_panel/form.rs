@@ -7,11 +7,11 @@ use web_sys::KeyboardEvent;
 
 use crate::dom_events::update_rim_pointer;
 use crate::icons::{IconCheck, IconChevronDown, IconClose};
-use crate::settings::SettingsPopover;
 use crate::settings::popover_placement::{
     DEFAULT_POPOVER_MAX_HEIGHT_PX, DEFAULT_POPOVER_MAX_WIDTH_PX, PopoverHorizontalAlign,
     PopoverPlacementConfig, use_popover_placement,
 };
+use crate::settings::{SettingsPopover, tw};
 use crate::styles::RimTone;
 
 use super::logic::{CustomModelFormMode, CustomModelSubmitRequest, effort_label};
@@ -38,6 +38,12 @@ pub(super) fn CustomModelForm(state: ModelsPanelState) -> impl IntoView {
     });
     let controls_disabled = Memo::new(move |_| !state.can_manage().get() || state.mutating().get());
     let identity_disabled = Memo::new(move |_| controls_disabled.get() || is_edit.get());
+    let popover_open = Memo::new(move |_| {
+        matches!(
+            state.ctx().open_popover().get(),
+            SettingsPopover::ModelFormHarnessPicker | SettingsPopover::ModelFormDefaultEffortPicker
+        )
+    });
 
     let focus_form = Effect::new(move |_| {
         let tick = state.form_focus_tick().get();
@@ -67,7 +73,16 @@ pub(super) fn CustomModelForm(state: ModelsPanelState) -> impl IntoView {
         <Show when=move || state.form().with(Option::is_some)>
             <div
                 node_ref=form_ref
-                class="bs-rim-row bs-settings-row !flex-col !items-stretch gap-3 max-w-[740px]"
+                class=move || {
+                    if popover_open.get() {
+                        format!(
+                            "{} gap-3 max-w-[740px] overflow-visible z-30",
+                            tw::SETTINGS_ROW_COL
+                        )
+                    } else {
+                        format!("{} gap-3 max-w-[740px]", tw::SETTINGS_ROW_COL)
+                    }
+                }
                 data-tone=RimTone::Info.as_data_tone()
                 on:pointermove=move |event| update_rim_pointer(&event)
             >
@@ -107,7 +122,7 @@ fn FormHeader(state: ModelsPanelState, is_edit: Memo<bool>) -> impl IntoView {
             </div>
             <button
                 type="button"
-                class="bs-settings-icon-btn !w-7 !h-7"
+                class=tw::SETTINGS_ICON_BTN_SM
                 aria-label="Close model form"
                 disabled=move || state.mutating().get()
                 on:click=move |_| state.close_form()
@@ -138,7 +153,7 @@ fn FormIdentityFields(
                     node_ref=slug_input_ref
                     id="bs-custom-model-slug"
                     type="text"
-                    class="bs-settings-field font-mono !text-[12.2px]"
+                    class=tw::SETTINGS_FIELD_MONO
                     placeholder="provider/model-id"
                     disabled=move || disabled.get()
                     prop:value=move || {
@@ -186,7 +201,7 @@ fn FormMetadataFields(
                     node_ref=label_input_ref
                     id="bs-custom-model-label"
                     type="text"
-                    class="bs-settings-field"
+                    class=tw::SETTINGS_FIELD
                     placeholder="Optional"
                     disabled=move || disabled.get()
                     prop:value=move || {
@@ -216,7 +231,7 @@ fn FormMetadataFields(
                 <input
                     id="bs-custom-model-provider"
                     type="text"
-                    class="bs-settings-field"
+                    class=tw::SETTINGS_FIELD
                     placeholder="Optional"
                     disabled=move || disabled.get()
                     prop:value=move || {
@@ -244,7 +259,7 @@ fn FormMetadataFields(
                 <input
                     id="bs-custom-model-context"
                     type="text"
-                    class="bs-settings-field font-mono !text-[12.2px]"
+                    class=tw::SETTINGS_FIELD_MONO
                     placeholder="e.g. 1M"
                     disabled=move || disabled.get()
                     prop:value=move || {
@@ -274,7 +289,7 @@ fn FormSupportedEfforts(state: ModelsPanelState, disabled: Memo<bool>) -> impl I
                 "Supported reasoning efforts"
             </span>
             <div class="board-hscroll-row">
-                <div class="bs-seg-well" role="group" aria-label="Supported reasoning efforts">
+                <div class=tw::SEG_WELL role="group" aria-label="Supported reasoning efforts">
                     {ReasoningEffortLevel::ALL
                         .iter()
                         .copied()
@@ -288,7 +303,7 @@ fn FormSupportedEfforts(state: ModelsPanelState, disabled: Memo<bool>) -> impl I
                             view! {
                                 <button
                                     type="button"
-                                    class="bs-seg-btn"
+                                    class=tw::SEG_BTN
                                     aria-pressed=move || if is_selected.get() { "true" } else { "false" }
                                     disabled=move || disabled.get()
                                     on:click=move |_| {
@@ -322,7 +337,7 @@ fn FormFooter(
             <div class="flex items-center gap-2">
                 <button
                     type="button"
-                    class="bs-settings-btn"
+                    class=tw::SETTINGS_BTN
                     disabled=move || state.mutating().get()
                     on:click=move |_| state.close_form()
                 >
@@ -330,7 +345,7 @@ fn FormFooter(
                 </button>
                 <button
                     type="button"
-                    class="bs-settings-btn-primary"
+                    class=tw::SETTINGS_BTN_PRIMARY
                     disabled=move || {
                         disabled.get() || validation.with(|res| !matches!(res, Some(Ok(_))))
                     }
@@ -375,7 +390,7 @@ fn FormHarnessPicker(state: ModelsPanelState, disabled: Memo<bool>) -> impl Into
             <div node_ref=anchor_ref class="relative w-full">
                 <button
                     type="button"
-                    class="bs-settings-picker-trigger"
+                    class=tw::SETTINGS_PICKER_TRIGGER
                     aria-haspopup="menu"
                     aria-expanded=move || {
                         if state.ctx().open_popover().get() == SettingsPopover::ModelFormHarnessPicker {
@@ -443,7 +458,7 @@ fn FormHarnessMenu(state: ModelsPanelState, anchor_ref: NodeRef<html::Div>) -> i
                             <button
                                 type="button"
                                 role="menuitem"
-                                class="bs-settings-menu-opt"
+                                class=tw::SETTINGS_MENU_OPT
                                 aria-selected=if is_cur { "true" } else { "false" }
                                 on:click=move |_| {
                                     state.form().update(|form| {
@@ -487,7 +502,7 @@ fn FormDefaultEffortPicker(state: ModelsPanelState, disabled: Memo<bool>) -> imp
             <div node_ref=anchor_ref class="relative w-full">
                 <button
                     type="button"
-                    class="bs-settings-picker-trigger"
+                    class=tw::SETTINGS_PICKER_TRIGGER
                     aria-haspopup="menu"
                     aria-expanded=move || {
                         if state.ctx().open_popover().get()
@@ -558,7 +573,7 @@ fn FormDefaultEffortMenu(state: ModelsPanelState, anchor_ref: NodeRef<html::Div>
                             <button
                                 type="button"
                                 role="menuitem"
-                                class="bs-settings-menu-opt"
+                                class=tw::SETTINGS_MENU_OPT
                                 aria-selected=if is_cur { "true" } else { "false" }
                                 on:click=move |_| {
                                     state.form().update(|form| {

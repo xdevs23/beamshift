@@ -12,6 +12,8 @@ use super::model::{
 use super::tray::ACTIVITY_TRAY_PANEL_ID;
 
 const STRIP_SEG_BASE: &str = "relative flex-1 min-w-0 px-2.5 max-sm:px-2 rounded-[11px] flex items-center gap-[7px] max-sm:gap-1.5 text-left overflow-hidden cursor-pointer transition-[background-color,box-shadow] duration-150 focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-[-2px]";
+const GAUGE_PILL_INFO: &str = "inline-flex flex-none items-center justify-center whitespace-nowrap h-[18px] min-w-5 px-[5.5px] rounded-[5.5px] font-mono text-[11px] font-[560] tabular-nums text-info bg-info-bg shadow-[inset_0_0_0_1px_var(--info-ring)]";
+const GAUGE_PILL_DANGER: &str = "inline-flex flex-none items-center justify-center whitespace-nowrap h-[18px] min-w-5 px-[5.5px] rounded-[5.5px] font-mono text-[11px] font-[560] tabular-nums text-danger-text bg-danger-bg shadow-[inset_0_0_0_1px_var(--danger-ring)]";
 
 #[derive(Clone, Copy)]
 pub(super) struct StripButtonRefs {
@@ -107,7 +109,7 @@ fn SubagentsStripSegment(
             <span class="font-display text-[12.4px] font-[590] tracking-[-0.012em] text-text-strong truncate min-w-0">
                 {ActivityConcern::Subagents.label()}
             </span>
-            <span class="bs-gauge-pill is-info flex-none whitespace-nowrap">
+            <span class=GAUGE_PILL_INFO>
                 {move || count.get()}
             </span>
             <Show when=move || should_show_strip_preview(expanded.get(), live_snippet.with(Option::is_some))>
@@ -181,11 +183,11 @@ fn WorkflowsStripSegment(
             <span class="font-display text-[12.4px] font-[590] tracking-[-0.012em] text-text-strong truncate min-w-0">
                 {move || summary.with(|cur| cur.label.clone())}
             </span>
-            <span class="bs-gauge-pill is-info flex-none whitespace-nowrap">
+            <span class=GAUGE_PILL_INFO>
                 {move || summary.with(|cur| cur.total_workflows)}
             </span>
             <Show when=move || summary.with(|cur| cur.failed_agents > 0)>
-                <span class="bs-gauge-pill is-danger flex-none whitespace-nowrap">
+                <span class=GAUGE_PILL_DANGER>
                     {move || format!("{} failed", summary.with(|cur| cur.failed_agents))}
                 </span>
             </Show>
@@ -234,7 +236,7 @@ fn BackgroundStripSegment(
             <span class="font-display text-[12.4px] font-[590] tracking-[-0.012em] text-text-strong truncate min-w-0">
                 {ActivityConcern::Background.label()}
             </span>
-            <span class="bs-gauge-pill is-info flex-none whitespace-nowrap">
+            <span class=GAUGE_PILL_INFO>
                 {move || count.get()}
             </span>
             <Show when=move || should_show_strip_preview(expanded.get(), live_cmd.with(Option::is_some))>

@@ -14,6 +14,11 @@ const EDGE_MARGIN_PX: f64 = 8.0;
 pub(super) const DEFAULT_POPOVER_MAX_HEIGHT_PX: f64 = 240.0;
 pub(super) const DEFAULT_POPOVER_MAX_WIDTH_PX: f64 = 290.0;
 
+const POPOVER_DOWN_LEFT: &str = "absolute top-[calc(100%+6px)] left-0 right-auto z-30 overflow-y-auto overscroll-contain [scrollbar-width:thin] p-1 rounded-[10px] bg-dock-popover backdrop-blur-[22px] backdrop-saturate-125 shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong),0_14px_32px_-12px_var(--shade)] flex flex-col gap-px";
+const POPOVER_DOWN_RIGHT: &str = "absolute top-[calc(100%+6px)] right-0 left-auto z-30 overflow-y-auto overscroll-contain [scrollbar-width:thin] p-1 rounded-[10px] bg-dock-popover backdrop-blur-[22px] backdrop-saturate-125 shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong),0_14px_32px_-12px_var(--shade)] flex flex-col gap-px";
+const POPOVER_UP_LEFT: &str = "absolute top-auto bottom-[calc(100%+6px)] left-0 right-auto z-30 overflow-y-auto overscroll-contain [scrollbar-width:thin] p-1 rounded-[10px] bg-dock-popover backdrop-blur-[22px] backdrop-saturate-125 shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong),0_14px_32px_-12px_var(--shade)] flex flex-col gap-px";
+const POPOVER_UP_RIGHT: &str = "absolute top-auto bottom-[calc(100%+6px)] right-0 left-auto z-30 overflow-y-auto overscroll-contain [scrollbar-width:thin] p-1 rounded-[10px] bg-dock-popover backdrop-blur-[22px] backdrop-saturate-125 shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong),0_14px_32px_-12px_var(--shade)] flex flex-col gap-px";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PopoverHorizontalAlign {
     Left,
@@ -113,10 +118,10 @@ impl PopoverPlacement {
 
     pub(super) const fn popover_class(self) -> &'static str {
         match (self.upward, self.align) {
-            (false, PopoverHorizontalAlign::Left) => "bs-settings-popover is-align-left",
-            (false, PopoverHorizontalAlign::Right) => "bs-settings-popover is-align-right",
-            (true, PopoverHorizontalAlign::Left) => "bs-settings-popover is-upward is-align-left",
-            (true, PopoverHorizontalAlign::Right) => "bs-settings-popover is-upward is-align-right",
+            (false, PopoverHorizontalAlign::Left) => POPOVER_DOWN_LEFT,
+            (false, PopoverHorizontalAlign::Right) => POPOVER_DOWN_RIGHT,
+            (true, PopoverHorizontalAlign::Left) => POPOVER_UP_LEFT,
+            (true, PopoverHorizontalAlign::Right) => POPOVER_UP_RIGHT,
         }
     }
 
@@ -241,7 +246,7 @@ fn measure_element_placement(
             bounds = bounds.intersect(scroll_rect);
         }
     }
-    if let Ok(Some(sheet)) = anchor.closest(".bs-settings-sheet") {
+    if let Ok(Some(sheet)) = anchor.closest("[data-settings-sheet]") {
         let sheet_rect = PopoverRect::from_dom_rect(&sheet.get_bounding_client_rect());
         if sheet_rect.is_valid() {
             bounds = bounds.intersect(sheet_rect);
@@ -374,10 +379,11 @@ mod tests {
         assert!((placement.max_height_px - 240.0).abs() < f64::EPSILON);
         assert!((placement.max_width_px - 290.0).abs() < f64::EPSILON);
         assert!((placement.min_width_px - 240.0).abs() < f64::EPSILON);
-        assert_eq!(
-            placement.popover_class(),
-            "bs-settings-popover is-upward is-align-left"
-        );
+        let cls = placement.popover_class();
+        assert!(cls.contains("top-auto"));
+        assert!(cls.contains("bottom-[calc(100%+6px)]"));
+        assert!(cls.contains("left-0"));
+        assert!(cls.contains("right-auto"));
     }
 
     #[test]
@@ -398,10 +404,10 @@ mod tests {
         assert!(!placement.upward);
         assert_eq!(placement.align, PopoverHorizontalAlign::Right);
         assert!((placement.max_height_px - 240.0).abs() < f64::EPSILON);
-        assert_eq!(
-            placement.popover_class(),
-            "bs-settings-popover is-align-right"
-        );
+        let cls = placement.popover_class();
+        assert!(cls.contains("top-[calc(100%+6px)]"));
+        assert!(cls.contains("right-0"));
+        assert!(cls.contains("left-auto"));
     }
 
     #[test]

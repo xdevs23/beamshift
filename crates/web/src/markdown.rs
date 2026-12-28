@@ -652,8 +652,12 @@ fn render_node(node: MdNode, show_caret: bool) -> AnyView {
 
 fn render_math_node(latex: &str, kind: MathKind) -> AnyView {
     let class = match kind {
-        MathKind::Inline => "bs-math-inline",
-        MathKind::Display => "bs-math-display",
+        MathKind::Inline => {
+            "inline text-inherit text-[1.02em] [&>math]:[font-size:inherit] [&>math]:text-inherit"
+        }
+        MathKind::Display => {
+            "block my-[0.5em] py-[0.25em] text-center text-text-strong text-[1.08em] overflow-x-auto overflow-y-hidden max-w-full [-webkit-overflow-scrolling:touch] [scrollbar-width:thin] [&>math]:mx-auto"
+        }
     };
     if let Some(mathml) = render_mathml(latex, kind) {
         view! { <span class=class inner_html=mathml></span> }.into_any()
@@ -661,7 +665,7 @@ fn render_math_node(latex: &str, kind: MathKind) -> AnyView {
         let fallback = fallback_math_source(latex, kind);
         view! {
             <span class=class>
-                <code class="bs-math-fallback">{fallback}</code>
+                <code class="font-mono text-[0.86em] px-1.5 py-[0.1em] rounded-[6px] bg-active text-text-strong shadow-[inset_0_0_0_1px_var(--border)]">{fallback}</code>
             </span>
         }
         .into_any()

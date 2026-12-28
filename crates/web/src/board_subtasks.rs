@@ -331,7 +331,7 @@ fn SubtaskClaimPill(
             <Show when=move || can_write.get()>
                 <button
                     type="button"
-                    class="bs-ghost-danger inline-grid place-items-center w-6 h-6 rounded-md flex-none cursor-pointer disabled:opacity-45 focus-visible:outline-2 focus-visible:outline-focus"
+                    class="inline-grid place-items-center w-6 h-6 rounded-md flex-none text-[11.5px] font-[520] text-text-muted bg-transparent cursor-pointer transition-[background-color,color,box-shadow,opacity] duration-150 motion-reduce:transition-none hover:text-danger-text hover:bg-danger-bg hover:shadow-[inset_0_0_0_1px_var(--danger-ring)] focus-visible:text-danger-text focus-visible:bg-danger-bg focus-visible:shadow-[inset_0_0_0_1px_var(--danger-ring)] focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 disabled:opacity-45 disabled:cursor-default disabled:pointer-events-none [@media(hover:none)]:min-h-[30px] [@media(hover:none)]:min-w-[30px] [@media(hover:none)]:text-danger-text [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:min-h-[30px] [@media(pointer:coarse)]:min-w-[30px] [@media(pointer:coarse)]:text-danger-text [@media(pointer:coarse)]:opacity-100"
                     title="Force release claim"
                     aria-label=release_label.clone()
                     disabled=move || releasing.get()

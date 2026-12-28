@@ -211,9 +211,9 @@ pub fn HostTlsBanner(ctx: HostTlsCtx, sidepane: SidepaneCtx) -> impl IntoView {
             let domain = issue.domain;
             let banner_cls = move || {
                 if sidepane.is_open() {
-                    "host-tls-banner has-sidepane fixed top-[72px] @max-top-islands:top-[calc(var(--mobile-top-bar-h)+10px)] z-[35] flex justify-end @max-top-islands:justify-center pointer-events-none"
+                    "fixed left-4 @max-top-islands:left-3 max-md:right-4 max-md:@max-top-islands:right-3 md:right-[calc(var(--sidepane-w)+var(--sidepane-gap)*2)] top-[72px] @max-top-islands:top-[calc(var(--mobile-top-bar-h)+10px)] z-[35] flex justify-end @max-top-islands:justify-center pointer-events-none motion-safe:transition-[right] motion-safe:duration-200 motion-safe:ease-[cubic-bezier(0.2,0.8,0.2,1)]"
                 } else {
-                    "host-tls-banner fixed top-[72px] @max-top-islands:top-[calc(var(--mobile-top-bar-h)+10px)] z-[35] flex justify-end @max-top-islands:justify-center pointer-events-none"
+                    "fixed left-4 right-4 @max-top-islands:left-3 @max-top-islands:right-3 top-[72px] @max-top-islands:top-[calc(var(--mobile-top-bar-h)+10px)] z-[35] flex justify-end @max-top-islands:justify-center pointer-events-none motion-safe:transition-[right] motion-safe:duration-200 motion-safe:ease-[cubic-bezier(0.2,0.8,0.2,1)]"
                 }
             };
             Some(view! {

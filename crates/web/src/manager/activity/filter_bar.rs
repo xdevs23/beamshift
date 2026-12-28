@@ -28,11 +28,11 @@ pub fn TraySearchBar(
     view! {
         <Show when=move || show_search.get()>
             <div class="px-2 py-1.5 border-b border-divider flex items-center flex-none">
-                <label class="bs-search-field w-full">
+                <label class="w-full inline-flex items-center gap-1.5 h-[26px] px-2 rounded-[7px] bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--border)] focus-within:shadow-[inset_0_0_0_1px_var(--focus)] transition-shadow duration-150 max-md:min-h-11 max-md:h-auto max-md:px-2.5 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:h-auto [@media(pointer:coarse)]:px-2.5">
                     <IconSearch class="!w-3 !h-3 text-text-faint flex-none" />
                     <input
                         type="search"
-                        class="flex-1 w-full"
+                        class="flex-1 w-full min-w-0 bg-transparent border-0 text-[12px] max-md:text-[16px] [@media(pointer:coarse)]:text-[16px] text-text-strong placeholder:text-text-faint outline-none"
                         aria-label=search_aria
                         placeholder=search_placeholder
                         prop:value=move || query.get()

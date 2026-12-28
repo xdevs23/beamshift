@@ -2358,4 +2358,105 @@ pub const MIGRATIONS: &[Migration] = &[
         DROP INDEX IF EXISTS idx_task_checkouts_conversation;",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(54),
+        name: "create_model_role_defaults",
+        sql: "CREATE TABLE model_role_defaults (
+            role TEXT NOT NULL CHECK (role IN (
+                'session_orchestrator',
+                'implementer',
+                'code_reviewer',
+                'designer',
+                'copywriter',
+                'quick_mechanical',
+                'title_generation'
+            )),
+            sort_order INTEGER NOT NULL CHECK (sort_order >= 0),
+            entry_kind TEXT NOT NULL CHECK (entry_kind IN ('same_as_conversation', 'specific')),
+            harness TEXT CHECK (harness IS NULL OR length(trim(harness)) > 0),
+            model_id TEXT CHECK (model_id IS NULL OR length(trim(model_id)) > 0),
+            reasoning_effort TEXT CHECK (reasoning_effort IS NULL OR reasoning_effort IN ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'maximum')),
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (role, sort_order),
+            CHECK (
+                (entry_kind = 'same_as_conversation'
+                 AND role != 'session_orchestrator'
+                 AND harness IS NULL
+                 AND model_id IS NULL
+                 AND reasoning_effort IS NULL)
+                OR
+                (entry_kind = 'specific'
+                 AND harness IS NOT NULL
+                 AND model_id IS NOT NULL
+                 AND reasoning_effort IS NOT NULL)
+            )
+        ) STRICT;
+        CREATE UNIQUE INDEX idx_model_role_defaults_same_once
+            ON model_role_defaults(role)
+            WHERE entry_kind = 'same_as_conversation';
+        CREATE UNIQUE INDEX idx_model_role_defaults_specific_once
+            ON model_role_defaults(role, harness, model_id)
+            WHERE entry_kind = 'specific';
+        INSERT INTO model_role_defaults (role, sort_order, entry_kind, harness, model_id, reasoning_effort, updated_at)
+        SELECT
+            'title_generation',
+            0,
+            'specific',
+            trim(t.harness),
+            trim(t.model),
+            COALESCE(
+                (SELECT e.effort
+                 FROM model_curation_efforts AS e
+                 WHERE e.harness = trim(t.harness) AND e.model_id = trim(t.model)
+                 ORDER BY CASE e.effort
+                     WHEN 'none' THEN 0
+                     WHEN 'minimal' THEN 1
+                     WHEN 'low' THEN 2
+                     WHEN 'medium' THEN 3
+                     WHEN 'high' THEN 4
+                     WHEN 'xhigh' THEN 5
+                     WHEN 'maximum' THEN 6
+                     ELSE 7
+                 END ASC
+                 LIMIT 1),
+                (SELECT e.effort
+                 FROM manager_catalog_model_efforts AS e
+                 WHERE e.harness = trim(t.harness) AND e.model_id = trim(t.model)
+                 ORDER BY CASE e.effort
+                     WHEN 'none' THEN 0
+                     WHEN 'minimal' THEN 1
+                     WHEN 'low' THEN 2
+                     WHEN 'medium' THEN 3
+                     WHEN 'high' THEN 4
+                     WHEN 'xhigh' THEN 5
+                     WHEN 'maximum' THEN 6
+                     ELSE 7
+                 END ASC
+                 LIMIT 1),
+                'none'
+            ),
+            t.updated_at
+        FROM title_generation_settings AS t
+        WHERE t.id = 1
+          AND t.harness IS NOT NULL
+          AND length(trim(t.harness)) > 0
+          AND t.model IS NOT NULL
+          AND length(trim(t.model)) > 0;
+        INSERT INTO model_role_defaults (role, sort_order, entry_kind, harness, model_id, reasoning_effort, updated_at)
+        SELECT
+            'title_generation',
+            1,
+            'same_as_conversation',
+            NULL,
+            NULL,
+            NULL,
+            t.updated_at
+        FROM title_generation_settings AS t
+        WHERE t.id = 1
+          AND t.harness IS NOT NULL
+          AND length(trim(t.harness)) > 0
+          AND t.model IS NOT NULL
+          AND length(trim(t.model)) > 0;",
+        disables_foreign_keys: false,
+    },
 ];

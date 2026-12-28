@@ -16,6 +16,14 @@ use super::cross_project::CrossProjectStrip;
 use super::state::SidepaneTab;
 use super::tabbar::{QuickNewTaskButton, SidepaneTabBar};
 
+const GLOBAL_SIDEPANE_BASE: &str = "bs-glass-chassis fixed top-[72px] right-[var(--sidepane-gap)] bottom-[var(--sidepane-gap)] w-[var(--sidepane-w)] z-[35] flex flex-col overflow-hidden md:max-lg:top-[calc(var(--mobile-top-bar-h)+8px)] max-md:top-0 max-md:left-0 max-md:right-0 max-md:bottom-[var(--kb-inset,0px)] max-md:w-auto max-md:rounded-none max-md:z-[75] max-md:[background:var(--dock-fill-solid)] max-md:backdrop-blur-none max-md:shadow-none";
+
+const GLOBAL_SIDEPANE_OPEN: &str = "[transform:translateX(0)] opacity-100 visible pointer-events-auto motion-safe:[transition:transform_200ms_cubic-bezier(0.2,0.8,0.2,1),opacity_180ms_ease,visibility_0ms_linear_0ms]";
+
+const GLOBAL_SIDEPANE_COLLAPSED: &str = "[transform:translateX(calc(100%+24px))] opacity-0 invisible pointer-events-none motion-safe:[transition:transform_200ms_cubic-bezier(0.2,0.8,0.2,1),opacity_180ms_ease,visibility_0ms_linear_200ms]";
+
+const SIDEPANE_DOCK_PILL_BASE: &str = "bs-glass-chassis fixed right-4 bottom-4 z-[42] h-[38px] rounded-[12px] inline-flex items-center gap-2 text-[12.5px] font-[560] text-text-strong cursor-pointer hover:[background:linear-gradient(180deg,var(--dock-popover)_0%,var(--dock-top)_100%)] focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 max-md:hidden [[data-kb=open]_&]:hidden motion-safe:transition-[background-color,transform] motion-safe:duration-[140ms] motion-safe:ease-[ease]";
+
 #[component]
 pub fn GlobalSidepane(sidepane: SidepaneCtx) -> impl IntoView {
     let tabs = Memo::new(move |_| sidepane.state.with(|state| state.tabs.clone()));
@@ -24,8 +32,12 @@ pub fn GlobalSidepane(sidepane: SidepaneCtx) -> impl IntoView {
     view! {
         <aside
             class=move || {
-                let open_cls = if sidepane.is_open() { "is-open" } else { "is-collapsed" };
-                format!("bs-glass-chassis global-sidepane {open_cls}")
+                let open_cls = if sidepane.is_open() {
+                    GLOBAL_SIDEPANE_OPEN
+                } else {
+                    GLOBAL_SIDEPANE_COLLAPSED
+                };
+                format!("{GLOBAL_SIDEPANE_BASE} {open_cls}")
             }
             aria-label="Global workspace sidepane"
             aria-hidden=move || if sidepane.is_open() { "false" } else { "true" }
@@ -154,9 +166,9 @@ pub fn SidepaneDockPill(sidepane: SidepaneCtx) -> impl IntoView {
                 type="button"
                 class=move || {
                     if count.get() > 0 {
-                        "bs-glass-chassis sidepane-dock-pill"
+                        format!("{SIDEPANE_DOCK_PILL_BASE} px-3")
                     } else {
-                        "bs-glass-chassis sidepane-dock-pill !w-[38px] !px-0 justify-center"
+                        format!("{SIDEPANE_DOCK_PILL_BASE} w-[38px] px-0 justify-center")
                     }
                 }
                 title="Open sidepane"
@@ -181,7 +193,7 @@ pub fn SidepaneDockPill(sidepane: SidepaneCtx) -> impl IntoView {
                 </span>
                 <Show when=move || count.get() != 0>
                     <span class="truncate max-w-[220px]">{move || label.get()}</span>
-                    <span class="bs-gauge-pill is-info">{move || count.get()}</span>
+                    <span class="inline-flex flex-none items-center justify-center whitespace-nowrap h-[18px] min-w-5 px-[5.5px] rounded-[5.5px] font-mono text-[11px] font-[560] tabular-nums text-info bg-info-bg shadow-[inset_0_0_0_1px_var(--info-ring)]">{move || count.get()}</span>
                 </Show>
             </button>
         </Show>

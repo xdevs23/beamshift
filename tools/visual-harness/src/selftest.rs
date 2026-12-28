@@ -13,7 +13,7 @@ use axum::Router;
 use axum::http::StatusCode;
 use axum::routing::any;
 use beamshift_contracts::{
-    ClientMessage, HarnessConsentEntryDto, MeResponse, SetTitleGenerationSettingsRequest,
+    ClientMessage, HarnessConsentEntryDto, MeResponse, UpdateModelRoleDefaultRequest,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -467,8 +467,8 @@ fn test_query_and_dto_drift() -> HarnessResult<()> {
         "HarnessConsentEntryDto missing required fields must fail deserialization",
     )?;
     check(
-        serde_json::from_str::<SetTitleGenerationSettingsRequest>(r"{}").is_err(),
-        "SetTitleGenerationSettingsRequest missing target must fail deserialization",
+        serde_json::from_str::<UpdateModelRoleDefaultRequest>(r"{}").is_err(),
+        "UpdateModelRoleDefaultRequest missing entries must fail deserialization",
     )?;
     Ok(())
 }

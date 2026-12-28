@@ -6,15 +6,16 @@ mod logic;
 mod models_panel;
 mod popover_placement;
 mod roles_panel;
-mod title_generation;
 
 use std::collections::HashMap;
 
-use beamshift_contracts::{AccessLinkDto, AccessLinkStatusWire, ProjectRecord, RoleSummaryDto};
+use beamshift_contracts::{
+    AccessLinkDto, AccessLinkStatusWire, ModelRoleWire, ProjectRecord, RoleSummaryDto,
+};
 use leptos::html;
 use leptos::prelude::*;
-use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
+use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::spawn_local;
 
 use crate::access::{AccessCtx, ResolvedAccess};
@@ -23,8 +24,8 @@ use crate::dom_events::update_rim_pointer;
 use crate::drawer_shell::{COPY_FEEDBACK_MS, setup_modal_drawer_focus_and_keys_with_escape};
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
-    IconBrain, IconClose, IconLink, IconSearch, IconSettings, IconShield, IconSlidersHorizontal,
-    IconSunMoon,
+    IconArrowLeft, IconBrain, IconClose, IconLink, IconSearch, IconSettings, IconShield,
+    IconSlidersHorizontal, IconSunMoon,
 };
 use crate::styles::RimTone;
 use crate::theme::ThemeMode;
@@ -37,6 +38,85 @@ use roles_panel::RolesPanel;
 
 const MOBILE_SHEET_BREAKPOINT_PX: f64 = 820.0;
 
+mod tw {
+    pub(in crate::settings) const SETTINGS_CORNER_BTN: &str = "fixed top-[14px] right-[14px] z-[48] isolate overflow-hidden w-[42px] h-[42px] rounded-[13px] grid place-items-center text-text-muted cursor-pointer [--card-tint:var(--text-strong)] bg-[linear-gradient(180deg,var(--dock-top)_0%,var(--dock-fill)_100%)] backdrop-blur-[28px] shadow-[inset_0_1px_0_0_var(--dock-specular),inset_0_0_0_1px_var(--dock-border),0_18px_44px_-20px_var(--shade)] transition-[background-color,color,box-shadow] duration-150 motion-reduce:transition-none hover:text-text-strong hover:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong),0_20px_48px_-18px_var(--shade)] aria-expanded:[--card-tint:var(--info)] aria-expanded:text-text-strong aria-expanded:bg-[linear-gradient(180deg,color-mix(in_oklch,var(--info-bg)_62%,var(--dock-top))_0%,color-mix(in_oklch,var(--info-bg)_38%,var(--dock-fill))_100%)] aria-expanded:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_color-mix(in_oklch,var(--info-ring)_80%,var(--border-strong)),0_18px_44px_-20px_var(--shade)] focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 max-[1023px]:top-[calc(4px+env(safe-area-inset-top,0px))] max-[1023px]:right-1.5 max-[1023px]:w-10 max-[1023px]:h-10 max-[1023px]:rounded-[11px] max-[639px]:top-[calc(7px+env(safe-area-inset-top,0px))] max-[639px]:right-1 max-[639px]:w-[34px] max-[639px]:h-[34px] max-[639px]:rounded-[9px] before:content-[''] before:absolute before:inset-0 before:rounded-[inherit] before:p-px before:z-[3] before:pointer-events-none before:opacity-0 before:bg-[radial-gradient(72px_circle_at_var(--mx,50%)_var(--my,0%),color-mix(in_oklch,var(--card-tint)_82%,transparent)_0%,color-mix(in_oklch,var(--card-tint)_28%,transparent)_48%,transparent_80%)] before:[-webkit-mask:linear-gradient(black_0_0)_content-box,linear-gradient(black_0_0)] before:[-webkit-mask-composite:xor] before:[mask:linear-gradient(black_0_0)_content-box,linear-gradient(black_0_0)] before:[mask-composite:exclude] before:transition-opacity before:duration-[180ms] motion-reduce:before:transition-none hover:before:opacity-100";
+
+    pub(in crate::settings) const SETTINGS_SCRIM: &str = "fixed inset-0 z-[38] flex items-center justify-center pt-[72px] px-5 pb-16 bg-dock-scrim backdrop-blur-[6px] max-[820px]:z-[70] max-[820px]:p-0 max-[820px]:items-stretch max-[820px]:bg-dock-fill-solid max-[820px]:backdrop-blur-none";
+
+    pub(in crate::settings) const SETTINGS_SHEET: &str = "bs-glass-sheet relative w-[min(1140px,100%)] h-[min(740px,100%)] rounded-2xl flex flex-col overflow-hidden max-[820px]:w-full max-[820px]:h-full max-[820px]:rounded-none max-[820px]:border-0 max-[820px]:shadow-none max-[820px]:bg-dock-fill-solid max-[820px]:[--scroll-fade-bg:var(--dock-fill-solid)] max-[820px]:backdrop-blur-none";
+
+    pub(in crate::settings) const SETTINGS_HEAD: &str = "flex-none h-[52px] pr-[14px] pl-[18px] flex items-center justify-between gap-3 border-b border-divider bg-[color-mix(in_oklch,var(--dock-fill-solid)_65%,transparent)] max-[820px]:h-auto max-[820px]:min-h-[52px] max-[820px]:pt-[max(8px,env(safe-area-inset-top,0px))] max-[820px]:pb-2 max-[820px]:pl-[max(14px,env(safe-area-inset-left,0px))] max-[820px]:pr-[max(14px,env(safe-area-inset-right,0px))] max-[820px]:bg-dock-fill-solid";
+
+    pub(in crate::settings) const SETTINGS_SHEET_BACK: &str = "hidden max-[820px]:grid w-11 h-11 -ml-2.5 rounded-[10px] place-items-center text-text-strong cursor-pointer flex-none transition-colors duration-[140ms] motion-reduce:transition-none hover:bg-dock-hover focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+
+    pub(in crate::settings) const SETTINGS_HEAD_ICON_DESK: &str =
+        "inline-flex items-center text-text-muted max-[820px]:hidden";
+
+    pub(in crate::settings) const SETTINGS_MOBILE_STRIP: &str = "hidden max-[820px]:flex flex-none py-2 px-3 border-b border-divider bg-[var(--rail-bg)] overflow-x-auto gap-1.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden";
+
+    pub(in crate::settings) const SETTINGS_BODY: &str = "flex-1 min-h-0 flex overflow-hidden";
+
+    pub(in crate::settings) const SETTINGS_NAV_RAIL: &str = "flex-none w-[196px] py-3 px-2.5 border-r border-divider bg-[var(--rail-bg)] flex flex-col gap-0.5 overflow-y-auto max-[820px]:hidden";
+
+    pub(in crate::settings) const SETTINGS_RAIL_BTN: &str = "bs-rim-row w-full h-9 px-2.5 rounded-[9px] flex items-center justify-between gap-[9px] text-[13px] font-medium text-text-muted cursor-pointer text-left transition-[background-color,color,box-shadow] duration-[140ms] motion-reduce:transition-none hover:bg-dock-hover hover:text-text-strong aria-[current=page]:bg-dock-active aria-[current=page]:text-text-strong aria-[current=page]:font-[580] aria-[current=page]:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--dock-active-ring)] focus-visible:outline-2 focus-visible:outline-focus focus-visible:-outline-offset-2";
+
+    pub(in crate::settings) const SETTINGS_RAIL_SEP: &str = "h-px my-[7px] mx-1.5 bg-divider";
+
+    pub(in crate::settings) const SETTINGS_STAGE: &str =
+        "flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden";
+
+    pub(in crate::settings) const SETTINGS_INSPECTOR: &str =
+        "flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden";
+
+    pub(in crate::settings) const SETTINGS_INSPECTOR_HEAD: &str = "flex-none py-3 px-4 border-b border-divider flex items-center justify-between gap-2.5 flex-wrap";
+
+    pub(in crate::settings) const SETTINGS_INSPECTOR_BODY: &str = "bs-scroll-inner flex-1 min-h-0 overflow-y-auto overscroll-contain pt-[14px] px-[18px] pb-5 max-[820px]:pb-[calc(20px+env(safe-area-inset-bottom,0px))] flex flex-col gap-3 [scrollbar-width:thin] [&>*]:shrink-0";
+
+    pub(in crate::settings) const SETTINGS_ROW: &str = "bs-rim-row flex-none flex items-center justify-between gap-[14px] py-3 px-[14px] rounded-[10px] bg-card-bg shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--card-border)]";
+
+    pub(in crate::settings) const SETTINGS_ROW_COL: &str = "bs-rim-row flex-none flex flex-col items-stretch py-3 px-[14px] rounded-[10px] bg-card-bg shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--card-border)]";
+
+    pub(in crate::settings) const SETTINGS_ROW_COPY: &str = "flex flex-col gap-0.5 min-w-0";
+
+    pub(in crate::settings) const SETTINGS_CLOSE_DESK: &str = "w-[30px] h-[30px] rounded-lg grid place-items-center text-text-muted cursor-pointer flex-none transition-colors duration-[140ms] motion-reduce:transition-none hover:bg-dock-hover hover:text-text-strong focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 max-[820px]:hidden";
+
+    pub(in crate::settings) const SETTINGS_ICON_BTN_XS: &str = "w-6 h-6 rounded-lg grid place-items-center text-text-muted cursor-pointer flex-none transition-colors duration-[140ms] motion-reduce:transition-none hover:bg-dock-hover hover:text-text-strong focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+
+    pub(in crate::settings) const SETTINGS_ICON_BTN_SM: &str = "w-7 h-7 rounded-lg grid place-items-center text-text-muted cursor-pointer flex-none transition-colors duration-[140ms] motion-reduce:transition-none hover:bg-dock-hover hover:text-text-strong disabled:opacity-45 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+
+    pub(in crate::settings) const SETTINGS_ICON_BTN_MD: &str = "w-8 h-8 rounded-lg grid place-items-center text-text-muted cursor-pointer flex-none transition-colors duration-[140ms] motion-reduce:transition-none hover:bg-dock-hover hover:text-text-strong disabled:opacity-45 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+
+    pub(in crate::settings) const SETTINGS_BTN: &str = "inline-flex items-center justify-center gap-1.5 h-[30px] max-[820px]:min-h-11 max-[820px]:h-auto px-[11px] rounded-lg text-[12.4px] font-[540] text-text-strong bg-surface-hi cursor-pointer shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] transition-[background-color,opacity] duration-[140ms] motion-reduce:transition-none enabled:hover:bg-active disabled:opacity-45 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+
+    pub(in crate::settings) const SETTINGS_BTN_PRIMARY: &str = "inline-flex items-center justify-center gap-1.5 h-[30px] max-[820px]:min-h-11 max-[820px]:h-auto px-3 rounded-lg text-[12.4px] font-semibold bg-brand text-on-brand cursor-pointer transition-opacity duration-[140ms] motion-reduce:transition-none enabled:hover:opacity-90 disabled:opacity-45 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+
+    pub(in crate::settings) const SETTINGS_BTN_PRIMARY_SM: &str = "inline-flex items-center justify-center gap-1.5 h-8 max-[820px]:min-h-11 max-[820px]:h-auto px-3 rounded-lg text-[12.4px] font-semibold bg-brand text-on-brand cursor-pointer transition-opacity duration-[140ms] motion-reduce:transition-none enabled:hover:opacity-90 disabled:opacity-45 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+
+    pub(in crate::settings) const SETTINGS_FIELD: &str = "w-full h-[34px] px-2.5 rounded-lg border-0 bg-field text-text-strong text-[13px] placeholder:text-text-faint shadow-[inset_0_0_0_1px_var(--border)] transition-shadow duration-[140ms] motion-reduce:transition-none focus:outline-none focus:shadow-[inset_0_0_0_1px_var(--focus)]";
+
+    pub(in crate::settings) const SETTINGS_FIELD_MONO: &str = "w-full h-[34px] px-2.5 rounded-lg border-0 bg-field text-text-strong font-mono text-[12.2px] placeholder:text-text-faint shadow-[inset_0_0_0_1px_var(--border)] transition-shadow duration-[140ms] motion-reduce:transition-none focus:outline-none focus:shadow-[inset_0_0_0_1px_var(--focus)]";
+
+    pub(in crate::settings) const SETTINGS_FIELD_INLINE_RENAME: &str = "flex-1 min-w-[160px] h-8 px-2.5 rounded-lg border-0 bg-field text-text-strong text-[12.4px] placeholder:text-text-faint shadow-[inset_0_0_0_1px_var(--border)] transition-shadow duration-[140ms] motion-reduce:transition-none focus:outline-none focus:shadow-[inset_0_0_0_1px_var(--focus)]";
+
+    pub(in crate::settings) const SETTINGS_PICKER_TRIGGER: &str = "w-full h-[34px] px-2.5 rounded-lg bg-field text-text-strong text-[13px] flex items-center justify-between gap-2 cursor-pointer shadow-[inset_0_0_0_1px_var(--border)] transition-[box-shadow,background-color] duration-[140ms] motion-reduce:transition-none hover:shadow-[inset_0_0_0_1px_var(--border-strong)] aria-expanded:shadow-[inset_0_0_0_1px_var(--focus)] disabled:opacity-50 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+
+    pub(in crate::settings) const SETTINGS_MENU_OPT: &str = "w-full min-h-[30px] py-[5px] px-2 rounded-[7px] flex items-center gap-2 text-[12.4px] text-text text-left cursor-pointer transition-colors duration-[120ms] motion-reduce:transition-none hover:bg-dock-hover hover:text-text-strong aria-selected:bg-dock-active aria-selected:text-text-strong aria-selected:font-[560]";
+
+    pub(in crate::settings) const SEG_WELL: &str = "inline-flex items-center gap-0.5 p-[3px] rounded-[10px] bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--border)]";
+
+    pub(in crate::settings) const SEG_BTN: &str = "inline-flex items-center gap-1.5 h-[26px] px-[9px] rounded-[7.5px] text-[12px] font-medium whitespace-nowrap text-text-muted cursor-pointer transition-[background-color,color,box-shadow] duration-150 motion-reduce:transition-none hover:text-text-strong hover:bg-dock-hover focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 aria-pressed:bg-dock-active aria-pressed:text-text-strong aria-pressed:font-[580] aria-pressed:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--dock-active-ring)] aria-selected:bg-dock-active aria-selected:text-text-strong aria-selected:font-[580] aria-selected:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--dock-active-ring)] aria-checked:bg-dock-active aria-checked:text-text-strong aria-checked:font-[580] aria-checked:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--dock-active-ring)] [@media(max-width:820px),(pointer:coarse)]:min-h-11 [@media(max-width:820px),(pointer:coarse)]:h-auto [@media(max-width:820px),(pointer:coarse)]:px-3 [@media(max-width:820px),(pointer:coarse)]:text-[12.5px]";
+
+    pub(in crate::settings) const SEARCH_FIELD: &str = "inline-flex items-center gap-1.5 h-[26px] px-2 rounded-[7px] bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--border)] transition-shadow duration-150 motion-reduce:transition-none focus-within:shadow-[inset_0_0_0_1px_var(--focus)] [@media(max-width:820px),(pointer:coarse)]:min-h-11 [@media(max-width:820px),(pointer:coarse)]:h-auto [@media(max-width:820px),(pointer:coarse)]:px-2.5";
+
+    pub(in crate::settings) const SEARCH_FIELD_INPUT: &str = "min-w-0 flex-1 bg-transparent border-0 text-[12px] text-text-strong placeholder:text-text-faint outline-none [@media(max-width:767px),(pointer:coarse)]:text-[16px]";
+
+    pub(in crate::settings) const GAUGE_PILL: &str = "inline-flex flex-none items-center justify-center whitespace-nowrap h-[18px] min-w-5 px-[5.5px] rounded-[5.5px] font-mono text-[11px] font-[560] tabular-nums text-text-muted bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--border)]";
+
+    pub(in crate::settings) const GAUGE_PILL_INFO: &str = "inline-flex flex-none items-center justify-center whitespace-nowrap h-[18px] min-w-5 px-[5.5px] rounded-[5.5px] font-mono text-[11px] font-[560] tabular-nums text-info bg-info-bg shadow-[inset_0_0_0_1px_var(--info-ring)]";
+
+    pub(in crate::settings) const GAUGE_PILL_DONE: &str = "inline-flex flex-none items-center justify-center whitespace-nowrap h-[18px] min-w-5 px-[5.5px] rounded-[5.5px] font-mono text-[11px] font-[560] tabular-nums text-done bg-live-bg shadow-[inset_0_0_0_1px_var(--live-ring)]";
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SettingsSection {
     Roles,
@@ -47,6 +127,12 @@ pub enum SettingsSection {
     Models,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RolePickerSlot {
+    Slot(usize),
+    Add,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum SettingsPopover {
     #[default]
@@ -54,10 +140,9 @@ pub(super) enum SettingsPopover {
     ScopePicker(i64),
     RolePicker,
     TtlPicker,
-    TitleHarnessPicker,
-    TitleModelPicker,
     ModelFormHarnessPicker,
     ModelFormDefaultEffortPicker,
+    RoleModelPicker(ModelRoleWire, RolePickerSlot),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,7 +175,7 @@ struct SettingsExtra {
     links_req_seq: RwSignal<u64>,
     access_rev: ReadSignal<u64>,
     catalog_rev: ReadSignal<u64>,
-    title_settings_rev: ReadSignal<u64>,
+    mobile_history_pushed: RwSignal<bool>,
     projects: Memo<Vec<ProjectRecord>>,
     theme: ReadSignal<ThemeMode>,
     set_theme: WriteSignal<ThemeMode>,
@@ -121,7 +206,6 @@ pub struct SettingsInit {
     pub access: AccessCtx,
     pub access_rev: ReadSignal<u64>,
     pub catalog_rev: ReadSignal<u64>,
-    pub title_settings_rev: ReadSignal<u64>,
     pub projects: Memo<Vec<ProjectRecord>>,
     pub theme: ReadSignal<ThemeMode>,
     pub set_theme: WriteSignal<ThemeMode>,
@@ -166,7 +250,7 @@ impl SettingsCtx {
             links_req_seq: RwSignal::new(0),
             access_rev: init.access_rev,
             catalog_rev: init.catalog_rev,
-            title_settings_rev: init.title_settings_rev,
+            mobile_history_pushed: RwSignal::new(false),
             projects: init.projects,
             theme: init.theme,
             set_theme: init.set_theme,
@@ -284,10 +368,6 @@ impl SettingsCtx {
         self.extra.with_value(|e| e.catalog_rev)
     }
 
-    pub(super) fn title_settings_rev(self) -> ReadSignal<u64> {
-        self.extra.with_value(|e| e.title_settings_rev)
-    }
-
     pub(super) fn theme(self) -> ReadSignal<ThemeMode> {
         self.extra.with_value(|e| e.theme)
     }
@@ -306,7 +386,7 @@ impl SettingsCtx {
 
     pub fn toggle(self) {
         if self.open.get_untracked() {
-            self.close();
+            self.dismiss();
         } else {
             self.open_default();
         }
@@ -325,10 +405,46 @@ impl SettingsCtx {
         self.link_create_open.set(false);
         self.search_query.set(String::new());
         self.clear_transient_ui();
+        let pushed = self.extra.with_value(|e| e.mobile_history_pushed);
+        if is_narrow_mobile_sheet()
+            && !self.open.get_untracked()
+            && !pushed.is_disposed()
+            && !pushed.get_untracked()
+            && let Some(window) = web_sys::window()
+            && let Ok(history) = window.history()
+            && history
+                .push_state_with_url(&JsValue::NULL, "", None)
+                .is_ok()
+        {
+            pushed.set(true);
+        }
         self.open.set(true);
     }
 
+    pub fn dismiss(self) {
+        let pushed = self.extra.with_value(|e| e.mobile_history_pushed);
+        if !pushed.is_disposed() && pushed.get_untracked() {
+            pushed.set(false);
+            let had_url_settings = self
+                .extra
+                .with_value(|e| e.url_state)
+                .with_untracked(|state| state.overlays.settings.is_some());
+            if let Some(window) = web_sys::window()
+                && let Ok(history) = window.history()
+                && history.back().is_ok()
+                && had_url_settings
+            {
+                return;
+            }
+        }
+        self.close();
+    }
+
     pub fn close(self) {
+        let pushed = self.extra.with_value(|e| e.mobile_history_pushed);
+        if !pushed.is_disposed() {
+            pushed.set(false);
+        }
         self.open.set(false);
         self.mobile_detail_open.set(false);
         self.link_create_open.set(false);
@@ -586,7 +702,7 @@ pub(super) fn SettingsErrorBanner(
                 </span>
                 <button
                     type="button"
-                    class="bs-settings-icon-btn !w-6 !h-6"
+                    class=tw::SETTINGS_ICON_BTN_XS
                     aria-label="Dismiss error"
                     on:click=move |_| error.set(None)
                 >
@@ -610,7 +726,7 @@ pub fn SettingsCornerButton(ctx: SettingsCtx) -> impl IntoView {
     view! {
         <button
             type="button"
-            class="settings-corner-btn"
+            class=tw::SETTINGS_CORNER_BTN
             title="Settings"
             aria-label=move || if is_open.get() { "Close settings" } else { "Open settings" }
             aria-expanded=move || if is_open.get() { "true" } else { "false" }
@@ -811,13 +927,32 @@ fn build_settings_escape_handler(ctx: SettingsCtx) -> Callback<(), bool> {
     })
 }
 
+fn setup_mobile_back_focus(is_open: Memo<bool>, back_btn_ref: NodeRef<html::Button>) {
+    let focus_mobile_back = Effect::new(move |prev_open: Option<bool>| {
+        let open = is_open.get();
+        if open && !prev_open.unwrap_or(false) && is_narrow_mobile_sheet() {
+            request_animation_frame(move || {
+                if let Some(button) = back_btn_ref.try_get_untracked().flatten() {
+                    let html_el: &web_sys::HtmlElement = button.as_ref();
+                    if let Err(err) = html_el.focus() {
+                        web_sys::console::warn_2(&"settings back button focus failed".into(), &err);
+                    }
+                }
+            });
+        }
+        open
+    });
+    on_cleanup(move || focus_mobile_back.stop());
+}
+
 #[component]
 pub fn SettingsModal(ctx: SettingsCtx) -> impl IntoView {
     let dialog_ref = NodeRef::<html::Aside>::new();
     let close_btn_ref = NodeRef::<html::Button>::new();
+    let back_btn_ref = NodeRef::<html::Button>::new();
     let is_open = Memo::new(move |_| ctx.open.get());
 
-    let on_close = Callback::new(move |()| ctx.close());
+    let on_close = Callback::new(move |()| ctx.dismiss());
     let on_escape = build_settings_escape_handler(ctx);
 
     setup_modal_drawer_focus_and_keys_with_escape(
@@ -827,6 +962,7 @@ pub fn SettingsModal(ctx: SettingsCtx) -> impl IntoView {
         dialog_ref,
         close_btn_ref,
     );
+    setup_mobile_back_focus(is_open, back_btn_ref);
 
     let visible_sections = derive_visible_sections(ctx);
     setup_settings_effects(ctx, is_open, visible_sections);
@@ -857,16 +993,11 @@ pub fn SettingsModal(ctx: SettingsCtx) -> impl IntoView {
 
     view! {
         <Show when=move || is_open.get()>
-            <div class="bs-settings-scrim" on:click=move |_| ctx.close()>
+            <div class=tw::SETTINGS_SCRIM on:click=move |_| ctx.dismiss()>
                 <aside
                     node_ref=dialog_ref
-                    class=move || {
-                        if ctx.mobile_detail_open.get() {
-                            "bs-glass-sheet bs-settings-sheet is-mobile-detail"
-                        } else {
-                            "bs-glass-sheet bs-settings-sheet"
-                        }
-                    }
+                    class=tw::SETTINGS_SHEET
+                    data-settings-sheet="true"
                     role="dialog"
                     aria-modal="true"
                     aria-label="Settings"
@@ -881,7 +1012,11 @@ pub fn SettingsModal(ctx: SettingsCtx) -> impl IntoView {
                         }
                     }
                 >
-                    <SettingsModalHeader ctx=ctx close_btn_ref=close_btn_ref />
+                    <SettingsModalHeader
+                        ctx=ctx
+                        close_btn_ref=close_btn_ref
+                        back_btn_ref=back_btn_ref
+                    />
                     <SettingsMobileStrip
                         ctx=ctx
                         visible_sections=visible_sections
@@ -890,7 +1025,7 @@ pub fn SettingsModal(ctx: SettingsCtx) -> impl IntoView {
                         enabled_harness_count=enabled_harness_count
                         on_select=on_select
                     />
-                    <div class="bs-settings-body">
+                    <div class=tw::SETTINGS_BODY>
                         <SettingsNavRail
                             ctx=ctx
                             visible_sections=visible_sections
@@ -899,7 +1034,7 @@ pub fn SettingsModal(ctx: SettingsCtx) -> impl IntoView {
                             enabled_harness_count=enabled_harness_count
                             on_select=on_select
                         />
-                        <div class="bs-settings-stage">
+                        <div class=tw::SETTINGS_STAGE>
                             {move || match ctx.section.get() {
                                 SettingsSection::Roles => view! { <RolesPanel ctx=ctx /> }.into_any(),
                                 SettingsSection::Links => view! { <LinksPanel ctx=ctx /> }.into_any(),
@@ -916,17 +1051,33 @@ pub fn SettingsModal(ctx: SettingsCtx) -> impl IntoView {
 }
 
 #[component]
-fn SettingsModalHeader(ctx: SettingsCtx, close_btn_ref: NodeRef<html::Button>) -> impl IntoView {
+fn SettingsModalHeader(
+    ctx: SettingsCtx,
+    close_btn_ref: NodeRef<html::Button>,
+    back_btn_ref: NodeRef<html::Button>,
+) -> impl IntoView {
     let show_search = Memo::new(move |_| {
         matches!(
             ctx.section.get(),
             SettingsSection::Roles | SettingsSection::Links
         )
     });
+    let search_field_class = format!("{} w-[clamp(124px,18vw,192px)]", tw::SEARCH_FIELD);
     view! {
-        <header class="bs-settings-head">
+        <header class=tw::SETTINGS_HEAD>
             <div class="flex items-center gap-[9px] min-w-0">
-                <IconSettings />
+                <button
+                    node_ref=back_btn_ref
+                    type="button"
+                    class=tw::SETTINGS_SHEET_BACK
+                    aria-label="Back"
+                    on:click=move |_| ctx.dismiss()
+                >
+                    <IconArrowLeft class="!w-[18px] !h-[18px]" />
+                </button>
+                <span class=tw::SETTINGS_HEAD_ICON_DESK>
+                    <IconSettings />
+                </span>
                 <h1 class="font-display m-0 text-[16px] font-[650] text-text-strong">
                     "Settings"
                 </h1>
@@ -934,10 +1085,11 @@ fn SettingsModalHeader(ctx: SettingsCtx, close_btn_ref: NodeRef<html::Button>) -
 
             <div class="flex items-center gap-2 min-w-0">
                 <Show when=move || show_search.get()>
-                    <label class="bs-search-field w-[clamp(124px,18vw,192px)]">
+                    <label class=search_field_class.clone()>
                         <IconSearch class="!w-3 !h-3 text-text-faint" />
                         <input
                             type="search"
+                            class=tw::SEARCH_FIELD_INPUT
                             placeholder=move || match ctx.section.get() {
                                 SettingsSection::Roles => "Filter roles",
                                 SettingsSection::Links => "Filter links",
@@ -953,9 +1105,9 @@ fn SettingsModalHeader(ctx: SettingsCtx, close_btn_ref: NodeRef<html::Button>) -
                 <button
                     node_ref=close_btn_ref
                     type="button"
-                    class="bs-settings-icon-btn"
+                    class=tw::SETTINGS_CLOSE_DESK
                     aria-label="Close settings"
-                    on:click=move |_| ctx.close()
+                    on:click=move |_| ctx.dismiss()
                 >
                     <IconClose />
                 </button>
@@ -974,16 +1126,22 @@ fn SettingsMobileStrip(
     on_select: Callback<SettingsSection>,
 ) -> impl IntoView {
     view! {
-        <div class="bs-settings-mobile-strip">
+        <div class=move || {
+            if ctx.mobile_detail_open.get() {
+                "hidden"
+            } else {
+                tw::SETTINGS_MOBILE_STRIP
+            }
+        }>
             <div class="board-hscroll-row">
-                <div class="bs-seg-well" role="tablist" aria-label="Settings sections">
+                <div class=tw::SEG_WELL role="tablist" aria-label="Settings sections">
                     {move || visible_sections.get().into_iter().map(|item| {
                         let target = item.section;
                         view! {
                             <button
                                 type="button"
                                 role="tab"
-                                class="bs-seg-btn"
+                                class=tw::SEG_BTN
                                 aria-selected=move || if ctx.section.get() == target { "true" } else { "false" }
                                 on:click=move |_| on_select.run(target)
                             >
@@ -1014,7 +1172,7 @@ fn SettingsNavRail(
     on_select: Callback<SettingsSection>,
 ) -> impl IntoView {
     view! {
-        <nav class="bs-settings-nav-rail" aria-label="Settings sections">
+        <nav class=tw::SETTINGS_NAV_RAIL aria-label="Settings sections">
             {move || {
                 let all = visible_sections.get();
                 let access_items: Vec<NavSectionItem> = all
@@ -1041,7 +1199,7 @@ fn SettingsNavRail(
                             />
                         }).collect_view()}
                         {show_sep.then(|| view! {
-                            <div class="bs-settings-rail-sep" aria-hidden="true"></div>
+                            <div class=tw::SETTINGS_RAIL_SEP aria-hidden="true"></div>
                         })}
                         {general_items.into_iter().map(|item| view! {
                             <RailNavButton
@@ -1075,7 +1233,7 @@ fn RailNavButton(
     view! {
         <button
             type="button"
-            class="bs-rim-row bs-settings-rail-btn"
+            class=tw::SETTINGS_RAIL_BTN
             data-tone=move || {
                 if is_selected.get() {
                     RimTone::Info
@@ -1111,15 +1269,15 @@ fn SectionBadge(
 ) -> impl IntoView {
     match section {
         SettingsSection::Roles => view! {
-            <span class="bs-gauge-pill">{move || role_count.get()}</span>
+            <span class=tw::GAUGE_PILL>{move || role_count.get()}</span>
         }
         .into_any(),
         SettingsSection::Links => view! {
             <span class=move || {
                 if active_link_count.get() > 0 {
-                    "bs-gauge-pill is-done"
+                    tw::GAUGE_PILL_DONE
                 } else {
-                    "bs-gauge-pill"
+                    tw::GAUGE_PILL
                 }
             }>
                 {move || active_link_count.get()}
@@ -1127,7 +1285,7 @@ fn SectionBadge(
         }
         .into_any(),
         SettingsSection::Harnesses => view! {
-            <span class="bs-gauge-pill">{move || enabled_harness_count.get()}</span>
+            <span class=tw::GAUGE_PILL>{move || enabled_harness_count.get()}</span>
         }
         .into_any(),
         SettingsSection::Appearance | SettingsSection::Models => ().into_any(),

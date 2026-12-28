@@ -26,7 +26,7 @@ pub fn CrossProjectStrip(sidepane: SidepaneCtx) -> impl IntoView {
             {move || cross_info.get().map(|(pid, name, item)| {
                 let jump_pid = pid.clone();
                 view! {
-                    <div class="cross-project-strip">
+                    <div class="flex items-center justify-between gap-2 py-[7px] px-3.5 bg-info-bg border-b border-info-ring text-[12px] text-text flex-none">
                         <span class="inline-flex items-center gap-1.5 min-w-0">
                             {project_tile(&pid, &name, TileSize::Small)}
                             <span class="truncate">
@@ -36,7 +36,7 @@ pub fn CrossProjectStrip(sidepane: SidepaneCtx) -> impl IntoView {
                         </span>
                         <button
                             type="button"
-                            class="cross-project-jump"
+                            class="text-[11.8px] font-[580] text-info py-0.5 px-[7px] rounded-[6px] flex-none cursor-pointer hover:bg-[color-mix(in_oklch,var(--info)_14%,transparent)] focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 motion-safe:transition-[background-color] motion-safe:duration-[120ms] motion-safe:ease-[ease]"
                             on:click=move |_| sidepane.switch_to_tab_project(&jump_pid, item)
                         >
                             "Switch project"

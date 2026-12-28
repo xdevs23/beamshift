@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::harness::HarnessId;
 use crate::manager::ReasoningEffortLevel;
+use crate::model_roles::ModelRoleDefaultDto;
 
 const fn default_enabled_true() -> bool {
     true
@@ -59,6 +60,8 @@ pub struct ModelsSettingsResponse {
     pub enforce_allowlist: bool,
     pub harnesses: Vec<ModelsSettingsHarnessDto>,
     pub models: Vec<CuratedModelEntryDto>,
+    #[serde(default)]
+    pub role_defaults: Vec<ModelRoleDefaultDto>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +162,7 @@ mod tests {
                 has_override: true,
                 undiscovered: false,
             }],
+            role_defaults: Vec::new(),
         };
         let encoded = serde_json::to_string(&response)?;
         let decoded: ModelsSettingsResponse = serde_json::from_str(&encoded)?;

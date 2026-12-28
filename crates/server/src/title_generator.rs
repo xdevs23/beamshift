@@ -13,19 +13,22 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use beamshift_actor::lock_unpoison;
-use beamshift_agent_protocol::InvalidSessionKey;
+use beamshift_agent_protocol::{AgentErrorCode, InvalidSessionKey};
 use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
 use beamshift_core::change::{ChangeScope, ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{
-    Block, BlockId, BlockPayload, ConversationId, ConversationKind, LedgerStore, Role,
-    TitleRejection, TitleSource, TitleWriteGuard, TitleWriteOutcome,
+    Block, BlockId, BlockPayload, ConversationId, ConversationKind, LedgerStore, ReasoningEffort,
+    Role, TitleRejection, TitleSource, TitleWriteGuard, TitleWriteOutcome,
     normalize_auto_conversation_title,
 };
 use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_core::manager_session::ManagerSessionStore;
 use beamshift_core::model_curation::ModelCurationConfig;
+use beamshift_core::model_roles::{
+    FallbackFailureClass, ModelRole, ModelRolesStore, RoleExecutionFailureKind, RoleModelEntry,
+    classify_role_execution_failure,
+};
 use beamshift_core::project::ProjectId;
-use beamshift_core::title_settings::{TitleGenerationOverride, TitleGenerationSettingsStore};
 use beamshift_ledger::bus::{AttachOutcome, PushEnvelope};
 use beamshift_store::{SqliteStore, StoreError};
 use tokio::sync::mpsc;
@@ -40,7 +43,7 @@ use crate::bus::ChangeHub;
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_catalog::{
     CatalogSelectionContext, CatalogSelectionError, effort_to_wire, filter_allowed_models,
-    load_catalog_curation_data, resolve_config,
+    load_catalog_curation_data, resolve_config, wire_to_effort,
 };
 use crate::manager_conversation::{
     ConversationServiceError, ensure_manager_harness_allowed, ensure_project_exists,
@@ -48,6 +51,10 @@ use crate::manager_conversation::{
 use crate::manager_records::active_conversation_config;
 use crate::manager_runner::ManagerRunnerError;
 use crate::manager_vm::ManagerVmLeaseError;
+use crate::model_roles::{
+    ResolvedRoleTarget, RoleResolutionContext, RoleSkipReason, execute_role_chain,
+    is_model_permitted_by_curation, resolve_role_chain,
+};
 
 pub use deriver::AgentdTitleDeriver;
 pub(crate) use deriver::is_title_gen_session_key;
@@ -481,10 +488,55 @@ pub(crate) fn select_title_model_and_effort(
 }
 
 struct PreparedTitleDerivation {
-    request: TitleDeriveRequest,
+    conversation_id: ConversationId,
+    project_id: Option<ProjectId>,
+    targets: Vec<ResolvedRoleTarget>,
+    prompt: String,
+    require_warm_vm: bool,
     source_block_id: Option<BlockId>,
     tail_block_id: BlockId,
     latest_title_block_id: Option<BlockId>,
+}
+
+fn classify_title_derive_error(err: &TitleDeriveError) -> FallbackFailureClass {
+    match err {
+        TitleDeriveError::HarnessAuthRequired { .. } => {
+            classify_role_execution_failure(RoleExecutionFailureKind::HarnessAuthRequired)
+        }
+        TitleDeriveError::Agentd(AgentdBridgeError::CommandFailed {
+            code: AgentErrorCode::UnsupportedHarness | AgentErrorCode::HarnessUnavailable,
+            ..
+        }) => classify_role_execution_failure(RoleExecutionFailureKind::HarnessUnavailable),
+        TitleDeriveError::TurnFailed { message }
+        | TitleDeriveError::Agentd(AgentdBridgeError::CommandFailed {
+            code: AgentErrorCode::SessionStartFailed | AgentErrorCode::TurnFailed,
+            message,
+        }) => {
+            classify_role_execution_failure(RoleExecutionFailureKind::ProviderErrorMessage(message))
+        }
+        TitleDeriveError::VmNotWarm => {
+            classify_role_execution_failure(RoleExecutionFailureKind::VmNotWarm)
+        }
+        TitleDeriveError::TurnCancelled => {
+            classify_role_execution_failure(RoleExecutionFailureKind::Cancelled)
+        }
+        TitleDeriveError::ConnectionClosed => {
+            classify_role_execution_failure(RoleExecutionFailureKind::ConnectionClosed)
+        }
+        TitleDeriveError::EmptyOutput | TitleDeriveError::UnexpectedToolUse { .. } => {
+            classify_role_execution_failure(RoleExecutionFailureKind::EmptyOrInvalidOutput)
+        }
+        TitleDeriveError::VmLease(_)
+        | TitleDeriveError::Agentd(_)
+        | TitleDeriveError::SessionKey(_)
+        | TitleDeriveError::LaunchMode(_)
+        | TitleDeriveError::Store(_)
+        | TitleDeriveError::Task(_)
+        | TitleDeriveError::ProjectNotFound
+        | TitleDeriveError::ConversationNotFound => {
+            classify_role_execution_failure(RoleExecutionFailureKind::InternalInfrastructure)
+        }
+    }
 }
 
 struct InFlightGuard {
@@ -624,7 +676,7 @@ impl TitleGenerator {
             if self.shutdown.is_cancelled() {
                 break;
             }
-            let conv_id = prepared.request.conversation_id;
+            let conv_id = prepared.conversation_id;
             match self.throttle.check(conv_id, prepared.tail_block_id, now) {
                 ThrottleStatus::Ready => {}
                 ThrottleStatus::BackoffUntil(not_before) => {
@@ -664,8 +716,8 @@ impl TitleGenerator {
                 load_catalog_curation_data(&store).map_err(TitleDeriveError::Store)?;
             let allowed_models =
                 filter_allowed_models(&harnesses, catalog_data.effective, &allowed);
-            let override_target = store
-                .get_title_generation_override()
+            let role_entries = store
+                .get_model_role_default(ModelRole::TitleGeneration)
                 .map_err(TitleDeriveError::Store)?;
             let conversations = store
                 .list_untitled_conversations_ready_for_title()
@@ -693,14 +745,14 @@ impl TitleGenerator {
                     discovered_models: &catalog_data.discovered,
                     curation: &catalog_data.curation,
                 };
-                let (harness, model, reasoning_effort) = match resolve_derivation_target(
+                let targets = match resolve_derivation_targets(
                     &store,
                     &catalog_ctx,
-                    override_target.as_ref(),
+                    role_entries.as_deref(),
                     conv.id,
                     &blocks,
                 ) {
-                    Ok(target) => target,
+                    Ok(targets) => targets,
                     Err(TitleRegenerateError::HarnessConsentRequired { .. }) => {
                         debug!(
                             conversation_id = conv.id.as_i64(),
@@ -719,15 +771,11 @@ impl TitleGenerator {
                 };
                 let prompt = build_title_prompt(&prose);
                 out.push(PreparedTitleDerivation {
-                    request: TitleDeriveRequest {
-                        conversation_id: conv.id,
-                        project_id: conv.project_id,
-                        harness,
-                        model,
-                        reasoning_effort,
-                        prompt,
-                        require_warm_vm: true,
-                    },
+                    conversation_id: conv.id,
+                    project_id: conv.project_id,
+                    targets,
+                    prompt,
+                    require_warm_vm: true,
                     source_block_id,
                     tail_block_id,
                     latest_title_block_id: None,
@@ -759,15 +807,36 @@ impl TitleGenerator {
         (failures, disposition)
     }
 
+    async fn derive_across_chain(
+        &self,
+        prepared: &PreparedTitleDerivation,
+    ) -> Result<String, TitleDeriveError> {
+        let outcome = execute_role_chain(
+            ModelRole::TitleGeneration,
+            &prepared.targets,
+            |target| {
+                let request = TitleDeriveRequest {
+                    conversation_id: prepared.conversation_id,
+                    project_id: prepared.project_id.clone(),
+                    harness: target.harness.clone(),
+                    model: target.model_id.clone(),
+                    reasoning_effort: effort_to_wire(target.reasoning_effort),
+                    prompt: prepared.prompt.clone(),
+                    require_warm_vm: prepared.require_warm_vm,
+                };
+                self.deriver.derive_title(request, self.shutdown.clone())
+            },
+            classify_title_derive_error,
+        )
+        .await;
+        outcome.unwrap_or(Err(TitleDeriveError::EmptyOutput))
+    }
+
     async fn run_auto_derivation(&self, prepared: PreparedTitleDerivation, attempt_now: Instant) {
-        let conv_id = prepared.request.conversation_id;
-        let project_id = prepared.request.project_id.clone();
+        let conv_id = prepared.conversation_id;
+        let project_id = prepared.project_id.clone();
         let tail_block_id = prepared.tail_block_id;
-        let raw_output = match self
-            .deriver
-            .derive_title(prepared.request, self.shutdown.clone())
-            .await
-        {
+        let raw_output = match self.derive_across_chain(&prepared).await {
             Ok(raw) => raw,
             Err(TitleDeriveError::VmNotWarm) => return,
             Err(TitleDeriveError::TurnCancelled) if self.shutdown.is_cancelled() => return,
@@ -895,8 +964,7 @@ impl TitleGenerator {
             .ok_or(TitleRegenerateError::AlreadyInFlight)?;
 
         let raw_output = self
-            .deriver
-            .derive_title(prepared.request, self.shutdown.clone())
+            .derive_across_chain(&prepared)
             .await
             .map_err(TitleRegenerateError::Derive)?;
         let title = normalize_auto_conversation_title(&raw_output)
@@ -994,8 +1062,8 @@ impl TitleGenerator {
                 load_catalog_curation_data(&store).map_err(TitleRegenerateError::Store)?;
             let allowed_models =
                 filter_allowed_models(&harnesses, catalog_data.effective, &allowed);
-            let override_target = store
-                .get_title_generation_override()
+            let role_entries = store
+                .get_model_role_default(ModelRole::TitleGeneration)
                 .map_err(TitleRegenerateError::Store)?;
             let catalog_ctx = TitleCatalogContext {
                 harnesses: &harnesses,
@@ -1004,24 +1072,20 @@ impl TitleGenerator {
                 discovered_models: &catalog_data.discovered,
                 curation: &catalog_data.curation,
             };
-            let (harness, model, reasoning_effort) = resolve_derivation_target(
+            let targets = resolve_derivation_targets(
                 &store,
                 &catalog_ctx,
-                override_target.as_ref(),
+                role_entries.as_deref(),
                 conv.id,
                 &blocks,
             )?;
             let prompt = build_title_prompt(&prose);
             Ok(PreparedTitleDerivation {
-                request: TitleDeriveRequest {
-                    conversation_id: conv.id,
-                    project_id,
-                    harness,
-                    model,
-                    reasoning_effort,
-                    prompt,
-                    require_warm_vm: false,
-                },
+                conversation_id: conv.id,
+                project_id,
+                targets,
+                prompt,
+                require_warm_vm: false,
                 source_block_id,
                 tail_block_id,
                 latest_title_block_id: latest_title_block_id(&blocks),
@@ -1052,31 +1116,138 @@ struct TitleCatalogContext<'a> {
     curation: &'a ModelCurationConfig,
 }
 
-fn is_title_model_permitted(
-    allowed_models: &[CatalogModel],
-    curation: &ModelCurationConfig,
+fn effort_for_title_model_core(
+    models: &[CatalogModel],
     harness: &HarnessId,
     model_id: &str,
-) -> bool {
-    if allowed_models
-        .iter()
-        .any(|candidate| candidate.harness == *harness && candidate.id == model_id)
-    {
-        return true;
-    }
-    if curation.is_explicitly_disabled(harness, model_id) {
-        return false;
-    }
-    !curation.enforce_allowlist || curation.is_explicitly_enabled(harness, model_id)
+) -> ReasoningEffort {
+    wire_to_effort(effort_for_title_model(models, harness, model_id))
+        .unwrap_or(ReasoningEffort::None)
 }
 
-fn resolve_derivation_target(
+fn resolve_conversation_title_target(
     store: &SqliteStore,
     catalog: &TitleCatalogContext<'_>,
-    override_target: Option<&TitleGenerationOverride>,
     conv_id: ConversationId,
     blocks: &[Block],
-) -> Result<(HarnessId, String, ReasoningEffortLevel), TitleRegenerateError> {
+) -> Result<Option<ResolvedRoleTarget>, TitleRegenerateError> {
+    if let Some(active) = active_conversation_config(blocks) {
+        let effort =
+            effort_for_title_model_core(catalog.allowed_models, &active.harness, &active.model);
+        return Ok(Some(ResolvedRoleTarget {
+            harness: active.harness,
+            model_id: active.model,
+            reasoning_effort: effort,
+        }));
+    }
+    if let Some(session) = store
+        .get_manager_session(conv_id)
+        .map_err(TitleRegenerateError::Store)?
+        && let Some((model, effort)) =
+            select_title_model_and_effort(catalog.allowed_models, &session.harness, None)
+    {
+        return Ok(Some(ResolvedRoleTarget {
+            harness: session.harness,
+            model_id: model,
+            reasoning_effort: wire_to_effort(effort).unwrap_or(ReasoningEffort::None),
+        }));
+    }
+    Ok(None)
+}
+
+fn map_skipped_title_chain_error(
+    skipped: &[RoleSkipReason],
+    curation: &ModelCurationConfig,
+    allowed_models: &[CatalogModel],
+) -> TitleRegenerateError {
+    for reason in skipped {
+        match reason {
+            RoleSkipReason::HarnessConsentRequired {
+                harness,
+                display_name,
+            } => {
+                return TitleRegenerateError::HarnessConsentRequired {
+                    harness: harness.clone(),
+                    display_name: display_name.clone(),
+                };
+            }
+            RoleSkipReason::UnknownHarness { .. } => {
+                return TitleRegenerateError::InvalidSelection(
+                    CatalogSelectionError::UnknownHarness,
+                );
+            }
+            RoleSkipReason::ModelNotAllowed { .. } => {
+                let err = if curation.enforce_allowlist && allowed_models.is_empty() {
+                    CatalogSelectionError::AllowlistEmpty
+                } else {
+                    CatalogSelectionError::ModelNotAllowed
+                };
+                return TitleRegenerateError::InvalidSelection(err);
+            }
+            RoleSkipReason::NoConversationTarget => {}
+        }
+    }
+    let err = if curation.enforce_allowlist && allowed_models.is_empty() {
+        CatalogSelectionError::AllowlistEmpty
+    } else {
+        CatalogSelectionError::ModelNotAllowed
+    };
+    TitleRegenerateError::InvalidSelection(err)
+}
+
+fn resolve_derivation_targets(
+    store: &SqliteStore,
+    catalog: &TitleCatalogContext<'_>,
+    role_entries: Option<&[RoleModelEntry]>,
+    conv_id: ConversationId,
+    blocks: &[Block],
+) -> Result<Vec<ResolvedRoleTarget>, TitleRegenerateError> {
+    if let Some(entries) = role_entries
+        && !entries.is_empty()
+    {
+        let conv_target = resolve_conversation_title_target(store, catalog, conv_id, blocks)?;
+        let role_ctx = RoleResolutionContext {
+            harnesses: catalog.harnesses,
+            allowed: catalog.allowed,
+            allowed_models: catalog.allowed_models,
+            curation: catalog.curation,
+        };
+        let chain = resolve_role_chain(
+            ModelRole::TitleGeneration,
+            &role_ctx,
+            entries,
+            conv_target.as_ref(),
+        );
+        if !chain.candidates.is_empty() {
+            return Ok(chain.candidates);
+        }
+        let allows_same = entries
+            .iter()
+            .any(|entry| matches!(entry, RoleModelEntry::SameAsConversation));
+        if !allows_same {
+            return Err(map_skipped_title_chain_error(
+                &chain.skipped,
+                catalog.curation,
+                catalog.allowed_models,
+            ));
+        }
+        debug!(
+            conversation_id = conv_id.as_i64(),
+            skipped = chain.skipped.len(),
+            "title generation role preference entries are unavailable; falling back to conversation target"
+        );
+    }
+
+    let fallback = resolve_default_conversation_title_target(store, catalog, conv_id, blocks)?;
+    Ok(vec![fallback])
+}
+
+fn resolve_default_conversation_title_target(
+    store: &SqliteStore,
+    catalog: &TitleCatalogContext<'_>,
+    conv_id: ConversationId,
+    blocks: &[Block],
+) -> Result<ResolvedRoleTarget, TitleRegenerateError> {
     let harnesses = catalog.harnesses;
     let allowed = catalog.allowed;
     let allowed_models = catalog.allowed_models;
@@ -1087,46 +1258,28 @@ fn resolve_derivation_target(
         uncurated_models: catalog.discovered_models,
         curation,
     };
-    if let Some(override_target) = override_target {
-        if harnesses.is_registered(&override_target.harness)
-            && allowed.contains(&override_target.harness)
-            && is_title_model_permitted(
-                allowed_models,
-                curation,
-                &override_target.harness,
-                &override_target.model,
-            )
-        {
-            let effort = effort_for_title_model(
-                allowed_models,
-                &override_target.harness,
-                &override_target.model,
-            );
-            return Ok((
-                override_target.harness.clone(),
-                override_target.model.clone(),
-                effort,
-            ));
-        }
-        debug!(
-            conversation_id = conv_id.as_i64(),
-            harness = override_target.harness.as_str(),
-            model = override_target.model.as_str(),
-            "title generation override harness or model is unavailable; falling back to conversation model"
-        );
-    }
 
     if let Some(active) = active_conversation_config(blocks) {
         ensure_manager_harness_allowed(harnesses, allowed, &active.harness)
             .map_err(map_service_error)?;
-        if is_title_model_permitted(allowed_models, curation, &active.harness, &active.model) {
-            let effort = effort_for_title_model(allowed_models, &active.harness, &active.model);
-            return Ok((active.harness, active.model, effort));
+        if is_model_permitted_by_curation(allowed_models, curation, &active.harness, &active.model)
+        {
+            let effort =
+                effort_for_title_model_core(allowed_models, &active.harness, &active.model);
+            return Ok(ResolvedRoleTarget {
+                harness: active.harness,
+                model_id: active.model,
+                reasoning_effort: effort,
+            });
         }
         if let Some((model, effort)) =
             select_title_model_and_effort(allowed_models, &active.harness, None)
         {
-            return Ok((active.harness, model, effort));
+            return Ok(ResolvedRoleTarget {
+                harness: active.harness,
+                model_id: model,
+                reasoning_effort: wire_to_effort(effort).unwrap_or(ReasoningEffort::None),
+            });
         }
         debug!(
             conversation_id = conv_id.as_i64(),
@@ -1145,7 +1298,11 @@ fn resolve_derivation_target(
         if let Some((model, effort)) =
             select_title_model_and_effort(allowed_models, &session.harness, None)
         {
-            return Ok((session.harness, model, effort));
+            return Ok(ResolvedRoleTarget {
+                harness: session.harness,
+                model_id: model,
+                reasoning_effort: wire_to_effort(effort).unwrap_or(ReasoningEffort::None),
+            });
         }
     }
 
@@ -1153,8 +1310,12 @@ fn resolve_derivation_target(
         .map_err(TitleRegenerateError::InvalidSelection)?;
     ensure_manager_harness_allowed(harnesses, allowed, &fallback.harness)
         .map_err(map_service_error)?;
-    let effort = effort_for_title_model(allowed_models, &fallback.harness, &fallback.model);
-    Ok((fallback.harness, fallback.model, effort))
+    let effort = effort_for_title_model_core(allowed_models, &fallback.harness, &fallback.model);
+    Ok(ResolvedRoleTarget {
+        harness: fallback.harness,
+        model_id: fallback.model,
+        reasoning_effort: effort,
+    })
 }
 
 fn map_service_error(err: ConversationServiceError) -> TitleRegenerateError {

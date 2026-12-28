@@ -186,7 +186,6 @@ fn App() -> impl IntoView {
     let (board_rev, set_board_rev) = signal(1_u64);
     let (ledger_rev, set_ledger_rev) = signal(1_u64);
     let (catalog_rev, set_catalog_rev) = signal(1_u64);
-    let (title_settings_rev, set_title_settings_rev) = signal(1_u64);
     let (hostdo_rev, set_hostdo_rev) = signal(1_u64);
     let (voice_rev, set_voice_rev) = signal(1_u64);
     let (schedules_rev, set_schedules_rev) = signal(1_u64);
@@ -227,7 +226,6 @@ fn App() -> impl IntoView {
             board: set_board_rev,
             ledger: set_ledger_rev,
             catalog: set_catalog_rev,
-            title_settings: set_title_settings_rev,
             hostdo: set_hostdo_rev,
             voice: set_voice_rev,
             schedules: set_schedules_rev,
@@ -848,7 +846,6 @@ fn App() -> impl IntoView {
         access,
         access_rev,
         catalog_rev,
-        title_settings_rev,
         projects: recent_projects,
         theme,
         set_theme,
@@ -1008,9 +1005,9 @@ fn App() -> impl IntoView {
             <div
                 class=move || {
                     if sidepane.is_open() {
-                        "sidepane-stage-spacer is-open"
+                        "hidden md:block flex-none pointer-events-none w-[calc(var(--sidepane-w)+var(--sidepane-gap))] motion-safe:transition-[width] motion-safe:duration-200 motion-safe:ease-[cubic-bezier(0.2,0.8,0.2,1)]"
                     } else {
-                        "sidepane-stage-spacer"
+                        "hidden md:block flex-none pointer-events-none w-0 motion-safe:transition-[width] motion-safe:duration-200 motion-safe:ease-[cubic-bezier(0.2,0.8,0.2,1)]"
                     }
                 }
                 aria-hidden="true"
@@ -1128,7 +1125,7 @@ fn WorkspaceStagePlaceholder(
                             <div class="flex justify-end">
                                 <button
                                     type="button"
-                                    class="bs-settings-btn"
+                                    class="inline-flex items-center justify-center gap-1.5 h-[30px] px-[11px] rounded-[8px] text-[12.4px] font-[540] text-text-strong bg-surface-hi cursor-pointer shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] hover:enabled:bg-active disabled:opacity-45 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 motion-safe:transition-[background-color,opacity] motion-safe:duration-[140ms] motion-safe:ease-[ease]"
                                     on:click=move |_| retry.run(())
                                 >
                                     "Retry"

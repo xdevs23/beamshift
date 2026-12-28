@@ -110,6 +110,9 @@ pub(in crate::manager) enum EffortDialTone {
     Peak,
 }
 
+const EFFORT_DIAL_OFF_CLASS: &str = "relative w-[14px] h-[14px] rounded-full flex-none bg-transparent border-[1.5px] border-dashed border-bar-track";
+const EFFORT_DIAL_ACTIVE_BASE: &str = "relative w-[14px] h-[14px] rounded-full flex-none bg-[conic-gradient(from_0deg,var(--dial-color,var(--text))_calc(var(--dial-pct,0)*1%),var(--bar-track)_0)] [-webkit-mask:radial-gradient(farthest-side,transparent_calc(100%_-_2.3px),#000_calc(100%_-_2.1px))] [mask:radial-gradient(farthest-side,transparent_calc(100%_-_2.3px),#000_calc(100%_-_2.1px))]";
+
 impl EffortDialTone {
     const fn as_str(self) -> &'static str {
         match self {
@@ -119,6 +122,17 @@ impl EffortDialTone {
             Self::Info => "info",
             Self::Review => "review",
             Self::Peak => "peak",
+        }
+    }
+
+    const fn color_var_class(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Subtle => Some("[--dial-color:var(--text-muted)]"),
+            Self::Neutral => Some("[--dial-color:var(--text)]"),
+            Self::Info => Some("[--dial-color:var(--info)]"),
+            Self::Review => Some("[--dial-color:var(--review)]"),
+            Self::Peak => Some("[--dial-color:var(--warn)]"),
         }
     }
 }
@@ -199,9 +213,13 @@ pub(in crate::manager) fn effort_dial_spec(
 #[component]
 pub fn EffortMeter(spec: EffortDialSpec) -> impl IntoView {
     let style = format!("--dial-pct: {};", spec.fill_pct);
+    let class = match spec.tone.color_var_class() {
+        Some(color_cls) => format!("{EFFORT_DIAL_ACTIVE_BASE} {color_cls}"),
+        None => EFFORT_DIAL_OFF_CLASS.to_owned(),
+    };
     view! {
         <span
-            class="bs-effort-dial"
+            class=class
             data-tone=spec.tone.as_str()
             style=style
             aria-hidden="true"

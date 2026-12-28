@@ -66,7 +66,7 @@ pub(super) fn ChatListView(props: ChatListProps) -> impl IntoView {
     let is_empty = Memo::new(move |_| props.grouped_tree.with(Vec::is_empty));
 
     view! {
-        <div class="pm-dock-list flex-1 min-h-0 overflow-y-auto px-2 pt-0.5 pb-[26px]" role="list">
+        <div class="flex-1 min-h-0 overflow-y-auto px-2 pt-0.5 pb-[26px] [scrollbar-width:thin] [scrollbar-color:var(--dock-border-strong)_transparent]" role="list">
             <Show
                 when=move || !is_empty.get()
                 fallback=move || {
@@ -325,15 +325,14 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
     });
 
     let show_hover_actions = Memo::new(move |_| !props.is_mobile || props.mobile_edit_mode.get());
+    let force_actions_visible = Memo::new(move |_| {
+        (props.is_mobile && props.mobile_edit_mode.get())
+            || (show_hover_actions.get() && restoring_focus.get())
+    });
 
     let row_cls = move || {
-        let actions_cls = if show_hover_actions.get() {
-            "pm-actions-enabled"
-        } else {
-            ""
-        };
-        let restore_cls = if restoring_focus.get() {
-            "pm-restoring-focus"
+        let group_cls = if show_hover_actions.get() {
+            "group/chat-row"
         } else {
             ""
         };
@@ -353,7 +352,7 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
             "items-center gap-2"
         };
         let base = format!(
-            "pm-chat-row relative flex-1 min-w-0 {pad_cls} my-[1px] rounded-[9px] flex {layout_cls} text-left transition-[background-color,box-shadow] duration-[120ms] {busy_cls}"
+            "relative flex-1 min-w-0 {pad_cls} my-[1px] rounded-[9px] flex {layout_cls} text-left transition-[background-color,box-shadow] duration-[120ms] {busy_cls}"
         );
         let state_cls = if is_confirming.get() {
             "bg-danger-bg shadow-[inset_0_0_0_1px_var(--danger-ring)]"
@@ -362,7 +361,7 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
         } else {
             "hover:bg-dock-hover"
         };
-        format!("{base} {actions_cls} {restore_cls} {state_cls}")
+        format!("{group_cls} {base} {state_cls}")
     };
 
     let name_cls = move || {
@@ -602,7 +601,15 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
                         when=move || is_confirming.get()
                         fallback=move || {
                             view! {
-                                <span class="pm-chat-meta inline-flex items-center gap-[5px] flex-none text-[11.5px] text-text-faint tabular-nums">
+                                <span class=move || {
+                                    if force_actions_visible.get() {
+                                        "hidden items-center gap-[5px] flex-none text-[11.5px] text-text-faint tabular-nums"
+                                    } else if show_hover_actions.get() {
+                                        "inline-flex group-hover/chat-row:hidden group-focus-within/chat-row:hidden items-center gap-[5px] flex-none text-[11.5px] text-text-faint tabular-nums"
+                                    } else {
+                                        "inline-flex items-center gap-[5px] flex-none text-[11.5px] text-text-faint tabular-nums"
+                                    }
+                                }>
                                     <Show
                                         when=move || is_running.get()
                                         fallback=move || {
@@ -631,7 +638,13 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
                                 </span>
 
                                 <Show when=move || show_hover_actions.get()>
-                                    <span class="pm-row-actions items-center gap-0.5 flex-none">
+                                    <span class=move || {
+                                        if force_actions_visible.get() {
+                                            "inline-flex items-center gap-0.5 flex-none"
+                                        } else {
+                                            "hidden group-hover/chat-row:inline-flex group-focus-within/chat-row:inline-flex items-center gap-0.5 flex-none"
+                                        }
+                                    }>
                                         <button
                                             node_ref=rename_trigger_ref
                                             type="button"

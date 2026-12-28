@@ -1,0 +1,235 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+
+@layer components {
+  .bs-glass-chassis {
+    @apply rounded-[14px] overflow-hidden;
+    --scroll-fade-bg: var(--dock-fill-solid);
+    background: linear-gradient(180deg, var(--dock-top) 0%, var(--dock-fill) 100%);
+    backdrop-filter: blur(28px);
+    -webkit-backdrop-filter: blur(28px);
+    box-shadow:
+      inset 0 1px 0 0 var(--dock-specular),
+      inset 0 0 0 1px var(--dock-border),
+      0 18px 44px -22px var(--shade);
+  }
+
+  .bs-glass-sheet {
+    @apply rounded-[14px] bg-glass-sheet backdrop-blur-2xl;
+    --scroll-fade-bg: var(--glass-sheet-solid);
+    box-shadow:
+      inset 0 1px 0 0 var(--specular),
+      inset 0 0 0 1px var(--border),
+      0 22px 54px -18px var(--shade);
+  }
+
+  .bs-top-aux-slot {
+    position: relative;
+    min-width: 0;
+    align-self: stretch;
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    padding-right: 54px;
+    container-type: inline-size;
+    container-name: top-aux;
+    pointer-events: none;
+  }
+
+  .bs-aux-capsule {
+    pointer-events: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    max-width: 100%;
+    padding: 4px;
+    border-radius: 11.5px;
+    background: color-mix(in oklch, var(--dock-fill) 74%, var(--canvas-deep) 14%);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    box-shadow:
+      inset 0 1px 0 0 color-mix(in oklch, var(--dock-specular) 70%, transparent),
+      inset 0 0 0 1px var(--border),
+      0 10px 26px -18px var(--shade);
+  }
+
+
+  @container top-aux (max-width: 124px) {
+    .bs-aux-capsule:has([data-git-trigger]) {
+      position: absolute;
+      top: calc(100% + 8px);
+      right: 0;
+      width: max-content;
+      max-width: calc(100vw - 32px);
+    }
+    .bs-top-aux-slot.has-sidepane .bs-aux-capsule:has([data-git-trigger]) {
+      right: calc(var(--sidepane-w) + var(--sidepane-gap));
+    }
+  }
+
+  @container top-aux (max-width: 88px) {
+    .bs-aux-capsule:not(:has([data-git-trigger])) {
+      position: absolute;
+      top: calc(100% + 8px);
+      right: 0;
+      width: max-content;
+      max-width: calc(100vw - 32px);
+    }
+    .bs-top-aux-slot.has-sidepane .bs-aux-capsule:not(:has([data-git-trigger])) {
+      right: calc(var(--sidepane-w) + var(--sidepane-gap));
+    }
+  }
+
+
+  .bs-shimmer-live {
+    background: linear-gradient(
+      95deg,
+      var(--text-muted) 0%,
+      var(--text-muted) 39%,
+      var(--text-strong) 50%,
+      var(--text-muted) 61%,
+      var(--text-muted) 100%
+    );
+    background-size: 240% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    animation: bs-shimmer-sweep 4s ease-in-out infinite;
+  }
+
+  .bs-progress-rail {
+    --rail-tone: var(--info);
+    @apply relative w-full h-[1.5px] bg-divider overflow-hidden;
+  }
+  .bs-progress-rail.is-review {
+    --rail-tone: var(--review);
+  }
+  .bs-progress-rail.is-strip {
+    @apply absolute left-2.5 right-2.5 bottom-[1.5px] h-[1px] w-auto rounded-full pointer-events-none;
+    background-color: color-mix(in oklch, var(--rail-tone) 16%, transparent);
+  }
+  .bs-progress-rail:empty::after {
+    content: "";
+  }
+  .bs-progress-fill,
+  .bs-progress-rail:empty::after {
+    display: block;
+    height: 100%;
+    width: var(--progress, 0%);
+    background: linear-gradient(
+      90deg,
+      color-mix(in oklch, var(--rail-tone) 45%, transparent),
+      var(--rail-tone)
+    );
+    transition: width 260ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  .bs-progress-rail.is-indeterminate .bs-progress-fill,
+  .bs-progress-rail.is-indeterminate:empty::after {
+    width: 58%;
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      color-mix(in oklch, var(--rail-tone) 32%, transparent) 24%,
+      color-mix(in oklch, var(--rail-tone) 82%, transparent) 50%,
+      color-mix(in oklch, var(--rail-tone) 32%, transparent) 76%,
+      transparent 100%
+    );
+    animation: bs-rail-sweep 3.6s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+  }
+
+  .bs-scroll-well {
+    @apply relative flex flex-col min-h-0;
+  }
+  .bs-scroll-inner {
+    @apply overflow-y-auto overscroll-contain min-h-0;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
+  }
+  .bs-scroll-inner[data-scroll-fade="true"],
+  .bs-scroll-well[data-scroll-fade="true"]:not(:has(> .bs-scroll-fade)) > .bs-scroll-inner {
+    -webkit-mask-image: linear-gradient(to bottom, black 0, black calc(100% - 24px), transparent 100%);
+    mask-image: linear-gradient(to bottom, black 0, black calc(100% - 24px), transparent 100%);
+  }
+  .bs-scroll-fade {
+    @apply pointer-events-none absolute inset-x-0 bottom-0 h-6 opacity-[0.94] transition-opacity duration-150;
+    background: linear-gradient(to bottom, transparent, var(--scroll-fade-bg, var(--dock-fill-solid)));
+  }
+  .bs-scroll-fade[data-scroll-fade="false"],
+  .bs-scroll-well[data-scroll-fade="false"] > .bs-scroll-fade,
+  .bs-scroll-fade.is-hidden {
+    opacity: 0;
+  }
+
+
+  .css-spinner {
+    display: inline-block;
+    width: 14px;
+    height: 14px;
+    flex: none;
+    border-radius: 9999px;
+    background: currentColor;
+    pointer-events: none;
+    -webkit-mask-image:
+      radial-gradient(
+        farthest-side,
+        transparent calc(100% - 2.35px),
+        #000 calc(100% - 1.65px),
+        #000 calc(100% - 0.45px),
+        transparent 100%
+      ),
+      conic-gradient(
+        from var(--spinner-cutout-angle),
+        transparent 0deg 82deg,
+        #000 92deg 350deg,
+        transparent 360deg
+      );
+    -webkit-mask-composite: source-in;
+    mask-image:
+      radial-gradient(
+        farthest-side,
+        transparent calc(100% - 2.35px),
+        #000 calc(100% - 1.65px),
+        #000 calc(100% - 0.45px),
+        transparent 100%
+      ),
+      conic-gradient(
+        from var(--spinner-cutout-angle),
+        transparent 0deg 82deg,
+        #000 92deg 350deg,
+        transparent 360deg
+      );
+    mask-composite: intersect;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .css-spinner {
+      animation: spinner-cutout-sweep var(--spinner-duration, 0.85s) linear infinite;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .bs-rim-card,
+    .bs-rim-card::before,
+    .bs-rim-card::after,
+    .bs-rim-row,
+    .bs-rim-row::before,
+    .bs-rim-left,
+    .bs-rim-left::before,
+    .bs-scroll-fade,
+    .bs-progress-fill,
+    .bs-progress-rail:empty::after {
+      transition: none !important;
+    }
+    .bs-shimmer-live {
+      animation: none;
+      background: none;
+      color: var(--text-muted);
+    }
+    .bs-progress-rail.is-indeterminate .bs-progress-fill,
+    .bs-progress-rail.is-indeterminate:empty::after {
+      animation: none;
+      width: 100%;
+      opacity: 0.4;
+    }
+  }
+}

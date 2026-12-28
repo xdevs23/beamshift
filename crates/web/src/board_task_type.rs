@@ -10,6 +10,12 @@ use crate::dom_events::update_rim_pointer;
 use crate::horizontal_pill_strip::HorizontalPillStrip;
 use crate::icons::{IconBug, IconFlaskConical, IconListTodo, IconSparkles, IconWrench};
 
+const TYPE_BADGE_BASE: &str = "inline-flex items-center gap-1 h-5 rounded-[6px] text-[11px] font-[580] whitespace-nowrap flex-none";
+
+const TYPE_CHIP_BASE: &str = "flex-none h-8 px-2.5 rounded-lg inline-flex items-center gap-1.5 text-[12.5px] font-[520] whitespace-nowrap bg-[color-mix(in_oklch,var(--lane-cell)_80%,transparent)] shadow-[inset_0_0_0_1px_var(--border)] cursor-pointer transition-[background-color,color,box-shadow] duration-[120ms] ease-[ease] focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+
+const TYPE_CHIP_IDLE: &str = "text-text-muted hover:bg-hover hover:text-text-strong";
+
 #[must_use]
 pub const fn task_type_icon_color_class(task_type: TaskTypeWire) -> &'static str {
     match task_type {
@@ -18,6 +24,59 @@ pub const fn task_type_icon_color_class(task_type: TaskTypeWire) -> &'static str
         TaskTypeWire::Todo | TaskTypeWire::Unknown => "text-type-todo",
         TaskTypeWire::Chore => "text-type-chore",
         TaskTypeWire::Research => "text-type-research",
+    }
+}
+
+#[must_use]
+const fn task_type_chip_icon_class(task_type: TaskTypeWire) -> &'static str {
+    match task_type {
+        TaskTypeWire::Bug => "!w-[13px] !h-[13px] text-type-bug",
+        TaskTypeWire::Feature => "!w-[13px] !h-[13px] text-type-feature",
+        TaskTypeWire::Todo | TaskTypeWire::Unknown => "!w-[13px] !h-[13px] text-type-todo",
+        TaskTypeWire::Chore => "!w-[13px] !h-[13px] text-type-chore",
+        TaskTypeWire::Research => "!w-[13px] !h-[13px] text-type-research",
+    }
+}
+
+#[must_use]
+const fn task_type_badge_tone_class(task_type: TaskTypeWire) -> &'static str {
+    match task_type {
+        TaskTypeWire::Bug => {
+            "bg-[linear-gradient(180deg,color-mix(in_oklch,var(--type-bug)_15%,transparent)_0%,color-mix(in_oklch,var(--type-bug)_9%,transparent)_100%)] text-type-bug shadow-[inset_0_1px_0_0_color-mix(in_oklch,var(--type-bug)_34%,var(--rim-specular)_12%),inset_0_0_0_1px_var(--type-bug-ring)]"
+        }
+        TaskTypeWire::Feature => {
+            "bg-[linear-gradient(180deg,color-mix(in_oklch,var(--type-feature)_15%,transparent)_0%,color-mix(in_oklch,var(--type-feature)_9%,transparent)_100%)] text-type-feature shadow-[inset_0_1px_0_0_color-mix(in_oklch,var(--type-feature)_34%,var(--rim-specular)_12%),inset_0_0_0_1px_var(--type-feature-ring)]"
+        }
+        TaskTypeWire::Chore => {
+            "bg-[linear-gradient(180deg,color-mix(in_oklch,var(--type-chore)_15%,transparent)_0%,color-mix(in_oklch,var(--type-chore)_9%,transparent)_100%)] text-type-chore shadow-[inset_0_1px_0_0_color-mix(in_oklch,var(--type-chore)_34%,var(--rim-specular)_12%),inset_0_0_0_1px_var(--type-chore-ring)]"
+        }
+        TaskTypeWire::Research => {
+            "bg-[linear-gradient(180deg,color-mix(in_oklch,var(--type-research)_15%,transparent)_0%,color-mix(in_oklch,var(--type-research)_9%,transparent)_100%)] text-type-research shadow-[inset_0_1px_0_0_color-mix(in_oklch,var(--type-research)_34%,var(--rim-specular)_12%),inset_0_0_0_1px_var(--type-research-ring)]"
+        }
+        TaskTypeWire::Todo | TaskTypeWire::Unknown => {
+            "bg-type-todo-bg text-type-todo shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)]"
+        }
+    }
+}
+
+#[must_use]
+const fn task_type_chip_active_class(task_type: TaskTypeWire) -> &'static str {
+    match task_type {
+        TaskTypeWire::Bug => {
+            "bg-type-bug-bg text-type-bug font-semibold shadow-[inset_0_0_0_1px_var(--type-bug-ring)]"
+        }
+        TaskTypeWire::Feature => {
+            "bg-type-feature-bg text-type-feature font-semibold shadow-[inset_0_0_0_1px_var(--type-feature-ring)]"
+        }
+        TaskTypeWire::Todo | TaskTypeWire::Unknown => {
+            "bg-surface-hi text-text-strong font-semibold shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)]"
+        }
+        TaskTypeWire::Chore => {
+            "bg-type-chore-bg text-type-chore font-semibold shadow-[inset_0_0_0_1px_var(--type-chore-ring)]"
+        }
+        TaskTypeWire::Research => {
+            "bg-type-research-bg text-type-research font-semibold shadow-[inset_0_0_0_1px_var(--type-research-ring)]"
+        }
     }
 }
 
@@ -105,15 +164,21 @@ pub fn TaskTypeBadge(
     #[prop(default = true)] collapsible: bool,
 ) -> impl IntoView {
     let label = task_type.display_label();
-    let class = if collapsible {
-        "board-type-badge is-collapsible"
+    let tone = task_type_badge_tone_class(task_type);
+    let pad = if collapsible {
+        "px-[6.5px] @max-[190px]:px-[4.5px]"
     } else {
-        "board-type-badge"
+        "px-[6.5px]"
+    };
+    let label_class = if collapsible {
+        "@max-[190px]:hidden"
+    } else {
+        ""
     };
     view! {
-        <span class=class data-type=task_type.as_str() title=label>
+        <span class=format!("{TYPE_BADGE_BASE} {pad} {tone}") data-type=task_type.as_str() title=label>
             <TaskTypeIcon task_type=task_type class="!w-3 !h-3" />
-            <span class="board-type-badge-label">{label}</span>
+            <span class=label_class>{label}</span>
         </span>
     }
 }
@@ -155,11 +220,18 @@ pub fn TaskTypeFilterBar(
         <HorizontalPillStrip
             role="group"
             aria_label="Filter by task type"
-            class="board-type-filter-bar pt-0.5 pb-2.5 px-[2px] max-md:pt-0 max-md:pb-2 max-md:px-0"
+            class="pt-0.5 pb-2.5 px-[2px] max-md:pt-0 max-md:pb-2 max-md:px-0"
         >
             <button
                 type="button"
-                class="board-type-chip"
+                class=move || {
+                    let state = if type_filter.get() == TypeFilter::All {
+                        "bg-active text-text-strong font-semibold shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)]"
+                    } else {
+                        TYPE_CHIP_IDLE
+                    };
+                    format!("{TYPE_CHIP_BASE} max-md:h-9 max-md:px-[11px] max-md:text-[12.8px] {state}")
+                }
                 aria-pressed=move || if type_filter.get() == TypeFilter::All { "true" } else { "false" }
                 on:click=move |_| type_filter.set(TypeFilter::All)
             >
@@ -170,15 +242,24 @@ pub fn TaskTypeFilterBar(
             </button>
             {TaskTypeWire::ALL.into_iter().map(|task_type| {
                 let label = task_type.display_label();
+                let icon_class = task_type_chip_icon_class(task_type);
+                let active_class = task_type_chip_active_class(task_type);
                 view! {
                     <button
                         type="button"
-                        class="board-type-chip"
+                        class=move || {
+                            let state = if type_filter.get() == TypeFilter::Only(task_type) {
+                                active_class
+                            } else {
+                                TYPE_CHIP_IDLE
+                            };
+                            format!("{TYPE_CHIP_BASE} max-md:h-9 max-md:px-[11px] max-md:text-[12.8px] {state}")
+                        }
                         data-type=task_type.as_str()
                         aria-pressed=move || if type_filter.get() == TypeFilter::Only(task_type) { "true" } else { "false" }
                         on:click=move |_| type_filter.update(|active| *active = active.toggle(task_type))
                     >
-                        <TaskTypeIcon task_type=task_type class="!w-[13px] !h-[13px] board-type-chip-ico" />
+                        <TaskTypeIcon task_type=task_type class=icon_class />
                         <span>{label}</span>
                         <span class="text-[11px] font-semibold opacity-80 tabular-nums">
                             {move || counts.get().count_for(task_type)}
@@ -206,16 +287,25 @@ pub fn TaskTypePicker(
             <HorizontalPillStrip
                 role="radiogroup"
                 aria_labelledby=label_id
-                class="board-type-picker pt-[1px] px-[1px] pb-[2px]"
+                class="pt-[1px] px-[1px] pb-[2px]"
             >
                 {TaskTypeWire::ALL.into_iter().map(|task_type| {
                     let label = task_type.display_label();
+                    let icon_class = task_type_chip_icon_class(task_type);
+                    let active_class = task_type_chip_active_class(task_type);
                     view! {
                         <button
                             type="button"
                             role="radio"
                             disabled=move || read_only.get()
-                            class="board-type-chip disabled:cursor-default disabled:opacity-80"
+                            class=move || {
+                                let state = if current.get() == task_type {
+                                    active_class
+                                } else {
+                                    TYPE_CHIP_IDLE
+                                };
+                                format!("{TYPE_CHIP_BASE} max-md:h-10 max-md:px-3 max-md:text-[13px] disabled:cursor-default disabled:opacity-80 {state}")
+                            }
                             data-type=task_type.as_str()
                             aria-checked=move || if current.get() == task_type { "true" } else { "false" }
                             on:click=move |_| {
@@ -224,7 +314,7 @@ pub fn TaskTypePicker(
                                 }
                             }
                         >
-                            <TaskTypeIcon task_type=task_type class="!w-[13px] !h-[13px] board-type-chip-ico" />
+                            <TaskTypeIcon task_type=task_type class=icon_class />
                             <span>{label}</span>
                         </button>
                     }

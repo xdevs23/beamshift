@@ -929,7 +929,7 @@ fn AuthDialogHeader(
                         {title}
                     </h2>
                     {move || provider.get().map(|provider_name| view! {
-                        <span class="bs-gauge-pill is-warn">{provider_name}</span>
+                        <span class="inline-flex flex-none items-center justify-center whitespace-nowrap h-[18px] min-w-5 px-[5.5px] rounded-[5.5px] font-mono text-[11px] font-[560] tabular-nums text-warn bg-warn-bg shadow-[inset_0_0_0_1px_var(--warn-ring)]">{provider_name}</span>
                     })}
                 </div>
                 <p class="mt-1 text-[13px] text-text-muted leading-[1.45]">

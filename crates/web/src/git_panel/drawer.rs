@@ -27,6 +27,31 @@ use super::model::{
 
 const MOBILE_DRAWER_BREAKPOINT_PX: f64 = 820.0;
 
+const DRAWER_BASE_CLASS: &str = "bs-glass-sheet fixed top-3 right-3 bottom-16 !rounded-[16px] flex flex-col overflow-hidden motion-safe:transition-[width] motion-safe:duration-[190ms] motion-safe:ease-[cubic-bezier(0.2,0.8,0.2,1)] motion-reduce:transition-none max-[820px]:top-[calc(var(--mobile-top-bar-h)+6px)] max-[820px]:right-2 max-[820px]:left-2 max-[820px]:bottom-[calc(8px+env(safe-area-inset-bottom,0px))] max-[820px]:w-auto !shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong),0_28px_72px_-18px_var(--shade)] focus:outline-none";
+
+const SEARCH_FIELD_CLASS: &str = "inline-flex items-center gap-1.5 w-full h-[28px] px-2.5 max-md:min-h-11 max-md:h-auto [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:h-auto rounded-[7px] bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--border)] focus-within:shadow-[inset_0_0_0_1px_var(--focus)] motion-safe:transition-shadow motion-safe:duration-150 motion-reduce:transition-none";
+
+const SEARCH_INPUT_CLASS: &str = "flex-1 min-w-0 bg-transparent border-0 text-[12px] max-md:text-[16px] [@media(pointer:coarse)]:text-[16px] text-text-strong placeholder:text-text-faint outline-none";
+
+const GAUGE_PILL_BASE: &str = "ml-auto inline-flex flex-none items-center justify-center whitespace-nowrap h-[18px] min-w-5 px-[5.5px] rounded-[5.5px] font-mono text-[11px] font-[560] tabular-nums";
+
+const fn gauge_pill_class(group: GitFileGroupWire) -> &'static str {
+    match group {
+        GitFileGroupWire::Conflict => {
+            "text-danger-text bg-danger-bg shadow-[inset_0_0_0_1px_var(--danger-ring)]"
+        }
+        GitFileGroupWire::Staged => {
+            "text-done bg-live-bg shadow-[inset_0_0_0_1px_var(--live-ring)]"
+        }
+        GitFileGroupWire::Unstaged => {
+            "text-info bg-info-bg shadow-[inset_0_0_0_1px_var(--info-ring)]"
+        }
+        GitFileGroupWire::Untracked | GitFileGroupWire::Unknown => {
+            "text-text-muted bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--border)]"
+        }
+    }
+}
+
 fn is_mobile_viewport() -> bool {
     web_sys::window()
         .and_then(|win| win.inner_width().ok())
@@ -62,6 +87,13 @@ pub fn GitDrawer(ctx: GitPanelCtx) -> impl IntoView {
         close_btn_ref,
     );
 
+    let is_compact = Memo::new(move |_| {
+        let has_files = ctx
+            .status
+            .with(|s| s.as_ref().is_some_and(|st| st.total_changed_files() > 0));
+        !(has_files && ctx.selected_file.with(Option::is_some))
+    });
+
     view! {
         <Show when=move || is_open.get()>
             <div
@@ -75,26 +107,19 @@ pub fn GitDrawer(ctx: GitPanelCtx) -> impl IntoView {
                     aria-label="Git status and diff panel"
                     tabindex="-1"
                     class=move || {
-                        let has_files = ctx
-                            .status
-                            .with(|s| s.as_ref().is_some_and(|st| st.total_changed_files() > 0));
-                        let has_selection = has_files && ctx.selected_file.with(Option::is_some);
-                        let compact_cls = if has_selection { "" } else { "is-compact" };
-                        let mobile_cls = if has_selection && ctx.mobile_showing_diff.get() {
-                            "is-mobile-diff"
+                        let width_cls = if is_compact.get() {
+                            "w-[min(450px,calc(100vw-24px))]"
                         } else {
-                            ""
+                            "w-[min(1040px,calc(100vw-24px))]"
                         };
-                        format!(
-                            "bs-glass-sheet bs-git-drawer {compact_cls} {mobile_cls} !shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong),0_28px_72px_-18px_var(--shade)] focus:outline-none"
-                        )
+                        format!("{DRAWER_BASE_CLASS} {width_cls}")
                     }
                     on:click=move |event| event.stop_propagation()
                 >
-                    <GitDrawerHeader ctx=ctx close_btn_ref=close_btn_ref />
+                    <GitDrawerHeader ctx=ctx close_btn_ref=close_btn_ref is_compact=is_compact />
                     <GitSyncProgressRail ctx=ctx />
                     <GitDrawerBanners ctx=ctx />
-                    <GitDrawerBody ctx=ctx />
+                    <GitDrawerBody ctx=ctx is_compact=is_compact />
                 </aside>
             </div>
         </Show>
@@ -116,7 +141,11 @@ fn render_header_icon(status: Option<&GitStatusResponse>, icon_cls: &'static str
 }
 
 #[component]
-fn GitDrawerHeader(ctx: GitPanelCtx, close_btn_ref: NodeRef<html::Button>) -> impl IntoView {
+fn GitDrawerHeader(
+    ctx: GitPanelCtx,
+    close_btn_ref: NodeRef<html::Button>,
+    is_compact: Memo<bool>,
+) -> impl IntoView {
     let controls = Memo::new(move |_| {
         ctx.status.with(|status| {
             let loading = ctx.status_loading.get();
@@ -126,15 +155,28 @@ fn GitDrawerHeader(ctx: GitPanelCtx, close_btn_ref: NodeRef<html::Button>) -> im
     });
 
     view! {
-        <header class="bs-git-head px-4 py-3 flex items-center justify-between gap-3 flex-none min-w-0">
-            <GitDrawerHeaderIdentity ctx=ctx />
+        <header class=move || {
+            if is_compact.get() {
+                "px-4 py-3 flex items-center justify-between gap-3 gap-y-[10px] flex-wrap flex-none min-w-0"
+            } else {
+                "px-4 py-3 flex items-center justify-between gap-3 flex-none min-w-0"
+            }
+        }>
+            <GitDrawerHeaderIdentity ctx=ctx is_compact=is_compact />
 
-            <div class="bs-git-actions inline-flex items-center gap-1.5 flex-none">
+            <div class=move || {
+                if is_compact.get() {
+                    "order-3 w-full grid grid-cols-3 gap-1.5 flex-none"
+                } else {
+                    "inline-flex items-center gap-1.5 flex-none"
+                }
+            }>
                 <SyncActionButton
                     action=GitSyncAction::Fetch
                     availability=Memo::new(move |_| controls.get().fetch)
                     in_flight=ctx.sync_in_flight
                     count=Memo::new(|_| 0_u32)
+                    is_compact=is_compact
                     on_sync=ctx.actions().sync
                 />
                 <SyncActionButton
@@ -149,6 +191,7 @@ fn GitDrawerHeader(ctx: GitPanelCtx, close_btn_ref: NodeRef<html::Button>) -> im
                                 .map_or(0, |r| r.head.behind())
                         })
                     })
+                    is_compact=is_compact
                     on_sync=ctx.actions().sync
                 />
                 <SyncActionButton
@@ -163,11 +206,18 @@ fn GitDrawerHeader(ctx: GitPanelCtx, close_btn_ref: NodeRef<html::Button>) -> im
                                 .map_or(0, |r| r.head.ahead())
                         })
                     })
+                    is_compact=is_compact
                     on_sync=ctx.actions().sync
                 />
             </div>
 
-            <div class="bs-git-head-end inline-flex items-center gap-1 flex-none">
+            <div class=move || {
+                if is_compact.get() {
+                    "order-2 inline-flex items-center gap-1 flex-none"
+                } else {
+                    "inline-flex items-center gap-1 flex-none"
+                }
+            }>
                 <button
                     type="button"
                     class="w-[30px] h-[30px] rounded-[8px] grid place-items-center text-text-muted hover:bg-hover hover:text-text-strong disabled:opacity-45 flex-none cursor-pointer disabled:cursor-default transition-colors focus-visible:outline-2 focus-visible:outline-focus"
@@ -194,7 +244,7 @@ fn GitDrawerHeader(ctx: GitPanelCtx, close_btn_ref: NodeRef<html::Button>) -> im
 }
 
 #[component]
-fn GitDrawerHeaderIdentity(ctx: GitPanelCtx) -> impl IntoView {
+fn GitDrawerHeaderIdentity(ctx: GitPanelCtx, is_compact: Memo<bool>) -> impl IntoView {
     let clock_active =
         Memo::new(move |_| ctx.drawer_open.get() && ctx.last_sync.with(Option::is_some));
     let now_ms = use_live_clock(clock_active);
@@ -205,7 +255,13 @@ fn GitDrawerHeaderIdentity(ctx: GitPanelCtx) -> impl IntoView {
     });
 
     view! {
-        <div class="bs-git-head-left flex flex-col gap-0.5 min-w-0 flex-1">
+        <div class=move || {
+            if is_compact.get() {
+                "order-1 flex-[1_1_200px] flex flex-col gap-0.5 min-w-0"
+            } else {
+                "flex flex-col gap-0.5 min-w-0 flex-1"
+            }
+        }>
             {move || {
                 let status = ctx.status.get();
                 let in_flight = ctx.sync_in_flight.get();
@@ -303,6 +359,7 @@ fn SyncActionButton(
     availability: Memo<SyncActionAvailability>,
     in_flight: RwSignal<Option<GitSyncAction>>,
     count: Memo<u32>,
+    is_compact: Memo<bool>,
     on_sync: Callback<GitSyncAction>,
 ) -> impl IntoView {
     let is_active = Memo::new(move |_| in_flight.get() == Some(action));
@@ -329,8 +386,13 @@ fn SyncActionButton(
                 } else {
                     "disabled:opacity-40"
                 };
+                let justify_cls = if is_compact.get() {
+                    " justify-center"
+                } else {
+                    ""
+                };
                 format!(
-                    "bs-rim-card bs-git-sync-btn h-[30px] max-md:h-[34px] px-2.5 !rounded-[8px] inline-flex items-center gap-1.5 text-[12px] font-medium text-text hover:enabled:text-text-strong whitespace-nowrap tabular-nums cursor-pointer disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus {active_cls}"
+                    "bs-rim-card h-[30px] max-md:h-[34px] px-2.5 !rounded-[8px] inline-flex items-center{justify_cls} gap-1.5 text-[12px] font-medium text-text hover:enabled:text-text-strong whitespace-nowrap tabular-nums cursor-pointer disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus {active_cls}"
                 )
             }
             on:pointermove=move |event| update_rim_pointer(&event)
@@ -504,7 +566,7 @@ fn InlineBanner(
 }
 
 #[component]
-fn GitDrawerBody(ctx: GitPanelCtx) -> impl IntoView {
+fn GitDrawerBody(ctx: GitPanelCtx, is_compact: Memo<bool>) -> impl IntoView {
     let has_status = Memo::new(move |_| ctx.status.with(Option::is_some));
     let is_git_repo = Memo::new(move |_| {
         ctx.status
@@ -550,7 +612,7 @@ fn GitDrawerBody(ctx: GitPanelCtx) -> impl IntoView {
             </Show>
 
             <Show when=move || has_status.get() && is_git_repo.get() && total_files.get() != 0>
-                <GitFileRail ctx=ctx />
+                <GitFileRail ctx=ctx is_compact=is_compact />
                 <Show when=move || ctx.selected_file.with(Option::is_some)>
                     <GitDiffPane ctx=ctx />
                 </Show>
@@ -584,7 +646,7 @@ fn CleanRepoEmptyState(ctx: GitPanelCtx) -> impl IntoView {
 }
 
 #[component]
-fn GitFileRail(ctx: GitPanelCtx) -> impl IntoView {
+fn GitFileRail(ctx: GitPanelCtx, is_compact: Memo<bool>) -> impl IntoView {
     let well_ref = NodeRef::<html::Div>::new();
     let scroller_ref = NodeRef::<html::Div>::new();
     let total_files = Memo::new(move |_| {
@@ -601,7 +663,19 @@ fn GitFileRail(ctx: GitPanelCtx) -> impl IntoView {
     });
 
     view! {
-        <div class="bs-git-file-rail">
+        <div class=move || {
+            let size_cls = if is_compact.get() {
+                "w-full border-r-0"
+            } else {
+                "w-[304px] border-r border-divider max-[820px]:w-full max-[820px]:border-r-0"
+            };
+            let mobile_hidden_cls = if !is_compact.get() && ctx.mobile_showing_diff.get() {
+                " max-[820px]:hidden"
+            } else {
+                ""
+            };
+            format!("flex-none flex flex-col min-h-0 {size_cls}{mobile_hidden_cls}")
+        }>
             <div class="px-2.5 pt-2.5 pb-2 flex flex-col gap-2 flex-none">
                 <div class="px-0.5 flex items-center justify-between gap-2 text-[11.6px] text-text-muted tabular-nums">
                     <span>{move || format_changed_files_summary(total_files.get())}</span>
@@ -625,11 +699,11 @@ fn GitFileRail(ctx: GitPanelCtx) -> impl IntoView {
                 </div>
 
                 <Show when=move || should_show_file_filter(total_files.get())>
-                    <label class="bs-search-field w-full [@media(min-width:768px)_and_(pointer:fine)]:h-[28px] [@media(min-width:768px)_and_(pointer:fine)]:px-2.5">
+                    <label class=SEARCH_FIELD_CLASS>
                         <IconSearch class="!w-3.5 !h-3.5 text-text-faint flex-none" />
                         <input
                             type="text"
-                            class="flex-1 min-w-0"
+                            class=SEARCH_INPUT_CLASS
                             placeholder="Filter files…"
                             aria-label="Filter changed files"
                             autocomplete="off"
@@ -762,12 +836,7 @@ fn GitFileGroupSection(
             "text-text-muted"
         }
     };
-    let pill_cls = match group {
-        GitFileGroupWire::Conflict => "bs-gauge-pill is-danger",
-        GitFileGroupWire::Staged => "bs-gauge-pill is-done",
-        GitFileGroupWire::Unstaged => "bs-gauge-pill is-info",
-        GitFileGroupWire::Untracked | GitFileGroupWire::Unknown => "bs-gauge-pill",
-    };
+    let pill_tone_cls = gauge_pill_class(group);
 
     view! {
         <Show when=move || !files.with(Vec::is_empty)>
@@ -796,7 +865,7 @@ fn GitFileGroupSection(
                         <IconChevronDown class="!w-3 !h-3" />
                     </span>
                     <span>{group_label(group)}</span>
-                    <span class=format!("ml-auto {pill_cls}")>{move || files.with(Vec::len)}</span>
+                    <span class=format!("{GAUGE_PILL_BASE} {pill_tone_cls}")>{move || files.with(Vec::len)}</span>
                 </button>
 
                 <Show when=move || !is_collapsed.get()>

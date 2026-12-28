@@ -21,6 +21,7 @@ use super::model::{
     SupervisionNavTarget, format_agent_status, format_harness_model, navigation_target_for_agent,
     resolve_agent_title, subagent_indent_style,
 };
+use super::{GAUGE_PILL_NEUTRAL, GAUGE_PILL_WARN};
 
 #[component]
 pub(super) fn PendingApprovalsSection(
@@ -36,7 +37,7 @@ pub(super) fn PendingApprovalsSection(
                     <h2 class="font-display text-[13.5px] font-semibold tracking-[-0.01em] text-text-strong truncate">
                         "Pending approvals"
                     </h2>
-                    <span class="bs-gauge-pill is-warn">{move || approvals.with(Vec::len)}</span>
+                    <span class=GAUGE_PILL_WARN>{move || approvals.with(Vec::len)}</span>
                 </div>
                 <button
                     type="button"
@@ -80,7 +81,7 @@ pub(super) fn SupervisionAgentsSection(
                     <h2 class="font-display text-[13.5px] font-semibold tracking-[-0.01em] text-text-strong">
                         "Agents"
                     </h2>
-                    <span class="bs-gauge-pill">{move || agent_ids.with(Vec::len)}</span>
+                    <span class=GAUGE_PILL_NEUTRAL>{move || agent_ids.with(Vec::len)}</span>
                 </div>
             </Show>
             <div class="flex flex-col gap-2.5">

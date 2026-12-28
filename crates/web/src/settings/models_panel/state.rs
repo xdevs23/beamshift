@@ -2,13 +2,18 @@
 
 use beamshift_contracts::{
     CuratedModelEntryDto, DeleteCustomModelRequest, DeleteDiscoveredModelOverrideRequest,
-    HarnessId, ModelsSettingsHarnessDto, ModelsSettingsResponse, UpdateCustomModelRequest,
-    UpdateDiscoveredModelRequest, UpdateModelsPolicyRequest, UpsertCustomModelRequest,
+    HarnessId, ModelRoleDefaultDto, ModelRoleWire, ModelsSettingsHarnessDto,
+    ModelsSettingsResponse, RoleModelEntryWire, UpdateCustomModelRequest,
+    UpdateDiscoveredModelRequest, UpdateModelRoleDefaultRequest, UpdateModelsPolicyRequest,
+    UpsertCustomModelRequest,
 };
 use leptos::prelude::*;
+use wasm_bindgen::JsCast;
+use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api;
+use crate::drawer_shell::COPY_FEEDBACK_MS;
 use crate::settings::{SettingsCtx, SettingsPopover, flash_saved_indicator};
 
 use super::logic::{
@@ -16,6 +21,7 @@ use super::logic::{
     ModelsPanelEscapeAction, build_toggle_custom_request, reconcile_open_form_after_snapshot,
     resolve_models_panel_escape,
 };
+use super::role_defaults::RoleDragState;
 
 #[derive(Clone, Copy)]
 struct ModelsPanelData {
@@ -29,6 +35,11 @@ struct ModelsPanelData {
     enforce_allowlist: RwSignal<bool>,
     harnesses: RwSignal<Vec<ModelsSettingsHarnessDto>>,
     models: RwSignal<Vec<CuratedModelEntryDto>>,
+    role_defaults: RwSignal<Vec<ModelRoleDefaultDto>>,
+    expanded_role: RwSignal<Option<ModelRoleWire>>,
+    role_saved_hint: RwSignal<Option<(ModelRoleWire, u64)>>,
+    role_saved_seq: RwSignal<u64>,
+    role_drag: RwSignal<Option<RoleDragState>>,
     harness_filter: RwSignal<HarnessFilter>,
     search_query: RwSignal<String>,
     form: RwSignal<Option<CustomModelFormDraft>>,
@@ -57,6 +68,11 @@ impl ModelsPanelState {
             enforce_allowlist: RwSignal::new(false),
             harnesses: RwSignal::new(Vec::new()),
             models: RwSignal::new(Vec::new()),
+            role_defaults: RwSignal::new(Vec::new()),
+            expanded_role: RwSignal::new(None),
+            role_saved_hint: RwSignal::new(None),
+            role_saved_seq: RwSignal::new(0_u64),
+            role_drag: RwSignal::new(None),
             harness_filter: RwSignal::new(HarnessFilter::All),
             search_query: RwSignal::new(String::new()),
             form: RwSignal::new(None),
@@ -107,6 +123,36 @@ impl ModelsPanelState {
 
     pub(super) fn models(self) -> RwSignal<Vec<CuratedModelEntryDto>> {
         self.0.with_value(|d| d.models)
+    }
+
+    pub(super) fn role_defaults(self) -> RwSignal<Vec<ModelRoleDefaultDto>> {
+        self.0.with_value(|d| d.role_defaults)
+    }
+
+    pub(super) fn expanded_role(self) -> RwSignal<Option<ModelRoleWire>> {
+        self.0.with_value(|d| d.expanded_role)
+    }
+
+    pub(super) fn role_saved_hint(self) -> Signal<Option<ModelRoleWire>> {
+        let hint = self.0.with_value(|d| d.role_saved_hint);
+        Signal::derive(move || hint.get().map(|(role, _)| role))
+    }
+
+    pub(super) fn role_drag(self) -> RwSignal<Option<RoleDragState>> {
+        self.0.with_value(|d| d.role_drag)
+    }
+
+    pub(super) fn find_role_default(self, role: ModelRoleWire) -> Option<ModelRoleDefaultDto> {
+        self.role_defaults()
+            .with(|list| list.iter().find(|item| item.role == role).cloned())
+    }
+
+    pub(super) fn find_role_default_untracked(
+        self,
+        role: ModelRoleWire,
+    ) -> Option<ModelRoleDefaultDto> {
+        self.role_defaults()
+            .with_untracked(|list| list.iter().find(|item| item.role == role).cloned())
     }
 
     pub(super) fn harness_filter(self) -> RwSignal<HarnessFilter> {
@@ -225,7 +271,44 @@ impl ModelsPanelState {
         self.form()
             .update(|form| reconcile_open_form_after_snapshot(form, &response.models));
         self.models().set(response.models);
+        self.role_defaults().set(response.role_defaults);
         self.has_loaded().set(true);
+    }
+
+    fn bump_req_seq(self) {
+        self.0
+            .with_value(|d| d.req_seq)
+            .update(|seq| *seq = seq.wrapping_add(1));
+    }
+
+    pub(super) fn save_role_default(self, role: ModelRoleWire, entries: Vec<RoleModelEntryWire>) {
+        if !self.can_manage().get_untracked() || self.mutating().get_untracked() {
+            return;
+        }
+        self.error().set(None);
+        self.confirm_delete().set(None);
+        self.bump_req_seq();
+        self.mutating().set(true);
+        let payload = UpdateModelRoleDefaultRequest { entries };
+        let saved_hint = self.0.with_value(|d| d.role_saved_hint);
+        let saved_seq = self.0.with_value(|d| d.role_saved_seq);
+        spawn_local(async move {
+            let outcome = api::update_model_role_default(role, &payload).await;
+            if !self.mutating().is_disposed() {
+                self.mutating().set(false);
+            }
+            match outcome {
+                Ok(response) => {
+                    self.apply_snapshot(response);
+                    flash_role_saved_indicator(saved_hint, saved_seq, role);
+                }
+                Err(err) => {
+                    if !self.error().is_disposed() {
+                        self.error().set(Some(err.to_string()));
+                    }
+                }
+            }
+        });
     }
 
     pub(super) fn setup_loader(self) {
@@ -543,5 +626,31 @@ impl ModelsPanelState {
                 }
             }
         });
+    }
+}
+
+fn flash_role_saved_indicator(
+    signal: RwSignal<Option<(ModelRoleWire, u64)>>,
+    seq_signal: RwSignal<u64>,
+    role: ModelRoleWire,
+) {
+    if signal.is_disposed() || seq_signal.is_disposed() {
+        return;
+    }
+    let next_seq = seq_signal.get_untracked().wrapping_add(1);
+    seq_signal.set(next_seq);
+    signal.set(Some((role, next_seq)));
+    if let Some(window) = web_sys::window() {
+        let clear = Closure::once_into_js(move || {
+            if !signal.is_disposed() && signal.get_untracked() == Some((role, next_seq)) {
+                signal.set(None);
+            }
+        });
+        if let Err(err) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+            clear.unchecked_ref(),
+            COPY_FEEDBACK_MS,
+        ) {
+            web_sys::console::warn_2(&"role saved hint clear timer failed".into(), &err);
+        }
     }
 }

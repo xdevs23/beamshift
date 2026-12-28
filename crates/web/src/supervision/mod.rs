@@ -392,6 +392,23 @@ fn SupervisionBody(
     }
 }
 
+const GAUGE_PILL_BASE: &str = "inline-flex flex-none items-center justify-center whitespace-nowrap h-[18px] min-w-5 px-[5.5px] rounded-[5.5px] font-mono text-[11px] font-[560] tabular-nums";
+
+pub(super) const GAUGE_PILL_NEUTRAL: &str = "inline-flex flex-none items-center justify-center whitespace-nowrap h-[18px] min-w-5 px-[5.5px] rounded-[5.5px] font-mono text-[11px] font-[560] tabular-nums text-text-muted bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--border)]";
+
+pub(super) const GAUGE_PILL_WARN: &str = "inline-flex flex-none items-center justify-center whitespace-nowrap h-[18px] min-w-5 px-[5.5px] rounded-[5.5px] font-mono text-[11px] font-[560] tabular-nums text-warn bg-warn-bg shadow-[inset_0_0_0_1px_var(--warn-ring)]";
+
+const GAUGE_TONE_NEUTRAL: &str =
+    "text-text-muted bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--border)]";
+const GAUGE_TONE_INFO: &str = "text-info bg-info-bg shadow-[inset_0_0_0_1px_var(--info-ring)]";
+const GAUGE_TONE_WARN: &str = "text-warn bg-warn-bg shadow-[inset_0_0_0_1px_var(--warn-ring)]";
+
+const SEG_BTN_BASE: &str = "inline-flex items-center gap-1.5 h-[26px] px-[9px] rounded-[7.5px] text-[12px] whitespace-nowrap cursor-pointer transition-[background-color,color,box-shadow] duration-150 motion-reduce:transition-none focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 max-md:min-h-11 max-md:h-auto max-md:px-3 max-md:text-[12.5px] [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:h-auto [@media(pointer:coarse)]:px-3 [@media(pointer:coarse)]:text-[12.5px]";
+
+const SEG_BTN_ACTIVE: &str = "bg-dock-active text-text-strong font-[580] shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--dock-active-ring)]";
+
+const SEG_BTN_IDLE: &str = "font-medium text-text-muted hover:text-text-strong hover:bg-dock-hover";
+
 #[component]
 fn SupervisionHeader(
     filter: ReadSignal<SupervisionFilter>,
@@ -419,14 +436,14 @@ fn SupervisionHeader(
                 </div>
             </div>
 
-            <div class="bs-seg-well flex-none" role="tablist" aria-label="Agent filter">
+            <div class="inline-flex items-center gap-0.5 p-[3px] rounded-[10px] bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--border)] flex-none" role="tablist" aria-label="Agent filter">
                 <FilterTabButton
                     target=SupervisionFilter::All
                     label="All"
                     filter=filter
                     set_filter=set_filter
                     count=Signal::derive(move || counts.get().all)
-                    pill_tone=Signal::stored("")
+                    pill_tone=Signal::stored(GAUGE_TONE_NEUTRAL)
                 />
                 <FilterTabButton
                     target=SupervisionFilter::Active
@@ -436,9 +453,9 @@ fn SupervisionHeader(
                     count=Signal::derive(move || counts.get().active)
                     pill_tone=Signal::derive(move || {
                         if counts.get().active > 0 {
-                            "is-info"
+                            GAUGE_TONE_INFO
                         } else {
-                            ""
+                            GAUGE_TONE_NEUTRAL
                         }
                     })
                 />
@@ -451,9 +468,9 @@ fn SupervisionHeader(
                         count=Signal::derive(move || counts.get().approvals)
                         pill_tone=Signal::derive(move || {
                             if counts.get().approvals > 0 {
-                                "is-warn"
+                                GAUGE_TONE_WARN
                             } else {
-                                ""
+                                GAUGE_TONE_NEUTRAL
                             }
                         })
                     />
@@ -476,19 +493,19 @@ fn FilterTabButton(
         <button
             type="button"
             role="tab"
-            class="bs-seg-btn"
+            class=move || {
+                let state = if filter.get() == target {
+                    SEG_BTN_ACTIVE
+                } else {
+                    SEG_BTN_IDLE
+                };
+                format!("{SEG_BTN_BASE} {state}")
+            }
             aria-selected=move || if filter.get() == target { "true" } else { "false" }
             on:click=move |_| set_filter.set(target)
         >
             <span>{label}</span>
-            <span class=move || {
-                let extra = pill_tone.get();
-                if extra.is_empty() {
-                    String::from("bs-gauge-pill")
-                } else {
-                    format!("bs-gauge-pill {extra}")
-                }
-            }>
+            <span class=move || format!("{GAUGE_PILL_BASE} {}", pill_tone.get())>
                 {move || count.get()}
             </span>
         </button>

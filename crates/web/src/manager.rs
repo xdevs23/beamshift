@@ -7435,7 +7435,7 @@ fn ScrollableThreadPane(
                                         view! {
                                             <div class="w-[min(780px,calc(100%-48px))] max-md:w-[calc(100%-24px)] mx-auto pt-4 pb-1">
                                                 <div
-                                                    class="bs-rim-left imported-banner"
+                                                    class="bs-rim-left inline-flex items-center gap-[7px] px-2.5 py-[5px] rounded-[8px] text-[12px] leading-[1.4] text-text"
                                                     data-tone=RimTone::Info.as_data_tone()
                                                     on:pointermove=move |event| {
                                                         crate::dom_events::update_rim_pointer(&event);

@@ -11,6 +11,7 @@ use beamshift_core::ledger::{
 };
 use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_core::model_curation::ModelCurationConfig;
+use beamshift_core::model_roles::{ModelRole, ModelRolesStore};
 use beamshift_core::project::{ProjectId, ProjectStore};
 use beamshift_core::worktree::WorktreeId;
 use beamshift_ledger::agency::{send_admissible, unresumed_interrupt};
@@ -26,6 +27,7 @@ use crate::manager_catalog::{
     validate_selection,
 };
 use crate::manager_records::stored_config_to_conversation_config;
+use crate::model_roles::{RoleResolutionContext, resolve_role_chain};
 
 pub(crate) const MAX_CAS_ATTEMPTS: usize = 8;
 pub(crate) const SERVER_SHUTTING_DOWN_DETAIL: &str = "server shutting down";
@@ -337,38 +339,79 @@ fn latest_allowed_scratch_config(
     Ok(Some(config))
 }
 
-pub(crate) fn resolve_initial_scratch_config(
+fn configured_orchestrator_candidates(
     store: &SqliteStore,
     catalog: &AllowedCatalog<'_>,
-    selection: &SelectionOverride,
-) -> Result<ConversationConfig, ConversationServiceError> {
-    validate_selection_override(catalog, selection)?;
-    let fallback = if selection.harness.is_none() && selection.model.is_none() {
-        latest_allowed_scratch_config(store, catalog)?
-    } else {
-        None
+) -> Result<Vec<ConversationConfig>, ConversationServiceError> {
+    let Some(entries) = store
+        .get_model_role_default(ModelRole::SessionOrchestrator)
+        .map_err(ConversationServiceError::Store)?
+    else {
+        return Ok(Vec::new());
     };
-    let selection_ctx = catalog.selection_ctx();
+    let role_ctx = RoleResolutionContext {
+        harnesses: catalog.harnesses,
+        allowed: catalog.allowed,
+        allowed_models: catalog.models,
+        curation: catalog.curation,
+    };
+    let chain = resolve_role_chain(ModelRole::SessionOrchestrator, &role_ctx, &entries, None);
+    Ok(chain
+        .candidates
+        .into_iter()
+        .map(|target| ConversationConfig {
+            harness: target.harness,
+            model: target.model_id,
+            reasoning_effort: target.reasoning_effort,
+        })
+        .collect())
+}
+
+fn resolve_from_fallback_candidates(
+    selection_ctx: &CatalogSelectionContext<'_>,
+    selection: &SelectionOverride,
+    candidates: &[ConversationConfig],
+) -> Result<ConversationConfig, ConversationServiceError> {
     let resolve_with = |existing: Option<&ConversationConfig>| {
         resolve_config(
-            &selection_ctx,
+            selection_ctx,
             existing,
             selection.harness.as_ref(),
             selection.model.as_deref(),
             selection.reasoning_effort,
         )
     };
-    let initial_config = match (fallback.as_ref(), resolve_with(fallback.as_ref())) {
-        (
-            Some(_),
+    for candidate in candidates {
+        match resolve_with(Some(candidate)) {
+            Ok(config) => return Ok(config),
             Err(
                 CatalogSelectionError::UnsupportedReasoningEffort
                 | CatalogSelectionError::ModelNotAllowed
                 | CatalogSelectionError::AllowlistEmpty,
-            ),
-        ) => resolve_with(None).map_err(ConversationServiceError::InvalidSelection)?,
-        (_, outcome) => outcome.map_err(ConversationServiceError::InvalidSelection)?,
-    };
+            ) => {}
+            Err(err) => return Err(ConversationServiceError::InvalidSelection(err)),
+        }
+    }
+    resolve_with(None).map_err(ConversationServiceError::InvalidSelection)
+}
+
+pub(crate) fn resolve_initial_scratch_config(
+    store: &SqliteStore,
+    catalog: &AllowedCatalog<'_>,
+    selection: &SelectionOverride,
+) -> Result<ConversationConfig, ConversationServiceError> {
+    validate_selection_override(catalog, selection)?;
+    let mut candidates = Vec::new();
+    if selection.harness.is_none() && selection.model.is_none() {
+        candidates = configured_orchestrator_candidates(store, catalog)?;
+        if candidates.is_empty()
+            && let Some(latest) = latest_allowed_scratch_config(store, catalog)?
+        {
+            candidates.push(latest);
+        }
+    }
+    let selection_ctx = catalog.selection_ctx();
+    let initial_config = resolve_from_fallback_candidates(&selection_ctx, selection, &candidates)?;
     ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &initial_config.harness)?;
     Ok(initial_config)
 }
@@ -397,32 +440,17 @@ pub(crate) fn resolve_initial_config(
     selection: &SelectionOverride,
 ) -> Result<ConversationConfig, ConversationServiceError> {
     validate_selection_override(catalog, selection)?;
-    let fallback = if selection.harness.is_none() && selection.model.is_none() {
-        latest_allowed_project_config(store, catalog, project_id, kind)?
-    } else {
-        None
-    };
+    let mut candidates = Vec::new();
+    if selection.harness.is_none() && selection.model.is_none() {
+        candidates = configured_orchestrator_candidates(store, catalog)?;
+        if candidates.is_empty()
+            && let Some(latest) = latest_allowed_project_config(store, catalog, project_id, kind)?
+        {
+            candidates.push(latest);
+        }
+    }
     let selection_ctx = catalog.selection_ctx();
-    let resolve_with = |existing: Option<&ConversationConfig>| {
-        resolve_config(
-            &selection_ctx,
-            existing,
-            selection.harness.as_ref(),
-            selection.model.as_deref(),
-            selection.reasoning_effort,
-        )
-    };
-    let initial_config = match (fallback.as_ref(), resolve_with(fallback.as_ref())) {
-        (
-            Some(_),
-            Err(
-                CatalogSelectionError::UnsupportedReasoningEffort
-                | CatalogSelectionError::ModelNotAllowed
-                | CatalogSelectionError::AllowlistEmpty,
-            ),
-        ) => resolve_with(None).map_err(ConversationServiceError::InvalidSelection)?,
-        (_, outcome) => outcome.map_err(ConversationServiceError::InvalidSelection)?,
-    };
+    let initial_config = resolve_from_fallback_candidates(&selection_ctx, selection, &candidates)?;
     ensure_manager_harness_allowed(catalog.harnesses, catalog.allowed, &initial_config.harness)?;
     Ok(initial_config)
 }

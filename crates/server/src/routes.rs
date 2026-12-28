@@ -76,7 +76,6 @@ use crate::task_sessions_api;
 use crate::term_ws;
 use crate::terminal_import_api;
 use crate::title_generator::TitleGenerator;
-use crate::title_settings_api;
 use crate::tls::TailscaleTlsState;
 use crate::vm_files::{self, VmFileBroker};
 use crate::voice_api;
@@ -191,7 +190,6 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         .merge(schedules_api::routes())
         .merge(access_api::routes())
         .merge(models_settings_api::routes())
-        .merge(title_settings_api::routes())
         .merge(harness_routes())
         .route("/api/tabs", get(api::list_tabs))
         .route("/api/tabs/{id}", delete(api::close_tab))

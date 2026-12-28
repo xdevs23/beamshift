@@ -36,6 +36,65 @@ use crate::settings::{
 use crate::styles::RimTone;
 use crate::tiles::{TileSize, project_tile};
 
+const SETTINGS_SPLIT: &str = "flex-auto min-h-0 flex overflow-hidden";
+const SETTINGS_SUBLIST: &str = "flex-none w-[clamp(248px,26vw,286px)] border-r border-divider flex flex-col min-h-0 max-[820px]:w-full max-[820px]:border-r-0";
+const SETTINGS_SUBLIST_MOBILE_HIDDEN: &str = "flex-none w-[clamp(248px,26vw,286px)] border-r border-divider flex flex-col min-h-0 max-[820px]:w-full max-[820px]:border-r-0 max-[820px]:hidden";
+const SETTINGS_SUBLIST_TOOLBAR: &str =
+    "flex-none p-2.5 border-b border-divider flex items-center justify-between gap-1.5";
+const SETTINGS_SUBLIST_ITEMS: &str = "bs-scroll-inner flex-auto min-h-0 overflow-y-auto overscroll-contain p-2 flex flex-col gap-[3px] [scrollbar-width:thin]";
+const SETTINGS_INLINE_CREATE: &str =
+    "py-2 px-2.5 border-b border-divider bg-dock-seg-well flex items-center gap-1.5";
+const SETTINGS_ITEM_ROW: &str = "bs-rim-row w-full py-[9px] px-2.5 rounded-[9px] flex flex-col gap-[3px] text-left cursor-pointer transition-[background-color,box-shadow] duration-[140ms] motion-reduce:transition-none hover:bg-dock-hover aria-[current=true]:bg-dock-active aria-[current=true]:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--dock-active-ring)] focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-[-2px]";
+const SETTINGS_ITEM_TOP: &str = "flex items-center justify-between gap-2";
+const SETTINGS_ITEM_TITLE: &str =
+    "inline-flex items-center gap-1.5 min-w-0 truncate text-[13px] font-[560] text-text-strong";
+const SETTINGS_ITEM_META: &str =
+    "flex items-center gap-1.5 text-[11.4px] text-text-muted tabular-nums";
+const SETTINGS_INSPECTOR: &str = "flex-auto min-w-0 min-h-0 flex flex-col overflow-hidden";
+const SETTINGS_INSPECTOR_MOBILE_HIDDEN: &str =
+    "flex-auto min-w-0 min-h-0 flex flex-col overflow-hidden max-[820px]:hidden";
+const SETTINGS_INSPECTOR_HEAD: &str = "flex-none py-3 px-4 border-b border-divider flex items-center justify-between gap-2.5 flex-wrap";
+const SETTINGS_INSPECTOR_BODY: &str = "bs-scroll-inner flex-auto min-h-0 overflow-y-auto overscroll-contain pt-3.5 px-[18px] pb-5 max-[820px]:pb-[calc(20px+env(safe-area-inset-bottom,0px))] flex flex-col gap-3 [scrollbar-width:thin] [&>*]:shrink-0";
+const SETTINGS_MOBILE_BACK: &str = "hidden max-[820px]:inline-flex items-center gap-1.5 h-[30px] pl-1.5 pr-2 rounded-[7px] text-[12.2px] font-[540] text-text-muted self-start cursor-pointer transition-[background-color,color] duration-[140ms] motion-reduce:transition-none hover:bg-dock-hover hover:text-text-strong";
+const SETTINGS_BTN_COMPACT: &str = "inline-flex items-center justify-center gap-1.5 h-7 px-[9px] rounded-lg text-[12px] font-[540] text-text-strong bg-surface-hi cursor-pointer shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] transition-[background-color,opacity] duration-[140ms] motion-reduce:transition-none enabled:hover:bg-active disabled:opacity-45 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+const SETTINGS_BTN_BACK: &str = "inline-flex items-center justify-center gap-1.5 h-[30px] px-[9px] rounded-lg text-[12.4px] font-[540] text-text-strong bg-surface-hi cursor-pointer shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] transition-[background-color,opacity] duration-[140ms] motion-reduce:transition-none enabled:hover:bg-active disabled:opacity-45 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+const SETTINGS_BTN_PRIMARY_COMPACT: &str = "inline-flex items-center justify-center gap-1.5 h-7 px-2.5 rounded-lg text-[12px] font-semibold bg-brand text-on-brand cursor-pointer transition-opacity duration-[140ms] motion-reduce:transition-none enabled:hover:opacity-90 disabled:opacity-45 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+const SETTINGS_ICON_BTN_COMPACT: &str = "w-7 h-7 rounded-lg grid place-items-center text-text-muted cursor-pointer flex-none transition-[background-color,color] duration-[140ms] motion-reduce:transition-none hover:bg-dock-hover hover:text-text-strong focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+const SETTINGS_FIELD_INLINE: &str = "flex-1 min-w-0 h-7 px-2.5 rounded-lg border-0 bg-field text-text-strong text-[12.2px] shadow-[inset_0_0_0_1px_var(--border)] transition-shadow duration-[140ms] motion-reduce:transition-none placeholder:text-text-faint focus:outline-none focus:shadow-[inset_0_0_0_1px_var(--focus)]";
+const SETTINGS_MENU_OPT: &str = "w-full min-h-[30px] py-[5px] px-2 rounded-[7px] flex items-center gap-2 text-[12.4px] text-text text-left cursor-pointer transition-[background-color,color] duration-[120ms] motion-reduce:transition-none hover:bg-dock-hover hover:text-text-strong aria-selected:bg-dock-active aria-selected:text-text-strong aria-selected:font-[560]";
+const INLINE_EDIT_INPUT: &str = "min-w-0 flex-auto h-[30px] px-2 -ml-2 rounded-[7px] border-0 bg-transparent text-text-strong font-display text-[16px] font-semibold tracking-[-0.014em] transition-[background-color,box-shadow] duration-[130ms] motion-reduce:transition-none [&:hover:not(:read-only)]:bg-dock-hover [&:focus:not(:read-only)]:outline-none [&:focus:not(:read-only)]:bg-field [&:focus:not(:read-only)]:shadow-[inset_0_0_0_1px_var(--focus)] read-only:cursor-default";
+const SAVE_HINT_HIDDEN: &str = "text-[11.2px] text-done font-[540] whitespace-nowrap opacity-0 pointer-events-none transition-opacity duration-[160ms] motion-reduce:transition-none";
+const SAVE_HINT_SHOWN: &str = "text-[11.2px] text-done font-[540] whitespace-nowrap opacity-100 pointer-events-none transition-opacity duration-[160ms] motion-reduce:transition-none";
+const GAUGE_PILL: &str = "inline-flex flex-none items-center justify-center whitespace-nowrap h-[18px] min-w-5 px-[5.5px] rounded-[5.5px] font-mono text-[11px] font-[560] tabular-nums text-text-muted bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--border)]";
+const GAUGE_PILL_DONE: &str = "inline-flex flex-none items-center justify-center whitespace-nowrap h-[18px] min-w-5 px-[5.5px] rounded-[5.5px] font-mono text-[11px] font-[560] tabular-nums text-done bg-live-bg shadow-[inset_0_0_0_1px_var(--live-ring)]";
+const GAUGE_PILL_INFO: &str = "inline-flex flex-none items-center justify-center whitespace-nowrap h-[18px] min-w-5 px-[5.5px] rounded-[5.5px] font-mono text-[11px] font-[560] tabular-nums text-info bg-info-bg shadow-[inset_0_0_0_1px_var(--info-ring)]";
+const SEG_WELL: &str = "inline-flex items-center gap-0.5 p-[3px] rounded-[10px] bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--border)]";
+const SEG_BTN: &str = "inline-flex items-center gap-1.5 h-[26px] px-[9px] rounded-[7.5px] text-[12px] font-medium whitespace-nowrap text-text-muted cursor-pointer transition-[background-color,color,box-shadow] duration-150 motion-reduce:transition-none hover:text-text-strong hover:bg-dock-hover focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 aria-pressed:bg-dock-active aria-pressed:text-text-strong aria-pressed:font-[580] aria-pressed:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--dock-active-ring)] max-md:min-h-11 max-md:h-auto max-md:px-3 max-md:text-[12.5px] [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:h-auto [@media(pointer:coarse)]:px-3 [@media(pointer:coarse)]:text-[12.5px]";
+const GHOST_DANGER: &str = "inline-flex items-center gap-1 h-[22px] px-[7px] rounded-[6px] text-[11.5px] font-[520] text-text-muted bg-transparent cursor-pointer transition-[background-color,color,box-shadow,opacity] duration-150 motion-reduce:transition-none hover:text-danger-text hover:bg-danger-bg hover:shadow-[inset_0_0_0_1px_var(--danger-ring)] focus-visible:text-danger-text focus-visible:bg-danger-bg focus-visible:shadow-[inset_0_0_0_1px_var(--danger-ring)] focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 disabled:opacity-45 disabled:cursor-default disabled:pointer-events-none [@media(hover:none)]:min-h-[30px] [@media(hover:none)]:px-2.5 [@media(hover:none)]:text-danger-text [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:min-h-[30px] [@media(pointer:coarse)]:px-2.5 [@media(pointer:coarse)]:text-danger-text [@media(pointer:coarse)]:opacity-100";
+const GHOST_DANGER_CONFIRMING: &str = "inline-flex items-center gap-1 h-[22px] px-[7px] rounded-[6px] text-[11.5px] font-semibold text-danger-text bg-danger-bg shadow-[inset_0_0_0_1px_var(--danger-ring)] cursor-pointer transition-[background-color,color,box-shadow,opacity] duration-150 motion-reduce:transition-none focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 disabled:opacity-45 disabled:cursor-default disabled:pointer-events-none [@media(hover:none)]:min-h-[30px] [@media(hover:none)]:px-2.5 [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:min-h-[30px] [@media(pointer:coarse)]:px-2.5 [@media(pointer:coarse)]:opacity-100";
+const PERM_TREE: &str = "flex flex-col gap-2.5";
+const NS_ROOT: &str = "rounded-[10px] bg-well shadow-[inset_0_0_0_1px_var(--border)] overflow-hidden has-[[data-settings-popover]]:overflow-visible has-[[data-settings-popover]]:relative has-[[data-settings-popover]]:z-30";
+const NS_ROOT_HEAD: &str = "w-full min-h-9 py-1.5 px-2.5 rounded-t-[10px] flex items-center gap-[7px] cursor-pointer bg-[color-mix(in_oklch,var(--surface)_58%,transparent)] border-b border-divider text-left transition-colors duration-[130ms] motion-reduce:transition-none hover:bg-dock-hover aria-[expanded=false]:rounded-[10px] aria-[expanded=false]:border-b-transparent";
+const NS_ROOT_BODY: &str = "flex flex-col pt-1.5 px-2 pb-2 gap-1.5";
+const NS_CHILD: &str = "rounded-lg bg-[color-mix(in_oklch,var(--surface)_44%,transparent)] shadow-[inset_0_0_0_1px_var(--border)] has-[[data-settings-popover]]:relative has-[[data-settings-popover]]:z-30";
+const NS_CHILD_HEAD: &str = "w-full min-h-[31px] py-1 px-2 flex items-center gap-1.5 cursor-pointer text-left rounded-lg transition-colors duration-[130ms] motion-reduce:transition-none hover:bg-dock-hover";
+const NS_CHILD_BODY: &str = "pt-0.5 px-1.5 pb-1.5 flex flex-col gap-0.5";
+const PERM_ROW: &str = "bs-rim-row flex flex-col gap-[5px] py-1.5 px-[7px] rounded-[7px] transition-colors duration-[120ms] motion-reduce:transition-none hover:bg-dock-hover has-[[data-settings-popover]]:overflow-visible has-[[data-settings-popover]]:z-30";
+const PERM_ROW_MAIN: &str = "flex items-center gap-[9px] min-w-0";
+const PERM_CHECK: &str = "w-[17px] h-[17px] rounded-[5px] flex-none grid place-items-center bg-field shadow-[inset_0_0_0_1px_var(--border-strong)] text-transparent cursor-pointer transition-[background-color,box-shadow,color] duration-[130ms] motion-reduce:transition-none aria-checked:bg-brand aria-checked:text-on-brand aria-checked:shadow-none disabled:cursor-default disabled:opacity-[0.72] focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+const PERM_CHECK_IMPLIED: &str = "w-[17px] h-[17px] rounded-[5px] flex-none grid place-items-center bg-info-bg text-info shadow-[inset_0_0_0_1px_var(--info-ring)] cursor-pointer transition-[background-color,box-shadow,color] duration-[130ms] motion-reduce:transition-none disabled:cursor-default disabled:opacity-[0.72] focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+const PERM_LABEL: &str =
+    "flex-auto min-w-0 flex flex-col gap-px text-[12.6px] font-[520] text-text-strong";
+const PERM_LABEL_MUTED: &str =
+    "flex-auto min-w-0 flex flex-col gap-px text-[12.6px] font-[520] text-text-muted";
+const PERM_IMPLIED_NOTE: &str = "inline-flex items-center gap-1 py-px px-1.5 rounded-[5px] text-[10.6px] font-[560] text-info bg-info-bg shadow-[inset_0_0_0_1px_var(--info-ring)] whitespace-nowrap";
+const PERM_SCOPES: &str = "pl-[26px] flex items-center flex-wrap gap-[5px]";
+const SCOPE_TAG: &str = "inline-flex items-center gap-[5px] h-[22px] pl-[7px] pr-1.5 rounded-[6px] text-[11.4px] font-[540] bg-dock-active text-text-strong shadow-[inset_0_0_0_1px_var(--border-strong)]";
+const SCOPE_TAG_IMPLIED: &str = "inline-flex items-center gap-[5px] h-[22px] pl-[7px] pr-1.5 rounded-[6px] text-[11.4px] font-[540] bg-info-bg text-info shadow-[inset_0_0_0_1px_var(--info-ring)]";
+const SCOPE_TAG_ALL: &str = "inline-flex items-center gap-[5px] h-[22px] pl-[7px] pr-1.5 rounded-[6px] text-[11.4px] font-[540] bg-live-bg text-done shadow-[inset_0_0_0_1px_var(--live-ring)]";
+const SCOPE_TAG_REMOVE: &str = "w-3.5 h-3.5 rounded grid place-items-center text-text-muted cursor-pointer hover:bg-danger-bg hover:text-danger-text";
+const SCOPE_ADD_BTN: &str = "inline-flex items-center gap-1 h-[22px] px-[7px] rounded-[6px] text-[11.2px] font-[520] text-text-muted bg-transparent cursor-pointer shadow-[inset_0_0_0_1px_var(--border)] transition-[background-color,color,box-shadow] duration-[120ms] motion-reduce:transition-none hover:bg-dock-hover hover:text-text-strong hover:shadow-[inset_0_0_0_1px_var(--border-strong)]";
+
 #[derive(Clone, Copy)]
 struct RolesPanelState {
     ctx: SettingsCtx,
@@ -121,15 +180,7 @@ pub(super) fn RolesPanel(ctx: SettingsCtx) -> impl IntoView {
     });
 
     view! {
-        <div
-            class=move || {
-                if ctx.mobile_detail_open.get() {
-                    "bs-settings-split is-mobile-detail"
-                } else {
-                    "bs-settings-split"
-                }
-            }
-        >
+        <div class=SETTINGS_SPLIT>
             <RolesSublist
                 state=state
                 can_write=can_write
@@ -138,7 +189,13 @@ pub(super) fn RolesPanel(ctx: SettingsCtx) -> impl IntoView {
                 schema=schema
             />
 
-            <div class="bs-settings-inspector is-split-detail">
+            <div class=move || {
+                if ctx.mobile_detail_open.get() {
+                    SETTINGS_INSPECTOR
+                } else {
+                    SETTINGS_INSPECTOR_MOBILE_HIDDEN
+                }
+            }>
                 {move || match (selected_role_id.get(), has_schema.get()) {
                     (Some(role_id), true) => view! {
                         <RoleInspector
@@ -218,13 +275,19 @@ fn RolesSublist(
     };
 
     view! {
-        <div class="bs-settings-sublist">
-            <div class="bs-settings-sublist-toolbar">
+        <div class=move || {
+            if ctx.mobile_detail_open.get() {
+                SETTINGS_SUBLIST_MOBILE_HIDDEN
+            } else {
+                SETTINGS_SUBLIST
+            }
+        }>
+            <div class=SETTINGS_SUBLIST_TOOLBAR>
                 <span class="text-[12.4px] font-semibold text-text-strong">"Roles"</span>
                 <Show when=move || can_write.get()>
                     <button
                         type="button"
-                        class="bs-settings-btn !h-7 !px-[9px] !text-[12px]"
+                        class=SETTINGS_BTN_COMPACT
                         on:click=move |_| {
                             ctx.confirm_action().set(None);
                             ctx.open_popover().set(SettingsPopover::None);
@@ -239,10 +302,10 @@ fn RolesSublist(
             </div>
 
             <Show when=move || new_role_open.get() && can_write.get()>
-                <div class="bs-settings-inline-create">
+                <div class=SETTINGS_INLINE_CREATE>
                     <input
                         type="text"
-                        class="bs-settings-field flex-1 min-w-0 !h-7 !text-[12.2px]"
+                        class=SETTINGS_FIELD_INLINE
                         placeholder="Role name"
                         aria-label="New role name"
                         disabled=move || state.mutating.get()
@@ -257,7 +320,7 @@ fn RolesSublist(
                     />
                     <button
                         type="button"
-                        class="bs-settings-btn-primary !h-7 !px-2.5 !text-[12px]"
+                        class=SETTINGS_BTN_PRIMARY_COMPACT
                         disabled=move || state.mutating.get() || new_role_name.with(|s| s.trim().is_empty())
                         on:click=move |_| submit_new_role()
                     >
@@ -265,7 +328,7 @@ fn RolesSublist(
                     </button>
                     <button
                         type="button"
-                        class="bs-settings-icon-btn !w-7 !h-7"
+                        class=SETTINGS_ICON_BTN_COMPACT
                         aria-label="Cancel new role"
                         on:click=move |_| {
                             new_role_open.set(false);
@@ -278,7 +341,7 @@ fn RolesSublist(
             </Show>
 
             <div class="bs-scroll-well">
-                <div class="bs-scroll-inner bs-settings-sublist-items">
+                <div class=SETTINGS_SUBLIST_ITEMS>
                     <Show when=move || ctx.roles_loading().get() && ctx.roles.with(Vec::is_empty)>
                         <div class="p-4 text-center text-[12.4px] bs-shimmer-live">
                             "Loading roles…"
@@ -343,7 +406,7 @@ fn RoleListRow(
     view! {
         <button
             type="button"
-            class="bs-rim-row bs-settings-item-row"
+            class=SETTINGS_ITEM_ROW
             data-tone=move || {
                 if is_immutable.get() {
                     RimTone::Neutral
@@ -362,8 +425,8 @@ fn RoleListRow(
                 state.error.set(None);
             }
         >
-            <div class="bs-settings-item-top">
-                <span class="bs-settings-item-title truncate" title=move || role_name.get()>
+            <div class=SETTINGS_ITEM_TOP>
+                <span class=SETTINGS_ITEM_TITLE title=move || role_name.get()>
                     {move || role_name.get()}
                 </span>
                 {move || if is_immutable.get() {
@@ -376,12 +439,12 @@ fn RoleListRow(
                     .into_any()
                 } else {
                     view! {
-                        <span class="bs-gauge-pill">{move || stats.get().2}</span>
+                        <span class=GAUGE_PILL>{move || stats.get().2}</span>
                     }
                     .into_any()
                 }}
             </div>
-            <div class="bs-settings-item-meta">
+            <div class=SETTINGS_ITEM_META>
                 <span class="truncate">
                     {move || {
                         let (direct, implied, total, schema_total) = stats.get();
@@ -570,10 +633,10 @@ fn RoleInspector(
     });
 
     view! {
-        <div class="bs-settings-mobile-back">
+        <div class=SETTINGS_MOBILE_BACK>
             <button
                 type="button"
-                class="bs-settings-btn !h-[30px] !px-[9px]"
+                class=SETTINGS_BTN_BACK
                 on:click=move |_| {
                     state.ctx.mobile_detail_open.set(false);
                     state.ctx.open_popover().set(SettingsPopover::None);
@@ -586,7 +649,7 @@ fn RoleInspector(
             <span class="truncate font-semibold text-text-strong">{move || role_title.get()}</span>
         </div>
 
-        <div class="bs-settings-inspector-head">
+        <div class=SETTINGS_INSPECTOR_HEAD>
             <div class="flex-1 min-w-0 flex flex-col gap-[3px]">
                 <div class="flex items-center gap-2 min-w-0">
                     <Show
@@ -605,7 +668,7 @@ fn RoleInspector(
                     >
                         <input
                             type="text"
-                            class="bs-inline-edit-input font-display text-[16px]"
+                            class=INLINE_EDIT_INPUT
                             aria-label="Role name"
                             disabled=move || state.mutating.get()
                             prop:value=move || name_draft.get()
@@ -621,9 +684,9 @@ fn RoleInspector(
                         />
                         <span class=move || {
                             if state.saved_role_id.get() == Some(role_id) {
-                                "bs-save-hint is-shown"
+                                SAVE_HINT_SHOWN
                             } else {
-                                "bs-save-hint"
+                                SAVE_HINT_HIDDEN
                             }
                         }>
                             "Saved"
@@ -645,12 +708,12 @@ fn RoleInspector(
             </div>
 
             <div class="flex items-center gap-1.5 flex-none flex-wrap">
-                <div class="bs-seg-well" role="group" aria-label="Filter permissions">
+                <div class=SEG_WELL role="group" aria-label="Filter permissions">
                     {PermTreeFilter::ALL.into_iter().map(|filter| {
                         view! {
                             <button
                                 type="button"
-                                class="bs-seg-btn"
+                                class=SEG_BTN
                                 aria-pressed=move || if state.perm_filter.get() == filter { "true" } else { "false" }
                                 on:click=move |_| state.perm_filter.set(filter)
                             >
@@ -665,9 +728,9 @@ fn RoleInspector(
                         type="button"
                         class=move || {
                             if is_confirm_delete.get() {
-                                "bs-ghost-danger is-confirming"
+                                GHOST_DANGER_CONFIRMING
                             } else {
-                                "bs-ghost-danger"
+                                GHOST_DANGER
                             }
                         }
                         title=move || delete_tooltip.get()
@@ -691,10 +754,10 @@ fn RoleInspector(
         <SettingsProgressRail active=Signal::derive(move || state.mutating.get()) />
 
         <div class="bs-scroll-well">
-            <div class="bs-scroll-inner bs-settings-inspector-body">
+            <div class=SETTINGS_INSPECTOR_BODY>
                 <SettingsErrorBanner error=state.error />
 
-                <div class="bs-perm-tree">
+                <div class=PERM_TREE>
                     {move || {
                         let Some(schema_index) = schema.get() else {
                             return ().into_any();
@@ -767,12 +830,18 @@ fn render_root_namespace(ctx: &RenderNodeCtx, node: &NamespaceTreeNode) -> Optio
     let collapsed_ns = ctx.state.collapsed_ns;
     let collapsed = Memo::new(move |_| collapsed_ns.with(|set| set.contains(&ns_id)));
 
+    let pill_cls = if active_count > 0 {
+        GAUGE_PILL_DONE
+    } else {
+        GAUGE_PILL
+    };
+
     Some(
         view! {
-            <section class="bs-ns-root">
+            <section class=NS_ROOT>
                 <button
                     type="button"
-                    class="bs-ns-root-head"
+                    class=NS_ROOT_HEAD
                     aria-expanded=move || if collapsed.get() { "false" } else { "true" }
                     on:click=move |_| toggle_ns_collapse(collapsed_ns, ns_id)
                 >
@@ -785,11 +854,11 @@ fn render_root_namespace(ctx: &RenderNodeCtx, node: &NamespaceTreeNode) -> Optio
                         {ns_icon}
                         <span class="font-display">{label}</span>
                     </span>
-                    <span class={if active_count > 0 { "bs-gauge-pill is-done" } else { "bs-gauge-pill" }}>
+                    <span class=pill_cls>
                         {format!("{active_count}/{total_count}")}
                     </span>
                 </button>
-                <div class=move || if collapsed.get() { "bs-ns-root-body hidden" } else { "bs-ns-root-body" }>
+                <div class=move || if collapsed.get() { "hidden" } else { NS_ROOT_BODY }>
                     {direct_rows.into_view()}
                     {child_blocks.into_view()}
                 </div>
@@ -822,12 +891,18 @@ fn render_child_namespace(ctx: &RenderNodeCtx, node: &NamespaceTreeNode) -> Opti
     let collapsed_ns = ctx.state.collapsed_ns;
     let collapsed = Memo::new(move |_| collapsed_ns.with(|set| set.contains(&ns_id)));
 
+    let pill_cls = if active_count > 0 {
+        GAUGE_PILL_INFO
+    } else {
+        GAUGE_PILL
+    };
+
     Some(
         view! {
-            <div class="bs-ns-child">
+            <div class=NS_CHILD>
                 <button
                     type="button"
-                    class="bs-ns-child-head"
+                    class=NS_CHILD_HEAD
                     aria-expanded=move || if collapsed.get() { "false" } else { "true" }
                     on:click=move |_| toggle_ns_collapse(collapsed_ns, ns_id)
                 >
@@ -840,11 +915,11 @@ fn render_child_namespace(ctx: &RenderNodeCtx, node: &NamespaceTreeNode) -> Opti
                         {ns_icon}
                         <span>{label}</span>
                     </span>
-                    <span class={if active_count > 0 { "bs-gauge-pill is-info" } else { "bs-gauge-pill" }}>
+                    <span class=pill_cls>
                         {format!("{active_count}/{total_count}")}
                     </span>
                 </button>
-                <div class=move || if collapsed.get() { "bs-ns-child-body hidden" } else { "bs-ns-child-body" }>
+                <div class=move || if collapsed.get() { "hidden" } else { NS_CHILD_BODY }>
                     {rows.into_view()}
                     {child_blocks.into_view()}
                 </div>
@@ -882,11 +957,6 @@ fn render_permission_row(
     } else {
         RimTone::Neutral
     };
-    let row_cls = if any_effective {
-        "bs-perm-row bs-rim-row"
-    } else {
-        "bs-perm-row bs-rim-row is-muted"
-    };
 
     if !is_scoped {
         return Some(render_untargeted_permission_row(
@@ -894,7 +964,6 @@ fn render_permission_row(
             perm_id,
             label,
             tone,
-            row_cls,
             &entry,
             any_effective,
         ));
@@ -908,7 +977,6 @@ fn render_permission_row(
                 perm_id=perm_id
                 label=label
                 tone=tone
-                row_cls=row_cls
                 entry=entry
                 editable=ctx.editable
                 schema=ctx.schema
@@ -923,7 +991,6 @@ fn render_untargeted_permission_row(
     perm_id: i64,
     label: String,
     tone: RimTone,
-    row_cls: &'static str,
     entry: &ResolvedPermissionScopes,
     any_effective: bool,
 ) -> AnyView {
@@ -934,9 +1001,14 @@ fn render_untargeted_permission_row(
     let has_global_implied = !entry.implied_global_by.is_empty();
     let implied_only = !entry.direct_global && has_global_implied;
     let check_cls = if implied_only {
-        "bs-perm-check is-implied"
+        PERM_CHECK_IMPLIED
     } else {
-        "bs-perm-check"
+        PERM_CHECK
+    };
+    let label_cls = if any_effective {
+        PERM_LABEL
+    } else {
+        PERM_LABEL_MUTED
     };
     let implied_text = if has_global_implied {
         ctx.schema
@@ -948,11 +1020,11 @@ fn render_untargeted_permission_row(
 
     view! {
         <div
-            class=row_cls
+            class=PERM_ROW
             data-tone=tone.as_data_tone()
             on:pointermove=move |event| update_rim_pointer(&event)
         >
-            <div class="bs-perm-row-main">
+            <div class=PERM_ROW_MAIN>
                 <button
                     type="button"
                     role="checkbox"
@@ -971,11 +1043,11 @@ fn render_untargeted_permission_row(
                 >
                     {any_effective.then(|| view! { <IconCheck class="!w-3 !h-3" /> })}
                 </button>
-                <span class="bs-perm-label">{label}</span>
+                <span class=label_cls>{label}</span>
             </div>
-            <div class="bs-perm-scopes">
+            <div class=PERM_SCOPES>
                 {(!implied_text.is_empty()).then(|| view! {
-                    <span class="bs-perm-implied-note" title=implied_text.clone()>
+                    <span class=PERM_IMPLIED_NOTE title=implied_text.clone()>
                         <IconCornerUpLeft class="!w-3 !h-3" />
                         <span>{implied_text.clone()}</span>
                     </span>
@@ -996,7 +1068,6 @@ fn ScopedPermissionRow(
     perm_id: i64,
     label: String,
     tone: RimTone,
-    row_cls: &'static str,
     entry: ResolvedPermissionScopes,
     editable: Memo<bool>,
     schema: StoredValue<SchemaIndex>,
@@ -1029,9 +1100,14 @@ fn ScopedPermissionRow(
     };
 
     let check_cls = if !any_direct && any_implied {
-        "bs-perm-check is-implied"
+        PERM_CHECK_IMPLIED
     } else {
-        "bs-perm-check"
+        PERM_CHECK
+    };
+    let label_cls = if any_effective {
+        PERM_LABEL
+    } else {
+        PERM_LABEL_MUTED
     };
 
     let picker_open =
@@ -1052,11 +1128,11 @@ fn ScopedPermissionRow(
 
     view! {
         <div
-            class=row_cls
+            class=PERM_ROW
             data-tone=tone.as_data_tone()
             on:pointermove=move |event| update_rim_pointer(&event)
         >
-            <div class="bs-perm-row-main">
+            <div class=PERM_ROW_MAIN>
                 <button
                     type="button"
                     role="checkbox"
@@ -1078,21 +1154,21 @@ fn ScopedPermissionRow(
                 >
                     {any_effective.then(|| view! { <IconCheck class="!w-3 !h-3" /> })}
                 </button>
-                <span class="bs-perm-label">{label}</span>
+                <span class=label_cls>{label}</span>
                 {(!implied_note.is_empty()).then(|| view! {
-                    <span class="bs-perm-implied-note" title=implied_note.clone()>
+                    <span class=PERM_IMPLIED_NOTE title=implied_note.clone()>
                         <IconCornerUpLeft class="!w-3 !h-3" />
                         <span>{implied_note.clone()}</span>
                     </span>
                 })}
             </div>
 
-            <div class="bs-perm-scopes">
+            <div class=PERM_SCOPES>
                 {has_global.then(|| {
                     let implied_only = !has_global_direct && has_global_implied;
                     view! {
                         <span
-                            class=if implied_only { "bs-scope-tag is-implied" } else { "bs-scope-tag is-all" }
+                            class=if implied_only { SCOPE_TAG_IMPLIED } else { SCOPE_TAG_ALL }
                             title=global_implied_tip.clone()
                         >
                             {if implied_only {
@@ -1104,7 +1180,7 @@ fn ScopedPermissionRow(
                             <Show when=move || editable.get() && has_global_direct>
                                 <button
                                     type="button"
-                                    class="bs-scope-tag-remove"
+                                    class=SCOPE_TAG_REMOVE
                                     aria-label="Remove all projects"
                                     disabled=move || state.mutating.get()
                                     on:click=move |event| {
@@ -1148,7 +1224,7 @@ fn ScopedPermissionRow(
                         let tip_for_title = implied_tip.clone();
                         view! {
                             <span
-                                class=if is_implied_only { "bs-scope-tag is-implied" } else { "bs-scope-tag" }
+                                class=if is_implied_only { SCOPE_TAG_IMPLIED } else { SCOPE_TAG }
                                 title=move || {
                                     if tip_for_title.is_empty() {
                                         proj_name.get()
@@ -1171,7 +1247,7 @@ fn ScopedPermissionRow(
                                         <Show when=move || editable.get()>
                                             <button
                                                 type="button"
-                                                class="bs-scope-tag-remove"
+                                                class=SCOPE_TAG_REMOVE
                                                 aria-label=move || format!("Remove {}", proj_name.get())
                                                 disabled=move || state.mutating.get()
                                                 on:click=move |event| {
@@ -1199,7 +1275,7 @@ fn ScopedPermissionRow(
                     <div node_ref=scope_anchor_ref class="relative">
                         <button
                             type="button"
-                            class="bs-scope-add-btn"
+                            class=SCOPE_ADD_BTN
                             aria-haspopup="menu"
                             aria-expanded=move || if picker_open.get() { "true" } else { "false" }
                             disabled=move || state.mutating.get()
@@ -1261,6 +1337,7 @@ fn ScopePickerMenu(
     view! {
         <div
             node_ref=popover_ref
+            data-settings-popover="true"
             class=move || placement.get().popover_class()
             style:min-width=move || placement.get().min_width_css()
             style:max-width=move || placement.get().max_width_css()
@@ -1271,7 +1348,7 @@ fn ScopePickerMenu(
             <button
                 type="button"
                 role="menuitem"
-                class="bs-settings-menu-opt"
+                class=SETTINGS_MENU_OPT
                 aria-selected=if has_all_direct || has_all_implied { "true" } else { "false" }
                 disabled=move || all_locked || state.mutating.get()
                 on:click=move |_| {
@@ -1316,7 +1393,7 @@ fn ScopePickerMenu(
                             <button
                                 type="button"
                                 role="menuitem"
-                                class="bs-settings-menu-opt"
+                                class=SETTINGS_MENU_OPT
                                 aria-selected=if is_direct || is_implied || has_all_direct { "true" } else { "false" }
                                 disabled=move || locked || state.mutating.get()
                                 on:click=move |_| {

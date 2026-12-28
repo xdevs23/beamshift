@@ -81,7 +81,7 @@ pub(super) fn SlimRailView(props: SlimRailProps) -> impl IntoView {
             />
 
             <div
-                class="pm-rail-list flex-1 min-h-0 w-full overflow-y-auto overflow-x-visible flex flex-col items-center pt-1 pb-4"
+                class="flex-1 min-h-0 w-full overflow-y-auto overflow-x-visible flex flex-col items-center pt-1 pb-4 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
                 role="list"
             >
                 {move || {

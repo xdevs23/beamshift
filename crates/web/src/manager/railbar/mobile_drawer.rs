@@ -63,13 +63,8 @@ pub(super) fn MobileChatDrawer(props: MobileDrawerProps, list: ChatListProps) ->
         } else {
             "-translate-x-[calc(100%+20px)]"
         };
-        let edit_cls = if props.edit_mode.get() {
-            "pm-edit-mode"
-        } else {
-            ""
-        };
         format!(
-            "md:hidden fixed left-2.5 top-[calc(var(--mobile-top-bar-h)+7px)] bottom-2.5 w-[min(346px,calc(100vw-44px))] z-[60] rounded-[14px] bg-dock-fill backdrop-blur-[30px] shadow-[inset_0_1px_0_0_var(--dock-specular),inset_0_0_0_1px_var(--dock-border-strong),0_26px_64px_-14px_var(--shade)] flex flex-col overflow-hidden transition-transform duration-[210ms] ease-[cubic-bezier(0.2,0.8,0.2,1)] {slide} {edit_cls}"
+            "md:hidden fixed left-2.5 top-[calc(var(--mobile-top-bar-h)+7px)] bottom-2.5 w-[min(346px,calc(100vw-44px))] z-[60] rounded-[14px] bg-dock-fill backdrop-blur-[30px] shadow-[inset_0_1px_0_0_var(--dock-specular),inset_0_0_0_1px_var(--dock-border-strong),0_26px_64px_-14px_var(--shade)] flex flex-col overflow-hidden transition-transform duration-[210ms] ease-[cubic-bezier(0.2,0.8,0.2,1)] {slide}"
         )
     };
 

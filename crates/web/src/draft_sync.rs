@@ -2554,10 +2554,14 @@ pub fn sync_mirror_geometry(textarea: &HtmlTextAreaElement, mirror: &HtmlElement
     mirror.set_scroll_left(textarea.scroll_left());
 }
 
+const DRAFT_SYNC_ACTIVE_CLASS: &str = "!text-transparent [-webkit-text-fill-color:transparent] caret-text-strong placeholder:text-text-muted placeholder:[-webkit-text-fill-color:var(--text-muted)] selection:bg-[color-mix(in_oklch,var(--info)_34%,transparent)] selection:text-transparent selection:[-webkit-text-fill-color:transparent]";
+
+const DRAFT_SYNC_MIRROR_CLASS: &str = "absolute top-0 left-0 z-[1] !m-0 pointer-events-none select-none overflow-hidden !bg-transparent !border-transparent !shadow-none !outline-none !resize-none whitespace-pre-wrap [overflow-wrap:break-word] [word-break:break-word] text-text-strong";
+
 #[must_use]
 pub fn draft_sync_textarea_class(base_class: &str, mirror_active: bool) -> String {
     if mirror_active {
-        format!("{base_class} bs-draft-sync-active")
+        format!("{base_class} {DRAFT_SYNC_ACTIVE_CLASS}")
     } else {
         base_class.to_owned()
     }
@@ -2652,7 +2656,7 @@ pub fn DraftSyncMirror(
             <div
                 node_ref=mirror_ref
                 aria-hidden="true"
-                class=move || mirror_class_stored.with_value(|cls| format!("bs-draft-sync-mirror {cls}"))
+                class=move || mirror_class_stored.with_value(|cls| format!("{DRAFT_SYNC_MIRROR_CLASS} {cls}"))
             >
                 {move || {
                     let current_runs = runs.get();
@@ -2663,8 +2667,8 @@ pub fn DraftSyncMirror(
                                 .into_iter()
                                 .map(|run| {
                                     let run_cls = match run.tone {
-                                        DraftSyncTone::Synced => "bs-draft-sync-run-synced",
-                                        DraftSyncTone::Unsynced => "bs-draft-sync-run-unsynced",
+                                        DraftSyncTone::Synced => "text-text-strong",
+                                        DraftSyncTone::Unsynced => "text-[var(--draft-unsynced-text)]",
                                     };
                                     view! { <span class=run_cls>{run.text}</span> }
                                 })
@@ -2708,7 +2712,7 @@ pub fn SyncedTextarea(
     let textarea_class_stored = StoredValue::new(textarea_class);
 
     view! {
-        <div class="bs-draft-sync-wrap">
+        <div class="relative w-full min-w-0">
             <textarea
                 node_ref=textarea_ref
                 id=input_id

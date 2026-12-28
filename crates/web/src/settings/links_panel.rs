@@ -29,6 +29,70 @@ use crate::settings::{
 };
 use crate::styles::RimTone;
 
+const SETTINGS_SPLIT: &str = "flex-auto min-h-0 flex overflow-hidden";
+const SETTINGS_SUBLIST: &str = "flex-none w-[clamp(276px,29vw,326px)] border-r border-divider flex flex-col min-h-0 max-[820px]:w-full max-[820px]:border-r-0";
+const SETTINGS_SUBLIST_MOBILE_HIDDEN: &str = "flex-none w-[clamp(276px,29vw,326px)] border-r border-divider flex flex-col min-h-0 max-[820px]:w-full max-[820px]:border-r-0 max-[820px]:hidden";
+const SETTINGS_SUBLIST_TOOLBAR_STACKED: &str =
+    "flex-none p-2.5 border-b border-divider flex flex-col items-stretch justify-between gap-2";
+const SETTINGS_SUBLIST_ITEMS: &str = "bs-scroll-inner flex-auto min-h-0 overflow-y-auto overscroll-contain p-2 flex flex-col gap-[3px] [scrollbar-width:thin]";
+const SETTINGS_ITEM_ROW: &str = "bs-rim-row w-full py-[9px] px-2.5 rounded-[9px] flex flex-col gap-[3px] text-left cursor-pointer transition-[background-color,box-shadow] duration-[140ms] motion-reduce:transition-none hover:bg-dock-hover aria-[current=true]:bg-dock-active aria-[current=true]:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--dock-active-ring)] focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-[-2px]";
+const SETTINGS_ITEM_TOP: &str = "flex items-center justify-between gap-2";
+const SETTINGS_ITEM_TITLE: &str =
+    "inline-flex items-center gap-1.5 min-w-0 truncate text-[13px] font-[560] text-text-strong";
+const SETTINGS_ITEM_META: &str =
+    "flex items-center gap-1.5 text-[11.4px] text-text-muted tabular-nums";
+const SETTINGS_ITEM_META_FAINT: &str =
+    "flex items-center gap-1.5 text-[11px] text-text-faint tabular-nums";
+const SETTINGS_INSPECTOR: &str = "flex-auto min-w-0 min-h-0 flex flex-col overflow-hidden";
+const SETTINGS_INSPECTOR_MOBILE_HIDDEN: &str =
+    "flex-auto min-w-0 min-h-0 flex flex-col overflow-hidden max-[820px]:hidden";
+const SETTINGS_INSPECTOR_HEAD: &str = "flex-none py-3 px-4 border-b border-divider flex items-center justify-between gap-2.5 flex-wrap";
+const SETTINGS_INSPECTOR_BODY: &str = "bs-scroll-inner flex-auto min-h-0 overflow-y-auto overscroll-contain pt-3.5 px-[18px] pb-5 max-[820px]:pb-[calc(20px+env(safe-area-inset-bottom,0px))] flex flex-col gap-3 [scrollbar-width:thin] [&>*]:shrink-0";
+const SETTINGS_MOBILE_BACK: &str = "hidden max-[820px]:inline-flex items-center gap-1.5 h-[30px] pl-1.5 pr-2 rounded-[7px] text-[12.2px] font-[540] text-text-muted self-start cursor-pointer transition-[background-color,color] duration-[140ms] motion-reduce:transition-none hover:bg-dock-hover hover:text-text-strong";
+const SETTINGS_BTN: &str = "inline-flex items-center justify-center gap-1.5 h-[30px] px-[11px] rounded-lg text-[12.4px] font-[540] text-text-strong bg-surface-hi cursor-pointer shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] transition-[background-color,opacity] duration-[140ms] motion-reduce:transition-none enabled:hover:bg-active disabled:opacity-45 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+const SETTINGS_BTN_BACK: &str = "inline-flex items-center justify-center gap-1.5 h-[30px] px-[9px] rounded-lg text-[12.4px] font-[540] text-text-strong bg-surface-hi cursor-pointer shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] transition-[background-color,opacity] duration-[140ms] motion-reduce:transition-none enabled:hover:bg-active disabled:opacity-45 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+const SETTINGS_BTN_PRIMARY: &str = "inline-flex items-center justify-center gap-1.5 h-[30px] px-3 rounded-lg text-[12.4px] font-semibold bg-brand text-on-brand cursor-pointer transition-opacity duration-[140ms] motion-reduce:transition-none enabled:hover:opacity-90 disabled:opacity-45 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+const SETTINGS_BTN_PRIMARY_COMPACT: &str = "inline-flex items-center justify-center gap-1.5 h-7 px-2.5 rounded-lg text-[12px] font-semibold bg-brand text-on-brand cursor-pointer transition-opacity duration-[140ms] motion-reduce:transition-none enabled:hover:opacity-90 disabled:opacity-45 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+const SETTINGS_BTN_PRIMARY_COPY: &str = "inline-flex items-center justify-center gap-1.5 h-[30px] px-[11px] rounded-lg text-[12.4px] font-semibold bg-brand text-on-brand cursor-pointer transition-opacity duration-[140ms] motion-reduce:transition-none enabled:hover:opacity-90 disabled:opacity-45 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+const SETTINGS_FIELD: &str = "w-full h-[34px] px-2.5 rounded-lg border-0 bg-field text-text-strong text-[13px] shadow-[inset_0_0_0_1px_var(--border)] transition-shadow duration-[140ms] motion-reduce:transition-none placeholder:text-text-faint focus:outline-none focus:shadow-[inset_0_0_0_1px_var(--focus)]";
+const SETTINGS_PICKER_TRIGGER: &str = "w-full h-[34px] px-2.5 rounded-lg bg-field text-text-strong text-[13px] flex items-center justify-between gap-2 cursor-pointer shadow-[inset_0_0_0_1px_var(--border)] transition-[box-shadow,background-color] duration-[140ms] motion-reduce:transition-none hover:shadow-[inset_0_0_0_1px_var(--border-strong)] aria-expanded:shadow-[inset_0_0_0_1px_var(--focus)] focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+const SETTINGS_MENU_OPT: &str = "w-full min-h-[30px] py-[5px] px-2 rounded-[7px] flex items-center gap-2 text-[12.4px] text-text text-left cursor-pointer transition-[background-color,color] duration-[120ms] motion-reduce:transition-none hover:bg-dock-hover hover:text-text-strong aria-selected:bg-dock-active aria-selected:text-text-strong aria-selected:font-[560]";
+const INLINE_EDIT_INPUT: &str = "min-w-0 flex-auto h-[30px] px-2 -ml-2 rounded-[7px] border-0 bg-transparent text-text-strong font-display text-[15.5px] font-semibold tracking-[-0.014em] transition-[background-color,box-shadow] duration-[130ms] motion-reduce:transition-none [&:hover:not(:read-only)]:bg-dock-hover [&:focus:not(:read-only)]:outline-none [&:focus:not(:read-only)]:bg-field [&:focus:not(:read-only)]:shadow-[inset_0_0_0_1px_var(--focus)] read-only:cursor-default";
+const SAVE_HINT_HIDDEN: &str = "text-[11.2px] text-done font-[540] whitespace-nowrap opacity-0 pointer-events-none transition-opacity duration-[160ms] motion-reduce:transition-none";
+const SAVE_HINT_SHOWN: &str = "text-[11.2px] text-done font-[540] whitespace-nowrap opacity-100 pointer-events-none transition-opacity duration-[160ms] motion-reduce:transition-none";
+const SEG_WELL: &str = "inline-flex items-center gap-0.5 p-[3px] rounded-[10px] bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--border)]";
+const SEG_WELL_WRAP: &str = "inline-flex items-center gap-0.5 p-[3px] rounded-[10px] bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--border)] w-fit max-w-full flex-wrap";
+const SEG_BTN_FILTER: &str = "inline-flex items-center gap-1.5 h-[26px] px-[9px] rounded-[7.5px] text-[12px] font-medium whitespace-nowrap text-text-muted cursor-pointer transition-[background-color,color,box-shadow] duration-150 motion-reduce:transition-none hover:text-text-strong hover:bg-dock-hover focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 aria-pressed:bg-dock-active aria-pressed:text-text-strong aria-pressed:font-[580] aria-pressed:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--dock-active-ring)] max-md:min-h-11 max-md:h-auto max-md:px-3 max-md:text-[12.5px] [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:h-auto [@media(pointer:coarse)]:px-3 [@media(pointer:coarse)]:text-[12.5px] [@media(min-width:768px)_and_(pointer:fine)]:px-[7px] [@media(min-width:768px)_and_(pointer:fine)]:text-[11.6px]";
+const SEG_BTN_RADIO: &str = "inline-flex items-center gap-1.5 h-[26px] px-[9px] rounded-[7.5px] text-[12px] font-medium whitespace-nowrap text-text-muted cursor-pointer transition-[background-color,color,box-shadow] duration-150 motion-reduce:transition-none hover:text-text-strong hover:bg-dock-hover focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 aria-checked:bg-dock-active aria-checked:text-text-strong aria-checked:font-[580] aria-checked:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--dock-active-ring)] max-md:min-h-11 max-md:h-auto max-md:px-3 max-md:text-[12.5px] [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:h-auto [@media(pointer:coarse)]:px-3 [@media(pointer:coarse)]:text-[12.5px]";
+const GHOST_DANGER: &str = "inline-flex items-center gap-1 h-[22px] px-[7px] rounded-[6px] text-[11.5px] font-[520] text-text-muted bg-transparent cursor-pointer transition-[background-color,color,box-shadow,opacity] duration-150 motion-reduce:transition-none hover:text-danger-text hover:bg-danger-bg hover:shadow-[inset_0_0_0_1px_var(--danger-ring)] focus-visible:text-danger-text focus-visible:bg-danger-bg focus-visible:shadow-[inset_0_0_0_1px_var(--danger-ring)] focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 disabled:opacity-45 disabled:cursor-default disabled:pointer-events-none [@media(hover:none)]:min-h-[30px] [@media(hover:none)]:px-2.5 [@media(hover:none)]:text-danger-text [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:min-h-[30px] [@media(pointer:coarse)]:px-2.5 [@media(pointer:coarse)]:text-danger-text [@media(pointer:coarse)]:opacity-100";
+const GHOST_DANGER_CONFIRMING: &str = "inline-flex items-center gap-1 h-[22px] px-[7px] rounded-[6px] text-[11.5px] font-semibold text-danger-text bg-danger-bg shadow-[inset_0_0_0_1px_var(--danger-ring)] cursor-pointer transition-[background-color,color,box-shadow,opacity] duration-150 motion-reduce:transition-none focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 disabled:opacity-45 disabled:cursor-default disabled:pointer-events-none [@media(hover:none)]:min-h-[30px] [@media(hover:none)]:px-2.5 [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:min-h-[30px] [@media(pointer:coarse)]:px-2.5 [@media(pointer:coarse)]:opacity-100";
+const STATUS_INLINE: &str =
+    "inline-flex items-center gap-[5px] text-[11.4px] font-[560] whitespace-nowrap";
+const KV_GRID: &str = "grid grid-cols-[108px_minmax(0,1fr)] max-[820px]:grid-cols-1 gap-y-2.5 gap-x-3.5 items-center py-3 px-3.5 rounded-[10px] bg-well shadow-[inset_0_0_0_1px_var(--border)]";
+const KV_LABEL: &str = "text-[11px] text-text-faint font-[540] mb-0.5";
+const KV_VAL: &str =
+    "text-[12.6px] text-text-strong tabular-nums flex items-center gap-1.5 min-w-0";
+const KV_VAL_MONO: &str =
+    "text-[12.4px] font-mono text-text-strong tabular-nums flex items-center gap-1.5 min-w-0";
+const KV_VAL_MUTED: &str =
+    "text-[12.6px] text-text-muted tabular-nums flex items-center gap-1.5 min-w-0";
+const URL_BOX: &str = "bs-rim-left py-[11px] px-3 rounded-[10px] bg-well shadow-[inset_0_0_0_1px_var(--live-ring)] flex flex-col gap-2";
+const URL_CODE_ROW: &str = "flex items-center gap-2";
+const URL_CODE: &str = "flex-auto min-w-0 py-1.5 px-[9px] rounded-[7px] bg-field shadow-[inset_0_0_0_1px_var(--border)] font-mono text-[11.8px] text-text-strong truncate";
+const INLINE_LINK_BTN: &str = "inline-flex items-center gap-1 text-[12px] font-[540] text-info cursor-pointer rounded-[5px] py-px px-1 hover:bg-info-bg";
+
+fn link_status_inline_class(status: AccessLinkStatusWire) -> String {
+    let color = match link_status_class(status) {
+        "is-live" => "text-live",
+        "is-info" => "text-info",
+        "is-warn" => "text-warn",
+        "is-danger" => "text-danger-text",
+        other if !other.is_empty() => other,
+        _ => "text-text-muted",
+    };
+    format!("{STATUS_INLINE} {color}")
+}
+
 #[derive(Clone, Copy)]
 struct LinksPanelState {
     ctx: SettingsCtx,
@@ -85,15 +149,7 @@ pub(super) fn LinksPanel(ctx: SettingsCtx) -> impl IntoView {
     });
 
     view! {
-        <div
-            class=move || {
-                if ctx.mobile_detail_open.get() {
-                    "bs-settings-split is-links is-mobile-detail"
-                } else {
-                    "bs-settings-split is-links"
-                }
-            }
-        >
+        <div class=SETTINGS_SPLIT>
             <LinksSublist
                 state=state
                 can_write=can_write
@@ -121,14 +177,20 @@ fn LinksSublist(
 ) -> impl IntoView {
     let ctx = state.ctx;
     view! {
-        <div class="bs-settings-sublist">
-            <div class="bs-settings-sublist-toolbar is-stacked">
+        <div class=move || {
+            if ctx.mobile_detail_open.get() {
+                SETTINGS_SUBLIST_MOBILE_HIDDEN
+            } else {
+                SETTINGS_SUBLIST
+            }
+        }>
+            <div class=SETTINGS_SUBLIST_TOOLBAR_STACKED>
                 <div class="flex items-center justify-between gap-2">
                     <span class="text-[12.4px] font-semibold text-text-strong">"Access links"</span>
                     <Show when=move || can_write.get()>
                         <button
                             type="button"
-                            class="bs-settings-btn-primary !h-7 !px-2.5 !text-[12px]"
+                            class=SETTINGS_BTN_PRIMARY_COMPACT
                             on:click=move |_| {
                                 state.error.set(None);
                                 ctx.confirm_action().set(None);
@@ -154,12 +216,12 @@ fn LinksSublist(
                     </Show>
                 </div>
                 <div class="board-hscroll-row">
-                    <div class="bs-seg-well" role="group" aria-label="Filter links by status">
+                    <div class=SEG_WELL role="group" aria-label="Filter links by status">
                         {AccessLinkStatusFilter::ALL.into_iter().map(|filter| {
                             view! {
                                 <button
                                     type="button"
-                                    class="bs-seg-btn [@media(min-width:768px)_and_(pointer:fine)]:px-[7px] [@media(min-width:768px)_and_(pointer:fine)]:text-[11.6px]"
+                                    class=SEG_BTN_FILTER
                                     aria-pressed=move || if state.status_filter.get() == filter { "true" } else { "false" }
                                     on:click=move |_| state.status_filter.set(filter)
                                 >
@@ -172,7 +234,7 @@ fn LinksSublist(
             </div>
 
             <div class="bs-scroll-well">
-                <div class="bs-scroll-inner bs-settings-sublist-items">
+                <div class=SETTINGS_SUBLIST_ITEMS>
                     <Show when=move || ctx.links_loading().get() && ctx.links.with(Vec::is_empty)>
                         <div class="p-4 text-center text-[12.4px] bs-shimmer-live">
                             "Loading access links…"
@@ -212,11 +274,17 @@ fn LinksInspectorPane(
     let create_open = Memo::new(move |_| ctx.link_create_open.get() && can_write.get());
 
     view! {
-        <div class="bs-settings-inspector is-split-detail">
-            <div class="bs-settings-mobile-back">
+        <div class=move || {
+            if ctx.mobile_detail_open.get() {
+                SETTINGS_INSPECTOR
+            } else {
+                SETTINGS_INSPECTOR_MOBILE_HIDDEN
+            }
+        }>
+            <div class=SETTINGS_MOBILE_BACK>
                 <button
                     type="button"
-                    class="bs-settings-btn !h-[30px] !px-[9px]"
+                    class=SETTINGS_BTN_BACK
                     on:click=move |_| {
                         ctx.mobile_detail_open.set(false);
                         ctx.link_create_open.set(false);
@@ -306,7 +374,7 @@ fn LinkListRow(
     view! {
         <button
             type="button"
-            class="bs-rim-row bs-settings-item-row"
+            class=SETTINGS_ITEM_ROW
             data-tone=move || match status.get() {
                 AccessLinkStatusWire::Active => RimTone::Done,
                 AccessLinkStatusWire::Used => RimTone::Info,
@@ -329,16 +397,16 @@ fn LinkListRow(
                 state.error.set(None);
             }
         >
-            <div class="bs-settings-item-top">
-                <span class="bs-settings-item-title truncate" title=move || display_label.get()>
+            <div class=SETTINGS_ITEM_TOP>
+                <span class=SETTINGS_ITEM_TITLE title=move || display_label.get()>
                     {move || display_label.get()}
                 </span>
-                <span class=move || format!("bs-status-inline {}", link_status_class(status.get()))>
+                <span class=move || link_status_inline_class(status.get())>
                     <span class=move || format!("w-[7px] h-[7px] rounded-full flex-none {}", link_status_dot_class(status.get()))></span>
                     <span>{move || link_status_label(status.get())}</span>
                 </span>
             </div>
-            <div class="bs-settings-item-meta">
+            <div class=SETTINGS_ITEM_META>
                 <span class="truncate flex-1" title=move || role_name.get()>
                     {move || role_name.get()}
                 </span>
@@ -346,7 +414,7 @@ fn LinkListRow(
                     {move || sessions_text.get()}
                 </span>
             </div>
-            <div class="bs-settings-item-meta !text-[11px] text-text-faint">
+            <div class=SETTINGS_ITEM_META_FAINT>
                 <span class="truncate">
                     {move || {
                         let now = now_secs.get();
@@ -455,7 +523,7 @@ fn CreateLinkInspector(state: LinksPanelState, has_fallback_link: Memo<bool>) ->
     let ttl_anchor_ref = NodeRef::<html::Div>::new();
 
     view! {
-        <div class="bs-settings-inspector-head">
+        <div class=SETTINGS_INSPECTOR_HEAD>
             <h2 class="font-display m-0 text-[15.5px] font-[650] text-text-strong">
                 "Create access link"
             </h2>
@@ -467,7 +535,7 @@ fn CreateLinkInspector(state: LinksPanelState, has_fallback_link: Memo<bool>) ->
         <SettingsProgressRail active=Signal::derive(move || state.mutating.get()) />
 
         <div class="bs-scroll-well">
-            <div class="bs-scroll-inner bs-settings-inspector-body">
+            <div class=SETTINGS_INSPECTOR_BODY>
                 <SettingsErrorBanner error=state.error class="max-w-[480px]" />
 
                 <div class="flex flex-col gap-3.5 max-w-[480px]">
@@ -476,7 +544,7 @@ fn CreateLinkInspector(state: LinksPanelState, has_fallback_link: Memo<bool>) ->
                         <div node_ref=role_anchor_ref class="relative">
                             <button
                                 type="button"
-                                class="bs-settings-picker-trigger"
+                                class=SETTINGS_PICKER_TRIGGER
                                 aria-haspopup="menu"
                                 aria-expanded=move || if state.ctx.open_popover().get() == SettingsPopover::RolePicker { "true" } else { "false" }
                                 disabled=move || state.mutating.get()
@@ -529,7 +597,7 @@ fn CreateLinkInspector(state: LinksPanelState, has_fallback_link: Memo<bool>) ->
                         <input
                             id="bs-create-link-label"
                             type="text"
-                            class="bs-settings-field"
+                            class=SETTINGS_FIELD
                             placeholder="Alex: Review Machine"
                             disabled=move || state.mutating.get()
                             prop:value=move || state.draft_label.get()
@@ -545,11 +613,11 @@ fn CreateLinkInspector(state: LinksPanelState, has_fallback_link: Memo<bool>) ->
 
                     <div class="flex flex-col gap-1.5">
                         <span class="text-[12px] font-[560] text-text-muted">"Lifetime"</span>
-                        <div class="bs-seg-well w-fit max-w-full flex-wrap" role="radiogroup" aria-label="Link lifetime">
+                        <div class=SEG_WELL_WRAP role="radiogroup" aria-label="Link lifetime">
                             <button
                                 type="button"
                                 role="radio"
-                                class="bs-seg-btn"
+                                class=SEG_BTN_RADIO
                                 disabled=move || state.mutating.get()
                                 aria-checked=move || if state.draft_short_lived.get() { "true" } else { "false" }
                                 on:click=move |_| state.draft_short_lived.set(true)
@@ -559,7 +627,7 @@ fn CreateLinkInspector(state: LinksPanelState, has_fallback_link: Memo<bool>) ->
                             <button
                                 type="button"
                                 role="radio"
-                                class="bs-seg-btn"
+                                class=SEG_BTN_RADIO
                                 disabled=move || state.mutating.get()
                                 aria-checked=move || if state.draft_short_lived.get() { "false" } else { "true" }
                                 on:click=move |_| state.draft_short_lived.set(false)
@@ -575,7 +643,7 @@ fn CreateLinkInspector(state: LinksPanelState, has_fallback_link: Memo<bool>) ->
                             <div node_ref=ttl_anchor_ref class="relative">
                                 <button
                                     type="button"
-                                    class="bs-settings-picker-trigger"
+                                    class=SETTINGS_PICKER_TRIGGER
                                     aria-haspopup="menu"
                                     aria-expanded=move || if state.ctx.open_popover().get() == SettingsPopover::TtlPicker { "true" } else { "false" }
                                     disabled=move || state.mutating.get()
@@ -608,7 +676,7 @@ fn CreateLinkInspector(state: LinksPanelState, has_fallback_link: Memo<bool>) ->
                     <div class="flex items-center gap-2 pt-1">
                         <button
                             type="button"
-                            class="bs-settings-btn-primary"
+                            class=SETTINGS_BTN_PRIMARY
                             disabled=move || state.mutating.get() || selected_role.with(Option::is_none)
                             on:click=move |_| submit()
                         >
@@ -617,7 +685,7 @@ fn CreateLinkInspector(state: LinksPanelState, has_fallback_link: Memo<bool>) ->
                         </button>
                         <button
                             type="button"
-                            class="bs-settings-btn"
+                            class=SETTINGS_BTN
                             disabled=move || state.mutating.get()
                             on:click=move |_| {
                                 state.ctx.link_create_open.set(false);
@@ -657,6 +725,7 @@ fn LinkRoleMenu(
     view! {
         <div
             node_ref=popover_ref
+            data-settings-popover="true"
             class=move || placement.get().popover_class()
             style:min-width=move || placement.get().min_width_css()
             style:max-width=move || placement.get().max_width_css()
@@ -673,7 +742,7 @@ fn LinkRoleMenu(
                         <button
                             type="button"
                             role="menuitem"
-                            class="bs-settings-menu-opt"
+                            class=SETTINGS_MENU_OPT
                             aria-selected=if is_cur { "true" } else { "false" }
                             on:click=move |_| {
                                 state.draft_role_id.set(Some(role_id));
@@ -712,6 +781,7 @@ fn LinkTtlMenu(state: LinksPanelState, anchor_ref: NodeRef<html::Div>) -> impl I
     view! {
         <div
             node_ref=popover_ref
+            data-settings-popover="true"
             class=move || placement.get().popover_class()
             style:min-width=move || placement.get().min_width_css()
             style:max-width=move || placement.get().max_width_css()
@@ -724,7 +794,7 @@ fn LinkTtlMenu(state: LinksPanelState, anchor_ref: NodeRef<html::Div>) -> impl I
                     <button
                         type="button"
                         role="menuitem"
-                        class="bs-settings-menu-opt"
+                        class=SETTINGS_MENU_OPT
                         aria-selected=move || if state.draft_ttl.get() == preset { "true" } else { "false" }
                         on:click=move |_| {
                             state.draft_ttl.set(preset);
@@ -910,7 +980,7 @@ fn LinkDetailInspector(
     });
 
     view! {
-        <div class="bs-settings-inspector-head">
+        <div class=SETTINGS_INSPECTOR_HEAD>
             <div class="flex-1 min-w-0 flex items-center gap-2">
                 <Show
                     when=move || can_write.get()
@@ -922,7 +992,7 @@ fn LinkDetailInspector(
                 >
                     <input
                         type="text"
-                        class="bs-inline-edit-input font-display text-[15.5px]"
+                        class=INLINE_EDIT_INPUT
                         aria-label="Access link label"
                         placeholder=format!("Link #{link_id}")
                         disabled=move || state.mutating.get()
@@ -939,9 +1009,9 @@ fn LinkDetailInspector(
                     />
                     <span class=move || {
                         if state.saved_link_id.get() == Some(link_id) {
-                            "bs-save-hint is-shown"
+                            SAVE_HINT_SHOWN
                         } else {
-                            "bs-save-hint"
+                            SAVE_HINT_HIDDEN
                         }
                     }>
                         "Saved"
@@ -954,9 +1024,9 @@ fn LinkDetailInspector(
                     type="button"
                     class=move || {
                         if is_confirm_revoke.get() {
-                            "bs-ghost-danger is-confirming"
+                            GHOST_DANGER_CONFIRMING
                         } else {
-                            "bs-ghost-danger"
+                            GHOST_DANGER
                         }
                     }
                     disabled=move || is_revoked.get() || state.mutating.get()
@@ -982,7 +1052,7 @@ fn LinkDetailInspector(
         <SettingsProgressRail active=Signal::derive(move || state.mutating.get()) />
 
         <div class="bs-scroll-well">
-            <div class="bs-scroll-inner bs-settings-inspector-body">
+            <div class=SETTINGS_INSPECTOR_BODY>
                 <SettingsErrorBanner error=state.error />
 
                 {move || minted_secret.get().map(|secret| {
@@ -1000,7 +1070,7 @@ fn LinkDetailInspector(
                     let missing_origin = secret.missing_origin;
                     view! {
                         <div
-                            class="bs-rim-left bs-url-box"
+                            class=URL_BOX
                             data-tone=if fresh { RimTone::Done } else { RimTone::Info }.as_data_tone()
                             on:pointermove=move |event| update_rim_pointer(&event)
                         >
@@ -1012,11 +1082,11 @@ fn LinkDetailInspector(
                                     {lifetime_note}
                                 </span>
                             </div>
-                            <div class="bs-url-code-row">
-                                <code class="bs-url-code font-mono">{secret.url}</code>
+                            <div class=URL_CODE_ROW>
+                                <code class=URL_CODE>{secret.url}</code>
                                 <button
                                     type="button"
-                                    class="bs-settings-btn-primary !h-[30px] !px-[11px]"
+                                    class=SETTINGS_BTN_PRIMARY_COPY
                                     on:click=move |_| trigger_copy_with_feedback(copied, copy_url.clone())
                                 >
                                     {move || if copied.get() {
@@ -1043,24 +1113,24 @@ fn LinkDetailInspector(
                     }
                 })}
 
-                <div class="bs-kv-grid">
-                    <span class="bs-kv-label">"Status"</span>
-                    <span class="bs-kv-val">
-                        <span class=move || format!("bs-status-inline {}", link_status_class(status.get()))>
+                <div class=KV_GRID>
+                    <span class=KV_LABEL>"Status"</span>
+                    <span class=KV_VAL>
+                        <span class=move || link_status_inline_class(status.get())>
                             <span class=move || format!("w-[7px] h-[7px] rounded-full flex-none {}", link_status_dot_class(status.get()))></span>
                             <span>{move || link_status_label(status.get())}</span>
                         </span>
                     </span>
 
-                    <span class="bs-kv-label">"Role"</span>
-                    <span class="bs-kv-val">
+                    <span class=KV_LABEL>"Role"</span>
+                    <span class=KV_VAL>
                         <span class="truncate font-[560]" title=move || role_name.get()>
                             {move || role_name.get()}
                         </span>
                         <Show when=move || can_inspect_role.get() && role_id.with(Option::is_some)>
                             <button
                                 type="button"
-                                class="bs-inline-link-btn"
+                                class=INLINE_LINK_BTN
                                 on:click=move |_| {
                                     if let Some(target_role_id) = role_id.get_untracked() {
                                         state.ctx.clear_all_minted_secrets();
@@ -1077,13 +1147,13 @@ fn LinkDetailInspector(
                         </Show>
                     </span>
 
-                    <span class="bs-kv-label">"Sessions"</span>
-                    <span class="bs-kv-val font-mono text-[12.4px]">
+                    <span class=KV_LABEL>"Sessions"</span>
+                    <span class=KV_VAL_MONO>
                         {move || sessions_text.get()}
                     </span>
 
-                    <span class="bs-kv-label">"Lifetime"</span>
-                    <span class="bs-kv-val">
+                    <span class=KV_LABEL>"Lifetime"</span>
+                    <span class=KV_VAL>
                         {move || if single_use.get() {
                             "Short-lived (single-use)"
                         } else {
@@ -1091,8 +1161,8 @@ fn LinkDetailInspector(
                         }}
                     </span>
 
-                    <span class="bs-kv-label">"Created"</span>
-                    <span class="bs-kv-val !text-text-muted">
+                    <span class=KV_LABEL>"Created"</span>
+                    <span class=KV_VAL_MUTED>
                         {move || {
                             let now = now_secs.get();
                             link.with(|opt| {
@@ -1103,8 +1173,8 @@ fn LinkDetailInspector(
                         }}
                     </span>
 
-                    <span class="bs-kv-label">"Expiry"</span>
-                    <span class="bs-kv-val !text-text-muted">
+                    <span class=KV_LABEL>"Expiry"</span>
+                    <span class=KV_VAL_MUTED>
                         {move || {
                             let now = now_secs.get();
                             link.with(|opt| {
@@ -1114,8 +1184,8 @@ fn LinkDetailInspector(
                         }}
                     </span>
 
-                    <span class="bs-kv-label">"Last used"</span>
-                    <span class="bs-kv-val !text-text-muted">
+                    <span class=KV_LABEL>"Last used"</span>
+                    <span class=KV_VAL_MUTED>
                         {move || {
                             let now = now_secs.get();
                             link.with(|opt| {

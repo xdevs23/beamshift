@@ -15,6 +15,7 @@ use super::model::{ActivitySubagentItem, ActivityWorkflow};
 
 const WORKFLOW_PANEL_ID: &str = "bs-activity-workflow-panel";
 const PHASE_PANEL_ID: &str = "bs-activity-phase-panel";
+const WORKFLOW_TAB_CLASS: &str = "relative overflow-hidden flex-none inline-flex items-center gap-1.5 h-[26px] px-[9px] rounded-[7.5px] text-[12px] font-medium whitespace-nowrap text-text-muted cursor-pointer transition-[background-color,color,box-shadow] duration-150 hover:text-text-strong hover:bg-dock-hover focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 aria-selected:bg-dock-active aria-selected:hover:bg-dock-active aria-selected:text-text-strong aria-selected:font-[580] aria-selected:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--dock-active-ring)] max-md:min-h-11 max-md:h-auto max-md:px-3 max-md:text-[12.5px] [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:h-auto [@media(pointer:coarse)]:px-3 [@media(pointer:coarse)]:text-[12.5px] [@media(min-width:768px)_and_(pointer:fine)]:h-[28px] [@media(min-width:768px)_and_(pointer:fine)]:px-2.5";
 
 fn workflow_tab_id(wf_id: i64) -> String {
     format!("bs-wf-tab-{wf_id}")
@@ -87,7 +88,7 @@ fn WorkflowSwitcherTab(
             aria-selected=move || if is_selected.get() { "true" } else { "false" }
             aria-controls=WORKFLOW_PANEL_ID
             tabindex=move || if is_selected.get() { "0" } else { "-1" }
-            class="bs-seg-btn relative [@media(min-width:768px)_and_(pointer:fine)]:h-[28px] [@media(min-width:768px)_and_(pointer:fine)]:px-2.5 overflow-hidden flex-none"
+            class=WORKFLOW_TAB_CLASS
             on:click=move |_| selected_wf_id.set(Some(wf_id))
             on:keydown=move |event: KeyboardEvent| {
                 let key = event.key();

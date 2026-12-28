@@ -16,6 +16,62 @@ use crate::styles::RimTone;
 use super::GitPanelCtx;
 use super::model::{GitFileKey, diff_group_label, should_highlight_conflict_marker};
 
+const DIFF_TABLE_CLASS: &str = "w-full min-w-max border-collapse font-mono text-[12px] max-[820px]:text-[11.4px] leading-[1.58] tabular-nums";
+
+const DIFF_HUNK_NUM_CLASS: &str = "align-top whitespace-pre w-[44px] min-w-[44px] px-2 py-1 text-right select-none border-r border-divider bg-diff-hunk-bg text-diff-hunk-text text-[11.4px] max-[820px]:w-[34px] max-[820px]:min-w-[34px] max-[820px]:px-[5px]";
+const DIFF_HUNK_SIGN_CLASS: &str = "align-top whitespace-pre w-[22px] min-w-[22px] py-1 text-center select-none bg-diff-hunk-bg text-diff-hunk-text text-[11.4px]";
+const DIFF_HUNK_CODE_CLASS: &str =
+    "align-top whitespace-pre pl-1 pr-4 py-1 bg-diff-hunk-bg text-diff-hunk-text text-[11.4px]";
+
+struct DiffRowClasses {
+    num: &'static str,
+    sign: &'static str,
+    code: &'static str,
+}
+
+const DIFF_CONTEXT_CLASSES: DiffRowClasses = DiffRowClasses {
+    num: "align-top whitespace-pre w-[44px] min-w-[44px] px-2 py-0 text-right text-text-faint select-none border-r border-divider max-[820px]:w-[34px] max-[820px]:min-w-[34px] max-[820px]:px-[5px] max-[820px]:text-[11px]",
+    sign: "align-top whitespace-pre w-[22px] min-w-[22px] p-0 text-center text-text-faint select-none",
+    code: "align-top whitespace-pre pl-1 pr-4 py-0 text-text",
+};
+
+const DIFF_ADD_CLASSES: DiffRowClasses = DiffRowClasses {
+    num: "align-top whitespace-pre w-[44px] min-w-[44px] px-2 py-0 text-right select-none border-r border-divider bg-diff-add-gutter text-diff-add-sign max-[820px]:w-[34px] max-[820px]:min-w-[34px] max-[820px]:px-[5px] max-[820px]:text-[11px]",
+    sign: "align-top whitespace-pre w-[22px] min-w-[22px] p-0 text-center select-none bg-diff-add-bg text-diff-add-sign font-semibold",
+    code: "align-top whitespace-pre pl-1 pr-4 py-0 bg-diff-add-bg text-text-strong",
+};
+
+const DIFF_DEL_CLASSES: DiffRowClasses = DiffRowClasses {
+    num: "align-top whitespace-pre w-[44px] min-w-[44px] px-2 py-0 text-right select-none border-r border-divider bg-diff-del-gutter text-diff-del-sign max-[820px]:w-[34px] max-[820px]:min-w-[34px] max-[820px]:px-[5px] max-[820px]:text-[11px]",
+    sign: "align-top whitespace-pre w-[22px] min-w-[22px] p-0 text-center select-none bg-diff-del-bg text-diff-del-sign font-semibold",
+    code: "align-top whitespace-pre pl-1 pr-4 py-0 bg-diff-del-bg text-text",
+};
+
+const DIFF_META_CLASSES: DiffRowClasses = DiffRowClasses {
+    num: "align-top whitespace-pre w-[44px] min-w-[44px] px-2 py-0 text-right text-text-faint italic select-none border-r border-divider max-[820px]:w-[34px] max-[820px]:min-w-[34px] max-[820px]:px-[5px] max-[820px]:text-[11px]",
+    sign: "align-top whitespace-pre w-[22px] min-w-[22px] p-0 text-center text-text-faint italic select-none",
+    code: "align-top whitespace-pre pl-1 pr-4 py-0 text-text-faint italic",
+};
+
+const DIFF_CONFLICT_CLASSES: DiffRowClasses = DiffRowClasses {
+    num: "align-top whitespace-pre w-[44px] min-w-[44px] px-2 py-0 text-right select-none border-r border-divider bg-diff-conflict-bg text-diff-conflict-text font-semibold max-[820px]:w-[34px] max-[820px]:min-w-[34px] max-[820px]:px-[5px] max-[820px]:text-[11px]",
+    sign: "align-top whitespace-pre w-[22px] min-w-[22px] p-0 text-center select-none bg-diff-conflict-bg text-diff-conflict-text font-semibold",
+    code: "align-top whitespace-pre pl-1 pr-4 py-0 bg-diff-conflict-bg text-diff-conflict-text font-semibold",
+};
+
+const fn diff_row_classes(conflict_marker: bool, kind: GitDiffLineKindWire) -> DiffRowClasses {
+    if conflict_marker {
+        DIFF_CONFLICT_CLASSES
+    } else {
+        match kind {
+            GitDiffLineKindWire::Addition => DIFF_ADD_CLASSES,
+            GitDiffLineKindWire::Deletion => DIFF_DEL_CLASSES,
+            GitDiffLineKindWire::Meta => DIFF_META_CLASSES,
+            GitDiffLineKindWire::Context | GitDiffLineKindWire::Unknown => DIFF_CONTEXT_CLASSES,
+        }
+    }
+}
+
 #[component]
 pub(super) fn GitDiffPane(ctx: GitPanelCtx) -> impl IntoView {
     let copied = RwSignal::new(false);
@@ -38,7 +94,13 @@ pub(super) fn GitDiffPane(ctx: GitPanelCtx) -> impl IntoView {
 
     view! {
         <section
-            class="bs-git-diff-pane flex-1 min-w-0 flex flex-col bg-well"
+            class=move || {
+                if ctx.mobile_showing_diff.get() {
+                    "flex-1 min-w-0 flex flex-col bg-well"
+                } else {
+                    "flex-1 min-w-0 flex flex-col bg-well max-[820px]:hidden"
+                }
+            }
             aria-label="Unified diff viewer"
         >
             <GitDiffHeader
@@ -96,7 +158,7 @@ fn GitDiffHeader(
         <div class="min-h-[40px] px-3 py-1.5 border-b border-divider bg-dock-fill flex items-center gap-2 flex-none min-w-0">
             <button
                 type="button"
-                class="bs-git-diff-back h-[30px] px-2 rounded-[7.5px] items-center gap-1 text-[12px] font-medium text-text bg-hover hover:bg-active hover:text-text-strong flex-none cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus"
+                class="hidden max-[820px]:inline-flex h-[30px] px-2 rounded-[7.5px] items-center gap-1 text-[12px] font-medium text-text bg-hover hover:bg-active hover:text-text-strong flex-none cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus"
                 aria-label="Back to changed files"
                 on:click=move |_| on_mobile_back.run(())
             >
@@ -161,7 +223,7 @@ fn GitDiffHeader(
 
             <button
                 type="button"
-                class="bs-git-diff-close-desktop w-[26px] h-[26px] rounded-[6.5px] grid place-items-center text-text-muted hover:bg-dock-hover hover:text-text-strong flex-none cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus"
+                class="w-[26px] h-[26px] rounded-[6.5px] grid max-[820px]:hidden place-items-center text-text-muted hover:bg-dock-hover hover:text-text-strong flex-none cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus"
                 aria-label="Close diff preview"
                 title="Close diff"
                 on:click=move |_| on_close_desktop.run(None)
@@ -268,7 +330,7 @@ fn render_diff_body(diff: GitFileDiffResponse) -> AnyView {
                 </div>
             })}
 
-            <table class="bs-diff-table">
+            <table class=DIFF_TABLE_CLASS>
                 <tbody>
                     {hunks
                         .into_iter()
@@ -283,27 +345,18 @@ fn render_diff_body(diff: GitFileDiffResponse) -> AnyView {
 
 fn render_hunk_rows(group: GitFileGroupWire, hunk: GitDiffHunkDto) -> impl IntoView {
     view! {
-        <tr class="is-hunk">
-            <td class="bs-diff-num"></td>
-            <td class="bs-diff-num"></td>
-            <td class="bs-diff-sign"></td>
-            <td class="bs-diff-code">{hunk.header}</td>
+        <tr>
+            <td class=DIFF_HUNK_NUM_CLASS></td>
+            <td class=DIFF_HUNK_NUM_CLASS></td>
+            <td class=DIFF_HUNK_SIGN_CLASS></td>
+            <td class=DIFF_HUNK_CODE_CLASS>{hunk.header}</td>
         </tr>
         {hunk
             .lines
             .into_iter()
             .map(move |line| {
                 let conflict_marker = should_highlight_conflict_marker(group, &line.content);
-                let row_cls = if conflict_marker {
-                    "is-conflict"
-                } else {
-                    match line.kind {
-                        GitDiffLineKindWire::Addition => "is-add",
-                        GitDiffLineKindWire::Deletion => "is-del",
-                        GitDiffLineKindWire::Meta => "is-meta",
-                        GitDiffLineKindWire::Context | GitDiffLineKindWire::Unknown => "",
-                    }
-                };
+                let row_classes = diff_row_classes(conflict_marker, line.kind);
                 let sign = match line.kind {
                     GitDiffLineKindWire::Addition => "+",
                     GitDiffLineKindWire::Deletion => "-",
@@ -313,11 +366,11 @@ fn render_hunk_rows(group: GitFileGroupWire, hunk: GitDiffHunkDto) -> impl IntoV
                 let old_str = line.old_line.map_or_else(String::new, |n| n.to_string());
                 let new_str = line.new_line.map_or_else(String::new, |n| n.to_string());
                 view! {
-                    <tr class=row_cls>
-                        <td class="bs-diff-num">{old_str}</td>
-                        <td class="bs-diff-num">{new_str}</td>
-                        <td class="bs-diff-sign">{sign}</td>
-                        <td class="bs-diff-code">{line.content}</td>
+                    <tr>
+                        <td class=row_classes.num>{old_str}</td>
+                        <td class=row_classes.num>{new_str}</td>
+                        <td class=row_classes.sign>{sign}</td>
+                        <td class=row_classes.code>{line.content}</td>
                     </tr>
                 }
             })

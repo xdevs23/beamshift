@@ -29,10 +29,16 @@ impl GuideColumn {
     #[must_use]
     pub(super) const fn class_name(self) -> &'static str {
         match self {
-            Self::Empty => "pm-fork-col",
-            Self::Trunk => "pm-fork-col trunk",
-            Self::BranchLast => "pm-fork-col branch",
-            Self::BranchHasNext => "pm-fork-col branch has-next",
+            Self::Empty => "relative w-[20px] flex-none",
+            Self::Trunk => {
+                "relative w-[20px] flex-none before:content-[''] before:absolute before:left-[9px] before:inset-y-0 before:w-px before:bg-dock-tree-line"
+            }
+            Self::BranchLast => {
+                "relative w-[20px] flex-none before:content-[''] before:absolute before:left-[9px] before:top-0 before:w-[9px] before:h-[22px] before:border-l before:border-b before:border-dock-tree-line before:rounded-bl-[6px]"
+            }
+            Self::BranchHasNext => {
+                "relative w-[20px] flex-none before:content-[''] before:absolute before:left-[9px] before:top-0 before:w-[9px] before:h-[22px] before:border-l before:border-b before:border-dock-tree-line before:rounded-bl-[6px] after:content-[''] after:absolute after:left-[9px] after:top-[16px] after:bottom-0 after:w-px after:bg-dock-tree-line"
+            }
         }
     }
 }

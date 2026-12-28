@@ -46,8 +46,8 @@ impl TableChange {
             | "harness_consent"
             | "model_curation_settings"
             | "model_curation_entries"
-            | "model_curation_efforts" => Some(ChangeTopic::Catalog),
-            "title_generation_settings" => Some(ChangeTopic::TitleSettings),
+            | "model_curation_efforts"
+            | "model_role_defaults" => Some(ChangeTopic::Catalog),
             "schedules" => Some(ChangeTopic::Schedules),
             "roles" | "access_links" | "role_permission_ledger" | "project_permission_ledger" => {
                 Some(ChangeTopic::Access)

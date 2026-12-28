@@ -12,6 +12,14 @@ use crate::tiles::{TileSize, project_tile};
 use super::SidepaneCtx;
 use super::state::SidepaneTab;
 
+const PANE_ICON_BTN: &str = "w-7 h-7 max-md:w-9 max-md:h-9 rounded-[7.5px] grid place-items-center text-text-muted cursor-pointer hover:bg-dock-hover hover:text-text-strong disabled:opacity-45 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 motion-safe:transition-[background-color,color] motion-safe:duration-[130ms] motion-safe:ease-[ease]";
+
+const PANE_TAB_ACTIVE: &str = "group h-[30px] max-w-[162px] pl-2 pr-1.5 rounded-[8px] inline-flex items-center gap-1.5 text-[12px] flex-none cursor-pointer bg-dock-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--dock-active-ring)] focus-visible:outline-2 focus-visible:outline-focus focus-visible:-outline-offset-2 motion-safe:transition-[background-color,color,box-shadow] motion-safe:duration-[130ms] motion-safe:ease-[ease]";
+
+const PANE_TAB_IDLE: &str = "group h-[30px] max-w-[162px] pl-2 pr-1.5 rounded-[8px] inline-flex items-center gap-1.5 text-[12px] flex-none cursor-pointer bg-transparent text-text-muted hover:bg-dock-hover hover:text-text-strong focus-visible:outline-2 focus-visible:outline-focus focus-visible:-outline-offset-2 motion-safe:transition-[background-color,color,box-shadow] motion-safe:duration-[130ms] motion-safe:ease-[ease]";
+
+const PANE_TAB_CLOSE_BASE: &str = "w-[18px] h-[18px] rounded-[5px] grid place-items-center flex-none text-text-faint cursor-pointer hover:bg-hover hover:text-text-strong focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-1 motion-safe:transition-[background-color,color,opacity] motion-safe:duration-[120ms] motion-safe:ease-[ease]";
+
 #[component]
 pub fn QuickNewTaskButton(sidepane: SidepaneCtx, compact: bool) -> impl IntoView {
     let allowed = can_project_memo(
@@ -39,7 +47,7 @@ pub fn QuickNewTaskButton(sidepane: SidepaneCtx, compact: bool) -> impl IntoView
                 view! {
                     <button
                         type="button"
-                        class="pane-icon-btn"
+                        class=PANE_ICON_BTN
                         disabled=move || !can_create.get()
                         title="Create empty task"
                         aria-label="New task"
@@ -72,9 +80,9 @@ pub fn SidepaneTabBar(sidepane: SidepaneCtx) -> impl IntoView {
     let tabs = Memo::new(move |_| sidepane.state.with(|state| state.tabs.clone()));
 
     view! {
-        <div class="pane-tabbar">
+        <div class="flex items-center gap-1 h-[44px] py-1.5 px-2 border-b border-divider flex-none max-md:h-auto max-md:min-h-[48px] max-md:pt-[max(8px,env(safe-area-inset-top,0px))] max-md:pl-[max(8px,env(safe-area-inset-left,0px))] max-md:pr-[max(8px,env(safe-area-inset-right,0px))]">
             <div
-                class="pane-tabs-scroll"
+                class="flex-1 min-w-0 flex items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
                 role="tablist"
                 aria-label="Open items"
             >
@@ -84,11 +92,11 @@ pub fn SidepaneTabBar(sidepane: SidepaneCtx) -> impl IntoView {
                     children=move |tab| view! { <SidepaneTabChip sidepane=sidepane tab=tab /> }
                 />
             </div>
-            <div class="pane-tabbar-actions">
+            <div class="flex items-center gap-0.5 flex-none pl-1 border-l border-divider">
                 <QuickNewTaskButton sidepane=sidepane compact=true />
                 <button
                     type="button"
-                    class="pane-icon-btn"
+                    class=PANE_ICON_BTN
                     title="Minimize sidepane"
                     aria-label="Minimize sidepane"
                     on:click=move |_| sidepane.collapse()
@@ -121,11 +129,12 @@ fn SidepaneTabChip(sidepane: SidepaneCtx, tab: SidepaneTab) -> impl IntoView {
 
     view! {
         <div
-            class=move || match (is_active.get(), is_preview.get()) {
-                (true, true) => "pane-tab is-active is-preview",
-                (true, false) => "pane-tab is-active",
-                (false, true) => "pane-tab is-preview",
-                (false, false) => "pane-tab",
+            class=move || {
+                if is_active.get() {
+                    PANE_TAB_ACTIVE
+                } else {
+                    PANE_TAB_IDLE
+                }
             }
             role="tab"
             tabindex="0"
@@ -185,19 +194,24 @@ fn SidepaneTabChip(sidepane: SidepaneCtx, tab: SidepaneTab) -> impl IntoView {
                     view! { <IconFlag class="!w-3 !h-3 text-text-muted" /> }.into_any()
                 }
             }}
-            <span class="pane-tab-key">{move || display.with(|item| item.key.clone())}</span>
-            <span class=move || {
-                if display.with(|item| item.chip_title().1) {
-                    "pane-tab-title is-untitled"
-                } else {
-                    "pane-tab-title"
-                }
+            <span class="font-mono text-[11.2px] font-semibold flex-none">{move || display.with(|item| item.key.clone())}</span>
+            <span class=move || match (is_preview.get(), display.with(|item| item.chip_title().1)) {
+                (true, true) => "truncate font-medium italic text-text-muted opacity-[0.78]",
+                (true, false) => "truncate font-medium italic",
+                (false, true) => "truncate font-medium text-text-muted opacity-[0.78]",
+                (false, false) => "truncate font-medium",
             }>
                 {move || display.with(|item| item.chip_title().0.to_owned())}
             </span>
             <button
                 type="button"
-                class="pane-tab-close"
+                class=move || {
+                    if is_active.get() {
+                        format!("{PANE_TAB_CLOSE_BASE} opacity-100")
+                    } else {
+                        format!("{PANE_TAB_CLOSE_BASE} opacity-[0.72] group-hover:opacity-100")
+                    }
+                }
                 aria-label=move || format!("Close {}", display.with(|item| item.key.clone()))
                 on:keydown=move |event| {
                     if event.key() == "Enter" || event.key() == " " {

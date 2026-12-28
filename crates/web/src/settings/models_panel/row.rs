@@ -6,10 +6,15 @@ use web_sys::KeyboardEvent;
 
 use crate::dom_events::update_rim_pointer;
 use crate::icons::{IconCheck, IconClose, IconPencil, IconRotateCcw, IconTrash};
+use crate::settings::tw;
 use crate::styles::RimTone;
 
 use super::logic::effort_label;
 use super::state::ModelsPanelState;
+
+const GHOST_DANGER_IDLE: &str = "inline-flex items-center justify-center w-7 h-7 rounded-lg text-[11.5px] font-[520] text-text-muted bg-transparent cursor-pointer transition-[background-color,color,box-shadow,opacity] duration-150 motion-reduce:transition-none hover:text-danger-text hover:bg-danger-bg hover:shadow-[inset_0_0_0_1px_var(--danger-ring)] focus-visible:text-danger-text focus-visible:bg-danger-bg focus-visible:shadow-[inset_0_0_0_1px_var(--danger-ring)] focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 disabled:opacity-45 disabled:cursor-default disabled:pointer-events-none [@media(hover:none),(pointer:coarse)]:min-h-[30px] [@media(hover:none),(pointer:coarse)]:text-danger-text [@media(hover:none),(pointer:coarse)]:opacity-100";
+
+const GHOST_DANGER_CONFIRM: &str = "inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[11.8px] font-semibold text-danger-text bg-danger-bg shadow-[inset_0_0_0_1px_var(--danger-ring)] cursor-pointer transition-[background-color,color,box-shadow,opacity] duration-150 motion-reduce:transition-none focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 disabled:opacity-45 disabled:cursor-default disabled:pointer-events-none [@media(hover:none),(pointer:coarse)]:min-h-[30px] [@media(hover:none),(pointer:coarse)]:px-2.5 [@media(hover:none),(pointer:coarse)]:opacity-100";
 
 #[component]
 pub(super) fn ModelEntryRow(
@@ -57,9 +62,11 @@ pub(super) fn ModelEntryRow(
         })
     });
 
+    let row_class = format!("{} gap-2", tw::SETTINGS_ROW_COL);
+
     view! {
         <div
-            class="bs-rim-row bs-settings-row !flex-col !items-stretch gap-2"
+            class=row_class
             data-tone=move || {
                 if is_undiscovered.get() {
                     RimTone::Warn
@@ -113,8 +120,9 @@ fn ModelRowSummary(
     is_undiscovered: Memo<bool>,
     metadata_line: Memo<String>,
 ) -> impl IntoView {
+    let copy_class = format!("{} flex-1 min-w-[180px]", tw::SETTINGS_ROW_COPY);
     view! {
-        <div class="bs-settings-row-copy flex-1 min-w-[180px]">
+        <div class=copy_class>
             <div class="flex items-center gap-2 min-w-0 flex-wrap">
                 <span class="text-[13px] font-[580] text-text-strong truncate">
                     {move || {
@@ -128,15 +136,15 @@ fn ModelRowSummary(
                 </span>
                 <span class=move || {
                     if is_custom.get() {
-                        "bs-gauge-pill is-info"
+                        tw::GAUGE_PILL_INFO
                     } else {
-                        "bs-gauge-pill"
+                        tw::GAUGE_PILL
                     }
                 }>
                     {move || if is_custom.get() { "Custom" } else { "Discovered" }}
                 </span>
                 <Show when=move || is_undiscovered.get()>
-                    <span class="bs-gauge-pill">"Not currently discovered"</span>
+                    <span class=tw::GAUGE_PILL>"Not currently discovered"</span>
                 </Show>
             </div>
             <div class="flex items-center gap-1.5 min-w-0 flex-wrap text-[11.4px] text-text-muted">
@@ -191,11 +199,11 @@ fn ModelRowActions(
                 />
             </Show>
 
-            <div class="bs-seg-well" role="group" aria-label=move || toggle_aria.get()>
+            <div class=tw::SEG_WELL role="group" aria-label=move || toggle_aria.get()>
                 <button
                     type="button"
                     role="switch"
-                    class="bs-seg-btn"
+                    class=tw::SEG_BTN
                     aria-checked=move || if is_enabled.get() { "true" } else { "false" }
                     disabled=move || controls_disabled.get()
                     on:click=move |_| {
@@ -245,7 +253,7 @@ fn CustomModelButtons(
     view! {
         <button
             type="button"
-            class="bs-settings-icon-btn !w-7 !h-7"
+            class=tw::SETTINGS_ICON_BTN_SM
             title="Edit custom model"
             aria-label="Edit custom model"
             disabled=move || controls_disabled.get()
@@ -264,9 +272,9 @@ fn CustomModelButtons(
             type="button"
             class=move || {
                 if is_confirming.get() {
-                    "bs-ghost-danger is-confirming inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[11.8px] font-[560]"
+                    GHOST_DANGER_CONFIRM
                 } else {
-                    "bs-ghost-danger inline-flex items-center justify-center w-7 h-7 rounded-lg"
+                    GHOST_DANGER_IDLE
                 }
             }
             title=move || {
@@ -321,7 +329,7 @@ fn DiscoveredModelButtons(
     view! {
         <button
             type="button"
-            class="bs-settings-icon-btn !w-7 !h-7"
+            class=tw::SETTINGS_ICON_BTN_SM
             title="Override display name"
             aria-label="Override display name"
             disabled=move || controls_disabled.get()
@@ -339,7 +347,7 @@ fn DiscoveredModelButtons(
         <Show when=move || has_override.get()>
             <button
                 type="button"
-                class="bs-settings-icon-btn !w-7 !h-7"
+                class=tw::SETTINGS_ICON_BTN_SM
                 title=move || {
                     if is_undiscovered.get() {
                         "Remove override"
@@ -391,7 +399,7 @@ fn DiscoveredRenameBar(
         <div class="flex items-center gap-2 flex-wrap pt-1 border-t border-divider">
             <input
                 type="text"
-                class="bs-settings-field flex-1 min-w-[160px] !h-8 !text-[12.4px]"
+                class=tw::SETTINGS_FIELD_INLINE_RENAME
                 placeholder=move || placeholder.get()
                 aria-label="Display name override"
                 disabled=move || controls_disabled.get()
@@ -410,7 +418,7 @@ fn DiscoveredRenameBar(
             />
             <button
                 type="button"
-                class="bs-settings-btn-primary !h-8"
+                class=tw::SETTINGS_BTN_PRIMARY_SM
                 disabled=move || controls_disabled.get()
                 on:click=move |_| commit_discovered_rename(state, harness, model_id)
             >
@@ -419,7 +427,7 @@ fn DiscoveredRenameBar(
             </button>
             <button
                 type="button"
-                class="bs-settings-icon-btn !w-8 !h-8"
+                class=tw::SETTINGS_ICON_BTN_MD
                 aria-label="Cancel rename"
                 disabled=move || state.mutating().get()
                 on:click=move |_| state.cancel_discovered_rename()

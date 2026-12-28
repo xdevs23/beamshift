@@ -84,23 +84,33 @@ const fn trigger_size_class(compact: bool, mobile: bool) -> &'static str {
     }
 }
 
+const TOP_AUX_HIDE_MEDIUM: &str = "@min-[125px]/top-aux:@max-[245px]/top-aux:hidden";
+const TOP_AUX_HIDE_NARROW: &str = "@min-[125px]/top-aux:@max-[160px]/top-aux:hidden";
+const TOP_AUX_TRIGGER_PAD: &str = "@min-[125px]/top-aux:@max-[160px]/top-aux:px-[7px]";
+const TOP_AUX_SYNC_STATUS: &str = "@min-[125px]/top-aux:@max-[245px]/top-aux:min-w-0 @min-[125px]/top-aux:@max-[245px]/top-aux:overflow-hidden @min-[125px]/top-aux:@max-[245px]/top-aux:text-ellipsis";
+
 const fn desktop_dirty_class(style: DesktopDirtyStyle) -> &'static str {
     match style {
         DesktopDirtyStyle::Danger => {
-            "bs-git-trigger-dirty text-[11.4px] text-danger-text font-medium tabular-nums flex-none"
+            "text-[11.4px] text-danger-text font-medium tabular-nums flex-none @min-[125px]/top-aux:@max-[245px]/top-aux:hidden"
         }
         DesktopDirtyStyle::Done => {
-            "bs-git-trigger-dirty text-[11.4px] text-done font-medium tabular-nums flex-none"
+            "text-[11.4px] text-done font-medium tabular-nums flex-none @min-[125px]/top-aux:@max-[245px]/top-aux:hidden"
         }
         DesktopDirtyStyle::Info => {
-            "bs-git-trigger-dirty text-[11.4px] text-info font-medium tabular-nums flex-none"
+            "text-[11.4px] text-info font-medium tabular-nums flex-none @min-[125px]/top-aux:@max-[245px]/top-aux:hidden"
         }
     }
 }
 
-fn render_sync_counts(ahead: u32, behind: u32) -> impl IntoView {
+fn render_sync_counts(ahead: u32, behind: u32, is_syncing: bool) -> impl IntoView {
+    let hide_cls = if is_syncing {
+        TOP_AUX_HIDE_MEDIUM
+    } else {
+        TOP_AUX_HIDE_NARROW
+    };
     view! {
-        <span class="bs-git-trigger-sync inline-flex items-center gap-1 font-mono text-[11.2px] font-semibold tabular-nums flex-none">
+        <span class=format!("inline-flex items-center gap-1 font-mono text-[11.2px] font-semibold tabular-nums flex-none {hide_cls}")>
             {(ahead > 0).then(|| view! {
                 <span class="inline-flex items-center text-done">
                     <IconArrowUp class="!w-3 !h-3" />
@@ -120,7 +130,7 @@ fn render_sync_counts(ahead: u32, behind: u32) -> impl IntoView {
 fn render_mobile_status_kind(status: MobileTriggerStatus) -> AnyView {
     match status {
         MobileTriggerStatus::Error => view! {
-            <IconAlertCircle class="bs-git-trigger-dirty !w-3 !h-3 text-danger-text flex-none" />
+            <IconAlertCircle class="!w-3 !h-3 text-danger-text flex-none" />
         }
         .into_any(),
         MobileTriggerStatus::Syncing => view! {
@@ -128,21 +138,21 @@ fn render_mobile_status_kind(status: MobileTriggerStatus) -> AnyView {
         }
         .into_any(),
         MobileTriggerStatus::Conflicts(count) => view! {
-            <span class="bs-git-trigger-dirty inline-flex items-center gap-0.5 font-mono text-[11.2px] font-semibold tabular-nums text-danger-text flex-none">
+            <span class="inline-flex items-center gap-0.5 font-mono text-[11.2px] font-semibold tabular-nums text-danger-text flex-none">
                 <IconAlertCircle class="!w-3 !h-3" />
                 <span>{count}</span>
             </span>
         }
         .into_any(),
         MobileTriggerStatus::Changed(changed) => view! {
-            <span class="bs-git-trigger-dirty inline-flex items-center gap-0.5 font-mono text-[11.2px] font-semibold tabular-nums text-info flex-none">
+            <span class="inline-flex items-center gap-0.5 font-mono text-[11.2px] font-semibold tabular-nums text-info flex-none">
                 <IconPencil class="!w-2.5 !h-2.5" />
                 <span>{changed}</span>
             </span>
         }
         .into_any(),
         MobileTriggerStatus::Clean => view! {
-            <IconCheck class="bs-git-trigger-dirty !w-3 !h-3 text-done flex-none" />
+            <IconCheck class="!w-3 !h-3 text-done flex-none" />
         }
         .into_any(),
         MobileTriggerStatus::None => ().into_any(),
@@ -260,6 +270,7 @@ fn GitStatusTriggerButton(ctx: GitPanelCtx, compact: bool, mobile: bool) -> impl
     view! {
         <button
             type="button"
+            data-git-trigger="true"
             aria-label=move || {
                 if is_error_only.get() {
                     String::from("Open Git panel (status error)")
@@ -288,7 +299,7 @@ fn GitStatusTriggerButton(ctx: GitPanelCtx, compact: bool, mobile: bool) -> impl
                     "text-text hover:text-text-strong"
                 };
                 format!(
-                    "bs-rim-card bs-git-trigger {size_cls} !rounded-[8.5px] inline-flex items-center gap-1.5 text-[11.8px] whitespace-nowrap min-w-0 flex-initial cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 {active_cls}"
+                    "bs-rim-card {size_cls} {TOP_AUX_TRIGGER_PAD} !rounded-[8.5px] inline-flex items-center gap-1.5 text-[11.8px] whitespace-nowrap min-w-0 flex-initial cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 {active_cls}"
                 )
             }
             on:pointermove=move |event| update_rim_pointer(&event)
@@ -307,12 +318,24 @@ fn GitStatusTriggerButton(ctx: GitPanelCtx, compact: bool, mobile: bool) -> impl
                 }}
             </span>
             {(!mobile).then(|| view! {
-                <span class="bs-git-trigger-branch font-mono text-[11.6px] font-medium text-text-strong truncate min-w-0">
+                <span class=move || {
+                    let hide_cls = if ctx.sync_in_flight.with(Option::is_some) {
+                        TOP_AUX_HIDE_MEDIUM
+                    } else {
+                        TOP_AUX_HIDE_NARROW
+                    };
+                    format!("font-mono text-[11.6px] font-medium text-text-strong truncate min-w-0 {hide_cls}")
+                }>
                     {move || branch_label.get()}
                 </span>
-                <span class="bs-git-trigger-sep w-px h-3 bg-border-strong flex-none" aria-hidden="true"></span>
+                <span class=format!("w-px h-3 bg-border-strong flex-none {TOP_AUX_HIDE_MEDIUM}") aria-hidden="true"></span>
             })}
-            {move || sync_counts.get().map(|(ahead, behind)| render_sync_counts(ahead, behind))}
+            {move || {
+                let is_syncing = ctx.sync_in_flight.with(Option::is_some);
+                sync_counts
+                    .get()
+                    .map(|(ahead, behind)| render_sync_counts(ahead, behind, is_syncing))
+            }}
             {if mobile {
                 view! {
                     {move || render_mobile_status_kind(mobile_status.get())}
@@ -322,7 +345,7 @@ fn GitStatusTriggerButton(ctx: GitPanelCtx, compact: bool, mobile: bool) -> impl
                 view! {
                     {move || match ctx.sync_in_flight.get() {
                         Some(action) => view! {
-                            <span class="bs-git-trigger-sync-status bs-shimmer-live text-[11.4px] font-medium flex-none">
+                            <span class=format!("bs-shimmer-live text-[11.4px] font-medium flex-none {TOP_AUX_SYNC_STATUS}")>
                                 {sync_action_label(action, true)}
                             </span>
                         }
@@ -340,9 +363,9 @@ fn GitStatusTriggerButton(ctx: GitPanelCtx, compact: bool, mobile: bool) -> impl
             {(!mobile).then(|| view! {
                 <span class=move || {
                     if ctx.drawer_open.get() {
-                        "bs-git-trigger-caret inline-flex text-text-muted flex-none rotate-180 transition-transform"
+                        format!("inline-flex text-text-muted flex-none rotate-180 transition-transform {TOP_AUX_HIDE_MEDIUM}")
                     } else {
-                        "bs-git-trigger-caret inline-flex text-text-faint flex-none transition-transform"
+                        format!("inline-flex text-text-faint flex-none transition-transform {TOP_AUX_HIDE_MEDIUM}")
                     }
                 }>
                     <IconChevronDown class="!w-3 !h-3" />

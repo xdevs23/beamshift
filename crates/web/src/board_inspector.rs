@@ -206,14 +206,22 @@ fn HeaderSaveStatus(saves: FieldSaves) -> impl IntoView {
     }
 }
 
+const GHOST_DANGER_BASE: &str = "text-text-muted bg-transparent cursor-pointer transition-[background-color,color,box-shadow,opacity] duration-150 motion-reduce:transition-none hover:text-danger-text hover:bg-danger-bg hover:shadow-[inset_0_0_0_1px_var(--danger-ring)] focus-visible:text-danger-text focus-visible:bg-danger-bg focus-visible:shadow-[inset_0_0_0_1px_var(--danger-ring)] focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 disabled:opacity-45 disabled:cursor-default disabled:pointer-events-none [@media(hover:none)]:text-danger-text [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:text-danger-text [@media(pointer:coarse)]:opacity-100";
+
+const GHOST_DANGER_ACTION: &str = "inline-flex items-center gap-1 h-7 px-2 rounded-[7px] text-[12px] font-medium text-text-muted bg-transparent cursor-pointer transition-[background-color,color,box-shadow,opacity] duration-150 motion-reduce:transition-none hover:text-danger-text hover:bg-danger-bg hover:shadow-[inset_0_0_0_1px_var(--danger-ring)] focus-visible:text-danger-text focus-visible:bg-danger-bg focus-visible:shadow-[inset_0_0_0_1px_var(--danger-ring)] focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 disabled:opacity-45 disabled:cursor-default disabled:pointer-events-none [@media(hover:none)]:min-h-[30px] [@media(hover:none)]:px-2.5 [@media(hover:none)]:text-danger-text [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:min-h-[30px] [@media(pointer:coarse)]:px-2.5 [@media(pointer:coarse)]:text-danger-text [@media(pointer:coarse)]:opacity-100";
+
 #[component]
 fn DeleteButton(flow: DeleteFlow, label: Signal<String>) -> impl IntoView {
     view! {
         <button
             type="button"
             class=move || {
-                let confirming = if flow.confirming.get() { " is-confirming" } else { "" };
-                format!("bs-ghost-danger !w-[30px] !h-[30px] !p-0 !rounded-[8px] grid place-items-center max-md:!w-10 max-md:!h-10{confirming}")
+                let state = if flow.confirming.get() {
+                    "text-danger-text bg-danger-bg font-semibold shadow-[inset_0_0_0_1px_var(--danger-ring)] cursor-pointer transition-[background-color,color,box-shadow,opacity] duration-150 motion-reduce:transition-none focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 disabled:opacity-45 disabled:cursor-default disabled:pointer-events-none"
+                } else {
+                    GHOST_DANGER_BASE
+                };
+                format!("w-[30px] h-[30px] p-0 rounded-[8px] grid place-items-center max-md:w-10 max-md:h-10 {state}")
             }
             aria-label=move || label.get()
             aria-expanded=move || if flow.confirming.get() { "true" } else { "false" }
@@ -630,7 +638,7 @@ fn AgentSessionForTaskCard(
                                     <Show when=move || can_write.get()>
                                         <button
                                             type="button"
-                                            class="bs-ghost-danger inline-flex items-center gap-1 h-7 px-2 rounded-[7px] text-[12px] font-medium cursor-pointer disabled:opacity-45"
+                                            class=GHOST_DANGER_ACTION
                                             disabled=move || releasing.get()
                                             on:click=move |_| on_release.run(())
                                         >
@@ -739,7 +747,7 @@ fn AgentSessionForTaskCard(
                                     <Show when=move || can_write.get()>
                                         <button
                                             type="button"
-                                            class="bs-ghost-danger inline-flex items-center gap-1 h-7 px-2 rounded-[7px] text-[12px] font-medium cursor-pointer disabled:opacity-45"
+                                            class=GHOST_DANGER_ACTION
                                             disabled=move || releasing.get()
                                             on:click=move |_| on_release.run(())
                                         >
@@ -831,7 +839,7 @@ fn AgentSessionForTaskCard(
                                             fallback=move || view! {
                                                 <button
                                                     type="button"
-                                                    class="bs-ghost-danger inline-flex items-center gap-1 h-7 px-2 rounded-[7px] text-[12px] font-medium cursor-pointer disabled:opacity-45"
+                                                    class=GHOST_DANGER_ACTION
                                                     disabled=busy
                                                     on:click=move |_| on_prune.run(false)
                                                 >
@@ -854,7 +862,7 @@ fn AgentSessionForTaskCard(
                                     <Show when=move || has_dead_claim && can_write.get()>
                                         <button
                                             type="button"
-                                            class="bs-ghost-danger inline-flex items-center gap-1 h-7 px-2 rounded-[7px] text-[12px] font-medium cursor-pointer disabled:opacity-45"
+                                            class=GHOST_DANGER_ACTION
                                             disabled=busy
                                             on:click=move |_| on_release.run(())
                                         >
@@ -940,7 +948,7 @@ fn AgentSessionForTaskCard(
                                     <Show when=move || has_dead_claim && can_write.get()>
                                         <button
                                             type="button"
-                                            class="bs-ghost-danger inline-flex items-center gap-1 h-7 px-2 rounded-[7px] text-[12px] font-medium cursor-pointer disabled:opacity-45"
+                                            class=GHOST_DANGER_ACTION
                                             disabled=busy
                                             on:click=move |_| on_release.run(())
                                         >
@@ -1013,7 +1021,7 @@ fn AgentSessionForTaskCard(
                                         <div>
                                             <button
                                                 type="button"
-                                                class="bs-ghost-danger inline-flex items-center gap-1 h-7 px-2 rounded-[7px] text-[12px] font-medium cursor-pointer disabled:opacity-45"
+                                                class=GHOST_DANGER_ACTION
                                                 disabled=move || releasing.get()
                                                 on:click=move |_| on_release.run(())
                                             >
@@ -1066,7 +1074,7 @@ fn AgentSessionForTaskCard(
                                         <Show when=move || can_write.get()>
                                             <button
                                                 type="button"
-                                                class="bs-ghost-danger inline-flex items-center gap-1 h-7 px-2 rounded-[7px] text-[12px] font-medium cursor-pointer disabled:opacity-45"
+                                                class=GHOST_DANGER_ACTION
                                                 disabled=move || releasing.get()
                                                 on:click=move |_| on_release.run(())
                                             >

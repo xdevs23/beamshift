@@ -1347,36 +1347,6 @@ impl PageSession {
             .await
     }
 
-    pub async fn click_selector_at_index(
-        &self,
-        selector: &str,
-        expected_total: usize,
-        index: usize,
-    ) -> HarnessResult<()> {
-        let sel_json = serde_json::to_string(selector)
-            .map_err(|err| HarnessError::json("encode selector", err))?;
-        let locate = format!(
-            r"() => {{
-                const matches = Array.from(document.querySelectorAll({sel_json}));
-                if (matches.length !== {expected_total}) {{
-                    return {{ ok: false, expected: {expected_total}, count: matches.length }};
-                }}
-                const el = matches[{index}];
-                if (!el) {{
-                    return {{ ok: false, reason: 'index out of range', index: {index}, count: matches.length }};
-                }}
-                return {{ ok: true, el }};
-            }}"
-        );
-        self.dispatch_hit_tested_click(
-            &format!(
-                "click_selector_at_index({selector:?}, expected={expected_total}, idx={index})"
-            ),
-            &locate,
-        )
-        .await
-    }
-
     pub async fn click_by_selector_and_text(
         &self,
         selector: &str,

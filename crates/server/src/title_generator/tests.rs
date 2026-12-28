@@ -22,8 +22,8 @@ use beamshift_core::ledger::{
 };
 use beamshift_core::manager_catalog::{CatalogModel, CatalogWriteGate, ManagerCatalogStore};
 use beamshift_core::manager_session::TurnId;
+use beamshift_core::model_roles::{ModelRole, ModelRolesStore, RoleModelEntry};
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
-use beamshift_core::title_settings::{TitleGenerationOverride, TitleGenerationSettingsStore};
 use beamshift_harness::HarnessLayerError;
 use beamshift_ledger::agency::send_admissible;
 use beamshift_store::{SqliteStore, StoreError};
@@ -1069,12 +1069,17 @@ async fn title_override_routes_default_and_configured_auto_and_regenerate()
     assert!(generator.scan_and_dispatch(Instant::now()).await.is_none());
     flush_dispatched(&generator).await;
 
-    fixture
-        .store
-        .set_title_generation_override(Some(&TitleGenerationOverride {
-            harness: cc.clone(),
-            model: String::from("claude-haiku-4-5"),
-        }))?;
+    fixture.store.set_model_role_default(
+        ModelRole::TitleGeneration,
+        &[
+            RoleModelEntry::Specific {
+                harness: cc.clone(),
+                model_id: String::from("claude-haiku-4-5"),
+                reasoning_effort: ReasoningEffort::Low,
+            },
+            RoleModelEntry::SameAsConversation,
+        ],
+    )?;
     let (override_conv, override_ids) = fixture.store.create_conversation_with_settled_blocks(
         &fixture.project_id,
         &override_test_conversation_blocks(&fixture.pi),
@@ -1092,12 +1097,17 @@ async fn title_override_routes_default_and_configured_auto_and_regenerate()
         .await?;
     assert_eq!(regenerated, "Override manual title");
 
-    fixture
-        .store
-        .set_title_generation_override(Some(&TitleGenerationOverride {
-            harness: cc.clone(),
-            model: String::from("anthropic/claude-custom-fast"),
-        }))?;
+    fixture.store.set_model_role_default(
+        ModelRole::TitleGeneration,
+        &[
+            RoleModelEntry::Specific {
+                harness: cc.clone(),
+                model_id: String::from("anthropic/claude-custom-fast"),
+                reasoning_effort: ReasoningEffort::None,
+            },
+            RoleModelEntry::SameAsConversation,
+        ],
+    )?;
     let custom_regen = generator
         .regenerate_title(
             &fixture.project_id,
@@ -1158,12 +1168,17 @@ async fn title_override_falls_back_to_conversation_model_when_harness_revoked()
     ]);
     let (generator, shutdown) = fixture.generator(Arc::clone(&deriver) as Arc<dyn TitleDeriver>);
 
-    fixture
-        .store
-        .set_title_generation_override(Some(&TitleGenerationOverride {
-            harness: cc.clone(),
-            model: String::from("claude-haiku-4-5"),
-        }))?;
+    fixture.store.set_model_role_default(
+        ModelRole::TitleGeneration,
+        &[
+            RoleModelEntry::Specific {
+                harness: cc.clone(),
+                model_id: String::from("claude-haiku-4-5"),
+                reasoning_effort: ReasoningEffort::Low,
+            },
+            RoleModelEntry::SameAsConversation,
+        ],
+    )?;
     fixture.store.revoke_stored_harness_consents(&[cc])?;
 
     let (fallback_conv, fallback_ids) = fixture.store.create_conversation_with_settled_blocks(
@@ -1233,12 +1248,17 @@ async fn title_override_handles_unregistered_harness_and_conversations_without_c
         }),
     ];
 
-    fixture
-        .store
-        .set_title_generation_override(Some(&TitleGenerationOverride {
-            harness: ghost,
-            model: String::from("ghost-model"),
-        }))?;
+    fixture.store.set_model_role_default(
+        ModelRole::TitleGeneration,
+        &[
+            RoleModelEntry::Specific {
+                harness: ghost,
+                model_id: String::from("ghost-model"),
+                reasoning_effort: ReasoningEffort::Low,
+            },
+            RoleModelEntry::SameAsConversation,
+        ],
+    )?;
     let (conv, ids) = fixture
         .store
         .create_conversation_with_settled_blocks(&fixture.project_id, &prose_only_blocks)?;
@@ -1255,12 +1275,17 @@ async fn title_override_handles_unregistered_harness_and_conversations_without_c
         .await?;
     assert_eq!(regenerated, "Unregistered fallback manual title");
 
-    fixture
-        .store
-        .set_title_generation_override(Some(&TitleGenerationOverride {
-            harness: cc.clone(),
-            model: String::from("claude-haiku-4-5"),
-        }))?;
+    fixture.store.set_model_role_default(
+        ModelRole::TitleGeneration,
+        &[
+            RoleModelEntry::Specific {
+                harness: cc.clone(),
+                model_id: String::from("claude-haiku-4-5"),
+                reasoning_effort: ReasoningEffort::Low,
+            },
+            RoleModelEntry::SameAsConversation,
+        ],
+    )?;
     let override_regen = generator
         .regenerate_title(
             &fixture.project_id,
@@ -1380,6 +1405,135 @@ async fn title_fallback_respects_model_curation_and_allowlist() -> Result<(), Ti
         Err(TitleRegenerateError::InvalidSelection(
             crate::manager_catalog::CatalogSelectionError::AllowlistEmpty
         ))
+    ));
+    assert!(deriver.take_requests().is_empty());
+
+    generator.shutdown().await;
+    shutdown.cancel();
+    Ok(())
+}
+
+#[tokio::test]
+async fn title_role_chain_falls_back_on_unrecoverable_and_stops_on_transient_errors()
+-> Result<(), TitleTestError> {
+    let fixture = TestFixture::open("title-role-fallback")?;
+    let cc = seed_cc_title_model(&fixture)?;
+    let deriver = MockTitleDeriver::new(vec![
+        MockReply::Ready(Err(TitleDeriveError::TurnFailed {
+            message: String::from("Blocked by cyber safeguard"),
+        })),
+        MockReply::Ready(Ok(String::from("Fallback Recovery Title"))),
+        MockReply::Ready(Err(TitleDeriveError::TurnFailed {
+            message: String::from("HTTP 429 Too Many Requests"),
+        })),
+        MockReply::Ready(Err(TitleDeriveError::TurnFailed {
+            message: String::from("HTTP 404 Not Found"),
+        })),
+    ]);
+    let (generator, shutdown) = fixture.generator(Arc::clone(&deriver) as Arc<dyn TitleDeriver>);
+
+    fixture.store.set_model_role_default(
+        ModelRole::TitleGeneration,
+        &[
+            RoleModelEntry::Specific {
+                harness: cc.clone(),
+                model_id: String::from("claude-haiku-4-5"),
+                reasoning_effort: ReasoningEffort::Low,
+            },
+            RoleModelEntry::SameAsConversation,
+        ],
+    )?;
+
+    let (conv, _) = fixture.store.create_conversation_with_settled_blocks(
+        &fixture.project_id,
+        &override_test_conversation_blocks(&fixture.pi),
+    )?;
+
+    let recovered = generator
+        .regenerate_title(
+            &fixture.project_id,
+            conv.id,
+            beamshift_core::ledger::ConversationKind::Manager,
+        )
+        .await?;
+    assert_eq!(recovered, "Fallback Recovery Title");
+
+    let rate_limited = generator
+        .regenerate_title(
+            &fixture.project_id,
+            conv.id,
+            beamshift_core::ledger::ConversationKind::Manager,
+        )
+        .await;
+    assert!(matches!(
+        rate_limited,
+        Err(TitleRegenerateError::Derive(
+            TitleDeriveError::TurnFailed { .. }
+        ))
+    ));
+
+    let not_found = generator
+        .regenerate_title(
+            &fixture.project_id,
+            conv.id,
+            beamshift_core::ledger::ConversationKind::Manager,
+        )
+        .await;
+    assert!(matches!(
+        not_found,
+        Err(TitleRegenerateError::Derive(
+            TitleDeriveError::TurnFailed { .. }
+        ))
+    ));
+
+    let requests = deriver.take_requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0].harness, cc);
+    assert_eq!(requests[0].model, "claude-haiku-4-5");
+    assert_eq!(requests[1].harness, fixture.pi);
+    assert_eq!(requests[1].model, "pi-standard");
+    assert_eq!(requests[2].harness, cc);
+    assert_eq!(requests[3].harness, cc);
+
+    generator.shutdown().await;
+    shutdown.cancel();
+    Ok(())
+}
+
+#[tokio::test]
+async fn title_role_without_same_as_conversation_fails_closed_when_harness_revoked()
+-> Result<(), TitleTestError> {
+    let fixture = TestFixture::open("title-role-fail-closed")?;
+    let cc = seed_cc_title_model(&fixture)?;
+    let deriver = MockTitleDeriver::new(Vec::new());
+    let (generator, shutdown) = fixture.generator(Arc::clone(&deriver) as Arc<dyn TitleDeriver>);
+
+    fixture.store.set_model_role_default(
+        ModelRole::TitleGeneration,
+        &[RoleModelEntry::Specific {
+            harness: cc.clone(),
+            model_id: String::from("claude-haiku-4-5"),
+            reasoning_effort: ReasoningEffort::Low,
+        }],
+    )?;
+    fixture
+        .store
+        .revoke_stored_harness_consents(std::slice::from_ref(&cc))?;
+
+    let (conv, _) = fixture.store.create_conversation_with_settled_blocks(
+        &fixture.project_id,
+        &override_test_conversation_blocks(&fixture.pi),
+    )?;
+    let outcome = generator
+        .regenerate_title(
+            &fixture.project_id,
+            conv.id,
+            beamshift_core::ledger::ConversationKind::Manager,
+        )
+        .await;
+    assert!(matches!(
+        outcome,
+        Err(TitleRegenerateError::HarnessConsentRequired { harness, .. }) if harness == cc
     ));
     assert!(deriver.take_requests().is_empty());
 

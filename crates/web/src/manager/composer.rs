@@ -768,7 +768,7 @@ fn ComposerTextarea(
     });
 
     view! {
-        <div class="bs-draft-sync-wrap flex-1 flex flex-col min-w-0">
+        <div class="relative w-full flex-1 flex flex-col min-w-0">
             <textarea
                 node_ref=textarea_ref
                 data-manager-composer-input="true"

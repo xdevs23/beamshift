@@ -20,6 +20,14 @@ use super::{
     subagent_card_tone, subagent_role_label, subagent_status_bar_class, subagent_status_text_class,
 };
 
+const COMPACT_CARD_CLASS: &str =
+    "bs-rim-card flex flex-col gap-[3px] px-2.5 py-2 min-w-0 group cursor-pointer";
+const INLINE_STOPPED_CARD_CLASS: &str =
+    "bs-rim-card flex flex-col gap-[3px] px-2.5 py-2 min-w-0 group cursor-pointer opacity-60";
+const COMPACT_STOPPED_CARD_CLASS: &str =
+    "bs-rim-card flex flex-col gap-[3px] px-2.5 py-2 min-w-0 group cursor-pointer opacity-55";
+const GHOST_DANGER_STOP_CLASS: &str = "inline-flex items-center gap-1 h-[22px] px-[7px] rounded-[6px] text-[11.5px] font-[520] text-text-muted bg-transparent cursor-pointer transition-[background-color,color,box-shadow,opacity] duration-150 hover:text-danger-text hover:bg-danger-bg hover:shadow-[inset_0_0_0_1px_var(--danger-ring)] focus-visible:text-danger-text focus-visible:bg-danger-bg focus-visible:shadow-[inset_0_0_0_1px_var(--danger-ring)] focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 disabled:opacity-45 disabled:cursor-default disabled:pointer-events-none [@media(hover:none)]:min-h-[30px] [@media(hover:none)]:px-2.5 [@media(hover:none)]:text-danger-text [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:min-h-[30px] [@media(pointer:coarse)]:px-2.5 [@media(pointer:coarse)]:text-danger-text [@media(pointer:coarse)]:opacity-100 relative z-[4] [@media(hover:hover)_and_(pointer:fine)]:h-5 [@media(hover:hover)_and_(pointer:fine)]:px-1.5 [@media(hover:hover)_and_(pointer:fine)]:opacity-55 group-hover:opacity-100 group-focus-within:opacity-100";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactSubagentDisplay {
     pub role: String,
@@ -67,9 +75,9 @@ fn render_inline_subagent_view(
     let inspect_aria = format!("Inspect subagent {} ({id_ref})", display.role);
     let stop_aria = format!("Stop subagent {} ({id_ref})", display.role);
     let card_cls = if status == ManagerSubagentStatus::Stopped {
-        "bs-rim-card bs-compact-card group cursor-pointer opacity-60"
+        INLINE_STOPPED_CARD_CLASS
     } else {
-        "bs-rim-card bs-compact-card group cursor-pointer"
+        COMPACT_CARD_CLASS
     };
 
     view! {
@@ -259,9 +267,9 @@ pub fn CompactSubagentCard(
         <div
             class=move || {
                 if status.get() == ManagerSubagentStatus::Stopped {
-                    "bs-rim-card bs-compact-card group cursor-pointer opacity-55"
+                    COMPACT_STOPPED_CARD_CLASS
                 } else {
-                    "bs-rim-card bs-compact-card group cursor-pointer"
+                    COMPACT_CARD_CLASS
                 }
             }
             data-tone=move || subagent_card_tone(status.get()).as_data_tone()
@@ -342,7 +350,7 @@ pub(in crate::manager) fn SubagentStopButton(
             type="button"
             aria-label=move || aria_label.get()
             disabled=move || is_stopping.get()
-            class="bs-ghost-danger relative z-[4] [@media(hover:hover)_and_(pointer:fine)]:h-5 [@media(hover:hover)_and_(pointer:fine)]:px-1.5 [@media(hover:hover)_and_(pointer:fine)]:opacity-55 group-hover:opacity-100 group-focus-within:opacity-100"
+            class=GHOST_DANGER_STOP_CLASS
             on:click=move |event| {
                 event.stop_propagation();
                 on_stop.run(subagent_id);

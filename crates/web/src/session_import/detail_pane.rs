@@ -18,7 +18,17 @@ use crate::session_import::logic::{
     PrimaryImportCta, format_turn_count_header, format_updated_phrase, import_mode_hint,
     primary_import_cta, session_display_title, short_session_id,
 };
+use crate::session_import::{BTN_QUIET_BASE, SEG_BTN, SEG_WELL};
 use crate::styles::RimTone;
+
+const DETAIL_PANE: &str = "flex flex-col min-h-0";
+const DETAIL_PANE_HIDDEN_MOBILE: &str = "flex flex-col min-h-0 max-md:hidden";
+const MOBILE_BACK: &str =
+    "hidden max-md:flex items-center gap-1.5 px-3 py-2 border-b border-divider flex-none";
+const COPY_ID_BTN: &str = "inline-flex items-center gap-1 px-1.5 py-px rounded-[6px] bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--border)] font-mono text-[11.2px] text-text-muted cursor-pointer hover:text-text-strong hover:bg-dock-hover focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 motion-safe:transition-[color,background-color] motion-safe:duration-[130ms]";
+const TX_TURN: &str = "px-[11px] py-[9px] rounded-[9px] bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--border)] flex flex-col gap-1";
+const DETAIL_FOOTER: &str = "px-[18px] py-[11px] max-md:pb-[max(11px,env(safe-area-inset-bottom,0px))] border-t border-divider flex items-center justify-between gap-2.5 flex-wrap flex-none bg-[color-mix(in_oklch,var(--dock-fill-solid)_65%,transparent)]";
+const BTN_PRIMARY: &str = "h-8 max-md:min-h-11 max-md:h-auto px-[13px] rounded-[8.5px] inline-flex items-center gap-1.5 text-[12.6px] font-semibold bg-brand text-on-brand cursor-pointer hover:opacity-90 focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 disabled:cursor-default disabled:opacity-45 motion-safe:transition-opacity motion-safe:duration-[140ms]";
 
 #[derive(Clone, Copy)]
 pub(super) struct DetailPaneProps {
@@ -30,6 +40,7 @@ pub(super) struct DetailPaneProps {
     pub(super) preview_error: RwSignal<Option<String>>,
     pub(super) import_error: RwSignal<Option<String>>,
     pub(super) copied_id: RwSignal<bool>,
+    pub(super) mobile_detail: RwSignal<bool>,
     pub(super) now_ms: Memo<i64>,
     pub(super) on_mobile_back: Callback<()>,
     pub(super) on_open_existing: Callback<i64>,
@@ -39,7 +50,13 @@ pub(super) struct DetailPaneProps {
 #[component]
 pub(super) fn SessionImportDetailPane(props: DetailPaneProps) -> impl IntoView {
     view! {
-        <div class="bs-import-detail-pane">
+        <div class=move || {
+            if props.mobile_detail.get() {
+                DETAIL_PANE
+            } else {
+                DETAIL_PANE_HIDDEN_MOBILE
+            }
+        }>
             {move || {
                 let Some(session) = props.selected_session.get() else {
                     return view! {
@@ -97,10 +114,10 @@ fn SelectedSessionDetail(
     let harness_for_turns = harness_label.clone();
 
     view! {
-        <div class="bs-import-mobile-back">
+        <div class=MOBILE_BACK>
             <button
                 type="button"
-                class="bs-import-btn-quiet h-[28px] px-[9px]"
+                class=format!("{BTN_QUIET_BASE} h-[28px] px-[9px] max-md:min-h-11 max-md:h-auto")
                 on:click=move |_| props.on_mobile_back.run(())
             >
                 <IconArrowLeft class="!w-3.5 !h-3.5" />
@@ -141,7 +158,7 @@ fn SelectedSessionDetail(
                 <span>"·"</span>
                 <button
                     type="button"
-                    class="bs-import-copy-id-btn"
+                    class=COPY_ID_BTN
                     title="Copy session ID"
                     on:click=move |_| {
                         trigger_copy_with_feedback(props.copied_id, full_id.clone());
@@ -201,10 +218,10 @@ fn SelectedSessionDetail(
                     } else {
                         view! {
                             <div class="flex items-center justify-between gap-2.5 flex-wrap">
-                                <div class="bs-seg-well" role="group" aria-label="Import mode">
+                                <div class=SEG_WELL role="group" aria-label="Import mode">
                                     <button
                                         type="button"
-                                        class="bs-seg-btn"
+                                        class=SEG_BTN
                                         aria-pressed=move || {
                                             if effective_mode.get() == TerminalSessionImportModeWire::Resume {
                                                 "true"
@@ -223,7 +240,7 @@ fn SelectedSessionDetail(
                                         view! {
                                             <button
                                                 type="button"
-                                                class="bs-seg-btn"
+                                                class=SEG_BTN
                                                 aria-pressed=move || {
                                                     if effective_mode.get() == TerminalSessionImportModeWire::Fork {
                                                         "true"
@@ -278,7 +295,7 @@ fn SelectedSessionDetail(
             <div class="bs-scroll-fade" aria-hidden="true"></div>
         </div>
 
-        <footer class="bs-import-detail-footer">
+        <footer class=DETAIL_FOOTER>
             <div class="inline-flex items-center gap-1.5 text-[12px] text-text-muted min-w-0">
                 {branch.map(|br| {
                     view! {
@@ -295,7 +312,7 @@ fn SelectedSessionDetail(
                     view! {
                         <button
                             type="button"
-                            class="bs-import-btn-quiet"
+                            class=format!("{BTN_QUIET_BASE} h-8 px-[11px] max-md:min-h-11 max-md:h-auto")
                             disabled=move || props.importing.get()
                             on:click=move |_| {
                                 props
@@ -310,7 +327,7 @@ fn SelectedSessionDetail(
                 })}
                 <button
                     type="button"
-                    class="bs-import-btn-primary"
+                    class=BTN_PRIMARY
                     disabled=move || props.importing.get()
                     on:click=move |_| {
                         if let Some(cid) = imported_chat_id {
@@ -447,7 +464,7 @@ fn TranscriptPreviewList(
                                     | TerminalSessionPreviewRoleWire::Unknown => assistant_label.clone(),
                                 };
                                 view! {
-                                    <div class="bs-import-tx-turn">
+                                    <div class=TX_TURN>
                                         <div class="text-[11.2px] font-semibold text-text-muted">
                                             {role_label}
                                         </div>

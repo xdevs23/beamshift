@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use serde::{Deserialize, Serialize};
+
+use crate::harness::HarnessId;
+use crate::manager::ReasoningEffortLevel;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelRoleWire {
+    SessionOrchestrator,
+    Implementer,
+    CodeReviewer,
+    Designer,
+    Copywriter,
+    QuickMechanical,
+    TitleGeneration,
+    #[serde(other)]
+    Unknown,
+}
+
+impl ModelRoleWire {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SessionOrchestrator => "session_orchestrator",
+            Self::Implementer => "implementer",
+            Self::CodeReviewer => "code_reviewer",
+            Self::Designer => "designer",
+            Self::Copywriter => "copywriter",
+            Self::QuickMechanical => "quick_mechanical",
+            Self::TitleGeneration => "title_generation",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RoleModelEntryWire {
+    SameAsConversation,
+    Specific {
+        harness: HarnessId,
+        model_id: String,
+        reasoning_effort: ReasoningEffortLevel,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRoleDefaultDto {
+    pub role: ModelRoleWire,
+    pub label: String,
+    pub description: String,
+    pub allow_same_as_conversation: bool,
+    #[serde(default)]
+    pub prefers_lowest_effort: bool,
+    pub entries: Vec<RoleModelEntryWire>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateModelRoleDefaultRequest {
+    pub entries: Vec<RoleModelEntryWire>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ModelRoleDefaultDto, ModelRoleWire, RoleModelEntryWire, UpdateModelRoleDefaultRequest,
+    };
+    use crate::{HarnessId, ReasoningEffortLevel};
+
+    #[test]
+    fn model_role_wire_dtos_round_trip_and_handle_unknowns()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let harness = HarnessId::parse("harness-a")?;
+        let dto = ModelRoleDefaultDto {
+            role: ModelRoleWire::TitleGeneration,
+            label: String::from("Title generation"),
+            description: String::from("Automatic and regenerated chat titles"),
+            allow_same_as_conversation: true,
+            prefers_lowest_effort: true,
+            entries: vec![
+                RoleModelEntryWire::SameAsConversation,
+                RoleModelEntryWire::Specific {
+                    harness: harness.clone(),
+                    model_id: String::from("model-alpha"),
+                    reasoning_effort: ReasoningEffortLevel::Low,
+                },
+            ],
+        };
+        let encoded = serde_json::to_string(&dto)?;
+        let decoded: ModelRoleDefaultDto = serde_json::from_str(&encoded)?;
+        assert_eq!(decoded, dto);
+
+        let request = UpdateModelRoleDefaultRequest {
+            entries: vec![RoleModelEntryWire::Specific {
+                harness,
+                model_id: String::from("model-alpha"),
+                reasoning_effort: ReasoningEffortLevel::High,
+            }],
+        };
+        let req_encoded = serde_json::to_string(&request)?;
+        assert_eq!(
+            serde_json::from_str::<UpdateModelRoleDefaultRequest>(&req_encoded)?,
+            request
+        );
+
+        let unknown_role: ModelRoleWire = serde_json::from_str("\"future_role\"")?;
+        assert_eq!(unknown_role, ModelRoleWire::Unknown);
+
+        let unknown_entry: RoleModelEntryWire = serde_json::from_str(r#"{"kind":"future_entry"}"#)?;
+        assert_eq!(unknown_entry, RoleModelEntryWire::Unknown);
+        Ok(())
+    }
+}

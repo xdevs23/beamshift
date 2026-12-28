@@ -2,6 +2,10 @@
   "icons": [
     {"component": "IconChevronDown", "lucide_name": "chevron-down"},
     {"component": "IconChevronRight", "lucide_name": "chevron-right"},
+    {"component": "IconGripVertical", "lucide_name": "grip-vertical"},
+    {"component": "IconCode", "lucide_name": "code"},
+    {"component": "IconPenTool", "lucide_name": "pen-tool"},
+    {"component": "IconFeather", "lucide_name": "feather"},
     {"component": "IconPlus", "lucide_name": "plus"},
     {"component": "IconClose", "lucide_name": "x"},
     {"component": "IconCheck", "lucide_name": "check"},

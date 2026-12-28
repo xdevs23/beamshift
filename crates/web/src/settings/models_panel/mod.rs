@@ -2,6 +2,7 @@
 
 mod form;
 mod logic;
+mod role_defaults;
 mod row;
 mod state;
 #[cfg(test)]
@@ -12,11 +13,12 @@ use leptos::prelude::*;
 
 use crate::dom_events::update_rim_pointer;
 use crate::icons::{IconPlus, IconSearch};
-use crate::settings::{SettingsCtx, SettingsErrorBanner, SettingsProgressRail};
+use crate::settings::{SettingsCtx, SettingsErrorBanner, SettingsProgressRail, tw};
 use crate::styles::RimTone;
 
 use form::CustomModelForm;
 use logic::{HarnessFilter, count_enabled_models, filter_models};
+use role_defaults::{ROLE_SECTION_TITLE, ROLE_SECTION_TITLE_NEXT, RoleDefaultsSection};
 use row::ModelEntryRow;
 use state::ModelsPanelState;
 
@@ -39,7 +41,7 @@ pub(super) fn ModelsPanel(ctx: SettingsCtx) -> impl IntoView {
 
     view! {
         <div
-            class="bs-settings-inspector"
+            class=tw::SETTINGS_INSPECTOR
             on:click=move |_| {
                 if state.confirm_delete().with_untracked(Option::is_some) {
                     state.confirm_delete().set(None);
@@ -56,11 +58,14 @@ pub(super) fn ModelsPanel(ctx: SettingsCtx) -> impl IntoView {
             <SettingsProgressRail active=busy />
 
             <div class="bs-scroll-well">
-                <div class="bs-scroll-inner bs-settings-inspector-body">
+                <div class=tw::SETTINGS_INSPECTOR_BODY>
                     <SettingsErrorBanner error=state.error() class="max-w-[740px]" />
                     <ModelsRetryRow state=state />
 
                     <Show when=move || state.has_loaded().get()>
+                        <h3 class=ROLE_SECTION_TITLE>"Role defaults"</h3>
+                        <RoleDefaultsSection state=state />
+                        <h3 class=ROLE_SECTION_TITLE_NEXT>"Model catalog"</h3>
                         <ModelsPolicyRow state=state />
                         <ModelsAllowlistEmptyBanner state=state enabled_count=enabled_count />
                         <ModelsFilterBar state=state />
@@ -81,7 +86,7 @@ fn ModelsPanelHeader(
     total_count: Memo<usize>,
 ) -> impl IntoView {
     view! {
-        <div class="bs-settings-inspector-head">
+        <div class=tw::SETTINGS_INSPECTOR_HEAD>
             <div class="flex items-center gap-2.5 min-w-0">
                 <h2 class="font-display m-0 text-[16px] font-[650] text-text-strong">
                     "Models"
@@ -95,18 +100,18 @@ fn ModelsPanelHeader(
                     <span class="text-[11.5px] font-[540] text-done">"Saved"</span>
                 </Show>
                 <Show when=move || !state.can_manage().get()>
-                    <span class="bs-gauge-pill">"Read-only"</span>
+                    <span class=tw::GAUGE_PILL>"Read-only"</span>
                 </Show>
             </div>
 
             <div class="flex items-center gap-2">
-                <span class="bs-gauge-pill">
+                <span class=tw::GAUGE_PILL>
                     {move || format!("{}/{}", enabled_count.get(), total_count.get())}
                 </span>
                 <Show when=move || state.can_manage().get()>
                     <button
                         type="button"
-                        class="bs-settings-btn"
+                        class=tw::SETTINGS_BTN
                         disabled=move || state.mutating().get() || !state.has_loaded().get()
                         on:click=move |_| state.open_create_form()
                     >
@@ -121,14 +126,15 @@ fn ModelsPanelHeader(
 
 #[component]
 fn ModelsRetryRow(state: ModelsPanelState) -> impl IntoView {
+    let row_class = format!("{} flex-wrap max-w-[740px]", tw::SETTINGS_ROW);
     view! {
         <Show when=move || !state.has_loaded().get() && !state.loading().get()>
             <div
-                class="bs-rim-row bs-settings-row flex-wrap max-w-[740px]"
+                class=row_class.clone()
                 data-tone=RimTone::Failed.as_data_tone()
                 on:pointermove=move |event| update_rim_pointer(&event)
             >
-                <div class="bs-settings-row-copy">
+                <div class=tw::SETTINGS_ROW_COPY>
                     <span class="text-[13px] font-[580] text-text-strong">
                         "Couldn’t load global model settings"
                     </span>
@@ -138,7 +144,7 @@ fn ModelsRetryRow(state: ModelsPanelState) -> impl IntoView {
                 </div>
                 <button
                     type="button"
-                    class="bs-settings-btn"
+                    class=tw::SETTINGS_BTN
                     on:click=move |_| state.retry()
                 >
                     "Retry"
@@ -154,7 +160,7 @@ fn ModelsList(
     filtered_models: Memo<Vec<beamshift_contracts::CuratedModelEntryDto>>,
 ) -> impl IntoView {
     view! {
-        <div class="flex flex-col gap-1 max-w-[740px]">
+        <div class="flex flex-col gap-[6px] max-w-[740px]">
             <Show
                 when=move || filtered_models.with(|list| !list.is_empty())
                 fallback=move || {
@@ -207,9 +213,10 @@ fn ModelsAllowlistEmptyBanner(
 #[component]
 fn ModelsPolicyRow(state: ModelsPanelState) -> impl IntoView {
     let disabled = Memo::new(move |_| !state.can_manage().get() || state.mutating().get());
+    let row_class = format!("{} flex-wrap max-w-[740px]", tw::SETTINGS_ROW);
     view! {
         <div
-            class="bs-rim-row bs-settings-row flex-wrap max-w-[740px]"
+            class=row_class
             data-tone=move || {
                 if state.enforce_allowlist().get() {
                     RimTone::Warn
@@ -220,7 +227,7 @@ fn ModelsPolicyRow(state: ModelsPanelState) -> impl IntoView {
             }
             on:pointermove=move |event| update_rim_pointer(&event)
         >
-            <div class="bs-settings-row-copy">
+            <div class=tw::SETTINGS_ROW_COPY>
                 <span class="text-[13px] font-[580] text-text-strong">
                     "Restrict to enabled models"
                 </span>
@@ -228,11 +235,11 @@ fn ModelsPolicyRow(state: ModelsPanelState) -> impl IntoView {
                     "When restricted, pickers and subagents only accept explicitly enabled models."
                 </span>
             </div>
-            <div class="bs-seg-well" role="radiogroup" aria-label="Model allowlist policy">
+            <div class=tw::SEG_WELL role="radiogroup" aria-label="Model allowlist policy">
                 <button
                     type="button"
                     role="radio"
-                    class="bs-seg-btn"
+                    class=tw::SEG_BTN
                     disabled=move || disabled.get()
                     aria-checked=move || if state.enforce_allowlist().get() { "false" } else { "true" }
                     on:click=move |_| state.set_enforce_allowlist(false)
@@ -242,7 +249,7 @@ fn ModelsPolicyRow(state: ModelsPanelState) -> impl IntoView {
                 <button
                     type="button"
                     role="radio"
-                    class="bs-seg-btn"
+                    class=tw::SEG_BTN
                     disabled=move || disabled.get()
                     aria-checked=move || if state.enforce_allowlist().get() { "true" } else { "false" }
                     on:click=move |_| state.set_enforce_allowlist(true)
@@ -256,14 +263,15 @@ fn ModelsPolicyRow(state: ModelsPanelState) -> impl IntoView {
 
 #[component]
 fn ModelsFilterBar(state: ModelsPanelState) -> impl IntoView {
+    let search_field_class = format!("{} w-full sm:w-[210px]", tw::SEARCH_FIELD);
     view! {
         <div class="flex items-center justify-between gap-2 flex-wrap max-w-[740px]">
             <div class="board-hscroll-row min-w-0 flex-1">
-                <div class="bs-seg-well" role="tablist" aria-label="Filter models by harness">
+                <div class=tw::SEG_WELL role="tablist" aria-label="Filter models by harness">
                     <button
                         type="button"
                         role="tab"
-                        class="bs-seg-btn"
+                        class=tw::SEG_BTN
                         aria-selected=move || {
                             if state.harness_filter().get() == HarnessFilter::All {
                                 "true"
@@ -287,7 +295,7 @@ fn ModelsFilterBar(state: ModelsPanelState) -> impl IntoView {
                                     <button
                                         type="button"
                                         role="tab"
-                                        class="bs-seg-btn"
+                                        class=tw::SEG_BTN
                                         aria-selected=move || {
                                             if state.harness_filter().get()
                                                 == HarnessFilter::Harness(target.clone())
@@ -312,10 +320,11 @@ fn ModelsFilterBar(state: ModelsPanelState) -> impl IntoView {
                 </div>
             </div>
 
-            <label class="bs-search-field w-full sm:w-[210px]">
+            <label class=search_field_class>
                 <IconSearch class="!w-3 !h-3 text-text-faint" />
                 <input
                     type="search"
+                    class=tw::SEARCH_FIELD_INPUT
                     placeholder="Filter models"
                     aria-label="Filter models"
                     prop:value=move || state.search_query().get()

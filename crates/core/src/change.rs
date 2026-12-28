@@ -11,7 +11,6 @@ pub enum ChangeTopic {
     Board,
     Ledger,
     Catalog,
-    TitleSettings,
     Hostdo,
     Voice,
     Schedules,

@@ -32,6 +32,19 @@ use crate::url_state::{UrlImportOverlay, UrlState};
 pub(crate) use logic::format_imported_origin_banner;
 
 const MOBILE_MEDIA_QUERY: &str = "(max-width: 767px)";
+const SCRIM: &str = "fixed inset-0 z-[75] bg-[color-mix(in_oklch,var(--canvas)_54%,transparent)] backdrop-blur-[4px] flex items-center justify-center pt-[76px] px-6 pb-7 max-md:p-0 max-md:items-stretch";
+const IMPORT_SHEET: &str = "bs-glass-sheet w-[min(860px,100%)] h-[min(600px,100%)] flex flex-col overflow-hidden max-md:w-full max-md:h-full max-md:rounded-none";
+const SPLIT: &str =
+    "flex-1 min-h-0 grid grid-cols-[356px_minmax(0,1fr)] max-md:grid-cols-1 overflow-hidden";
+const SHEET_HEAD: &str = "px-[14px] py-3 flex items-center gap-2.5 flex-wrap border-b border-divider flex-none max-md:pt-[max(10px,env(safe-area-inset-top,0px))] max-md:px-3 max-md:pb-2.5 max-md:gap-2";
+const HEAD_CONTROLS: &str = "flex items-center gap-2 flex-wrap max-md:w-full";
+const GAUGE_PILL: &str = "inline-flex flex-none items-center justify-center whitespace-nowrap h-[18px] min-w-5 px-[5.5px] rounded-[5.5px] font-mono text-[11px] font-[560] tabular-nums text-text-muted bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--border)]";
+pub(super) const SEG_WELL: &str = "inline-flex items-center gap-0.5 p-[3px] rounded-[10px] bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--border)]";
+pub(super) const SEG_BTN: &str = "inline-flex items-center gap-1.5 h-[26px] px-[9px] rounded-[7.5px] text-[12px] font-medium whitespace-nowrap text-text-muted cursor-pointer hover:text-text-strong hover:bg-dock-hover focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 aria-pressed:bg-dock-active aria-pressed:text-text-strong aria-pressed:font-[580] aria-pressed:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--dock-active-ring)] aria-selected:bg-dock-active aria-selected:text-text-strong aria-selected:font-[580] aria-selected:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--dock-active-ring)] motion-safe:transition-[background-color,color,box-shadow] motion-safe:duration-150 max-md:min-h-11 max-md:h-auto max-md:px-3 max-md:text-[12.5px] [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:h-auto [@media(pointer:coarse)]:px-3 [@media(pointer:coarse)]:text-[12.5px]";
+const SEARCH_FIELD: &str = "inline-flex items-center gap-1.5 h-[26px] px-2 rounded-[7px] bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--border)] focus-within:shadow-[inset_0_0_0_1px_var(--focus)] motion-safe:transition-shadow motion-safe:duration-150 max-md:flex-1 max-md:min-w-[120px] max-md:min-h-11 max-md:h-auto max-md:px-2.5 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:h-auto [@media(pointer:coarse)]:px-2.5";
+const SEARCH_INPUT: &str = "min-w-0 bg-transparent border-0 text-[12px] text-text-strong placeholder:text-text-faint outline-none max-md:w-full max-md:text-[16px] [@media(pointer:coarse)]:text-[16px]";
+const ICON_BTN: &str = "w-7 h-7 max-md:w-11 max-md:h-11 [@media(pointer:coarse)]:w-11 [@media(pointer:coarse)]:h-11 rounded-[7.5px] grid place-items-center text-text-muted cursor-pointer hover:bg-dock-hover hover:text-text-strong focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 disabled:cursor-default disabled:opacity-45 motion-safe:transition-[background-color,color] motion-safe:duration-[130ms]";
+pub(super) const BTN_QUIET_BASE: &str = "rounded-[8.5px] inline-flex items-center gap-1.5 text-[12.5px] font-[540] text-text bg-surface hover:bg-surface-hi shadow-[inset_0_0_0_1px_var(--border-strong)] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 disabled:cursor-default disabled:opacity-45";
 
 #[derive(Clone, Copy)]
 pub struct SessionImportCtx {
@@ -473,6 +486,7 @@ impl SessionImportState {
             selected: state.selected,
             loading: state.loading,
             scan_error: state.scan_error,
+            mobile_detail: state.mobile_detail,
             harness_consent: state.harness_consent,
             start_of_today_ms: state.start_of_today_ms,
             now_ms: state.now_ms,
@@ -492,6 +506,7 @@ impl SessionImportState {
             preview_error: state.preview_error,
             import_error: state.import_error,
             copied_id: state.copied_id,
+            mobile_detail: state.mobile_detail,
             now_ms: state.now_ms,
             on_mobile_back: Callback::new(move |()| state.mobile_detail.set(false)),
             on_open_existing: Callback::new(move |id| {
@@ -563,7 +578,7 @@ pub fn SessionImportModal(ctx: SessionImportCtx) -> impl IntoView {
     view! {
         <Show when=move || state.is_open.get()>
             <div
-                class="bs-import-scrim"
+                class=SCRIM
                 on:click=move |_| on_close.run(())
             >
                 <aside
@@ -572,13 +587,7 @@ pub fn SessionImportModal(ctx: SessionImportCtx) -> impl IntoView {
                     aria-modal="true"
                     aria-labelledby="bs-import-sheet-title"
                     tabindex="-1"
-                    class=move || {
-                        if state.mobile_detail.get() {
-                            "bs-glass-sheet bs-import-sheet is-mobile-detail"
-                        } else {
-                            "bs-glass-sheet bs-import-sheet"
-                        }
-                    }
+                    class=IMPORT_SHEET
                     on:click=move |event| event.stop_propagation()
                 >
                     <SessionImportHeader
@@ -600,7 +609,7 @@ pub fn SessionImportModal(ctx: SessionImportCtx) -> impl IntoView {
                         <div class="bs-progress-fill"></div>
                     </div>
 
-                    <div class="bs-import-split">
+                    <div class=SPLIT>
                         <SessionImportListPane props=state.list_pane_props() />
                         <SessionImportDetailPane props=state.detail_pane_props() />
                     </div>
@@ -617,7 +626,7 @@ fn SessionImportHeader(
     on_close: Callback<()>,
 ) -> impl IntoView {
     view! {
-        <header class="bs-import-sheet-head">
+        <header class=SHEET_HEAD>
             <div class="inline-flex items-center gap-2 mr-auto">
                 <IconTerminal class="!w-[15px] !h-[15px] text-info flex-none" />
                 <h1
@@ -626,20 +635,20 @@ fn SessionImportHeader(
                 >
                     "Import session"
                 </h1>
-                <span class="bs-gauge-pill">
+                <span class=GAUGE_PILL>
                     {move || state.filtered.with(Vec::len)}
                 </span>
             </div>
 
-            <div class="bs-import-head-controls">
+            <div class=HEAD_CONTROLS>
                 <div
-                    class="bs-seg-well"
+                    class=SEG_WELL
                     role="tablist"
                     aria-label="Filter by harness"
                 >
                     <button
                         type="button"
-                        class="bs-seg-btn"
+                        class=SEG_BTN
                         role="tab"
                         aria-selected=move || {
                             if state.harness_filter.with(Option::is_none) {
@@ -665,7 +674,7 @@ fn SessionImportHeader(
                             view! {
                                 <button
                                     type="button"
-                                    class="bs-seg-btn"
+                                    class=SEG_BTN
                                     role="tab"
                                     aria-selected=move || {
                                         if state.harness_filter
@@ -688,10 +697,11 @@ fn SessionImportHeader(
                     </For>
                 </div>
 
-                <div class="bs-search-field">
+                <div class=SEARCH_FIELD>
                     <IconSearch class="!w-[13px] !h-[13px] text-text-muted flex-none" />
                     <input
                         type="search"
+                        class=SEARCH_INPUT
                         placeholder="Filter sessions…"
                         aria-label="Filter sessions"
                         disabled=move || state.importing.get()
@@ -709,7 +719,7 @@ fn SessionImportHeader(
 
                 <button
                     type="button"
-                    class="bs-import-icon-btn"
+                    class=ICON_BTN
                     title="Rescan harness session stores"
                     aria-label="Refresh sessions"
                     disabled=move || state.loading.get() || state.importing.get()
@@ -720,7 +730,7 @@ fn SessionImportHeader(
                 <button
                     node_ref=close_btn_ref
                     type="button"
-                    class="bs-import-icon-btn"
+                    class=ICON_BTN
                     title="Close"
                     aria-label="Close"
                     disabled=move || state.importing.get()

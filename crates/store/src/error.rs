@@ -12,6 +12,7 @@ use beamshift_core::imported_terminal_session::UnknownTerminalSessionImportMode;
 use beamshift_core::manager_session::VmIdError;
 use beamshift_core::mcp_auth::McpSubjectParseError;
 use beamshift_core::model_curation::UnknownModelCurationSource;
+use beamshift_core::model_roles::{InvalidModelRole, ModelRoleValidationError};
 use beamshift_core::namespace::{
     NamespaceId, NamespaceParseError, NamespaceSegment, NamespaceTreeError,
 };
@@ -144,7 +145,9 @@ pub enum StoredValueError {
     HarnessId(InvalidHarnessId),
     VmId(VmIdError),
     Namespace(NamespaceParseError),
-    TitleGenerationSettings,
+    ModelRole(InvalidModelRole),
+    ModelRoleEntryKind { raw: String },
+    ModelRoleEntryRow,
     ModelCurationSource(UnknownModelCurationSource),
     ModelCurationFlag { raw: i64 },
     ClaimIsolationMode(ClaimIsolationModeParseError),
@@ -236,8 +239,12 @@ impl fmt::Display for StoredValueError {
             Self::HarnessId(err) => write!(formatter, "stored {err}"),
             Self::VmId(err) => write!(formatter, "stored {err}"),
             Self::Namespace(err) => write!(formatter, "stored {err}"),
-            Self::TitleGenerationSettings => {
-                formatter.write_str("stored title generation settings row is invalid")
+            Self::ModelRole(err) => write!(formatter, "stored {err}"),
+            Self::ModelRoleEntryKind { raw } => {
+                write!(formatter, "stored model role entry kind is invalid: {raw}")
+            }
+            Self::ModelRoleEntryRow => {
+                formatter.write_str("stored model role default row is invalid")
             }
             Self::ModelCurationSource(err) => write!(formatter, "stored {err}"),
             Self::ModelCurationFlag { raw } => {
@@ -270,6 +277,7 @@ impl Error for StoredValueError {
             Self::VmId(source) => Some(source),
             Self::TerminalSessionImportMode(source) => Some(source),
             Self::Namespace(source) => Some(source),
+            Self::ModelRole(source) => Some(source),
             Self::ModelCurationSource(source) => Some(source),
             Self::ClaimIsolationMode(source) => Some(source),
             Self::ClaimRevocationReason(source) => Some(source),
@@ -296,7 +304,8 @@ impl Error for StoredValueError {
             | Self::DraftClearedFlag { .. }
             | Self::DraftRevision { .. }
             | Self::DraftLinkId { .. }
-            | Self::TitleGenerationSettings
+            | Self::ModelRoleEntryKind { .. }
+            | Self::ModelRoleEntryRow
             | Self::ModelCurationFlag { .. } => None,
         }
     }
@@ -496,7 +505,7 @@ pub enum StoreError {
     BlankTurnId {
         operation: &'static str,
     },
-    BlankTitleGenerationModel,
+    ModelRoleValidation(ModelRoleValidationError),
     InvalidDraftScope,
     InvalidDraftTargetId,
     BlankDraftAttachmentId,
@@ -604,9 +613,7 @@ impl fmt::Display for StoreError {
             Self::CommitTransaction { .. } => f.write_str("failed to commit SQLite transaction"),
             Self::ForeignKeyViolation(err) => err.fmt(f),
             Self::Clock { .. } => f.write_str("system clock is before Unix epoch"),
-            Self::BlankTitleGenerationModel => {
-                f.write_str("title generation override model cannot be blank")
-            }
+            Self::ModelRoleValidation(err) => err.fmt(f),
             Self::InvalidDraftScope
             | Self::InvalidDraftTargetId
             | Self::BlankDraftAttachmentId
@@ -864,6 +871,7 @@ impl Error for StoreError {
             Self::TaskWriteRefused(source) => Some(source),
             Self::TaskClaimConflict(source) => Some(source),
             Self::InvalidStoredValue(source) => Some(source),
+            Self::ModelRoleValidation(source) => Some(source),
             Self::BoardLink(refusal) => refusal.source(),
             Self::BoardTransition(source) => Some(source),
             Self::BoardLedger(source) => Some(source),
@@ -891,7 +899,6 @@ impl Error for StoreError {
             | Self::CommentBlockPositionOverflow { .. }
             | Self::CommentAttachmentSizeOverflow { .. }
             | Self::BlankTurnId { .. }
-            | Self::BlankTitleGenerationModel
             | Self::InvalidDraftScope
             | Self::InvalidDraftTargetId
             | Self::BlankDraftAttachmentId
@@ -982,6 +989,12 @@ impl From<NamespaceConflictError> for StoreError {
 impl From<AccessStoreError> for StoreError {
     fn from(error: AccessStoreError) -> Self {
         Self::Access(error)
+    }
+}
+
+impl From<ModelRoleValidationError> for StoreError {
+    fn from(error: ModelRoleValidationError) -> Self {
+        Self::ModelRoleValidation(error)
     }
 }
 

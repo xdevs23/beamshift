@@ -13,10 +13,11 @@ use wasm_bindgen_futures::spawn_local;
 use crate::api;
 use crate::dom_events::update_rim_pointer;
 use crate::harness_auth::HarnessAuthCtx;
-use crate::settings::title_generation::TitleGenerationSection;
-use crate::settings::{SettingsCtx, SettingsErrorBanner, SettingsProgressRail};
+use crate::settings::{SettingsCtx, SettingsErrorBanner, SettingsProgressRail, tw};
 use crate::styles::RimTone;
 use crate::theme::ThemeMode;
+
+const CHECK_AUTH_BTN: &str = "inline-flex items-center gap-1.5 h-[26px] [@media(max-width:820px),(pointer:coarse)]:min-h-11 [@media(max-width:820px),(pointer:coarse)]:h-auto px-2 [@media(max-width:820px),(pointer:coarse)]:px-3 rounded-md text-[11.5px] [@media(max-width:820px),(pointer:coarse)]:text-[12.5px] font-medium whitespace-nowrap text-text-muted hover:text-text-strong hover:bg-hover cursor-pointer transition-[background-color,color,box-shadow] duration-150 motion-reduce:transition-none focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
 
 fn system_prefers_reduced_motion() -> bool {
     web_sys::window()
@@ -35,31 +36,31 @@ pub(super) fn AppearancePanel(ctx: SettingsCtx) -> impl IntoView {
     ];
 
     view! {
-        <div class="bs-settings-inspector">
-            <div class="bs-settings-inspector-head">
+        <div class=tw::SETTINGS_INSPECTOR>
+            <div class=tw::SETTINGS_INSPECTOR_HEAD>
                 <h2 class="font-display m-0 text-[16px] font-[650] text-text-strong">"Appearance"</h2>
             </div>
             <div class="bs-scroll-well">
-                <div class="bs-scroll-inner bs-settings-inspector-body">
+                <div class=tw::SETTINGS_INSPECTOR_BODY>
                     <div class="flex flex-col gap-1 max-w-[620px]">
                         <div
-                            class="bs-rim-row bs-settings-row"
+                            class=tw::SETTINGS_ROW
                             data-tone=RimTone::Neutral.as_data_tone()
                             on:pointermove=move |event| update_rim_pointer(&event)
                         >
-                            <div class="bs-settings-row-copy">
+                            <div class=tw::SETTINGS_ROW_COPY>
                                 <span class="text-[13px] font-[580] text-text-strong">"Theme"</span>
                                 <span class="text-[11.8px] text-text-muted">
                                     "Match operating system or lock dark or light surfaces"
                                 </span>
                             </div>
-                            <div class="bs-seg-well" role="radiogroup" aria-label="Theme">
+                            <div class=tw::SEG_WELL role="radiogroup" aria-label="Theme">
                                 {choices.into_iter().map(|(mode, label)| {
                                     view! {
                                         <button
                                             type="button"
                                             role="radio"
-                                            class="bs-seg-btn"
+                                            class=tw::SEG_BTN
                                             aria-checked=move || if ctx.theme().get() == mode { "true" } else { "false" }
                                             on:click=move |_| ctx.set_theme().set(mode)
                                         >
@@ -71,17 +72,17 @@ pub(super) fn AppearancePanel(ctx: SettingsCtx) -> impl IntoView {
                         </div>
 
                         <div
-                            class="bs-rim-row bs-settings-row"
+                            class=tw::SETTINGS_ROW
                             data-tone=RimTone::Neutral.as_data_tone()
                             on:pointermove=move |event| update_rim_pointer(&event)
                         >
-                            <div class="bs-settings-row-copy">
+                            <div class=tw::SETTINGS_ROW_COPY>
                                 <span class="text-[13px] font-[580] text-text-strong">"Reduced motion"</span>
                                 <span class="text-[11.8px] text-text-muted">
                                     "Follows system accessibility preference"
                                 </span>
                             </div>
-                            <span class="bs-gauge-pill">
+                            <span class=tw::GAUGE_PILL>
                                 {if reduced_motion { "Active" } else { "Off" }}
                             </span>
                         </div>
@@ -99,7 +100,6 @@ pub(super) fn HarnessesPanel(ctx: SettingsCtx) -> impl IntoView {
     let busy_harness = RwSignal::new(Option::<HarnessId>::None);
     let checking_auth_harness = RwSignal::new(Option::<HarnessId>::None);
     let auth_states = RwSignal::new(HashMap::<HarnessId, HarnessAuthCheckResponse>::new());
-    let title_busy = RwSignal::new(false);
     let error = RwSignal::new(Option::<String>::None);
     let entries = Memo::new(move |_| ctx.harness_consent().entries());
     let enabled_count = Memo::new(move |_| {
@@ -111,9 +111,7 @@ pub(super) fn HarnessesPanel(ctx: SettingsCtx) -> impl IntoView {
     });
     let total_count = Memo::new(move |_| entries.with(Vec::len));
     let any_busy = Signal::derive(move || {
-        busy_harness.with(Option::is_some)
-            || checking_auth_harness.with(Option::is_some)
-            || title_busy.get()
+        busy_harness.with(Option::is_some) || checking_auth_harness.with(Option::is_some)
     });
 
     let on_toggle = Callback::new(move |(harness, allowed): (HarnessId, bool)| {
@@ -149,18 +147,18 @@ pub(super) fn HarnessesPanel(ctx: SettingsCtx) -> impl IntoView {
         build_check_auth_callback(harness_auth, checking_auth_harness, auth_states, error);
 
     view! {
-        <div class="bs-settings-inspector">
-            <div class="bs-settings-inspector-head">
+        <div class=tw::SETTINGS_INSPECTOR>
+            <div class=tw::SETTINGS_INSPECTOR_HEAD>
                 <div class="flex items-center gap-2.5 min-w-0">
                     <h2 class="font-display m-0 text-[16px] font-[650] text-text-strong">"Harnesses"</h2>
                     <Show when=move || any_busy.get()>
                         <span class="bs-shimmer-live text-[12px]">"Saving…"</span>
                     </Show>
                     <Show when=move || !can_manage.get()>
-                        <span class="bs-gauge-pill">"Read-only"</span>
+                        <span class=tw::GAUGE_PILL>"Read-only"</span>
                     </Show>
                 </div>
-                <span class="bs-gauge-pill">
+                <span class=tw::GAUGE_PILL>
                     {move || format!("{}/{}", enabled_count.get(), total_count.get())}
                 </span>
             </div>
@@ -168,7 +166,7 @@ pub(super) fn HarnessesPanel(ctx: SettingsCtx) -> impl IntoView {
             <SettingsProgressRail active=any_busy />
 
             <div class="bs-scroll-well">
-                <div class="bs-scroll-inner bs-settings-inspector-body">
+                <div class=tw::SETTINGS_INSPECTOR_BODY>
                     <SettingsErrorBanner error=error class="max-w-[620px]" />
 
                     <div class="flex flex-col gap-1 max-w-[620px]">
@@ -188,13 +186,6 @@ pub(super) fn HarnessesPanel(ctx: SettingsCtx) -> impl IntoView {
                             />
                         </For>
                     </div>
-
-                    <TitleGenerationSection
-                        ctx=ctx
-                        can_manage=can_manage
-                        entries=entries
-                        busy_signal=title_busy
-                    />
                 </div>
             </div>
         </div>
@@ -290,11 +281,11 @@ fn HarnessConsentRow(
 
     view! {
         <div
-            class="bs-rim-row bs-settings-row"
+            class=tw::SETTINGS_ROW
             data-tone=if is_allowed { RimTone::Done } else { RimTone::Neutral }.as_data_tone()
             on:pointermove=move |event| update_rim_pointer(&event)
         >
-            <div class="bs-settings-row-copy">
+            <div class=tw::SETTINGS_ROW_COPY>
                 <div class="flex items-center gap-2 min-w-0">
                     <span class="text-[13px] font-[580] text-text-strong truncate">
                         {entry.display_name}
@@ -342,7 +333,7 @@ fn HarnessConsentRow(
                         <button
                             type="button"
                             title=button_title
-                            class="bs-seg-btn rounded-md px-2 text-[11.5px] text-text-muted hover:text-text-strong hover:bg-hover cursor-pointer"
+                            class=CHECK_AUTH_BTN
                             disabled=move || checking_auth_harness.with(Option::is_some)
                             on:click=move |_| on_check_auth.run(btn_id.clone())
                         >
@@ -375,11 +366,11 @@ fn HarnessConsentRow(
                 })}
                 {if entry.nonfree {
                     view! {
-                        <div class="bs-seg-well" role="radiogroup" aria-label=aria_label>
+                        <div class=tw::SEG_WELL role="radiogroup" aria-label=aria_label>
                             <button
                                 type="button"
                                 role="radio"
-                                class="bs-seg-btn"
+                                class=tw::SEG_BTN
                                 disabled=move || !can_manage.get() || busy_harness.with(Option::is_some)
                                 aria-checked=if entry.allowed { "true" } else { "false" }
                                 on:click=move |_| {
@@ -393,7 +384,7 @@ fn HarnessConsentRow(
                             <button
                                 type="button"
                                 role="radio"
-                                class="bs-seg-btn"
+                                class=tw::SEG_BTN
                                 disabled=move || !can_manage.get() || busy_harness.with(Option::is_some)
                                 aria-checked=if entry.allowed { "false" } else { "true" }
                                 on:click=move |_| {
@@ -409,7 +400,7 @@ fn HarnessConsentRow(
                     .into_any()
                 } else {
                     view! {
-                        <span class="bs-gauge-pill is-done">"Always allowed"</span>
+                        <span class=tw::GAUGE_PILL_DONE>"Always allowed"</span>
                     }
                     .into_any()
                 }}

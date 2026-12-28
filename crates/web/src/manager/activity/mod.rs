@@ -184,6 +184,10 @@ fn derive_activity_state(
     }
 }
 
+const ACTIVITY_CHASSIS_OPEN: &str = "rounded-[14px] overflow-hidden [--scroll-fade-bg:var(--dock-fill-solid)] bg-[linear-gradient(180deg,var(--dock-top)_0%,var(--dock-fill)_100%)] backdrop-blur-[28px] shadow-[inset_0_1px_0_0_var(--dock-specular),inset_0_0_0_1px_var(--dock-border),0_18px_44px_-22px_var(--shade)] flex-[0_1_auto] min-h-0 flex flex-col max-h-[max(160px,min(max(360px,calc((100dvh_-_304px)_*_0.5)),calc(100dvh_-_400px)))] max-md:max-h-[max(160px,min(50dvh,calc(100dvh_-_var(--mobile-top-bar-h)_-_220px)))] min-w-0";
+
+const ACTIVITY_CHASSIS_CLOSED: &str = "rounded-[14px] overflow-hidden [--scroll-fade-bg:var(--dock-fill-solid)] bg-[linear-gradient(180deg,var(--dock-top)_0%,var(--dock-fill)_100%)] backdrop-blur-[28px] shadow-[inset_0_1px_0_0_var(--dock-specular),inset_0_0_0_1px_var(--dock-border),0_18px_44px_-22px_var(--shade)] flex-none flex flex-col min-w-0";
+
 #[component]
 pub fn ActivityViewer(ctx: ActivityViewerCtx) -> impl IntoView {
     let consent = use_context::<HarnessConsentCtx>();
@@ -215,9 +219,9 @@ pub fn ActivityViewer(ctx: ActivityViewerCtx) -> impl IntoView {
             <section
                 class=move || {
                     if open_concern.get().is_some() {
-                        "bs-glass-chassis bs-tray-bounds min-w-0"
+                        ACTIVITY_CHASSIS_OPEN
                     } else {
-                        "bs-glass-chassis flex-none flex flex-col min-w-0"
+                        ACTIVITY_CHASSIS_CLOSED
                     }
                 }
                 aria-label="Live activity"

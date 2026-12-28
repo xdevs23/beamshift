@@ -13,12 +13,12 @@ mod harness_auth;
 mod harness_consent;
 mod host_tls;
 mod manager;
+mod model_roles;
 mod models_settings;
 mod realtime;
 mod schedules;
 mod supervision;
 mod terminal_import;
-mod title_settings;
 mod turn_boundaries;
 
 use std::fmt;
@@ -96,6 +96,9 @@ pub use manager::{
     is_valid_custom_model_slug, normalize_auto_conversation_title, normalize_custom_model_slug,
     normalize_manual_conversation_title, normalize_slash_command_name, progressive_tool_label,
 };
+pub use model_roles::{
+    ModelRoleDefaultDto, ModelRoleWire, RoleModelEntryWire, UpdateModelRoleDefaultRequest,
+};
 pub use models_settings::{
     CuratedModelEntryDto, DeleteCustomModelRequest, DeleteDiscoveredModelOverrideRequest,
     ModelEntrySourceWire, ModelsSettingsHarnessDto, ModelsSettingsResponse,
@@ -118,9 +121,6 @@ pub use terminal_import::{
     TerminalSessionImportModeWire, TerminalSessionListResponse, TerminalSessionOriginWire,
     TerminalSessionPreviewResponse, TerminalSessionPreviewRoleWire, TerminalSessionPreviewTurnDto,
     TerminalSessionSummaryDto,
-};
-pub use title_settings::{
-    SetTitleGenerationSettingsRequest, TitleGenerationSettingsResponse, TitleGenerationTargetDto,
 };
 pub use turn_boundaries::{
     BlockTurnRole, BoundarySlice, classify_block_turn_role, is_standalone_boundary_payload,
@@ -148,7 +148,6 @@ pub enum ChangeTopic {
     Board,
     Ledger,
     Catalog,
-    TitleSettings,
     Hostdo,
     Voice,
     Schedules,

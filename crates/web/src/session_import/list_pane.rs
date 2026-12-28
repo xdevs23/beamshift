@@ -8,11 +8,21 @@ use crate::dom_events::update_rim_pointer;
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{IconAlertCircle, IconCircleCheck, IconRefreshCw, IconTerminal};
 use crate::scroll_fade::{install_scroll_fade_observer, sync_scroll_fade_refs};
+use crate::session_import::BTN_QUIET_BASE;
 use crate::session_import::logic::{
     ListPaneEmptyState, SessionKey, format_relative_age, group_sessions_by_recency,
     resolve_list_pane_empty_state, session_display_title,
 };
 use crate::styles::RimTone;
+
+const LIST_PANE: &str = "flex flex-col min-h-0 border-r border-divider max-md:border-r-0";
+const LIST_PANE_HIDDEN_MOBILE: &str =
+    "flex flex-col min-h-0 border-r border-divider max-md:border-r-0 max-md:hidden";
+const LIST_BODY: &str = "pt-2 px-2.5 pb-6 flex flex-col gap-3";
+const GROUP_LABEL: &str =
+    "pt-0.5 px-2 pb-1 text-[11.5px] font-[580] text-text-muted flex items-center justify-between";
+const IMPORT_ROW: &str = "bs-rim-row w-full px-2.5 py-2 text-left flex flex-col gap-[3px] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-[-2px]";
+const IMPORT_ROW_SELECTED: &str = "bs-rim-row w-full px-2.5 py-2 text-left flex flex-col gap-[3px] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-[-2px] bg-dock-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--dock-active-ring)]";
 
 #[derive(Clone, Copy)]
 pub(super) struct ListPaneProps {
@@ -20,6 +30,7 @@ pub(super) struct ListPaneProps {
     pub(super) selected: RwSignal<Option<SessionKey>>,
     pub(super) loading: RwSignal<bool>,
     pub(super) scan_error: RwSignal<Option<String>>,
+    pub(super) mobile_detail: RwSignal<bool>,
     pub(super) harness_consent: Option<HarnessConsentCtx>,
     pub(super) start_of_today_ms: Memo<i64>,
     pub(super) now_ms: Memo<i64>,
@@ -45,14 +56,20 @@ pub(super) fn SessionImportListPane(props: ListPaneProps) -> impl IntoView {
     });
 
     view! {
-        <div class="bs-import-list-pane">
+        <div class=move || {
+            if props.mobile_detail.get() {
+                LIST_PANE_HIDDEN_MOBILE
+            } else {
+                LIST_PANE
+            }
+        }>
             <div node_ref=well_ref class="bs-scroll-well" data-scroll-fade="false">
                 <div
                     node_ref=scroller_ref
                     class="bs-scroll-inner"
                     on:scroll=move |_| sync_scroll_fade_refs(well_ref, scroller_ref)
                 >
-                    <div class="bs-import-list-body">
+                    <div class=LIST_BODY>
                         {move || {
                             let grouped = groups.get();
                             let empty = grouped.today.is_empty() && grouped.earlier.is_empty();
@@ -137,7 +154,7 @@ fn ListPaneEmptyView(
                     <div>
                         <button
                             type="button"
-                            class="bs-import-btn-quiet h-[28px] px-2.5"
+                            class=format!("{BTN_QUIET_BASE} h-[28px] px-2.5 max-md:min-h-11 max-md:h-auto")
                             disabled=move || loading.get()
                             on:click=move |_| on_retry_scan.run(())
                         >
@@ -176,7 +193,7 @@ fn SessionGroupSection(
 ) -> impl IntoView {
     view! {
         <div>
-            <div class="bs-import-group-label">
+            <div class=GROUP_LABEL>
                 <span>{label}</span>
                 <span class="font-mono tabular-nums">{count}</span>
             </div>
@@ -229,9 +246,9 @@ fn SessionListRow(
             type="button"
             class=move || {
                 if is_selected.get() {
-                    "bs-rim-row bs-import-row is-selected"
+                    IMPORT_ROW_SELECTED
                 } else {
-                    "bs-rim-row bs-import-row"
+                    IMPORT_ROW
                 }
             }
             data-tone=tone.as_data_tone()

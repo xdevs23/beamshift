@@ -23,7 +23,7 @@ use beamshift_contracts::{
     HostTlsStatusDto, ImportTerminalSessionRequest, ImportTerminalSessionResponse,
     ManagerBlocksPageResponse, ManagerBlocksTailResponse, ManagerCatalogResponse,
     ManagerConversationResponse, ManagerConversationSettingsDto, ManagerSubagentDetailResponse,
-    MeResponse, MilestoneDependencyRecord, MilestoneRecord, ModelsSettingsResponse,
+    MeResponse, MilestoneDependencyRecord, MilestoneRecord, ModelRoleWire, ModelsSettingsResponse,
     MutateRolePermissionRequest, OpenScratchTabRequest, OpenTabRequest, OpenTabResponse,
     ProjectBranchesResponse, ProjectRecord, ProjectSessionMutexDto, ProjectWorktreeRecord,
     PutServerDraftRequest, PutServerDraftResponse, RecoverManagerTurnRequest,
@@ -32,18 +32,17 @@ use beamshift_contracts::{
     RoleSummaryDto, ScheduleDto, ScheduleListResponse, SendManagerMessageRequest,
     SendManagerMessageResponse, SendSlashCommandRequest, SendSlashCommandResponse,
     ServerDraftConflictResponse, SetHarnessConsentRequest, SetManagerBoardNotificationsRequest,
-    SetTitleGenerationSettingsRequest, StartBranchSessionRequest, StartBranchSessionResponse,
-    StartHarnessLoginRequest, StartTaskSessionRequest, StartTaskSessionResponse,
-    StopManagerConversationResponse, StopManagerSubagentResponse, StopVmResponse,
-    SupervisionResponse, TabSummary, TaskCommentRecord, TaskRecord, TaskRelationRecord,
-    TaskRequestRecord, TaskSnippetRecord, TerminalSessionListResponse,
-    TerminalSessionPreviewResponse, TitleGenerationSettingsResponse,
+    StartBranchSessionRequest, StartBranchSessionResponse, StartHarnessLoginRequest,
+    StartTaskSessionRequest, StartTaskSessionResponse, StopManagerConversationResponse,
+    StopManagerSubagentResponse, StopVmResponse, SupervisionResponse, TabSummary,
+    TaskCommentRecord, TaskRecord, TaskRelationRecord, TaskRequestRecord, TaskSnippetRecord,
+    TerminalSessionListResponse, TerminalSessionPreviewResponse,
     TransferManagerConversationRequest, TransferManagerConversationResponse,
     UpdateAccessLinkRequest, UpdateCustomModelRequest, UpdateDiscoveredModelRequest,
-    UpdateManagerSettingsRequest, UpdateMilestoneRequest, UpdateModelsPolicyRequest,
-    UpdateProjectRequest, UpdateRoleRequest, UpdateScheduleRequest, UpdateSessionWorktreeRequest,
-    UpdateSessionWorktreeResponse, UpdateTaskRequest, UpsertCustomModelRequest, VmCatalogResponse,
-    VoiceStatusResponse,
+    UpdateManagerSettingsRequest, UpdateMilestoneRequest, UpdateModelRoleDefaultRequest,
+    UpdateModelsPolicyRequest, UpdateProjectRequest, UpdateRoleRequest, UpdateScheduleRequest,
+    UpdateSessionWorktreeRequest, UpdateSessionWorktreeResponse, UpdateTaskRequest,
+    UpsertCustomModelRequest, VmCatalogResponse, VoiceStatusResponse,
 };
 use http::StatusCode;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -551,19 +550,17 @@ pub async fn set_harness_consent(
     receive_json("PUT", &url, &SetHarnessConsentRequest { allowed }).await
 }
 
-pub async fn fetch_title_generation_settings()
--> Result<TitleGenerationSettingsResponse, ClientApiError> {
-    get_json("/api/settings/title-generation").await
-}
-
-pub async fn set_title_generation_settings(
-    payload: &SetTitleGenerationSettingsRequest,
-) -> Result<TitleGenerationSettingsResponse, ClientApiError> {
-    receive_json("PUT", "/api/settings/title-generation", payload).await
-}
-
 pub async fn fetch_models_settings() -> Result<ModelsSettingsResponse, ClientApiError> {
     get_json("/api/settings/models").await
+}
+
+pub async fn update_model_role_default(
+    role: ModelRoleWire,
+    payload: &UpdateModelRoleDefaultRequest,
+) -> Result<ModelsSettingsResponse, ClientApiError> {
+    let encoded = encode_path_segment(role.as_str());
+    let url = format!("/api/settings/models/roles/{encoded}");
+    receive_json("PUT", &url, payload).await
 }
 
 pub async fn update_models_policy(

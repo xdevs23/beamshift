@@ -15,7 +15,6 @@ use beamshift_contracts::{
     ProjectSessionMutexDto, ProjectSessionMutexModeWire, ProjectWorktreeRecord,
     ReasoningEffortLevel, ScratchSummary, StatusBuckets, SubTaskRecord, TaskCheckoutDto,
     TaskClaimDto, TaskRecord, TaskStatusWire, TaskTrackWire, TaskTypeWire,
-    TitleGenerationSettingsResponse,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -801,6 +800,7 @@ fn models_settings_fixture(
                 undiscovered: false,
             },
         ],
+        role_defaults: Vec::new(),
     }
 }
 
@@ -1136,15 +1136,6 @@ fn build_fixtures(_: &VariantConfig) -> HarnessResult<FixtureSet> {
         FixturePolicy::Repeat,
         &default_catalog()?,
     )?);
-    fixtures.push(
-        ResponseFixture::get_json(
-            "settings.title_generation",
-            "/api/settings/title-generation",
-            FixturePolicy::Repeat,
-            &TitleGenerationSettingsResponse { target: None },
-        )?
-        .with_optional(),
-    );
     fixtures.push(
         ResponseFixture::get_json(
             "settings.models",

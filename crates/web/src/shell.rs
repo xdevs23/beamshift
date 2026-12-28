@@ -845,9 +845,9 @@ pub fn BottomDock(
             "bottom-4 [[data-kb=open]_&]:hidden"
         };
         let sidepane_cls = if sidepane.is_open() {
-            "bottom-dock-desktop has-sidepane"
+            "left-[var(--sidepane-gap)] right-[calc(var(--sidepane-w)+var(--sidepane-gap)*2)] motion-safe:transition-[right] motion-safe:duration-200 motion-safe:ease-[cubic-bezier(0.2,0.8,0.2,1)]"
         } else {
-            "bottom-dock-desktop"
+            "left-[var(--sidepane-gap)] right-[var(--sidepane-gap)] motion-safe:transition-[right] motion-safe:duration-200 motion-safe:ease-[cubic-bezier(0.2,0.8,0.2,1)]"
         };
         format!(
             "max-md:hidden [@media(pointer:coarse)]:hidden fixed {sidepane_cls} {bottom} {layer} pointer-events-none flex items-end gap-3"

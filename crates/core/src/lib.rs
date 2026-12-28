@@ -22,6 +22,7 @@ pub mod manager_catalog;
 pub mod manager_session;
 pub mod mcp_auth;
 pub mod model_curation;
+pub mod model_roles;
 pub mod namespace;
 pub mod project;
 pub mod schedule;
@@ -33,7 +34,6 @@ pub mod task_checkout;
 pub mod task_claim;
 pub mod task_snippet;
 pub mod terminal;
-pub mod title_settings;
 pub mod worktree;
 
 pub use beamshift_contracts::{HarnessId, InvalidHarnessId};

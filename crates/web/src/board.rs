@@ -101,6 +101,7 @@ fn build_board_context(
     });
     let callbacks = build_board_callbacks(project_id, sidepane);
     let ctx = BoardCtx::new(BoardCtxInit {
+        board_cache: sidepane.board_cache,
         snapshot,
         project_id,
         project_root,

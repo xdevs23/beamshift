@@ -11,6 +11,7 @@ use beamshift_contracts::{
 };
 use leptos::prelude::*;
 
+use crate::board_cache::BoardCache;
 use crate::board_draft_index::{DraftIndex, LaneReview, lane_review, primary_draft};
 use crate::board_links::{CardLinks, LaneDependency, build_card_links, lane_dependency};
 use crate::board_task_type::{TypeCounts, TypeFilter};
@@ -623,6 +624,7 @@ pub struct BoardCtxCallbacks {
 
 #[derive(Clone, Copy)]
 pub struct BoardCtx {
+    pub board_cache: BoardCache,
     pub snapshot: Memo<Option<BoardSnapshot>>,
     pub project_id: Memo<Option<String>>,
     pub project_root: Memo<Option<String>>,
@@ -637,6 +639,7 @@ pub struct BoardCtx {
 
 #[derive(Clone, Copy)]
 pub struct BoardCtxInit {
+    pub board_cache: BoardCache,
     pub snapshot: Memo<Option<BoardSnapshot>>,
     pub project_id: Memo<Option<String>>,
     pub project_root: Memo<Option<String>>,
@@ -651,6 +654,7 @@ pub struct BoardCtxInit {
 impl BoardCtx {
     pub fn new(init: BoardCtxInit) -> Self {
         Self {
+            board_cache: init.board_cache,
             snapshot: init.snapshot,
             project_id: init.project_id,
             project_root: init.project_root,

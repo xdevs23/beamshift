@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use beamshift_contracts::{
-    BoardSnapshot, MilestoneLane, MilestoneRecord, StatusBuckets, TaskCheckoutDto, TaskClaimDto,
-    TaskRecord, TaskStatusWire,
+    BoardDraftRecord, BoardSnapshot, MilestoneLane, MilestoneRecord, StatusBuckets,
+    TaskCheckoutDto, TaskClaimDto, TaskRecord, TaskStatusWire,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -57,6 +57,14 @@ impl BoardCache {
         self.boards.update(|map| {
             if let Some(snapshot) = map.get_mut(project_id) {
                 upsert_milestone_in_snapshot(snapshot, record);
+            }
+        });
+    }
+
+    pub fn upsert_draft(self, project_id: &str, record: BoardDraftRecord) {
+        self.boards.update(|map| {
+            if let Some(snapshot) = map.get_mut(project_id) {
+                upsert_draft_in_snapshot(snapshot, record);
             }
         });
     }
@@ -499,6 +507,23 @@ pub fn upsert_milestone_in_snapshot(snapshot: &mut BoardSnapshot, record: Milest
     }
 }
 
+pub fn upsert_draft_in_snapshot(snapshot: &mut BoardSnapshot, record: BoardDraftRecord) {
+    if let Some(existing) = snapshot
+        .drafts
+        .iter_mut()
+        .find(|draft| draft.id == record.id)
+    {
+        *existing = record;
+        return;
+    }
+    let insert_at = snapshot
+        .drafts
+        .iter()
+        .position(|draft| draft.id < record.id)
+        .unwrap_or(snapshot.drafts.len());
+    snapshot.drafts.insert(insert_at, record);
+}
+
 pub fn remove_milestone_from_snapshot(snapshot: &mut BoardSnapshot, milestone_id: i64) {
     let Some(pos) = snapshot
         .milestones
@@ -525,11 +550,19 @@ pub fn remove_milestone_from_snapshot(snapshot: &mut BoardSnapshot, milestone_id
 #[cfg(test)]
 mod tests {
     use beamshift_contracts::{
-        BoardSnapshot, MilestoneLane, MilestoneRecord, StatusBuckets, SubTaskRecord, TaskRecord,
-        TaskStatusWire, TaskTrackWire, TaskTypeWire,
+        BoardDraftRecord, BoardSnapshot, DraftKindWire, DraftStatusWire, MilestoneLane,
+        MilestoneRecord, StatusBuckets, SubTaskRecord, TaskRecord, TaskStatusWire, TaskTrackWire,
+        TaskTypeWire,
     };
+    use leptos::prelude::*;
 
-    use super::{BoardRevs, SessionRevs, boards_to_keep_fresh, upsert_task_in_snapshot};
+    use crate::board_draft_index::LaneReview;
+    use crate::board_state::{LaneKey, MilestoneFilter, build_cards, build_layout};
+    use crate::board_task_type::TypeFilter;
+
+    use super::{
+        BoardCache, BoardRevs, SessionRevs, boards_to_keep_fresh, upsert_task_in_snapshot,
+    };
 
     fn sample_task(
         id: i64,
@@ -711,5 +744,181 @@ mod tests {
         );
         assert_eq!(needed_revs(true, current), Some(current));
         assert!(boards_to_keep_fresh(None, false, Vec::new(), current).is_empty());
+    }
+
+    fn sample_draft(
+        id: i64,
+        task_id: Option<i64>,
+        milestone_id: Option<i64>,
+        status: DraftStatusWire,
+        feedback: &str,
+    ) -> BoardDraftRecord {
+        BoardDraftRecord {
+            id,
+            project_id: String::from("p1"),
+            task_id,
+            milestone_id,
+            kind: DraftKindWire::Design,
+            title: format!("Draft {id}"),
+            file_path: format!(".cache/specs/draft-{id}.html"),
+            author: String::from("Agent"),
+            status,
+            feedback: feedback.to_owned(),
+            created_at: id,
+            updated_at: id + 100,
+            decided_at: (status != DraftStatusWire::Waiting).then_some(id + 100),
+        }
+    }
+
+    #[test]
+    fn upsert_draft_updates_primary_draft_and_card_view_across_decisions() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let cache = BoardCache::new();
+            let mut snapshot = empty_snapshot();
+            snapshot.unassigned.in_review = vec![sample_task(
+                306,
+                "Fix board draft decisions",
+                TaskStatusWire::InReview,
+                None,
+            )];
+            snapshot.drafts = vec![sample_draft(
+                59,
+                Some(306),
+                None,
+                DraftStatusWire::Waiting,
+                "",
+            )];
+            cache.boards.update(|map| {
+                drop(map.insert(String::from("p1"), snapshot));
+            });
+
+            let initial_cards = cache.with_snapshot("p1", build_cards);
+            assert_eq!(
+                initial_cards
+                    .get(&306)
+                    .and_then(|card| card.primary_draft.as_ref())
+                    .map(|draft| (draft.id, draft.status)),
+                Some((59, DraftStatusWire::Waiting))
+            );
+
+            cache.upsert_draft(
+                "p1",
+                sample_draft(59, Some(306), None, DraftStatusWire::Approved, ""),
+            );
+            let after_approve = cache.with_snapshot("p1", build_cards);
+            assert_eq!(
+                after_approve
+                    .get(&306)
+                    .and_then(|card| card.primary_draft.as_ref())
+                    .map(|draft| (draft.id, draft.status)),
+                Some((59, DraftStatusWire::Approved))
+            );
+            assert_eq!(
+                cache.with_snapshot("p1", |snap| snap.map_or(0, |s| s.drafts.len())),
+                1
+            );
+
+            cache.upsert_draft(
+                "p1",
+                sample_draft(
+                    59,
+                    Some(306),
+                    None,
+                    DraftStatusWire::Rejected,
+                    "Use clearer badge contrast",
+                ),
+            );
+            let after_reject = cache.with_snapshot("p1", build_cards);
+            assert_eq!(
+                after_reject
+                    .get(&306)
+                    .and_then(|card| card.primary_draft.as_ref())
+                    .map(|draft| (draft.id, draft.status, draft.feedback.as_str())),
+                Some((59, DraftStatusWire::Rejected, "Use clearer badge contrast"))
+            );
+
+            cache.upsert_draft(
+                "p1",
+                sample_draft(59, Some(306), None, DraftStatusWire::Dismissed, ""),
+            );
+            let after_dismiss = cache.with_snapshot("p1", build_cards);
+            assert_eq!(
+                after_dismiss
+                    .get(&306)
+                    .and_then(|card| card.primary_draft.as_ref()),
+                None
+            );
+        });
+    }
+
+    #[test]
+    fn upsert_draft_updates_milestone_review_count_and_preserves_newest_first_order() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let cache = BoardCache::new();
+            let mut snapshot = empty_snapshot();
+            snapshot.drafts = vec![
+                sample_draft(20, None, Some(10), DraftStatusWire::Waiting, ""),
+                sample_draft(15, None, Some(10), DraftStatusWire::Waiting, ""),
+            ];
+            cache.boards.update(|map| {
+                drop(map.insert(String::from("p1"), snapshot));
+            });
+
+            let lane_review_of = || {
+                cache
+                    .with_snapshot("p1", |snap| {
+                        snap.map(|s| {
+                            build_layout(s, "", MilestoneFilter::All, TypeFilter::All, &[])
+                        })
+                    })
+                    .and_then(|layout| layout.lane(LaneKey::Milestone(10)).cloned())
+                    .and_then(|lane| lane.header)
+                    .and_then(|header| header.review)
+            };
+
+            assert_eq!(
+                lane_review_of(),
+                Some(LaneReview {
+                    draft_id: 20,
+                    waiting_draft_count: 2,
+                })
+            );
+
+            cache.upsert_draft(
+                "p1",
+                sample_draft(20, None, Some(10), DraftStatusWire::Approved, ""),
+            );
+            assert_eq!(
+                lane_review_of(),
+                Some(LaneReview {
+                    draft_id: 15,
+                    waiting_draft_count: 1,
+                })
+            );
+
+            cache.upsert_draft(
+                "p1",
+                sample_draft(15, None, Some(10), DraftStatusWire::Dismissed, ""),
+            );
+            assert_eq!(lane_review_of(), None);
+
+            cache.upsert_draft(
+                "p1",
+                sample_draft(25, None, Some(10), DraftStatusWire::Waiting, ""),
+            );
+            assert_eq!(
+                lane_review_of(),
+                Some(LaneReview {
+                    draft_id: 25,
+                    waiting_draft_count: 1,
+                })
+            );
+            let draft_ids: Vec<i64> = cache.with_snapshot("p1", |snap| {
+                snap.map_or_else(Vec::new, |s| s.drafts.iter().map(|d| d.id).collect())
+            });
+            assert_eq!(draft_ids, vec![25, 20, 15]);
+        });
     }
 }

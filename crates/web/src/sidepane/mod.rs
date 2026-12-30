@@ -618,6 +618,7 @@ impl SidepaneCtx {
         let callbacks = self.build_project_board_callbacks(project_id, close_target);
 
         BoardCtx::new(BoardCtxInit {
+            board_cache: self.board_cache,
             snapshot,
             project_id: project_id_memo,
             project_root,

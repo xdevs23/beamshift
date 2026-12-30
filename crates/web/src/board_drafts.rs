@@ -254,13 +254,18 @@ fn AttachDraftForm(
         };
         state.set(SaveState::Saving);
         spawn_local(async move {
-            let outcome = unit.attach(request).await;
-            if state.is_disposed() {
-                return;
-            }
-            match outcome {
-                Ok(_) => close(),
-                Err(err) => state.set(SaveState::Failed(SaveFailure::Request(err))),
+            match unit.attach(request).await {
+                Ok(created) => {
+                    let project_id = created.project_id.clone();
+                    ctx.board_cache.upsert_draft(&project_id, created);
+                    if !state.is_disposed() {
+                        close();
+                    }
+                }
+                Err(err) if !state.is_disposed() => {
+                    state.set(SaveState::Failed(SaveFailure::Request(err)));
+                }
+                Err(err) => ctx.show_toast.run((err.to_string(), true)),
             }
         });
     };

@@ -73,10 +73,13 @@ impl DecisionFlow {
         spawn_local(async move {
             match api::decide_draft(draft_id, &request).await {
                 Ok(decided) => {
-                    if ctx.active_draft.get_untracked() == Some(draft_id) {
+                    let toast = decision_toast(&decided);
+                    let project_id = decided.project_id.clone();
+                    ctx.board_cache.upsert_draft(&project_id, decided);
+                    if ctx.active_draft.try_get_untracked() == Some(Some(draft_id)) {
                         ctx.close_draft();
                     }
-                    ctx.show_toast.run((decision_toast(&decided), false));
+                    ctx.show_toast.run((toast, false));
                 }
                 Err(err) if !state.is_disposed() => {
                     state.set(SaveState::Failed(SaveFailure::Request(err)));

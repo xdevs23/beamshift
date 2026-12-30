@@ -31,7 +31,7 @@ use tokio::task;
 use tracing::{error, warn};
 
 use crate::auth::AuthenticatedSession;
-use crate::board_api::{BoardApiError, require_board_entity_access, require_board_entity_project};
+use crate::board_api::{BoardApiError, require_board_entity_project};
 use crate::board_relations_api::storage_task_failed;
 use crate::draft_storage::{OpenManagedDraftError, is_draft_inline_asset, open_managed_draft_file};
 use crate::files_api::{
@@ -49,7 +49,7 @@ pub async fn create_task_draft(
     Json(payload): Json<CreateBoardDraftRequest>,
 ) -> Result<(StatusCode, Json<BoardDraftRecord>), BoardApiError> {
     let tid = TaskId::new(task_id);
-    require_board_entity_access(
+    let project_id = require_board_entity_project(
         &context.store,
         &session,
         Permission::ProjectBoardWrite,
@@ -59,6 +59,7 @@ pub async fn create_task_draft(
     .await?;
     create_draft(
         &context,
+        project_id,
         DraftTarget::Task(tid),
         &payload,
         session.session.link_id,
@@ -73,7 +74,7 @@ pub async fn create_milestone_draft(
     Json(payload): Json<CreateBoardDraftRequest>,
 ) -> Result<(StatusCode, Json<BoardDraftRecord>), BoardApiError> {
     let mid = MilestoneId::new(milestone_id);
-    require_board_entity_access(
+    let project_id = require_board_entity_project(
         &context.store,
         &session,
         Permission::ProjectBoardWrite,
@@ -88,6 +89,7 @@ pub async fn create_milestone_draft(
     .await?;
     create_draft(
         &context,
+        project_id,
         DraftTarget::Milestone(mid),
         &payload,
         session.session.link_id,
@@ -102,7 +104,7 @@ pub async fn decide_draft(
     Json(payload): Json<DecideBoardDraftRequest>,
 ) -> Result<Json<BoardDraftRecord>, BoardApiError> {
     let draft_id = DraftId::new(id);
-    require_board_entity_access(
+    let project_id = require_board_entity_project(
         &context.store,
         &session,
         Permission::ProjectBoardDecide,
@@ -120,6 +122,9 @@ pub async fn decide_draft(
             .map_err(|err| storage_task_failed(&err))?
             .map_err(|err| BoardApiError::from_store(&err))?;
 
+    context
+        .bus
+        .push(ChangeSignal::for_project(ChangeTopic::Board, project_id));
     Ok(Json(board_draft_to_record(decided)))
 }
 
@@ -408,6 +413,7 @@ pub(crate) fn open_draft_file(
 
 async fn create_draft(
     context: &ServerContext,
+    project_id: ProjectId,
     target: DraftTarget,
     payload: &CreateBoardDraftRequest,
     actor_link_id: AccessLinkId,
@@ -422,6 +428,9 @@ async fn create_draft(
         .map_err(|err| storage_task_failed(&err))?
         .map_err(|err| BoardApiError::from_store(&err))?;
 
+    context
+        .bus
+        .push(ChangeSignal::for_project(ChangeTopic::Board, project_id));
     Ok((StatusCode::CREATED, Json(board_draft_to_record(created))))
 }
 
@@ -504,3 +513,6 @@ fn rejected_draft(rejection: BoardDraftRejection) -> BoardApiError {
     };
     BoardApiError::bad_request(code, rejection.to_string())
 }
+
+#[cfg(test)]
+mod tests;

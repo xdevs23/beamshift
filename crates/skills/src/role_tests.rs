@@ -12,6 +12,9 @@ fn security_role_classification_and_action_inference_separate_review_and_impleme
         ("security-reviewer-r2", SkillRole::Reviewer),
         ("security-auditor", SkillRole::Reviewer),
         ("reviewer-security", SkillRole::Reviewer),
+        ("code-review-security", SkillRole::Reviewer),
+        ("code_review_security", SkillRole::Reviewer),
+        ("code-review-security-r2", SkillRole::Reviewer),
         ("security-implementer", SkillRole::Implementer),
     ] {
         assert_eq!(SkillRole::from_subagent_role(raw), expected, "role={raw}");
@@ -23,6 +26,8 @@ fn security_role_classification_and_action_inference_separate_review_and_impleme
         ("security-reviewer-r2", true),
         ("security-auditor", true),
         ("reviewer-security", true),
+        ("code-review-security", true),
+        ("code-review-security-r2", true),
         ("security-implementer", true),
         ("auth-security", true),
         ("impl-security-settings-ui", false),

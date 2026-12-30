@@ -2560,33 +2560,47 @@ fn setup_catalog_loader(ctx: &ActionCtx, catalog_rev: ReadSignal<u64>) {
     let model_state = ctx.model;
     let consent = ctx.consent;
     let show_toast = ctx.show_toast;
-    let req_seq = RwSignal::new(0_u64);
+    let in_flight = RwSignal::new(false);
+    let dirty = RwSignal::new(false);
     let load_catalog = Effect::new(move |_| {
         catalog_rev.track();
-        let request = req_seq.get_untracked().wrapping_add(1);
-        req_seq.set(request);
+        if in_flight.get_untracked() {
+            dirty.set(true);
+            return;
+        }
+        in_flight.set(true);
         spawn_local(async move {
-            let outcome = api::fetch_manager_catalog().await;
-            if req_seq.try_get_untracked() != Some(request) {
-                return;
-            }
-            match outcome {
-                Ok(loaded) => {
-                    apply_loaded_catalog(
-                        role,
-                        loaded,
-                        scope,
-                        set_catalog,
-                        set_catalog_load_seq,
-                        model_state,
-                        consent,
-                    );
+            loop {
+                if !dirty.is_disposed() {
+                    dirty.set(false);
                 }
-                Err(err) => {
-                    if model_state.model_id.try_get_untracked().is_some() {
-                        show_toast.run((err.to_string(), true));
+                match api::fetch_manager_catalog().await {
+                    Ok(loaded) => {
+                        if set_catalog.is_disposed() {
+                            break;
+                        }
+                        apply_loaded_catalog(
+                            role,
+                            loaded,
+                            scope,
+                            set_catalog,
+                            set_catalog_load_seq,
+                            model_state,
+                            consent,
+                        );
+                    }
+                    Err(err) => {
+                        if model_state.model_id.try_get_untracked().is_some() {
+                            show_toast.run((err.to_string(), true));
+                        }
                     }
                 }
+                if dirty.is_disposed() || !dirty.get_untracked() {
+                    break;
+                }
+            }
+            if !in_flight.is_disposed() {
+                in_flight.set(false);
             }
         });
     });

@@ -34,8 +34,6 @@ use super::{
     prepare_private_directory, start_boot_stderr_drain, terminate_launcher_child,
 };
 
-const NIX_DOWNLOAD_QUANTIZE_BYTES: u64 = 1024 * 1024;
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CatalogDiscoverySnapshot {
     pub discovering_harnesses: Vec<HarnessId>,
@@ -128,8 +126,6 @@ struct DiscoveryNixPushKey<'a> {
     builds_expected: u64,
     copies_done: u64,
     copies_expected: u64,
-    download_mib: u64,
-    download_expected_mib: u64,
     download_complete: bool,
     active_derivation: Option<&'a str>,
     active_phase: Option<&'a str>,
@@ -151,8 +147,6 @@ fn discovery_nix_push_key(nix: &ManagerNixProgressDto) -> DiscoveryNixPushKey<'_
         builds_expected: nix.builds_expected,
         copies_done: nix.copies_done,
         copies_expected: nix.copies_expected,
-        download_mib: nix.download_done_bytes / NIX_DOWNLOAD_QUANTIZE_BYTES,
-        download_expected_mib: nix.download_expected_bytes / NIX_DOWNLOAD_QUANTIZE_BYTES,
         download_complete: nix.download_expected_bytes > 0
             && nix.download_done_bytes >= nix.download_expected_bytes,
         active_derivation: nix.active_derivation.as_deref(),

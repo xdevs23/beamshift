@@ -8898,35 +8898,11 @@ done
         );
     }
 
-    #[tokio::test]
-    async fn buffers_in_progress_tool_output_and_recovers_empty_search_web_from_full_transcript()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use std::sync::Arc;
-
-        use beamshift_agent_protocol::HarnessTurnEvent;
-        use beamshift_harness::{ImagePromptSupport, TurnEventSink, TurnRequest};
-        use tokio::sync::mpsc;
-
-        let dir = std::env::temp_dir().join(format!("beamshift-agy-web-search-{}", Uuid::new_v4()));
-        let brain_dir = dir.join("brain");
-        let logs_dir = brain_dir.join("agy-web-1").join(".system_generated/logs");
-        fs::create_dir_all(&logs_dir)?;
-
-        let stale_transcript = concat!(
-            "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"search_web\",\"args\":{\"query\":\"\\\"rust-lang.org\\\"\"}}]}\n",
-            "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"The search for \\\"rust-lang.org\\\" returned the following summary:\\nStale historical result.\"}\n"
-        );
-        let transcript_full_path = logs_dir.join("transcript_full.jsonl");
-        fs::write(&transcript_full_path, stale_transcript)?;
-
-        let turn_transcript_file = dir.join("turn-transcript-append.jsonl");
-        let turn_transcript = concat!(
-            "{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"search_web\",\"args\":{\"query\":\"\\\"rust-lang.org\\\"\"}}]}\n",
-            "{\"step_index\":4,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"Created At: 2026-12-30T21:00:00+01:00\\nCompleted At: 2026-12-30T21:00:02+01:00\\nThe search for \\\"rust-lang.org\\\" returned the following summary:\\nOfficial Rust language website.\\n\\nSources:\\n[1] [rust-lang.org](https://www.rust-lang.org/)\"}\n"
-        );
-        fs::write(&turn_transcript_file, turn_transcript)?;
-
-        let script_path = dir.join("fake-agy-search.sh");
+    fn write_fake_agy_web_search_script(
+        script_path: &Path,
+        turn_transcript_file: &Path,
+        transcript_full_path: &Path,
+    ) -> std::io::Result<()> {
         let script = format!(
             r#"#!/bin/sh
 while IFS= read -r line; do
@@ -8958,7 +8934,43 @@ done
             turn_transcript_file.display(),
             transcript_full_path.display()
         );
-        write_executable_test_script(&script_path, &script)?;
+        write_executable_test_script(script_path, &script)
+    }
+
+    #[tokio::test]
+    async fn buffers_in_progress_tool_output_and_recovers_empty_search_web_from_full_transcript()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use beamshift_agent_protocol::HarnessTurnEvent;
+        use beamshift_harness::{ImagePromptSupport, TurnEventSink, TurnRequest};
+        use tokio::sync::mpsc;
+
+        let dir = std::env::temp_dir().join(format!("beamshift-agy-web-search-{}", Uuid::new_v4()));
+        let brain_dir = dir.join("brain");
+        let logs_dir = brain_dir.join("agy-web-1").join(".system_generated/logs");
+        fs::create_dir_all(&logs_dir)?;
+
+        let stale_transcript = concat!(
+            "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"search_web\",\"args\":{\"query\":\"\\\"rust-lang.org\\\"\"}}]}\n",
+            "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"The search for \\\"rust-lang.org\\\" returned the following summary:\\nStale historical result.\"}\n"
+        );
+        let transcript_full_path = logs_dir.join("transcript_full.jsonl");
+        fs::write(&transcript_full_path, stale_transcript)?;
+
+        let turn_transcript_file = dir.join("turn-transcript-append.jsonl");
+        let turn_transcript = concat!(
+            "{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"search_web\",\"args\":{\"query\":\"\\\"rust-lang.org\\\"\"}}]}\n",
+            "{\"step_index\":4,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"Created At: 2026-12-30T21:00:00+01:00\\nCompleted At: 2026-12-30T21:00:02+01:00\\nThe search for \\\"rust-lang.org\\\" returned the following summary:\\nOfficial Rust language website.\\n\\nSources:\\n[1] [rust-lang.org](https://www.rust-lang.org/)\"}\n"
+        );
+        fs::write(&turn_transcript_file, turn_transcript)?;
+
+        let script_path = dir.join("fake-agy-search.sh");
+        write_fake_agy_web_search_script(
+            &script_path,
+            &turn_transcript_file,
+            &transcript_full_path,
+        )?;
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         let sink: Arc<dyn TurnEventSink> = Arc::new(RecordingSink(tx));

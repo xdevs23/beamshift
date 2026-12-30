@@ -344,24 +344,35 @@ fn find_allowed(list: &[HarnessConsentEntryDto], harness: &HarnessId) -> bool {
 }
 
 pub fn setup_harness_consent_loader(catalog_rev: ReadSignal<u64>, ctx: HarnessConsentCtx) {
-    let req_seq = RwSignal::new(0_u64);
+    let in_flight = RwSignal::new(false);
+    let dirty = RwSignal::new(false);
     let loader = Effect::new(move |_| {
         catalog_rev.track();
         if !ctx.inner().access.is_loaded() {
             return;
         }
-        let request = req_seq.get_untracked().wrapping_add(1);
-        req_seq.set(request);
+        if in_flight.get_untracked() {
+            dirty.set(true);
+            return;
+        }
+        in_flight.set(true);
         spawn_local(async move {
-            let fetched = api::fetch_harness_consent().await;
-            if req_seq.try_get_untracked() != Some(request) {
-                return;
-            }
-            match fetched {
-                Ok(response) => ctx.store_entries(response, false),
-                Err(err) => {
-                    leptos::logging::warn!("could not load harness consent policy: {err}");
+            loop {
+                if !dirty.is_disposed() {
+                    dirty.set(false);
                 }
+                match api::fetch_harness_consent().await {
+                    Ok(response) => ctx.store_entries(response, false),
+                    Err(err) => {
+                        leptos::logging::warn!("could not load harness consent policy: {err}");
+                    }
+                }
+                if dirty.is_disposed() || !dirty.get_untracked() {
+                    break;
+                }
+            }
+            if !in_flight.is_disposed() {
+                in_flight.set(false);
             }
         });
     });

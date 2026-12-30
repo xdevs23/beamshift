@@ -35,6 +35,7 @@ struct ModelsPanelData {
     discovery_statuses: RwSignal<Vec<ModelDiscoveryStatusDto>>,
     mutating: RwSignal<bool>,
     error: RwSignal<Option<String>>,
+    error_is_from_load: RwSignal<bool>,
     saved_hint: RwSignal<Option<i64>>,
     enforce_allowlist: RwSignal<bool>,
     harnesses: RwSignal<Vec<ModelsSettingsHarnessDto>>,
@@ -53,6 +54,8 @@ struct ModelsPanelData {
     confirm_delete: RwSignal<Option<(HarnessId, String)>>,
     retry_rev: RwSignal<u64>,
     req_seq: RwSignal<u64>,
+    loader_in_flight: RwSignal<bool>,
+    loader_dirty: RwSignal<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -72,6 +75,7 @@ impl ModelsPanelState {
             discovery_statuses: RwSignal::new(Vec::new()),
             mutating: RwSignal::new(false),
             error: RwSignal::new(None),
+            error_is_from_load: RwSignal::new(false),
             saved_hint: RwSignal::new(None),
             enforce_allowlist: RwSignal::new(false),
             harnesses: RwSignal::new(Vec::new()),
@@ -90,6 +94,8 @@ impl ModelsPanelState {
             confirm_delete: RwSignal::new(None),
             retry_rev: RwSignal::new(0_u64),
             req_seq: RwSignal::new(0_u64),
+            loader_in_flight: RwSignal::new(false),
+            loader_dirty: RwSignal::new(false),
         }))
     }
 
@@ -322,19 +328,16 @@ impl ModelsPanelState {
                     refresh_queued.set(false);
                 }
                 match api::refresh_manager_catalog().await {
-                    Ok(loaded) => {
+                    Ok(_) => {
                         if self.0.is_disposed() {
                             return;
                         }
-                        self.load_settings_snapshot().await;
-                        if !self.0.is_disposed()
-                            && !self.discovering_harnesses().is_disposed()
-                            && (refresh_queued.is_disposed() || !refresh_queued.get_untracked())
-                        {
-                            self.discovering_harnesses()
-                                .set(loaded.discovering_harnesses);
-                            self.discovery_statuses().set(loaded.discovery_statuses);
+                        let more_queued =
+                            !refresh_queued.is_disposed() && refresh_queued.get_untracked();
+                        if !more_queued && !self.catalog_refreshing().is_disposed() {
+                            self.catalog_refreshing().set(false);
                         }
+                        self.load_settings_snapshot().await;
                     }
                     Err(err) => {
                         if self.0.is_disposed() {
@@ -347,9 +350,7 @@ impl ModelsPanelState {
                             self.discovery_statuses().set(Vec::new());
                         }
                         let message = err.to_string();
-                        if !self.error().is_disposed() {
-                            self.error().set(Some(message.clone()));
-                        }
+                        self.set_action_error(message.clone());
                         self.ctx().show_toast().run((message, true));
                         break;
                     }
@@ -367,11 +368,25 @@ impl ModelsPanelState {
         });
     }
 
+    fn set_action_error(self, message: String) {
+        if self.0.is_disposed() {
+            return;
+        }
+        let from_load = self.0.with_value(|d| d.error_is_from_load);
+        if !from_load.is_disposed() {
+            from_load.set(false);
+        }
+        if !self.error().is_disposed() {
+            self.error().set(Some(message));
+        }
+    }
+
     async fn load_settings_snapshot(self) {
         if self.0.is_disposed() {
             return;
         }
         let req_seq = self.0.with_value(|d| d.req_seq);
+        let from_load = self.0.with_value(|d| d.error_is_from_load);
         if req_seq.is_disposed() {
             return;
         }
@@ -387,9 +402,15 @@ impl ModelsPanelState {
         match outcome {
             Ok(response) => {
                 self.apply_snapshot(response);
-                self.error().set(None);
+                if from_load.try_get_untracked() == Some(true) {
+                    from_load.set(false);
+                    self.error().set(None);
+                }
             }
             Err(err) => {
+                if !from_load.is_disposed() {
+                    from_load.set(true);
+                }
                 self.error().set(Some(err.to_string()));
             }
         }
@@ -447,9 +468,7 @@ impl ModelsPanelState {
                     flash_role_saved_indicator(saved_hint, saved_seq, role);
                 }
                 Err(err) => {
-                    if !self.error().is_disposed() {
-                        self.error().set(Some(err.to_string()));
-                    }
+                    self.set_action_error(err.to_string());
                 }
             }
         });
@@ -458,6 +477,8 @@ impl ModelsPanelState {
     pub(super) fn setup_loader(self) {
         let catalog_rev = self.ctx().catalog_rev();
         let retry_rev = self.0.with_value(|d| d.retry_rev);
+        let in_flight = self.0.with_value(|d| d.loader_in_flight);
+        let dirty = self.0.with_value(|d| d.loader_dirty);
         let loader = Effect::new(move |_| {
             catalog_rev.track();
             retry_rev.track();
@@ -468,8 +489,28 @@ impl ModelsPanelState {
             if !self.has_loaded().get_untracked() {
                 self.loading().set(true);
             }
+            if in_flight.get_untracked() {
+                dirty.set(true);
+                return;
+            }
+            in_flight.set(true);
             spawn_local(async move {
-                self.load_settings_snapshot().await;
+                loop {
+                    if !dirty.is_disposed() {
+                        dirty.set(false);
+                    }
+                    self.load_settings_snapshot().await;
+                    if self.0.is_disposed()
+                        || dirty.is_disposed()
+                        || !dirty.get_untracked()
+                        || !self.can_manage().get_untracked()
+                    {
+                        break;
+                    }
+                }
+                if !in_flight.is_disposed() {
+                    in_flight.set(false);
+                }
             });
         });
         on_cleanup(move || loader.stop());
@@ -497,9 +538,7 @@ impl ModelsPanelState {
                     flash_saved_indicator(self.saved_hint(), 1);
                 }
                 Err(err) => {
-                    if !self.error().is_disposed() {
-                        self.error().set(Some(err.to_string()));
-                    }
+                    self.set_action_error(err.to_string());
                 }
             }
         });
@@ -540,9 +579,7 @@ impl ModelsPanelState {
                     flash_saved_indicator(self.saved_hint(), 1);
                 }
                 Err(err) => {
-                    if !self.error().is_disposed() {
-                        self.error().set(Some(err.to_string()));
-                    }
+                    self.set_action_error(err.to_string());
                 }
             }
         });
@@ -571,9 +608,7 @@ impl ModelsPanelState {
                     flash_saved_indicator(self.saved_hint(), 1);
                 }
                 Err(err) => {
-                    if !self.error().is_disposed() {
-                        self.error().set(Some(err.to_string()));
-                    }
+                    self.set_action_error(err.to_string());
                 }
             }
         });
@@ -642,7 +677,7 @@ impl ModelsPanelState {
         match built {
             Ok(CustomModelSubmitRequest::Create(payload)) => self.run_create_custom(payload),
             Ok(CustomModelSubmitRequest::Update(payload)) => self.run_update_custom(payload, true),
-            Err(err) => self.error().set(Some(String::from(err.message()))),
+            Err(err) => self.set_action_error(String::from(err.message())),
         }
     }
 
@@ -665,9 +700,7 @@ impl ModelsPanelState {
                     flash_saved_indicator(self.saved_hint(), 1);
                 }
                 Err(err) => {
-                    if !self.error().is_disposed() {
-                        self.error().set(Some(err.to_string()));
-                    }
+                    self.set_action_error(err.to_string());
                 }
             }
         });
@@ -692,9 +725,7 @@ impl ModelsPanelState {
                     flash_saved_indicator(self.saved_hint(), 1);
                 }
                 Err(err) => {
-                    if !self.error().is_disposed() {
-                        self.error().set(Some(err.to_string()));
-                    }
+                    self.set_action_error(err.to_string());
                 }
             }
         });
@@ -748,9 +779,7 @@ impl ModelsPanelState {
                     flash_saved_indicator(self.saved_hint(), 1);
                 }
                 Err(err) => {
-                    if !self.error().is_disposed() {
-                        self.error().set(Some(err.to_string()));
-                    }
+                    self.set_action_error(err.to_string());
                 }
             }
         });

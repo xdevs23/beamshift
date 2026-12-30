@@ -95,6 +95,9 @@ impl SkillRole {
 
         let effective_end = trim_trailing_revision_segments(&segments);
         let effective = &segments[..effective_end];
+        if matches!(effective, ["code", "review", ..]) {
+            return Self::Reviewer;
+        }
         if let Some(&head) = effective.last() {
             if let Some(role) = match_role_token(head) {
                 return role;
@@ -102,9 +105,6 @@ impl SkillRole {
             if head == "review" {
                 return Self::Reviewer;
             }
-        }
-        if matches!(effective, ["code", "review", ..]) {
-            return Self::Reviewer;
         }
         if let Some(&first) = effective.first()
             && let Some(role) = match_role_token(first)

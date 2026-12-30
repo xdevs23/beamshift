@@ -25,7 +25,9 @@ where
         ModelDiscoveryStage::LaunchingVm => String::from("Starting virtual machine\u{2026}"),
         ModelDiscoveryStage::WaitingForAgent => String::from("Waiting for agent\u{2026}"),
         ModelDiscoveryStage::FetchingModels => {
-            if let Some(harness) = target_harness {
+            if let Some(harness) =
+                target_harness.filter(|candidate| status.harnesses.contains(candidate))
+            {
                 format!("Fetching {} models\u{2026}", harness_name(harness))
             } else if status.harnesses.len() == 1 {
                 format!(
@@ -68,11 +70,7 @@ pub fn ModelDiscoveryStatusCard(
     #[prop(into)] progress_bps: Signal<Option<u16>>,
 ) -> impl IntoView {
     view! {
-        <div
-            class="relative w-full rounded-[10px] bg-well shadow-[inset_0_0_0_1px_var(--border)] overflow-hidden"
-            role="status"
-            aria-live="polite"
-        >
+        <div class="relative w-full rounded-[10px] bg-well shadow-[inset_0_0_0_1px_var(--border)] overflow-hidden">
             <div class="px-3 py-2.5 flex flex-col gap-0.5 min-w-0">
                 <span
                     class="bs-shimmer-live block text-[12.5px] font-medium truncate min-w-0"
@@ -105,14 +103,12 @@ pub fn ModelDiscoveryStatusStrip(
     #[prop(into)] progress_bps: Signal<Option<u16>>,
 ) -> impl IntoView {
     view! {
-        <div
-            class="flex-none border-b border-divider bg-well/60 overflow-hidden"
-            role="status"
-            aria-live="polite"
-        >
+        <div class="flex-none border-b border-divider bg-well/60 overflow-hidden">
             <div class="px-3.5 py-2 flex flex-col gap-0.5 min-w-0">
                 <span
                     class="bs-shimmer-live block text-[12px] font-medium truncate min-w-0"
+                    role="status"
+                    aria-live="polite"
                     title=move || label.get()
                 >
                     {move || label.get()}
@@ -145,13 +141,13 @@ pub fn SettingsDiscoveryStatusBanner(
         <div
             class="bs-rim-left max-w-[740px]"
             data-tone=RimTone::Info.as_data_tone()
-            role="status"
-            aria-live="polite"
             on:pointermove=move |event| update_rim_pointer(&event)
         >
             <div class="px-3 py-2 flex flex-col gap-0.5 min-w-0">
                 <span
                     class="bs-shimmer-live block text-[12.2px] font-medium truncate min-w-0"
+                    role="status"
+                    aria-live="polite"
                     title=move || label.get()
                 >
                     {move || label.get()}
@@ -289,6 +285,10 @@ mod tests {
         };
         assert_eq!(
             format_discovery_stage_label(Some(&fetching_single), None, test_harness_name),
+            "Fetching Claude Code models\u{2026}"
+        );
+        assert_eq!(
+            format_discovery_stage_label(Some(&fetching_single), Some(&pi), test_harness_name),
             "Fetching Claude Code models\u{2026}"
         );
 

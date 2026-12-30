@@ -1551,7 +1551,7 @@ async fn check_mobile_top_nav_bar(ctx: &mut SceneRunContext<'_>) -> HarnessResul
                     const r = el.getBoundingClientRect();
                     return r.width > 0.5 && r.height > 0.5;
                 });
-                const settingsBtn = document.querySelector('button.settings-corner-btn');
+                const settingsBtn = document.querySelector('button.settings-corner-btn, button[aria-label="Settings"]');
                 if (settingsBtn && settingsBtn.getBoundingClientRect().width > 0.5) {
                     rightEls.push(settingsBtn);
                 }
@@ -2199,6 +2199,18 @@ struct BoardInspectorAuditPayload {
     missing_items: Vec<String>,
 }
 
+const BOARD_INSPECTOR_WAIT_JS: &str = r#"(() => {
+    const pane = document.querySelector('aside[aria-label="Global workspace sidepane"]');
+    if (!pane) return false;
+    const cs = getComputedStyle(pane);
+    if (cs.display === 'none' || pane.getBoundingClientRect().width <= 0.5) return false;
+    const text = pane.textContent || '';
+    return text.includes('Agent session for task')
+        && text.includes('Open Session #301')
+        && text.includes('#266.1')
+        && text.includes('#266.2');
+})()"#;
+
 async fn run_board_inspector(ctx: &mut SceneRunContext<'_>) -> HarnessResult<()> {
     ctx.page
         .navigate(&ctx.url(&format!("/p/{PROJECT_ID}/board/task/266")))
@@ -2207,15 +2219,7 @@ async fn run_board_inspector(ctx: &mut SceneRunContext<'_>) -> HarnessResult<()>
     ctx.page
         .wait_for_condition(
             "board task inspector opened for task #266",
-            r#"(() => {
-                const pane = document.querySelector('aside[aria-label="Global workspace sidepane"].is-open');
-                if (!pane) return false;
-                const text = pane.textContent || '';
-                return text.includes('Agent session for task')
-                    && text.includes('Open Session #301')
-                    && text.includes('#266.1')
-                    && text.includes('#266.2');
-            })()"#,
+            BOARD_INSPECTOR_WAIT_JS,
             Duration::from_secs(15),
         )
         .await?;
@@ -2224,8 +2228,11 @@ async fn run_board_inspector(ctx: &mut SceneRunContext<'_>) -> HarnessResult<()>
         .page
         .eval_json(
             r#"(() => {
-                const pane = document.querySelector('aside[aria-label="Global workspace sidepane"].is-open');
-                if (!pane) {
+                const pane = document.querySelector('aside[aria-label="Global workspace sidepane"]');
+                const isOpen = pane
+                    && getComputedStyle(pane).display !== 'none'
+                    && pane.getBoundingClientRect().width > 0.5;
+                if (!isOpen) {
                     return {
                         open: false,
                         insideViewport: false,
@@ -2349,9 +2356,26 @@ const SETTINGS_MODELS_AUDIT_JS: &str = r#"(() => {
     if (!(text.includes('Gemini Neon') && text.includes('Claude Opus 5.5') && text.includes('Qwen 3 Coder Custom'))) missingItems.push('model rows');
     if (dlg.querySelectorAll('div[role="group"][aria-label="Supported reasoning efforts"] button').length < 4) missingItems.push('effort toggles');
     if (!dlg.querySelector('#bs-custom-model-slug') || !dlg.querySelector('button[aria-label="Edit custom model"]')) missingItems.push('custom model controls');
-    const rows = Array.from(dlg.querySelectorAll('.bs-settings-row'));
-    const policyRow = rows.find(row => (row.textContent || '').includes('Restrict to enabled models'));
-    const customFormRow = rows.find(row => Boolean(row.querySelector('#bs-custom-model-slug')));
+    const legacyRows = Array.from(dlg.querySelectorAll('.bs-settings-row'));
+    const policyGroup = dlg.querySelector('div[role="radiogroup"][aria-label="Model allowlist policy"]');
+    const policyRow = legacyRows.find(row => (row.textContent || '').includes('Restrict to enabled models'))
+        || (policyGroup ? policyGroup.parentElement : null);
+    const slugInput = dlg.querySelector('#bs-custom-model-slug');
+    const findCustomForm = (node) => {
+        let cur = node ? node.parentElement : null;
+        while (cur && cur !== dlg) {
+            if (cur.querySelector('div[role="group"][aria-label="Supported reasoning efforts"]')) {
+                return cur;
+            }
+            cur = cur.parentElement;
+        }
+        return null;
+    };
+    const customFormRow = legacyRows.find(row => Boolean(row.querySelector('#bs-custom-model-slug')))
+        || findCustomForm(slugInput);
+    const rows = legacyRows.length > 0
+        ? legacyRows
+        : [policyRow, customFormRow].filter(Boolean);
     const clippedYRows = [];
     for (const row of rows) {
         const cs = getComputedStyle(row);

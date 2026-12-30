@@ -4,9 +4,10 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use beamshift_contracts::{
-    AgentSessionStatusWire, AttachmentBlockDto, HeadlessSessionSummary, HostCommandSnapshotRecord,
-    ManagerBlockDto, ManagerBlockPayloadDto, ManagerConversationDto, ManagerConversationResponse,
-    ManagerConversationSettingsDto, ManagerHistoryWindowDto, ManagerRole, ReasoningEffortLevel,
+    AgentSessionStatusWire, AttachmentBlockDto, GetServerDraftResponse, HeadlessSessionSummary,
+    HostCommandSnapshotRecord, ManagerBlockDto, ManagerBlockPayloadDto, ManagerConversationDto,
+    ManagerConversationResponse, ManagerConversationSettingsDto, ManagerHistoryWindowDto,
+    ManagerRole, ReasoningEffortLevel,
 };
 use serde_json::{Value, json};
 
@@ -380,24 +381,7 @@ fn build_fixtures(_: &VariantConfig) -> HarnessResult<FixtureSet> {
         available_commands: Vec::new(),
     };
 
-    fixtures.push(
-        ResponseFixture::get_json(
-            "chat.conversation_101",
-            format!("/api/projects/{PROJECT_ID}/sessions/conversation"),
-            FixturePolicy::Repeat,
-            &response,
-        )?
-        .with_query(&[("conversation_id", "101")]),
-    );
-    fixtures.push(
-        ResponseFixture::get_json(
-            "chat.conversation_default",
-            format!("/api/projects/{PROJECT_ID}/sessions/conversation"),
-            FixturePolicy::Repeat,
-            &response,
-        )?
-        .with_optional(),
-    );
+    fixtures.extend(bento_conversation_fixtures(&response)?);
 
     Ok(FixtureSet {
         projection_version: PROJECTION_VERSION,
@@ -405,6 +389,39 @@ fn build_fixtures(_: &VariantConfig) -> HarnessResult<FixtureSet> {
         fixtures,
         initial_state: BTreeMap::new(),
     })
+}
+
+fn bento_conversation_fixtures(
+    response: &ManagerConversationResponse,
+) -> HarnessResult<Vec<ResponseFixture>> {
+    let empty_draft = GetServerDraftResponse {
+        draft: None,
+        revision: None,
+    };
+    Ok(vec![
+        ResponseFixture::get_json(
+            "chat.conversation_101",
+            format!("/api/projects/{PROJECT_ID}/sessions/conversation"),
+            FixturePolicy::Repeat,
+            response,
+        )?
+        .with_query(&[("conversation_id", "101")]),
+        ResponseFixture::get_json(
+            "chat.conversation_default",
+            format!("/api/projects/{PROJECT_ID}/sessions/conversation"),
+            FixturePolicy::Repeat,
+            response,
+        )?
+        .with_optional(),
+        ResponseFixture::get_json(
+            "chat.draft_101",
+            format!("/api/projects/{PROJECT_ID}/drafts"),
+            FixturePolicy::Repeat,
+            &empty_draft,
+        )?
+        .with_query(&[("scope_kind", "coding_chat"), ("target_id", "101")])
+        .with_optional(),
+    ])
 }
 
 const TILE_METRICS_JS: &str = r#"(() => {

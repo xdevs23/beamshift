@@ -853,7 +853,7 @@ async fn check_imported_controls_and_spine(ctx: &mut SceneRunContext<'_>) -> Har
         .page
         .eval_json(
             r#"(() => {
-                const banner = document.querySelector('.imported-banner');
+                const banner = document.querySelector('.imported-banner, main .bs-rim-left[data-tone="info"]');
                 const modelBtn = document.querySelector('button[aria-label="Select model: Gemini Neon"]');
                 const effortBtn = document.querySelector('button[aria-label="Reasoning effort: High"]');
                 const spineButtons = Array.from(document.querySelectorAll('main button[aria-expanded]'))
@@ -1465,7 +1465,7 @@ fn run_scene<'b>(ctx: &'b mut SceneRunContext<'_>) -> SceneFuture<'b> {
             .wait_for_condition(
                 "imported session banner, collapsed spine, assistant reply, and composer controls mounted",
                 r#"(() => {
-                    const banner = document.querySelector('.imported-banner');
+                    const banner = document.querySelector('.imported-banner, main .bs-rim-left[data-tone="info"]');
                     const modelBtn = document.querySelector('button[aria-label="Select model: Gemini Neon"]');
                     const effortBtn = document.querySelector('button[aria-label="Reasoning effort: High"]');
                     const composerShell = document.querySelector('div:has(> textarea[data-manager-composer-input="true"])');
@@ -1494,7 +1494,7 @@ fn run_scene<'b>(ctx: &'b mut SceneRunContext<'_>) -> SceneFuture<'b> {
             check_no_horizontal_clipping(
                 ctx.page,
                 "Imported banner has no horizontal clipping",
-                ".imported-banner",
+                ".imported-banner, main .bs-rim-left[data-tone=\"info\"]",
             )
             .await?,
         );

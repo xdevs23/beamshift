@@ -344,7 +344,7 @@ fn run_scene<'b>(ctx: &'b mut SceneRunContext<'_>) -> SceneFuture<'b> {
             check_no_horizontal_clipping(
                 ctx.page,
                 "Supervision header has no horizontal clipping",
-                "main header.bs-glass-chassis",
+                "main header",
             )
             .await?,
         );

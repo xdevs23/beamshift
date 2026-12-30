@@ -657,6 +657,7 @@ struct ManagedVmEntry {
     phase: ManagedVmPhase,
     busy: bool,
     adopted: bool,
+    startup_adopted: bool,
     adopted_at: Option<Instant>,
     started_at: Instant,
     last_active_at: Instant,
@@ -1896,7 +1897,9 @@ impl ManagerVmPool {
             .lock()
             .await
             .iter()
-            .filter_map(|(&conv_id, entry)| entry.adopted.then_some(conv_id))
+            .filter_map(|(&conv_id, entry)| {
+                (entry.adopted || entry.startup_adopted).then_some(conv_id)
+            })
             .collect()
     }
 
@@ -2241,6 +2244,7 @@ impl ManagerVmPool {
                             phase: ManagedVmPhase::Evicting,
                             busy: false,
                             adopted: false,
+                            startup_adopted: false,
                             adopted_at: None,
                             started_at: now,
                             last_active_at: now,
@@ -2337,21 +2341,13 @@ impl ManagerVmPool {
         }
     }
 
-    async fn adopt_conversation_credentials(
+    async fn adopt_conversation_mcp_credentials(
         &self,
         conv_id: ConversationId,
         expected_project_id: Option<&ProjectId>,
         expected_kind: ConversationKind,
         live_vm_id: &str,
     ) -> bool {
-        if !self.agentd.adopt_conversation(conv_id).await {
-            warn!(
-                conversation_id = conv_id.as_i64(),
-                vm_id = live_vm_id,
-                "could not adopt persisted agentd credential for surviving VM; evicting"
-            );
-            return false;
-        }
         if expected_kind == ConversationKind::Scratch {
             return true;
         }
@@ -2503,8 +2499,17 @@ impl ManagerVmPool {
                 return None;
             }
         };
+        let Some(prepared_agentd_token) = self.agentd.prepare_adopted_conversation(conv_id).await
+        else {
+            warn!(
+                conversation_id = conv_id.as_i64(),
+                vm_id = %live_vm_id,
+                "could not adopt persisted agentd credential for surviving VM; evicting"
+            );
+            return None;
+        };
         if !self
-            .adopt_conversation_credentials(
+            .adopt_conversation_mcp_credentials(
                 conv_id,
                 metadata.project_id.as_ref(),
                 metadata.conversation_kind,
@@ -2533,6 +2538,7 @@ impl ManagerVmPool {
                         phase: ManagedVmPhase::Active,
                         busy: initially_busy,
                         adopted: true,
+                        startup_adopted: true,
                         adopted_at: Some(now),
                         started_at: now,
                         last_active_at: now,
@@ -2549,6 +2555,8 @@ impl ManagerVmPool {
         if persisted_vm_id != Some(live_vm_id) {
             self.persist_vm_id(conv_id, live_vm_id).await;
         }
+        self.agentd
+            .activate_adopted_conversation(conv_id, prepared_agentd_token);
         Some(adopted_subagent_ledgers)
     }
 
@@ -3312,6 +3320,7 @@ impl ManagerVmPool {
                     phase: ManagedVmPhase::Booting,
                     busy: true,
                     adopted: false,
+                    startup_adopted: false,
                     adopted_at: None,
                     started_at: now,
                     last_active_at: now,
@@ -3379,6 +3388,7 @@ impl ManagerVmPool {
                         phase: ManagedVmPhase::Active,
                         busy: true,
                         adopted: false,
+                        startup_adopted: false,
                         adopted_at: None,
                         started_at,
                         last_active_at: now,
@@ -4106,6 +4116,7 @@ impl ManagerVmPool {
                     phase: ManagedVmPhase::Active,
                     busy: false,
                     adopted: false,
+                    startup_adopted: false,
                     adopted_at: None,
                     started_at: now,
                     last_active_at: now,
@@ -5443,6 +5454,7 @@ pub(crate) mod test_support {
                 phase,
                 busy,
                 adopted,
+                startup_adopted: adopted,
                 adopted_at: adopted.then_some(now),
                 started_at: now,
                 last_active_at: now,
@@ -6225,26 +6237,42 @@ mod launch_mode_tests {
 
         let adopted = restarted_pool.adopted_conversation_ids().await;
         assert!(adopted.contains(&live_conv_id) && !adopted.contains(&dead_conv_id));
-        assert_eq!(
-            super::test_support::is_vm_busy(&restarted_pool, live_conv_id).await,
-            Some(true)
-        );
-        assert!(creds.live_mcp.exists() && creds.live_agentd.exists());
+        assert_adopted_live_vm_state(&restarted_pool, &restarted_mcp, &creds, live_conv_id).await?;
         assert!(!creds.dead_mcp.exists() && !creds.dead_agentd.exists());
         assert!(!store.list_streaming_tails(live_conv_id)?.is_empty());
         assert!(store.list_streaming_tails(dead_conv_id)?.is_empty());
-        let live_mcp_cfg: beamshift_guest_wire::McpBridgeConfig =
-            serde_json::from_slice(&fs::read(&creds.live_mcp)?)?;
-        assert!(restarted_mcp.authenticate(&live_mcp_cfg.token).is_ok());
 
         shutdown.cancel();
         restarted_pool.detach_for_shutdown().await;
         restarted_agentd.shutdown();
         restarted_creds.shutdown().await;
         drop((mem_tx, tabs_signal));
-        if let Err(err) = fs::remove_dir_all(&temp_dir) {
-            tracing::warn!(path = %temp_dir.display(), %err, "failed to clean adopt VM test dir");
-        }
+        fs::remove_dir_all(&temp_dir)?;
+        Ok(())
+    }
+
+    async fn assert_adopted_live_vm_state(
+        restarted_pool: &super::ManagerVmPool,
+        restarted_mcp: &crate::mcp_auth::McpTokenBroker,
+        creds: &ProvisionedTestCreds,
+        live_conv_id: beamshift_core::ledger::ConversationId,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            super::test_support::is_vm_busy(restarted_pool, live_conv_id).await,
+            Some(true)
+        );
+        assert!(creds.live_mcp.exists() && creds.live_agentd.exists());
+        let live_mcp_cfg: beamshift_guest_wire::McpBridgeConfig =
+            serde_json::from_slice(&std::fs::read(&creds.live_mcp)?)?;
+        assert!(restarted_mcp.authenticate(&live_mcp_cfg.token).is_ok());
+        assert!(restarted_pool.take_adopted(live_conv_id).await);
+        assert!(!restarted_pool.take_adopted(live_conv_id).await);
+        assert!(
+            restarted_pool
+                .adopted_conversation_ids()
+                .await
+                .contains(&live_conv_id)
+        );
         Ok(())
     }
 
@@ -6698,6 +6726,7 @@ mod launch_mode_tests {
                 phase,
                 busy: true,
                 adopted: false,
+                startup_adopted: false,
                 adopted_at: None,
                 started_at: now,
                 last_active_at: now,

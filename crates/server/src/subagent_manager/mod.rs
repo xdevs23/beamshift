@@ -821,13 +821,26 @@ impl SubagentManager {
         if self.shutdown.is_cancelled() {
             return;
         }
+        let reconcile_write = self.reconcile_lock.write().await;
         let adopted = self.manager_vms.adopted_conversation_ids().await;
+        let active_or_spawning: HashSet<SubagentId> = {
+            let state = lock_unpoison(&self.state);
+            state
+                .active
+                .keys()
+                .copied()
+                .chain(state.spawning_subagents.iter().copied())
+                .collect()
+        };
         let store = Arc::clone(&self.store);
         let recovered = task::spawn_blocking(move || -> Result<Vec<SubagentRun>, StoreError> {
             let running: Vec<SubagentRun> = store
                 .list_running_subagents()?
                 .into_iter()
-                .filter(|run| !adopted.contains(&run.parent_conversation_id))
+                .filter(|run| {
+                    !adopted.contains(&run.parent_conversation_id)
+                        && !active_or_spawning.contains(&run.id)
+                })
                 .collect();
             let failing_ids: HashSet<SubagentId> = running.iter().map(|run| run.id).collect();
             let mut failed = Vec::new();
@@ -846,6 +859,7 @@ impl SubagentManager {
             Ok(failed)
         })
         .await;
+        drop(reconcile_write);
         match recovered {
             Ok(Ok(failed)) if !failed.is_empty() => {
                 info!(

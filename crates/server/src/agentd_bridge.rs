@@ -767,8 +767,28 @@ impl AgentdBroker {
         }
         Ok(path)
     }
+}
 
-    pub async fn adopt_conversation(&self, conv_id: ConversationId) -> bool {
+pub struct PreparedAdoptedConversationToken {
+    token: AgentdToken,
+    write_seq: u64,
+}
+
+impl fmt::Debug for PreparedAdoptedConversationToken {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PreparedAdoptedConversationToken")
+            .field("token", &"[REDACTED]")
+            .field("write_seq", &self.write_seq)
+            .finish()
+    }
+}
+
+impl AgentdBroker {
+    pub async fn prepare_adopted_conversation(
+        &self,
+        conv_id: ConversationId,
+    ) -> Option<PreparedAdoptedConversationToken> {
         let loaded = match self
             .credentials
             .read_host_file(
@@ -778,14 +798,14 @@ impl AgentdBroker {
             .await
         {
             Ok(Some(loaded)) => loaded,
-            Ok(None) => return false,
+            Ok(None) => return None,
             Err(err) => {
                 warn!(
                     conversation_id = conv_id.as_i64(),
                     error = &err as &dyn Error,
                     "failed to read persisted conversation agentd credential file"
                 );
-                return false;
+                return None;
             }
         };
         let token = match decode_persisted_token(&loaded.bytes) {
@@ -795,7 +815,7 @@ impl AgentdBroker {
                     conversation_id = conv_id.as_i64(),
                     "persisted conversation agentd credential file had an empty token"
                 );
-                return false;
+                return None;
             }
             Err(err) => {
                 warn!(
@@ -803,15 +823,26 @@ impl AgentdBroker {
                     error = &err as &dyn Error,
                     "failed to decode persisted conversation agentd credential file"
                 );
-                return false;
+                return None;
             }
         };
+        Some(PreparedAdoptedConversationToken {
+            token,
+            write_seq: loaded.write_seq,
+        })
+    }
+
+    pub fn activate_adopted_conversation(
+        &self,
+        conv_id: ConversationId,
+        prepared: PreparedAdoptedConversationToken,
+    ) {
         match upsert_token(
             &mut lock_unpoison(&self.state).tokens_by_conversation,
             conv_id,
             RegisteredToken {
-                token,
-                write_seq: loaded.write_seq,
+                token: prepared.token,
+                write_seq: prepared.write_seq,
             },
         ) {
             TokenInsertOutcome::Inserted => {}
@@ -828,7 +859,6 @@ impl AgentdBroker {
                 );
             }
         }
-        true
     }
 
     pub async fn revoke_conversation(&self, conv_id: ConversationId) {
@@ -3541,7 +3571,19 @@ mod tests {
             }
         }));
 
-        assert!(broker.adopt_conversation(conv_id).await);
+        let prepared =
+            broker
+                .prepare_adopted_conversation(conv_id)
+                .await
+                .ok_or(BridgeTestError::Protocol(
+                    "missing persisted adopted conversation token",
+                ))?;
+        assert!(
+            !super::lock_unpoison(&broker.state)
+                .tokens_by_conversation
+                .contains_key(&conv_id)
+        );
+        broker.activate_adopted_conversation(conv_id, prepared);
         broker.sweep_stale_runtime_files().await;
 
         let mut ws_stream = connect_ws_with_token(

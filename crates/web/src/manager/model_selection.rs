@@ -376,6 +376,7 @@ mod tests {
             ],
             models,
             discovering_harnesses: Vec::new(),
+            discovery_statuses: Vec::new(),
             enforce_allowlist: false,
             disabled_models: Vec::new(),
         })

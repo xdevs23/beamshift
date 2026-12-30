@@ -323,7 +323,13 @@ fn role_catalog_adapter_filters_enabled_discovered_allowed_and_enriches_harnesse
 
     let models = [enabled_pi, disabled_pi, gone_pi, locked_cc];
     let disc = std::slice::from_ref(&cc);
-    let cat = build_role_catalog(&harnesses, &consent, &models, disc, true);
+    let statuses = [beamshift_contracts::ModelDiscoveryStatusDto {
+        stage: beamshift_contracts::ModelDiscoveryStage::FetchingModels,
+        harnesses: vec![cc.clone()],
+        nix: None,
+        progress_bps: beamshift_contracts::ModelDiscoveryStage::FetchingModels.progress_bps(),
+    }];
+    let cat = build_role_catalog(&harnesses, &consent, &models, disc, &statuses, true);
     assert!(cat.enforce_allowlist && cat.harnesses.len() == 2);
     assert_eq!(cat.harnesses[0].accent_css_var, "--border-strong");
     assert!(!cat.harnesses[0].nonfree && cat.harnesses[0].allowed);
@@ -332,6 +338,7 @@ fn role_catalog_adapter_filters_enabled_discovered_allowed_and_enriches_harnesse
     assert_eq!(cat.harnesses[1].vendor.as_deref(), Some("Vendor"));
     assert_eq!(cat.harnesses[1].package_name, "cc-cli");
     assert_eq!(cat.discovering_harnesses, vec![cc.clone()]);
+    assert_eq!(cat.discovery_statuses, statuses);
     assert_eq!(cat.models.len(), 1);
     assert_eq!(cat.models[0].id, "pi-enabled");
     assert_eq!(cat.models[0].provider.as_deref(), Some("openrouter"));
@@ -340,9 +347,17 @@ fn role_catalog_adapter_filters_enabled_discovered_allowed_and_enriches_harnesse
 
     let mut unlocked_consent = consent;
     unlocked_consent[0].allowed = true;
-    let unlocked = build_role_catalog(&harnesses, &unlocked_consent, &models, disc, true);
+    let unlocked = build_role_catalog(
+        &harnesses,
+        &unlocked_consent,
+        &models,
+        disc,
+        &statuses,
+        true,
+    );
     assert!(unlocked.harnesses[1].allowed && unlocked.models.len() == 2);
     assert_eq!(unlocked.discovering_harnesses, vec![cc]);
+    assert_eq!(unlocked.discovery_statuses, statuses);
     Ok(())
 }
 

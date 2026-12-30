@@ -71,7 +71,7 @@ use crate::private_files::{PreviousAccess, create_private_dir};
 use crate::scratch::ScratchError;
 use crate::vms;
 
-pub use catalog_discovery::CatalogRefreshError;
+pub use catalog_discovery::{CatalogDiscoverySnapshot, CatalogRefreshError};
 
 use booting_adoption::{
     DetachedBootingEntry, remove_detached_booting_record, scan_detached_booting_records,
@@ -621,9 +621,9 @@ struct ColdBootRequest<'a> {
     status_sink: Option<BootStatusSink>,
 }
 
-struct SpawnedVmLauncher {
-    child: Child,
-    uses_nix: bool,
+pub(super) struct SpawnedVmLauncher {
+    pub(super) child: Child,
+    pub(super) uses_nix: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -3882,15 +3882,7 @@ impl ManagerVmPool {
         Ok((mcp_host_file, agentd_host_file))
     }
 
-    pub(super) fn spawn_vm_launcher(
-        &self,
-        env: VmLauncherEnv<'_>,
-    ) -> Result<Child, ManagerVmLeaseError> {
-        self.spawn_vm_launcher_inner(env, false)
-            .map(|launched| launched.child)
-    }
-
-    fn spawn_vm_launcher_inner(
+    pub(super) fn spawn_vm_launcher_inner(
         &self,
         env: VmLauncherEnv<'_>,
         json_logs: bool,
@@ -4833,7 +4825,7 @@ async fn discover_booted_vm_id(conv_id: ConversationId, workspace_dir: &Path) ->
     })
 }
 
-fn start_boot_stderr_drain(
+pub(super) fn start_boot_stderr_drain(
     stderr: Option<ChildStderr>,
     uses_nix: bool,
     status_sink: Option<&BootStatusSink>,

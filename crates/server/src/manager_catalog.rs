@@ -15,6 +15,7 @@ use beamshift_core::model_curation::{
 use beamshift_store::{SqliteStore, StoreError};
 
 use crate::harness_policy::HarnessPolicy;
+use crate::manager_vm::CatalogDiscoverySnapshot;
 
 #[derive(Debug, Clone)]
 pub struct CatalogCurationData {
@@ -174,7 +175,7 @@ pub fn catalog_response(
     models: &[CatalogModel],
     curation: &ModelCurationConfig,
     commands: &[CatalogCommand],
-    discovering_harnesses: Vec<HarnessId>,
+    discovery: CatalogDiscoverySnapshot,
 ) -> ManagerCatalogResponse {
     let disabled_models = curation
         .entries
@@ -204,7 +205,8 @@ pub fn catalog_response(
                     .collect(),
             })
             .collect(),
-        discovering_harnesses,
+        discovering_harnesses: discovery.discovering_harnesses,
+        discovery_statuses: discovery.discovery_statuses,
         enforce_allowlist: curation.enforce_allowlist,
         disabled_models,
     }
@@ -978,17 +980,31 @@ mod tests {
                 updated_at: 100,
             }],
         };
+        let discovery = crate::manager_vm::CatalogDiscoverySnapshot {
+            discovering_harnesses: vec![pi.clone()],
+            discovery_statuses: vec![beamshift_contracts::ModelDiscoveryStatusDto {
+                stage: beamshift_contracts::ModelDiscoveryStage::BuildingVm,
+                harnesses: vec![pi.clone()],
+                nix: None,
+                progress_bps: beamshift_contracts::ModelDiscoveryStage::BuildingVm.progress_bps(),
+            }],
+        };
         let response = super::catalog_response(
             &harnesses,
             std::slice::from_ref(&pi),
             &[with_provider, without_provider],
             &curation,
             &[],
-            Vec::new(),
+            discovery.clone(),
         );
         assert_eq!(response.models.len(), 2);
         assert_eq!(response.models[0].provider.as_deref(), Some("openrouter"));
         assert_eq!(response.models[1].provider, None);
+        assert_eq!(
+            response.discovering_harnesses,
+            discovery.discovering_harnesses
+        );
+        assert_eq!(response.discovery_statuses, discovery.discovery_statuses);
         assert!(response.enforce_allowlist);
         assert!(response.is_model_disabled(&pi, "hidden-model"));
         assert!(!response.is_model_disabled(&pi, "standalone"));

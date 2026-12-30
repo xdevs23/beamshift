@@ -10,7 +10,10 @@ use std::sync::Arc;
 
 use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::{DiscoveredHarness, HarnessDiscoveryError};
-use beamshift_contracts::HarnessId;
+use beamshift_contracts::{
+    HarnessId, ManagerNixProgressDto, ManagerRunStage, ManagerRunStatusDto, ModelDiscoveryStage,
+    ModelDiscoveryStatusDto,
+};
 use beamshift_core::change::{ChangeScope, ChangeSignal, ChangeTopic};
 use beamshift_core::manager_session::VmId;
 use beamshift_isolated_vm::find_running_vms_for_workdir;
@@ -26,10 +29,18 @@ use crate::agentd_bridge::{AgentdBridgeError, DISCOVERY_PREFIX, persist_catalog_
 use crate::harness_auth::{HarnessAuthCheckOutcome, auth_required_message, check_harness_auth};
 
 use super::{
-    BootPeerTarget, BootVmProbe, ManagerVmLeaseError, ManagerVmPool, StderrDrainHandle,
-    VmLauncherEnv, VmLauncherMode, abort_stderr_drain, prepare_private_directory,
-    spawn_stderr_drain, terminate_launcher_child,
+    BootPeerTarget, BootStatusSink, BootVmProbe, ManagerVmLeaseError, ManagerVmPool,
+    StderrDrainHandle, VmLauncherEnv, VmLauncherMode, abort_stderr_drain,
+    prepare_private_directory, start_boot_stderr_drain, terminate_launcher_child,
 };
+
+const NIX_DOWNLOAD_QUANTIZE_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CatalogDiscoverySnapshot {
+    pub discovering_harnesses: Vec<HarnessId>,
+    pub discovery_statuses: Vec<ModelDiscoveryStatusDto>,
+}
 
 #[derive(Debug, Clone)]
 pub struct CatalogRefreshReport {
@@ -108,6 +119,94 @@ pub(super) struct InFlightCatalogDiscovery {
     cancel: CancellationToken,
     active_waiters: usize,
     waiters: Vec<oneshot::Sender<DiscoveryResult>>,
+    status: ModelDiscoveryStatusDto,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DiscoveryNixPushKey<'a> {
+    builds_done: u64,
+    builds_expected: u64,
+    copies_done: u64,
+    copies_expected: u64,
+    download_mib: u64,
+    download_expected_mib: u64,
+    download_complete: bool,
+    active_derivation: Option<&'a str>,
+    active_phase: Option<&'a str>,
+    querying: bool,
+    fetching: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DiscoveryStatusPushKey<'a> {
+    stage: ModelDiscoveryStage,
+    harnesses: &'a [HarnessId],
+    progress_pct: Option<u16>,
+    nix: Option<DiscoveryNixPushKey<'a>>,
+}
+
+fn discovery_nix_push_key(nix: &ManagerNixProgressDto) -> DiscoveryNixPushKey<'_> {
+    DiscoveryNixPushKey {
+        builds_done: nix.builds_done,
+        builds_expected: nix.builds_expected,
+        copies_done: nix.copies_done,
+        copies_expected: nix.copies_expected,
+        download_mib: nix.download_done_bytes / NIX_DOWNLOAD_QUANTIZE_BYTES,
+        download_expected_mib: nix.download_expected_bytes / NIX_DOWNLOAD_QUANTIZE_BYTES,
+        download_complete: nix.download_expected_bytes > 0
+            && nix.download_done_bytes >= nix.download_expected_bytes,
+        active_derivation: nix.active_derivation.as_deref(),
+        active_phase: nix.active_phase.as_deref(),
+        querying: nix.querying,
+        fetching: nix.fetching,
+    }
+}
+
+fn discovery_status_push_key(status: &ModelDiscoveryStatusDto) -> DiscoveryStatusPushKey<'_> {
+    DiscoveryStatusPushKey {
+        stage: status.stage,
+        harnesses: &status.harnesses,
+        progress_pct: status.progress_bps.map(|bps| bps / 100),
+        nix: status.nix.as_ref().map(discovery_nix_push_key),
+    }
+}
+
+fn preparing_discovery_status(harnesses: Vec<HarnessId>) -> ModelDiscoveryStatusDto {
+    ModelDiscoveryStatusDto {
+        stage: ModelDiscoveryStage::Preparing,
+        harnesses,
+        nix: None,
+        progress_bps: ModelDiscoveryStage::Preparing.progress_bps(),
+    }
+}
+
+fn fetching_models_status(harnesses: Vec<HarnessId>) -> ModelDiscoveryStatusDto {
+    ModelDiscoveryStatusDto {
+        stage: ModelDiscoveryStage::FetchingModels,
+        harnesses,
+        nix: None,
+        progress_bps: ModelDiscoveryStage::FetchingModels.progress_bps(),
+    }
+}
+
+fn discovery_status_from_boot(status: ManagerRunStatusDto) -> Option<ModelDiscoveryStatusDto> {
+    let stage = match status.stage {
+        ManagerRunStage::Preparing => ModelDiscoveryStage::Preparing,
+        ManagerRunStage::BuildingVm => ModelDiscoveryStage::BuildingVm,
+        ManagerRunStage::LaunchingVm => ModelDiscoveryStage::LaunchingVm,
+        ManagerRunStage::WaitingForAgent => ModelDiscoveryStage::WaitingForAgent,
+        ManagerRunStage::ResumingHarness
+        | ManagerRunStage::CompactingHistory
+        | ManagerRunStage::StartingHarness
+        | ManagerRunStage::Working
+        | ManagerRunStage::Unknown => return None,
+    };
+    Some(ModelDiscoveryStatusDto {
+        stage,
+        harnesses: Vec::new(),
+        nix: status.nix,
+        progress_bps: status.progress_bps.or_else(|| stage.progress_bps()),
+    })
 }
 
 struct DiscoveryWaiterGuard {
@@ -182,21 +281,103 @@ impl Drop for InFlightTaskGuard {
 
 impl ManagerVmPool {
     #[must_use]
-    pub fn in_flight_discovery_harnesses(&self) -> Vec<HarnessId> {
+    pub fn in_flight_discovery_snapshot(&self) -> CatalogDiscoverySnapshot {
         let mut active = BTreeSet::new();
+        let mut statuses = Vec::new();
         {
             let guard = lock_unpoison(&self.in_flight_discovery);
             for (key, in_flight) in guard.iter() {
-                if !in_flight.cancel.is_cancelled() {
-                    active.extend(key.iter().cloned());
+                if in_flight.cancel.is_cancelled() {
+                    continue;
                 }
+                let mut entry = in_flight.status.clone();
+                if entry.harnesses.is_empty() {
+                    entry.harnesses.clone_from(key);
+                }
+                entry
+                    .harnesses
+                    .sort_by_key(|harness| (self.harnesses.sort_index(harness), harness.clone()));
+                entry.harnesses.dedup();
+                active.extend(entry.harnesses.iter().cloned());
+                statuses.push(entry);
             }
         }
-        self.harnesses
+        statuses.sort_by(|left, right| {
+            let left_key = left.harnesses.first().map_or((usize::MAX, ""), |h| {
+                (self.harnesses.sort_index(h), h.as_str())
+            });
+            let right_key = right.harnesses.first().map_or((usize::MAX, ""), |h| {
+                (self.harnesses.sort_index(h), h.as_str())
+            });
+            left_key
+                .cmp(&right_key)
+                .then_with(|| left.stage.rank().cmp(&right.stage.rank()))
+                .then_with(|| left.harnesses.cmp(&right.harnesses))
+        });
+        let discovering_harnesses = self
+            .harnesses
             .registered_harness_ids()
             .into_iter()
             .filter(|harness| active.contains(harness))
-            .collect()
+            .collect();
+        CatalogDiscoverySnapshot {
+            discovering_harnesses,
+            discovery_statuses: statuses,
+        }
+    }
+
+    fn update_discovery_status(
+        &self,
+        key: &[HarnessId],
+        discovery_id: Uuid,
+        mut next: ModelDiscoveryStatusDto,
+    ) {
+        let should_push = {
+            let mut guard = lock_unpoison(&self.in_flight_discovery);
+            let Some(in_flight) = guard
+                .get_mut(key)
+                .filter(|entry| entry.id == discovery_id && !entry.cancel.is_cancelled())
+            else {
+                return;
+            };
+            let prev = &in_flight.status;
+            if next.stage.rank() < prev.stage.rank() {
+                return;
+            }
+            if next.harnesses.is_empty() {
+                next.harnesses.clone_from(&prev.harnesses);
+            }
+            if let (Some(prev_bps), Some(next_bps)) = (prev.progress_bps, next.progress_bps)
+                && next_bps < prev_bps
+            {
+                next.progress_bps = Some(prev_bps);
+            }
+            if *prev == next {
+                return;
+            }
+            let push = discovery_status_push_key(prev) != discovery_status_push_key(&next);
+            in_flight.status = next;
+            push
+        };
+        if should_push {
+            self.bus.push(ChangeSignal::scoped(
+                ChangeTopic::Catalog,
+                ChangeScope::Catalog,
+            ));
+        }
+    }
+
+    fn make_discovery_boot_status_sink(
+        self: &Arc<Self>,
+        key: Vec<HarnessId>,
+        discovery_id: Uuid,
+    ) -> BootStatusSink {
+        let pool = Arc::clone(self);
+        Arc::new(move |boot_status| {
+            if let Some(next) = discovery_status_from_boot(boot_status) {
+                pool.update_discovery_status(&key, discovery_id, next);
+            }
+        })
     }
 
     pub async fn cancel_discoveries_with_harness(self: &Arc<Self>, harness: &HarnessId) {
@@ -348,6 +529,7 @@ impl ManagerVmPool {
                         cancel: task_cancel.clone(),
                         active_waiters: 1,
                         waiters: vec![reply_tx],
+                        status: preparing_discovery_status(allowed_harnesses.clone()),
                     },
                 );
                 if let Some(previous) = replaced {
@@ -456,6 +638,7 @@ impl ManagerVmPool {
         &self,
         discovery_id: Uuid,
         cancel: &CancellationToken,
+        status_sink: Option<&BootStatusSink>,
     ) -> Result<BootedDiscoveryVm, CatalogRefreshError> {
         let workspace_dir = self.discovery_workspace_dir(discovery_id);
         let agentd_host_file = match self
@@ -475,25 +658,30 @@ impl ManagerVmPool {
             return Err(CatalogRefreshError::Cancelled);
         }
 
-        let mut spawned_child = match self.spawn_vm_launcher(VmLauncherEnv {
-            workspace_dir: &workspace_dir,
-            session_dir: None,
-            mode: VmLauncherMode::Manager {
-                git_dir: None,
-                project_dir: None,
+        let spawned = match self.spawn_vm_launcher_inner(
+            VmLauncherEnv {
+                workspace_dir: &workspace_dir,
+                session_dir: None,
+                mode: VmLauncherMode::Manager {
+                    git_dir: None,
+                    project_dir: None,
+                },
+                imported_mount: None,
+                mcp_host_file: None,
+                agentd_host_file: &agentd_host_file,
             },
-            imported_mount: None,
-            mcp_host_file: None,
-            agentd_host_file: &agentd_host_file,
-        }) {
-            Ok(child) => child,
+            status_sink.is_some(),
+        ) {
+            Ok(spawned) => spawned,
             Err(err) => {
                 self.cleanup_discovery_vm(discovery_id, &workspace_dir, &[], None, None)
                     .await;
                 return Err(CatalogRefreshError::from_lease_error(err));
             }
         };
-        let mut stderr_drain = spawned_child.stderr.take().map(spawn_stderr_drain);
+        let mut spawned_child = spawned.child;
+        let mut stderr_drain =
+            start_boot_stderr_drain(spawned_child.stderr.take(), spawned.uses_nix, status_sink);
         let mut child = Some(spawned_child);
 
         let peer_id = match self
@@ -503,7 +691,7 @@ impl ManagerVmPool {
                 &mut child,
                 &mut stderr_drain,
                 cancel,
-                None,
+                status_sink,
             )
             .await
         {
@@ -602,7 +790,7 @@ impl ManagerVmPool {
     }
 
     async fn run_catalog_refresh(
-        &self,
+        self: &Arc<Self>,
         discovery_id: Uuid,
         allowed_harnesses: &[HarnessId],
         cancel: &CancellationToken,
@@ -623,13 +811,24 @@ impl ManagerVmPool {
                 errors: auth_errors,
             });
         }
+        if authenticated_harnesses != allowed_harnesses {
+            self.update_discovery_status(
+                allowed_harnesses,
+                discovery_id,
+                preparing_discovery_status(authenticated_harnesses.clone()),
+            );
+        }
 
         self.evict_idle_under_pressure_excluding(None).await;
         if cancel.is_cancelled() || self.shutdown.is_cancelled() {
             return Err(CatalogRefreshError::Cancelled);
         }
 
-        let booted = self.boot_discovery_vm(discovery_id, cancel).await?;
+        let boot_sink =
+            self.make_discovery_boot_status_sink(allowed_harnesses.to_vec(), discovery_id);
+        let booted = self
+            .boot_discovery_vm(discovery_id, cancel, Some(&boot_sink))
+            .await?;
         let requested_harnesses = match self
             .recheck_allowed_harnesses(&authenticated_harnesses, cancel)
             .await
@@ -647,6 +846,11 @@ impl ManagerVmPool {
                 errors: auth_errors,
             });
         }
+        self.update_discovery_status(
+            allowed_harnesses,
+            discovery_id,
+            fetching_models_status(requested_harnesses.clone()),
+        );
         let discover_outcome = self
             .agentd
             .discover_catalog_on_discovery_peer(
@@ -926,7 +1130,11 @@ mod tests {
     use std::sync::Arc;
 
     use beamshift_actor::lock_unpoison;
-    use beamshift_contracts::{HarnessId, InvalidHarnessId};
+    use beamshift_contracts::{
+        HarnessId, InvalidHarnessId, ManagerNixProgressDto, ManagerRunStage, ManagerRunStatusDto,
+        ModelDiscoveryStage, ModelDiscoveryStatusDto,
+    };
+    use beamshift_core::change::{ChangeScope, ChangeTopic};
     use beamshift_core::harness_consent::HarnessConsentStore;
     use beamshift_harness::HarnessLayerError;
     use beamshift_isolated_vm::VmToolchain;
@@ -935,7 +1143,10 @@ mod tests {
     use tokio_util::sync::CancellationToken;
     use uuid::Uuid;
 
-    use super::{InFlightCatalogDiscovery, ManagerVmPool};
+    use super::{
+        InFlightCatalogDiscovery, InFlightTaskGuard, ManagerVmPool, fetching_models_status,
+        preparing_discovery_status,
+    };
     use crate::agentd_bridge::AgentdBroker;
     use crate::bus::ChangeHub;
     use crate::guest_credentials::{GuestCredentials, GuestCredentialsError};
@@ -1119,6 +1330,7 @@ mod tests {
                             cancel: pi_cancel.clone(),
                             active_waiters: 1,
                             waiters: Vec::new(),
+                            status: preparing_discovery_status(vec![pi.clone()]),
                         },
                     )
                     .is_none()
@@ -1132,6 +1344,7 @@ mod tests {
                             cancel: cc_cancel.clone(),
                             active_waiters: 1,
                             waiters: Vec::new(),
+                            status: preparing_discovery_status(vec![pi.clone(), cc.clone()]),
                         },
                     )
                     .is_none()
@@ -1145,6 +1358,7 @@ mod tests {
                             cancel: agy_cancel.clone(),
                             active_waiters: 1,
                             waiters: Vec::new(),
+                            status: preparing_discovery_status(vec![pi.clone(), agy.clone()]),
                         },
                     )
                     .is_none()
@@ -1152,7 +1366,7 @@ mod tests {
         }
 
         assert_eq!(
-            pool.in_flight_discovery_harnesses(),
+            pool.in_flight_discovery_snapshot().discovering_harnesses,
             vec![pi.clone(), cc.clone(), agy.clone()]
         );
 
@@ -1161,14 +1375,17 @@ mod tests {
         assert!(!pi_cancel.is_cancelled());
         assert!(!agy_cancel.is_cancelled());
         assert_eq!(
-            pool.in_flight_discovery_harnesses(),
+            pool.in_flight_discovery_snapshot().discovering_harnesses,
             vec![pi.clone(), agy.clone()]
         );
 
         pool.cancel_nonfree_discoveries().await;
         assert!(agy_cancel.is_cancelled());
         assert!(!pi_cancel.is_cancelled());
-        assert_eq!(pool.in_flight_discovery_harnesses(), vec![pi]);
+        assert_eq!(
+            pool.in_flight_discovery_snapshot().discovering_harnesses,
+            vec![pi]
+        );
         assert!(!fixture.mem_tx.is_closed());
         drop(fixture.defer_signal);
         fixture.credentials.shutdown().await;
@@ -1197,6 +1414,11 @@ mod tests {
                             cancel: combined_cancel.clone(),
                             active_waiters: 1,
                             waiters: Vec::new(),
+                            status: preparing_discovery_status(vec![
+                                pi.clone(),
+                                cc.clone(),
+                                agy.clone(),
+                            ]),
                         },
                     )
                     .is_none()
@@ -1205,11 +1427,196 @@ mod tests {
 
         pool.cancel_discoveries_with_harness(&cc).await;
         assert!(combined_cancel.is_cancelled());
-        assert_eq!(pool.in_flight_discovery_harnesses(), vec![pi, agy]);
+        assert_eq!(
+            pool.in_flight_discovery_snapshot().discovering_harnesses,
+            vec![pi, agy]
+        );
 
         fixture.shutdown.cancel();
         assert!(pool.discovery_tasks.close());
         pool.discovery_tasks.wait().await;
+        assert!(!fixture.mem_tx.is_closed());
+        drop(fixture.defer_signal);
+        fixture.credentials.shutdown().await;
+        drop(fixture.dir);
+        Ok(())
+    }
+
+    fn insert_test_discovery(
+        pool: &ManagerVmPool,
+        key: &[HarnessId],
+        discovery_id: Uuid,
+        cancel: CancellationToken,
+    ) {
+        let mut guard = lock_unpoison(&pool.in_flight_discovery);
+        assert!(
+            guard
+                .insert(
+                    key.to_vec(),
+                    InFlightCatalogDiscovery {
+                        id: discovery_id,
+                        cancel,
+                        active_waiters: 1,
+                        waiters: Vec::new(),
+                        status: preparing_discovery_status(key.to_vec()),
+                    },
+                )
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_status_transitions_advance_monotonically_and_deduplicate_pushes()
+    -> Result<(), DiscoveryTestError> {
+        let fixture = build_test_pool("beamshift-discovery-status-flow", false).await?;
+        let pool = &fixture.pool;
+        let cc = HarnessId::parse("cc")?;
+        let key = vec![cc.clone()];
+        let discovery_id = Uuid::new_v4();
+        let (mut bus_rx, _) = pool.bus.attach(None);
+        insert_test_discovery(pool, &key, discovery_id, fixture.shutdown.child_token());
+
+        let initial = pool.in_flight_discovery_snapshot();
+        assert_eq!(initial.discovering_harnesses, vec![cc.clone()]);
+        assert_eq!(
+            initial.discovery_statuses[0].stage,
+            ModelDiscoveryStage::Preparing
+        );
+
+        let sink = pool.make_discovery_boot_status_sink(key.clone(), discovery_id);
+        let nix_first = ManagerNixProgressDto {
+            builds_done: 1,
+            builds_expected: 3,
+            download_done_bytes: 512 * 1024,
+            download_expected_bytes: 4 * 1024 * 1024,
+            active_derivation: Some(String::from("beamshift-vm")),
+            active_phase: Some(String::from("buildPhase")),
+            ..ManagerNixProgressDto::default()
+        };
+        sink(ManagerRunStatusDto {
+            stage: ManagerRunStage::BuildingVm,
+            harness: None,
+            nix: Some(nix_first.clone()),
+            progress_bps: Some(3_000),
+        });
+        assert!(matches!(
+            bus_rx.try_recv(),
+            Ok(env) if env.event.topic == ChangeTopic::Catalog
+                && env.event.scope == ChangeScope::Catalog
+        ));
+        assert_eq!(
+            pool.in_flight_discovery_snapshot().discovery_statuses[0],
+            ModelDiscoveryStatusDto {
+                stage: ModelDiscoveryStage::BuildingVm,
+                harnesses: vec![cc.clone()],
+                nix: Some(nix_first.clone()),
+                progress_bps: Some(3_000),
+            }
+        );
+
+        let mut nix_sub_mib = nix_first;
+        nix_sub_mib.download_done_bytes = 600 * 1024;
+        sink(ManagerRunStatusDto {
+            stage: ManagerRunStage::BuildingVm,
+            harness: None,
+            nix: Some(nix_sub_mib),
+            progress_bps: Some(3_040),
+        });
+        assert!(bus_rx.try_recv().is_err());
+
+        sink(ManagerRunStatusDto {
+            stage: ManagerRunStage::WaitingForAgent,
+            harness: None,
+            nix: None,
+            progress_bps: ManagerRunStage::WaitingForAgent.cold_boot_progress_bps(),
+        });
+        assert!(matches!(
+            bus_rx.try_recv(),
+            Ok(env) if env.event.topic == ChangeTopic::Catalog
+        ));
+        assert_eq!(
+            pool.in_flight_discovery_snapshot().discovery_statuses[0].stage,
+            ModelDiscoveryStage::WaitingForAgent
+        );
+
+        sink(ManagerRunStatusDto {
+            stage: ManagerRunStage::BuildingVm,
+            harness: None,
+            nix: Some(ManagerNixProgressDto::default()),
+            progress_bps: Some(2_000),
+        });
+        assert!(bus_rx.try_recv().is_err());
+        assert_eq!(
+            pool.in_flight_discovery_snapshot().discovery_statuses[0].stage,
+            ModelDiscoveryStage::WaitingForAgent
+        );
+
+        pool.update_discovery_status(&key, discovery_id, fetching_models_status(vec![cc.clone()]));
+        assert!(matches!(
+            bus_rx.try_recv(),
+            Ok(env) if env.event.topic == ChangeTopic::Catalog
+        ));
+        assert_eq!(
+            pool.in_flight_discovery_snapshot().discovery_statuses[0],
+            ModelDiscoveryStatusDto {
+                stage: ModelDiscoveryStage::FetchingModels,
+                harnesses: vec![cc],
+                nix: None,
+                progress_bps: ModelDiscoveryStage::FetchingModels.progress_bps(),
+            }
+        );
+
+        assert!(!fixture.mem_tx.is_closed());
+        drop(fixture.defer_signal);
+        fixture.credentials.shutdown().await;
+        drop(fixture.dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discovery_status_clears_on_finish_error_and_drop() -> Result<(), DiscoveryTestError> {
+        let fixture = build_test_pool("beamshift-discovery-status-clear", false).await?;
+        let pool = &fixture.pool;
+        let cc = HarnessId::parse("cc")?;
+        let key = vec![cc];
+        let (mut bus_rx, _) = pool.bus.attach(None);
+
+        let finish_id = Uuid::new_v4();
+        insert_test_discovery(pool, &key, finish_id, fixture.shutdown.child_token());
+        let finish_guard = InFlightTaskGuard {
+            pool: Arc::clone(pool),
+            key: key.clone(),
+            discovery_id: finish_id,
+            completed: false,
+        };
+        finish_guard.finish(Err(super::CatalogRefreshError::TaskEnded));
+        assert!(matches!(
+            bus_rx.try_recv(),
+            Ok(env) if env.event.topic == ChangeTopic::Catalog
+        ));
+        let cleared = pool.in_flight_discovery_snapshot();
+        assert!(cleared.discovering_harnesses.is_empty());
+        assert!(cleared.discovery_statuses.is_empty());
+
+        let drop_id = Uuid::new_v4();
+        insert_test_discovery(pool, &key, drop_id, fixture.shutdown.child_token());
+        {
+            let drop_guard = InFlightTaskGuard {
+                pool: Arc::clone(pool),
+                key,
+                discovery_id: drop_id,
+                completed: false,
+            };
+            drop(drop_guard);
+        }
+        assert!(matches!(
+            bus_rx.try_recv(),
+            Ok(env) if env.event.topic == ChangeTopic::Catalog
+        ));
+        let cleared_on_drop = pool.in_flight_discovery_snapshot();
+        assert!(cleared_on_drop.discovering_harnesses.is_empty());
+        assert!(cleared_on_drop.discovery_statuses.is_empty());
+
         assert!(!fixture.mem_tx.is_closed());
         drop(fixture.defer_signal);
         fixture.credentials.shutdown().await;

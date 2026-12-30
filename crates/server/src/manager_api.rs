@@ -596,14 +596,14 @@ pub async fn get_catalog(
         Ok((loaded, commands))
     })
     .await?;
-    let discovering = context.manager_vms.in_flight_discovery_harnesses();
+    let discovery = context.manager_vms.in_flight_discovery_snapshot();
     Ok(Json(catalog_response(
         &context.harnesses,
         &loaded.allowed,
         &loaded.models,
         &loaded.curation,
         &commands,
-        discovering,
+        discovery,
     )))
 }
 
@@ -649,14 +649,14 @@ pub async fn refresh_catalog(
         Ok((loaded, commands))
     })
     .await?;
-    let discovering = context.manager_vms.in_flight_discovery_harnesses();
+    let discovery = context.manager_vms.in_flight_discovery_snapshot();
     Ok(Json(catalog_response(
         &context.harnesses,
         &loaded.allowed,
         &loaded.models,
         &loaded.curation,
         &commands,
-        discovering,
+        discovery,
     )))
 }
 

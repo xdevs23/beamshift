@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::harness::HarnessId;
-use crate::manager::ReasoningEffortLevel;
+use crate::manager::{ModelDiscoveryStatusDto, ReasoningEffortLevel};
 use crate::model_roles::ModelRoleDefaultDto;
 
 const fn default_enabled_true() -> bool {
@@ -62,6 +62,10 @@ pub struct ModelsSettingsResponse {
     pub models: Vec<CuratedModelEntryDto>,
     #[serde(default)]
     pub role_defaults: Vec<ModelRoleDefaultDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discovering_harnesses: Vec<HarnessId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discovery_statuses: Vec<ModelDiscoveryStatusDto>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,6 +167,13 @@ mod tests {
                 undiscovered: false,
             }],
             role_defaults: Vec::new(),
+            discovering_harnesses: vec![pi.clone()],
+            discovery_statuses: vec![crate::ModelDiscoveryStatusDto {
+                stage: crate::ModelDiscoveryStage::FetchingModels,
+                harnesses: vec![pi.clone()],
+                nix: None,
+                progress_bps: crate::ModelDiscoveryStage::FetchingModels.progress_bps(),
+            }],
         };
         let encoded = serde_json::to_string(&response)?;
         let decoded: ModelsSettingsResponse = serde_json::from_str(&encoded)?;

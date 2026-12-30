@@ -599,6 +599,7 @@ fn override_options_enforce_consent_and_derive_default_model_efforts()
             },
         ],
         discovering_harnesses: Vec::new(),
+        discovery_statuses: Vec::new(),
         enforce_allowlist: false,
         disabled_models: Vec::new(),
     };

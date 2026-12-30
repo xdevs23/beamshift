@@ -2,8 +2,8 @@
 
 use beamshift_contracts::{
     CuratedModelEntryDto, DeleteCustomModelRequest, DeleteDiscoveredModelOverrideRequest,
-    HarnessId, ModelRoleDefaultDto, ModelRoleWire, ModelsSettingsHarnessDto,
-    ModelsSettingsResponse, RoleModelEntryWire, UpdateCustomModelRequest,
+    HarnessId, ModelDiscoveryStatusDto, ModelRoleDefaultDto, ModelRoleWire,
+    ModelsSettingsHarnessDto, ModelsSettingsResponse, RoleModelEntryWire, UpdateCustomModelRequest,
     UpdateDiscoveredModelRequest, UpdateModelRoleDefaultRequest, UpdateModelsPolicyRequest,
     UpsertCustomModelRequest,
 };
@@ -32,6 +32,7 @@ struct ModelsPanelData {
     catalog_refreshing: RwSignal<bool>,
     refresh_queued: RwSignal<bool>,
     discovering_harnesses: RwSignal<Vec<HarnessId>>,
+    discovery_statuses: RwSignal<Vec<ModelDiscoveryStatusDto>>,
     mutating: RwSignal<bool>,
     error: RwSignal<Option<String>>,
     saved_hint: RwSignal<Option<i64>>,
@@ -68,6 +69,7 @@ impl ModelsPanelState {
             catalog_refreshing: RwSignal::new(false),
             refresh_queued: RwSignal::new(false),
             discovering_harnesses: RwSignal::new(Vec::new()),
+            discovery_statuses: RwSignal::new(Vec::new()),
             mutating: RwSignal::new(false),
             error: RwSignal::new(None),
             saved_hint: RwSignal::new(None),
@@ -113,6 +115,10 @@ impl ModelsPanelState {
 
     pub(super) fn discovering_harnesses(self) -> RwSignal<Vec<HarnessId>> {
         self.0.with_value(|d| d.discovering_harnesses)
+    }
+
+    pub(super) fn discovery_statuses(self) -> RwSignal<Vec<ModelDiscoveryStatusDto>> {
+        self.0.with_value(|d| d.discovery_statuses)
     }
 
     pub(super) fn mutating(self) -> RwSignal<bool> {
@@ -327,6 +333,7 @@ impl ModelsPanelState {
                         {
                             self.discovering_harnesses()
                                 .set(loaded.discovering_harnesses);
+                            self.discovery_statuses().set(loaded.discovery_statuses);
                         }
                     }
                     Err(err) => {
@@ -335,6 +342,9 @@ impl ModelsPanelState {
                         }
                         if !self.discovering_harnesses().is_disposed() {
                             self.discovering_harnesses().set(Vec::new());
+                        }
+                        if !self.discovery_statuses().is_disposed() {
+                            self.discovery_statuses().set(Vec::new());
                         }
                         let message = err.to_string();
                         if !self.error().is_disposed() {
@@ -400,6 +410,12 @@ impl ModelsPanelState {
             .update(|form| reconcile_open_form_after_snapshot(form, &response.models));
         self.models().set(response.models);
         self.role_defaults().set(response.role_defaults);
+        if !response.discovering_harnesses.is_empty() || !self.catalog_refreshing().get_untracked()
+        {
+            self.discovering_harnesses()
+                .set(response.discovering_harnesses);
+        }
+        self.discovery_statuses().set(response.discovery_statuses);
         self.has_loaded().set(true);
     }
 

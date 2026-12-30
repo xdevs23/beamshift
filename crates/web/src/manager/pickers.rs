@@ -16,7 +16,10 @@ use crate::icons::{
     IconCheck, IconChevronRight, IconClose, IconLayers, IconLock, IconPlus, IconRefreshCw,
     IconSearch, IconStar,
 };
-use crate::spinner::Spinner;
+use crate::manager::discovery_status::{
+    ModelDiscoveryStatusCard, ModelDiscoveryStatusStrip, format_discovery_detail,
+    format_discovery_stage_label,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RailFilter {
@@ -362,6 +365,7 @@ struct ModelPickerState {
     catalog_has_models: Memo<bool>,
     show_pinned_same: Memo<bool>,
     sections: Memo<ModelSections>,
+    visible_groups: Memo<Vec<(ManagerHarnessDto, HarnessGroupState)>>,
 }
 
 fn init_model_picker_state(
@@ -400,6 +404,44 @@ fn init_model_picker_state(
         show_pinned_same,
         used_models,
     });
+    let visible_groups = Memo::new(move |_| {
+        let active_rail = rail.get();
+        let search = query.get();
+        let needle = search.trim().to_lowercase();
+        let mut groups = Vec::new();
+        for harness in harnesses.get() {
+            if active_rail != RailFilter::All
+                && active_rail != RailFilter::Starred
+                && !matches!(&active_rail, RailFilter::Harness(id) if *id == harness.id)
+            {
+                continue;
+            }
+            let is_locked =
+                is_harness_locked_in_picker(harness.nonfree, harness.allowed, &harness.id, consent);
+            if is_locked {
+                if active_rail != RailFilter::Starred && harness_matches_query(&harness, &needle) {
+                    groups.push((harness, HarnessGroupState::Locked));
+                }
+                continue;
+            }
+            let has_models =
+                sections.with(|sec| sec.all.iter().any(|model| model.harness == harness.id));
+            if has_models {
+                groups.push((harness, HarnessGroupState::Models));
+                continue;
+            }
+            let is_discovering = active_rail != RailFilter::Starred
+                && harness_matches_query(&harness, &needle)
+                && catalog.with(|cat| {
+                    cat.as_ref()
+                        .is_some_and(|item| item.discovering_harnesses.contains(&harness.id))
+                });
+            if is_discovering {
+                groups.push((harness, HarnessGroupState::Discovering));
+            }
+        }
+        groups
+    });
     wire_model_picker_effects(search_ref, consent, rail, hi_index, sections);
     ModelPickerState {
         rail,
@@ -412,6 +454,72 @@ fn init_model_picker_state(
         catalog_has_models,
         show_pinned_same,
         sections,
+        visible_groups,
+    }
+}
+
+#[component]
+fn ModelPickerDiscoveryBanner(
+    catalog: Signal<Option<ManagerCatalogResponse>>,
+    catalog_refreshing: Signal<bool>,
+    harnesses: Memo<Vec<ManagerHarnessDto>>,
+    visible_groups: Memo<Vec<(ManagerHarnessDto, HarnessGroupState)>>,
+    rail: RwSignal<RailFilter>,
+) -> impl IntoView {
+    let show_strip = Memo::new(move |_| {
+        let has_discovering_group = visible_groups.with(|groups| {
+            groups
+                .iter()
+                .any(|(_, group_state)| *group_state == HarnessGroupState::Discovering)
+        });
+        if has_discovering_group {
+            return false;
+        }
+        catalog_refreshing.get()
+            || catalog.with(|cat| {
+                cat.as_ref().is_some_and(|item| {
+                    !item.discovering_harnesses.is_empty() || !item.discovery_statuses.is_empty()
+                })
+            })
+    });
+    let status = Memo::new(move |_| {
+        let active_rail = rail.get();
+        catalog.with(|cat| {
+            let item = cat.as_ref()?;
+            if let RailFilter::Harness(ref hid) = active_rail
+                && let Some(found) = item.discovery_status_for(hid)
+            {
+                return Some(found.clone());
+            }
+            item.active_discovery_status().cloned()
+        })
+    });
+    let label = Signal::derive(move || {
+        let active_rail = rail.get();
+        let target_harness = match active_rail {
+            RailFilter::Harness(ref hid) => Some(hid),
+            RailFilter::All | RailFilter::Starred => None,
+        };
+        status.with(|current| {
+            format_discovery_stage_label(current.as_ref(), target_harness, |id| {
+                picker_harness_display_name(harnesses, id)
+            })
+        })
+    });
+    let detail =
+        Signal::derive(move || status.with(|current| format_discovery_detail(current.as_ref())));
+    let progress_bps = Signal::derive(move || {
+        status.with(|current| current.as_ref().and_then(|item| item.progress_bps))
+    });
+
+    view! {
+        <Show when=move || show_strip.get()>
+            <ModelDiscoveryStatusStrip
+                label=label
+                detail=detail
+                progress_bps=progress_bps
+            />
+        </Show>
     }
 }
 
@@ -491,9 +599,17 @@ pub fn ModelPickerPopover(
                     allow_custom_slug=allow_custom_slug
                     on_refresh=on_refresh
                 />
+                <ModelPickerDiscoveryBanner
+                    catalog=catalog
+                    catalog_refreshing=catalog_refreshing
+                    harnesses=state.harnesses
+                    visible_groups=state.visible_groups
+                    rail=state.rail
+                />
                 <ModelPickerList
                     catalog=catalog
                     harnesses=state.harnesses
+                    visible_groups=state.visible_groups
                     sections=state.sections
                     catalog_has_models=state.catalog_has_models
                     rail=state.rail
@@ -864,10 +980,19 @@ enum HarnessGroupState {
     Discovering,
 }
 
+fn picker_harness_display_name(harnesses: Memo<Vec<ManagerHarnessDto>>, id: &HarnessId) -> String {
+    harnesses.with(|list| {
+        list.iter()
+            .find(|item| item.id == *id)
+            .map_or_else(|| id.as_str().to_owned(), |item| item.display_name.clone())
+    })
+}
+
 #[component]
 fn ModelPickerList(
     catalog: Signal<Option<ManagerCatalogResponse>>,
     harnesses: Memo<Vec<ManagerHarnessDto>>,
+    visible_groups: Memo<Vec<(ManagerHarnessDto, HarnessGroupState)>>,
     sections: Memo<ModelSections>,
     catalog_has_models: Memo<bool>,
     rail: RwSignal<RailFilter>,
@@ -910,46 +1035,6 @@ fn ModelPickerList(
 
     let recent_models = Memo::new(move |_| sections.with(|sec| sec.recent.clone()));
     let has_recent = Memo::new(move |_| !recent_models.with(Vec::is_empty));
-
-    let visible_groups = Memo::new(move |_| {
-        let active_rail = rail.get();
-        let search = query.get();
-        let needle = search.trim().to_lowercase();
-        let mut groups = Vec::new();
-        for harness in harnesses.get() {
-            if active_rail != RailFilter::All
-                && active_rail != RailFilter::Starred
-                && !matches!(&active_rail, RailFilter::Harness(id) if *id == harness.id)
-            {
-                continue;
-            }
-            let is_locked =
-                is_harness_locked_in_picker(harness.nonfree, harness.allowed, &harness.id, consent);
-            if is_locked {
-                if active_rail != RailFilter::Starred && harness_matches_query(&harness, &needle) {
-                    groups.push((harness, HarnessGroupState::Locked));
-                }
-                continue;
-            }
-            let has_models =
-                sections.with(|sec| sec.all.iter().any(|model| model.harness == harness.id));
-            if has_models {
-                groups.push((harness, HarnessGroupState::Models));
-                continue;
-            }
-            let is_discovering = harness.nonfree
-                && active_rail != RailFilter::Starred
-                && harness_matches_query(&harness, &needle)
-                && catalog.with(|cat| {
-                    cat.as_ref()
-                        .is_some_and(|item| item.discovering_harnesses.contains(&harness.id))
-                });
-            if is_discovering {
-                groups.push((harness, HarnessGroupState::Discovering));
-            }
-        }
-        groups
-    });
 
     let custom_model = Memo::new(move |_| sections.with(|sec| sec.custom.clone()));
     let has_above_custom = Memo::new(move |_| {
@@ -1154,19 +1239,49 @@ fn ModelPickerList(
                                 }
                                 .into_any()
                             }
-                            HarnessGroupState::Discovering => view! {
-                                <div class="flex flex-col gap-1">
-                                    <div class=header_class>
-                                        <span>{name}</span>
-                                        <NonFreeChip />
+                            HarnessGroupState::Discovering => {
+                                let hid_status = hid.clone();
+                                let group_status = Memo::new(move |_| {
+                                    catalog.with(|cat| {
+                                        cat.as_ref()
+                                            .and_then(|item| item.discovery_status_for(&hid_status))
+                                            .cloned()
+                                    })
+                                });
+                                let hid_label = hid;
+                                let label = Signal::derive(move || {
+                                    group_status.with(|status| {
+                                        format_discovery_stage_label(
+                                            status.as_ref(),
+                                            Some(&hid_label),
+                                            |id| picker_harness_display_name(harnesses, id),
+                                        )
+                                    })
+                                });
+                                let detail = Signal::derive(move || {
+                                    group_status
+                                        .with(|status| format_discovery_detail(status.as_ref()))
+                                });
+                                let progress_bps = Signal::derive(move || {
+                                    group_status.with(|status| {
+                                        status.as_ref().and_then(|item| item.progress_bps)
+                                    })
+                                });
+                                view! {
+                                    <div class="flex flex-col gap-1">
+                                        <div class=header_class>
+                                            <span>{name}</span>
+                                            {nonfree.then(|| view! { <NonFreeChip /> })}
+                                        </div>
+                                        <ModelDiscoveryStatusCard
+                                            label=label
+                                            detail=detail
+                                            progress_bps=progress_bps
+                                        />
                                     </div>
-                                    <div class="w-full px-3 py-2.5 rounded-[10px] bg-well shadow-[inset_0_0_0_1px_var(--border)] flex items-center gap-2.5 text-[12.5px] text-text-muted">
-                                        <Spinner class="!w-3.5 !h-3.5 flex-none" />
-                                        <span>"Discovering models…"</span>
-                                    </div>
-                                </div>
+                                }
+                                .into_any()
                             }
-                            .into_any(),
                         }
                     }
                 </For>
@@ -2374,6 +2489,7 @@ mod tests {
                 ),
             ],
             discovering_harnesses: Vec::new(),
+            discovery_statuses: Vec::new(),
             enforce_allowlist: false,
             disabled_models: Vec::new(),
         };
@@ -2533,6 +2649,7 @@ mod tests {
                 ),
             ],
             discovering_harnesses: Vec::new(),
+            discovery_statuses: Vec::new(),
             enforce_allowlist: false,
             disabled_models: Vec::new(),
         };
@@ -2722,6 +2839,7 @@ mod tests {
                 },
             ],
             discovering_harnesses: Vec::new(),
+            discovery_statuses: Vec::new(),
             enforce_allowlist: false,
             disabled_models: Vec::new(),
         };
@@ -2771,6 +2889,7 @@ mod tests {
                 vec![ReasoningEffortLevel::Medium],
             )],
             discovering_harnesses: Vec::new(),
+            discovery_statuses: Vec::new(),
             enforce_allowlist: true,
             disabled_models: Vec::new(),
         };
@@ -2863,6 +2982,7 @@ mod tests {
                 ),
             ],
             discovering_harnesses: Vec::new(),
+            discovery_statuses: Vec::new(),
             enforce_allowlist: false,
             disabled_models: Vec::new(),
         };

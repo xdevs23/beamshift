@@ -7,6 +7,7 @@ mod chain_summary;
 mod composer;
 mod composer_scroll;
 mod dictate;
+pub(crate) mod discovery_status;
 mod exploration;
 mod live_tail;
 mod loading_state;

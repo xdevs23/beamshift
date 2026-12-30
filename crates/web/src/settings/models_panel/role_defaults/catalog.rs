@@ -2,7 +2,8 @@
 
 use beamshift_contracts::{
     CuratedModelEntryDto, DisabledCatalogModelDto, HarnessConsentEntryDto, HarnessId,
-    ManagerCatalogResponse, ManagerHarnessDto, ManagerModelDto, ModelsSettingsHarnessDto,
+    ManagerCatalogResponse, ManagerHarnessDto, ManagerModelDto, ModelDiscoveryStatusDto,
+    ModelsSettingsHarnessDto,
 };
 use leptos::prelude::*;
 
@@ -14,6 +15,7 @@ pub(in super::super) fn build_role_catalog(
     consent_entries: &[HarnessConsentEntryDto],
     models: &[CuratedModelEntryDto],
     discovering_harnesses: &[HarnessId],
+    discovery_statuses: &[ModelDiscoveryStatusDto],
     enforce_allowlist: bool,
 ) -> ManagerCatalogResponse {
     let manager_harnesses: Vec<ManagerHarnessDto> = harnesses
@@ -73,6 +75,7 @@ pub(in super::super) fn build_role_catalog(
         harnesses: manager_harnesses,
         models: manager_models,
         discovering_harnesses: discovering_harnesses.to_vec(),
+        discovery_statuses: discovery_statuses.to_vec(),
         enforce_allowlist,
         disabled_models,
     }
@@ -90,13 +93,16 @@ pub(super) fn derive_role_catalog(
         Some(state.harnesses().with(|harnesses| {
             state.models().with(|models| {
                 state.discovering_harnesses().with(|discovering| {
-                    build_role_catalog(
-                        harnesses,
-                        &consent_entries,
-                        models,
-                        discovering,
-                        enforce_allowlist,
-                    )
+                    state.discovery_statuses().with(|statuses| {
+                        build_role_catalog(
+                            harnesses,
+                            &consent_entries,
+                            models,
+                            discovering,
+                            statuses,
+                            enforce_allowlist,
+                        )
+                    })
                 })
             })
         }))

@@ -13,6 +13,9 @@ use leptos::prelude::*;
 
 use crate::dom_events::update_rim_pointer;
 use crate::icons::{IconPlus, IconSearch};
+use crate::manager::discovery_status::{
+    SettingsDiscoveryStatusBanner, format_discovery_detail, format_discovery_stage_label,
+};
 use crate::settings::{SettingsCtx, SettingsErrorBanner, SettingsProgressRail, tw};
 use crate::styles::{HSCROLL_ROW, RimTone, SCROLL_WELL};
 
@@ -28,8 +31,29 @@ pub(super) fn ModelsPanel(ctx: SettingsCtx) -> impl IntoView {
     state.setup_loader();
     state.register_escape_handler();
 
+    let discovering = Signal::derive(move || {
+        state.catalog_refreshing().get()
+            || !state.discovering_harnesses().with(Vec::is_empty)
+            || !state.discovery_statuses().with(Vec::is_empty)
+    });
     let busy = Signal::derive(move || {
-        state.loading().get() || state.mutating().get() || state.catalog_refreshing().get()
+        state.loading().get() || state.mutating().get() || discovering.get()
+    });
+    let active_discovery = Memo::new(move |_| {
+        state
+            .discovery_statuses()
+            .with(|list| list.first().cloned())
+    });
+    let discovery_label = Signal::derive(move || {
+        active_discovery.with(|status| {
+            format_discovery_stage_label(status.as_ref(), None, |id| state.harness_display_name(id))
+        })
+    });
+    let discovery_detail = Signal::derive(move || {
+        active_discovery.with(|status| format_discovery_detail(status.as_ref()))
+    });
+    let discovery_progress = Signal::derive(move || {
+        active_discovery.with(|status| status.as_ref().and_then(|item| item.progress_bps))
     });
     let enabled_count = Memo::new(move |_| state.models().with(|list| count_enabled_models(list)));
     let total_count = Memo::new(move |_| state.models().with(Vec::len));
@@ -52,7 +76,6 @@ pub(super) fn ModelsPanel(ctx: SettingsCtx) -> impl IntoView {
         >
             <ModelsPanelHeader
                 state=state
-                busy=busy
                 enabled_count=enabled_count
                 total_count=total_count
             />
@@ -62,6 +85,13 @@ pub(super) fn ModelsPanel(ctx: SettingsCtx) -> impl IntoView {
             <div class=SCROLL_WELL>
                 <div class=tw::SETTINGS_INSPECTOR_BODY data-scroll-inner="true">
                     <SettingsErrorBanner error=state.error() class="max-w-[740px]" />
+                    <Show when=move || discovering.get()>
+                        <SettingsDiscoveryStatusBanner
+                            label=discovery_label
+                            detail=discovery_detail
+                            progress_bps=discovery_progress
+                        />
+                    </Show>
                     <ModelsRetryRow state=state />
 
                     <Show when=move || state.has_loaded().get()>
@@ -83,7 +113,6 @@ pub(super) fn ModelsPanel(ctx: SettingsCtx) -> impl IntoView {
 #[component]
 fn ModelsPanelHeader(
     state: ModelsPanelState,
-    busy: Signal<bool>,
     enabled_count: Memo<usize>,
     total_count: Memo<usize>,
 ) -> impl IntoView {
@@ -93,7 +122,7 @@ fn ModelsPanelHeader(
                 <h2 class="font-display m-0 text-[16px] font-[650] text-text-strong">
                     "Models"
                 </h2>
-                <Show when=move || busy.get()>
+                <Show when=move || state.mutating().get() || state.loading().get()>
                     <span class="bs-shimmer-live text-[12px]">
                         {move || if state.mutating().get() { "Saving…" } else { "Loading…" }}
                     </span>

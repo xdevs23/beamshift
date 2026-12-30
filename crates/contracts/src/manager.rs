@@ -1206,12 +1206,68 @@ pub struct DisabledCatalogModelDto {
     pub id: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelDiscoveryStage {
+    Preparing,
+    BuildingVm,
+    LaunchingVm,
+    WaitingForAgent,
+    FetchingModels,
+    #[serde(other)]
+    Unknown,
+}
+
+impl ModelDiscoveryStage {
+    #[must_use]
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Unknown => 0,
+            Self::Preparing => 1,
+            Self::BuildingVm => 2,
+            Self::LaunchingVm => 3,
+            Self::WaitingForAgent => 4,
+            Self::FetchingModels => 5,
+        }
+    }
+
+    #[must_use]
+    pub const fn progress_bps(self) -> Option<u16> {
+        match self {
+            Self::Unknown => None,
+            Self::Preparing => Some(1_000),
+            Self::BuildingVm => Some(1_400),
+            Self::LaunchingVm => Some(7_400),
+            Self::WaitingForAgent => Some(8_600),
+            Self::FetchingModels => Some(9_200),
+        }
+    }
+
+    #[must_use]
+    pub fn building_vm_progress_bps(sub_bps: u16) -> u16 {
+        ManagerRunStage::building_vm_progress_bps(sub_bps)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelDiscoveryStatusDto {
+    pub stage: ModelDiscoveryStage,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub harnesses: Vec<HarnessId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nix: Option<ManagerNixProgressDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_bps: Option<u16>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagerCatalogResponse {
     pub harnesses: Vec<ManagerHarnessDto>,
     pub models: Vec<ManagerModelDto>,
     #[serde(default)]
     pub discovering_harnesses: Vec<HarnessId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discovery_statuses: Vec<ModelDiscoveryStatusDto>,
     #[serde(default)]
     pub enforce_allowlist: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1224,6 +1280,18 @@ impl ManagerCatalogResponse {
         self.disabled_models
             .iter()
             .any(|entry| entry.harness == *harness && entry.id == model_id)
+    }
+
+    #[must_use]
+    pub fn discovery_status_for(&self, harness: &HarnessId) -> Option<&ModelDiscoveryStatusDto> {
+        self.discovery_statuses
+            .iter()
+            .find(|entry| entry.harnesses.contains(harness))
+    }
+
+    #[must_use]
+    pub fn active_discovery_status(&self) -> Option<&ModelDiscoveryStatusDto> {
+        self.discovery_statuses.first()
     }
 }
 
@@ -1692,6 +1760,68 @@ mod tests {
         assert_eq!(unknown_phase, ManagerSkillInjectionPhase::Unknown);
         let unknown_kind: ManagerInjectedItemKind = serde_json::from_str(r#""future_kind""#)?;
         assert_eq!(unknown_kind, ManagerInjectedItemKind::Unknown);
+        Ok(())
+    }
+
+    #[test]
+    fn model_discovery_status_dto_round_trips_and_orders_stages()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{
+            ManagerCatalogResponse, ManagerNixProgressDto, ModelDiscoveryStage,
+            ModelDiscoveryStatusDto,
+        };
+        use crate::HarnessId;
+
+        let cc = HarnessId::parse("cc")?;
+        let pi = HarnessId::parse("pi")?;
+        assert!(ModelDiscoveryStage::Unknown.rank() < ModelDiscoveryStage::Preparing.rank());
+        assert!(ModelDiscoveryStage::Preparing.rank() < ModelDiscoveryStage::BuildingVm.rank());
+        assert!(ModelDiscoveryStage::BuildingVm.rank() < ModelDiscoveryStage::LaunchingVm.rank());
+        assert!(
+            ModelDiscoveryStage::LaunchingVm.rank() < ModelDiscoveryStage::WaitingForAgent.rank()
+        );
+        assert!(
+            ModelDiscoveryStage::WaitingForAgent.rank()
+                < ModelDiscoveryStage::FetchingModels.rank()
+        );
+
+        let status = ModelDiscoveryStatusDto {
+            stage: ModelDiscoveryStage::BuildingVm,
+            harnesses: vec![cc.clone()],
+            nix: Some(ManagerNixProgressDto {
+                builds_done: 1,
+                builds_expected: 3,
+                active_derivation: Some(String::from("beamshift-vm")),
+                active_phase: Some(String::from("buildPhase")),
+                ..ManagerNixProgressDto::default()
+            }),
+            progress_bps: Some(ModelDiscoveryStage::building_vm_progress_bps(5_000)),
+        };
+        let encoded = serde_json::to_string(&status)?;
+        assert!(encoded.contains(r#""stage":"building_vm""#));
+        let decoded: ModelDiscoveryStatusDto = serde_json::from_str(&encoded)?;
+        assert_eq!(decoded, status);
+
+        let unknown_stage: ModelDiscoveryStage = serde_json::from_str(r#""future_stage""#)?;
+        assert_eq!(unknown_stage, ModelDiscoveryStage::Unknown);
+        assert_eq!(unknown_stage.progress_bps(), None);
+
+        let catalog = ManagerCatalogResponse {
+            harnesses: Vec::new(),
+            models: Vec::new(),
+            discovering_harnesses: vec![cc.clone()],
+            discovery_statuses: vec![status.clone()],
+            enforce_allowlist: false,
+            disabled_models: Vec::new(),
+        };
+        assert_eq!(catalog.discovery_status_for(&cc), Some(&status));
+        assert_eq!(catalog.discovery_status_for(&pi), None);
+        assert_eq!(catalog.active_discovery_status(), Some(&status));
+
+        let legacy_json = r#"{"harnesses":[],"models":[]}"#;
+        let legacy: ManagerCatalogResponse = serde_json::from_str(legacy_json)?;
+        assert!(legacy.discovering_harnesses.is_empty());
+        assert!(legacy.discovery_statuses.is_empty());
         Ok(())
     }
 }

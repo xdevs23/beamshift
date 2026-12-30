@@ -88,7 +88,7 @@ pub async fn get_models_settings(
         build_snapshot(store, &harnesses)
     })
     .await?;
-    Ok(Json(snapshot))
+    Ok(Json(attach_discovery_status(snapshot, &context)))
 }
 
 pub async fn set_models_policy(
@@ -105,7 +105,7 @@ pub async fn set_models_policy(
         build_snapshot_with_curation(store, &harnesses, &curation)
     })
     .await?;
-    Ok(Json(snapshot))
+    Ok(Json(attach_discovery_status(snapshot, &context)))
 }
 
 pub async fn set_model_role_default(
@@ -133,7 +133,7 @@ pub async fn set_model_role_default(
         build_snapshot(store, &harnesses)
     })
     .await?;
-    Ok(Json(snapshot))
+    Ok(Json(attach_discovery_status(snapshot, &context)))
 }
 
 fn map_role_validation_error(err: &ModelRoleValidationError) -> ApiError {
@@ -287,7 +287,7 @@ pub async fn update_discovered_model(
         build_snapshot_with_curation(store, &harnesses, &curation)
     })
     .await?;
-    Ok(Json(snapshot))
+    Ok(Json(attach_discovery_status(snapshot, &context)))
 }
 
 pub async fn delete_discovered_model_override(
@@ -320,7 +320,7 @@ pub async fn delete_discovered_model_override(
         build_snapshot(store, &harnesses)
     })
     .await?;
-    Ok(Json(snapshot))
+    Ok(Json(attach_discovery_status(snapshot, &context)))
 }
 
 pub async fn create_custom_model(
@@ -354,7 +354,10 @@ pub async fn create_custom_model(
         build_snapshot_with_curation(store, &harnesses, &curation)
     })
     .await?;
-    Ok((StatusCode::CREATED, Json(snapshot)))
+    Ok((
+        StatusCode::CREATED,
+        Json(attach_discovery_status(snapshot, &context)),
+    ))
 }
 
 pub async fn upsert_custom_model(
@@ -372,7 +375,7 @@ pub async fn upsert_custom_model(
         build_snapshot_with_curation(store, &harnesses, &curation)
     })
     .await?;
-    Ok(Json(snapshot))
+    Ok(Json(attach_discovery_status(snapshot, &context)))
 }
 
 pub async fn update_custom_model(
@@ -426,7 +429,7 @@ pub async fn update_custom_model(
         build_snapshot_with_curation(store, &harnesses, &curation)
     })
     .await?;
-    Ok(Json(snapshot))
+    Ok(Json(attach_discovery_status(snapshot, &context)))
 }
 
 pub async fn delete_custom_model(
@@ -459,7 +462,7 @@ pub async fn delete_custom_model(
         build_snapshot(store, &harnesses)
     })
     .await?;
-    Ok(Json(snapshot))
+    Ok(Json(attach_discovery_status(snapshot, &context)))
 }
 
 fn validate_custom_model_request(
@@ -517,6 +520,16 @@ fn trim_optional(value: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn attach_discovery_status(
+    mut response: ModelsSettingsResponse,
+    context: &ServerContext,
+) -> ModelsSettingsResponse {
+    let discovery = context.manager_vms.in_flight_discovery_snapshot();
+    response.discovering_harnesses = discovery.discovering_harnesses;
+    response.discovery_statuses = discovery.discovery_statuses;
+    response
+}
+
 fn build_snapshot(
     store: &SqliteStore,
     harnesses: &HarnessPolicy,
@@ -566,6 +579,8 @@ fn build_snapshot_with_curation(
         harnesses: harness_dtos,
         models,
         role_defaults,
+        discovering_harnesses: Vec::new(),
+        discovery_statuses: Vec::new(),
     })
 }
 

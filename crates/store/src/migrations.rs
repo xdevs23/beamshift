@@ -2497,7 +2497,12 @@ pub const MIGRATIONS: &[Migration] = &[
         version: SchemaVersion::new(57),
         name: "add_conversation_in_tree",
         sql: "ALTER TABLE conversations
-            ADD COLUMN in_tree INTEGER NOT NULL DEFAULT 0 CHECK (in_tree IN (0, 1));",
+            ADD COLUMN in_tree INTEGER NOT NULL DEFAULT 0 CHECK (in_tree IN (0, 1));
+        UPDATE conversations
+            SET in_tree = 1
+            WHERE conversation_kind = 'coding'
+              AND worktree_id IS NULL
+              AND project_id IN (SELECT id FROM projects WHERE source_kind = 'local');",
         disables_foreign_keys: false,
     },
 ];

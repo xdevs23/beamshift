@@ -200,6 +200,11 @@ pub trait LedgerStore: Send + Sync {
         worktree_id: &WorktreeId,
     ) -> Result<Option<Conversation>, Self::Error>;
 
+    fn list_bound_worktree_ids(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<std::collections::HashSet<WorktreeId>, Self::Error>;
+
     fn move_conversation(
         &self,
         source_project_id: &ProjectId,

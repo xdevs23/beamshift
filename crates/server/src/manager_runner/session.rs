@@ -2623,6 +2623,7 @@ mod tests {
                 .import_terminal_session_conversation(&ImportTerminalSessionTx {
                     project_id,
                     worktree_id: None,
+                    in_tree: true,
                     harness: harness.clone(),
                     source_session_id: HarnessSessionId::new(source_session_id),
                     import_mode: mode,

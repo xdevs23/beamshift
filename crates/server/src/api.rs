@@ -963,6 +963,7 @@ async fn open_tab_launch(
         Some(session.session.link_id),
         Arc::clone(&session.permissions),
     );
+    let allow_create_worktree = session.require_project(Permission::ProjectWorktreesWrite, &pid);
     let opened = launch_project_tab(
         context,
         pid,
@@ -971,6 +972,7 @@ async fn open_tab_launch(
             label,
         },
         worktree,
+        allow_create_worktree,
         size,
         Some(policy),
     )
@@ -1045,6 +1047,8 @@ pub async fn open_tab(
             session.require_project(Permission::ProjectShellLocal, &pid)?;
             require_worktree_write_if_creating(&session, &pid, create_worktree, branch.as_deref())?;
             let size = clamp_terminal_size(cols, rows)?;
+            let allow_create_worktree =
+                session.require_project(Permission::ProjectWorktreesWrite, &pid);
             let opened = launch_project_tab(
                 context,
                 pid,
@@ -1054,6 +1058,7 @@ pub async fn open_tab(
                     branch,
                     create_worktree,
                 },
+                allow_create_worktree,
                 size,
                 None,
             )
@@ -1082,6 +1087,7 @@ async fn launch_project_tab(
     pid: ProjectId,
     launch: ProjectTabLaunch,
     worktree: SessionWorktreeOptions,
+    allow_create_worktree: Result<(), ApiError>,
     size: TerminalSize,
     policy: Option<McpAccessPolicy>,
 ) -> Result<TabMeta, ApiError> {
@@ -1093,6 +1099,7 @@ async fn launch_project_tab(
             &context,
             &project,
             worktree,
+            allow_create_worktree,
             is_local_shell,
             &lifecycle_guard,
         )
@@ -1146,6 +1153,7 @@ async fn resolve_tab_worktree(
     context: &ServerContext,
     project: &Project,
     options: SessionWorktreeOptions,
+    allow_create_worktree: Result<(), ApiError>,
     is_local_shell: bool,
     lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
 ) -> Result<worktrees_api::SessionWorktree, ApiError> {
@@ -1156,6 +1164,7 @@ async fn resolve_tab_worktree(
             options.worktree_id,
             options.branch,
             options.create_worktree,
+            allow_create_worktree,
             lifecycle_guard,
         )
         .await
@@ -1166,16 +1175,18 @@ async fn resolve_tab_worktree(
             options.worktree_id,
             options.branch,
             options.create_worktree,
+            allow_create_worktree,
             lifecycle_guard,
         )
         .await
     }
 }
 
-async fn resolve_session_workdir(
+async fn resolve_local_session_workdir(
     context: &ServerContext,
     project: &Project,
     options: SessionWorktreeOptions,
+    allow_create_worktree: Result<(), ApiError>,
     is_local_shell: bool,
     lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
 ) -> Result<ResolvedSessionWorkdir, ApiError> {
@@ -1188,47 +1199,66 @@ async fn resolve_session_workdir(
             .as_deref()
             .is_some_and(|value| !value.trim().is_empty())
         || options.create_worktree;
+    if !has_wt_opt {
+        if !is_local_shell {
+            session_mutex::enforce_session_mutex(context, project, SessionLaunchKind::Manual)
+                .await?;
+        }
+        return Ok(ResolvedSessionWorkdir {
+            workdir: project.root_path.clone(),
+            git_repo_dir: None,
+            worktree_rollback: None,
+        });
+    }
+    let project_for_git = project.clone();
+    let git_repo =
+        task::spawn_blocking(move || git_repos::resolve_project_git_repo(&project_for_git))
+            .await
+            .map_err(|_| ApiError::internal("git repository lookup task failed"))?
+            .ok_or_else(|| {
+                ApiError::bad_request(
+                    "worktrees_not_supported",
+                    "Worktrees require a Git-backed project.",
+                )
+            })?;
+    if !is_local_shell {
+        session_mutex::enforce_session_mutex(context, project, SessionLaunchKind::Managed).await?;
+    }
+    let session_wt = resolve_tab_worktree(
+        context,
+        project,
+        options,
+        allow_create_worktree,
+        is_local_shell,
+        lifecycle_guard,
+    )
+    .await?;
+    Ok(ResolvedSessionWorkdir {
+        workdir: session_wt.worktree.path,
+        git_repo_dir: Some(git_repo),
+        worktree_rollback: session_wt.rollback,
+    })
+}
 
+async fn resolve_session_workdir(
+    context: &ServerContext,
+    project: &Project,
+    options: SessionWorktreeOptions,
+    allow_create_worktree: Result<(), ApiError>,
+    is_local_shell: bool,
+    lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
+) -> Result<ResolvedSessionWorkdir, ApiError> {
     match project.source_kind {
         ProjectSourceKind::Local => {
-            if !has_wt_opt {
-                if !is_local_shell {
-                    session_mutex::enforce_session_mutex(
-                        context,
-                        project,
-                        SessionLaunchKind::Manual,
-                    )
-                    .await?;
-                }
-                return Ok(ResolvedSessionWorkdir {
-                    workdir: project.root_path.clone(),
-                    git_repo_dir: None,
-                    worktree_rollback: None,
-                });
-            }
-            let project_for_git = project.clone();
-            let git_repo =
-                task::spawn_blocking(move || git_repos::resolve_project_git_repo(&project_for_git))
-                    .await
-                    .map_err(|_| ApiError::internal("git repository lookup task failed"))?
-                    .ok_or_else(|| {
-                        ApiError::bad_request(
-                            "worktrees_not_supported",
-                            "Worktrees require a Git-backed project.",
-                        )
-                    })?;
-            if !is_local_shell {
-                session_mutex::enforce_session_mutex(context, project, SessionLaunchKind::Managed)
-                    .await?;
-            }
-            let session_wt =
-                resolve_tab_worktree(context, project, options, is_local_shell, lifecycle_guard)
-                    .await?;
-            Ok(ResolvedSessionWorkdir {
-                workdir: session_wt.worktree.path,
-                git_repo_dir: Some(git_repo),
-                worktree_rollback: session_wt.rollback,
-            })
+            resolve_local_session_workdir(
+                context,
+                project,
+                options,
+                allow_create_worktree,
+                is_local_shell,
+                lifecycle_guard,
+            )
+            .await
         }
         ProjectSourceKind::ManagedGit => {
             let bare_repo = project.managed_git_dir().ok_or_else(|| {
@@ -1247,9 +1277,15 @@ async fn resolve_session_workdir(
                 session_mutex::enforce_session_mutex(context, project, SessionLaunchKind::Managed)
                     .await?;
             }
-            let session_wt =
-                resolve_tab_worktree(context, project, options, is_local_shell, lifecycle_guard)
-                    .await?;
+            let session_wt = resolve_tab_worktree(
+                context,
+                project,
+                options,
+                allow_create_worktree,
+                is_local_shell,
+                lifecycle_guard,
+            )
+            .await?;
             if !is_local_shell
                 && !session_wt.worktree.is_primary
                 && let Err(err) = session_mutex::enforce_session_mutex(

@@ -662,6 +662,26 @@ pub struct RegenerateManagerTitleResponse {
     pub title: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversationCheckoutMode {
+    #[default]
+    Worktree,
+    InTree,
+}
+
+impl ConversationCheckoutMode {
+    #[must_use]
+    pub const fn is_worktree(&self) -> bool {
+        matches!(self, Self::Worktree)
+    }
+
+    #[must_use]
+    pub const fn is_in_tree(&self) -> bool {
+        matches!(self, Self::InTree)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagerConversationDto {
     pub id: i64,
@@ -687,6 +707,8 @@ pub struct ManagerConversationDto {
     pub worktree_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "ConversationCheckoutMode::is_worktree")]
+    pub checkout_mode: ConversationCheckoutMode,
     #[serde(default)]
     pub checkout_pruned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1560,6 +1582,7 @@ mod tests {
                 is_running: false,
                 worktree_id: None,
                 worktree_branch: None,
+                checkout_mode: super::ConversationCheckoutMode::Worktree,
                 checkout_pruned: false,
                 task_id: None,
                 task_key: None,

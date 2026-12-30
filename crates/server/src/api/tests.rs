@@ -45,6 +45,7 @@ use crate::board_attachments::BoardAttachmentStore;
 use crate::bus::ChangeHub;
 use crate::clipboard::ClipboardBroker;
 use crate::dashboard::DashboardHub;
+use crate::favicon_api::FaviconInitError;
 use crate::file_share::FileShareBroker;
 use crate::git_repos::{self, GitRepoError};
 use crate::guest_credentials::{GuestCredentials, GuestCredentialsError};
@@ -68,6 +69,7 @@ pub(crate) enum ApiTestError {
     Store(StoreError),
     Git(GitRepoError),
     Daemon(DaemonClientError),
+    Favicon(FaviconInitError),
     Harness(HarnessLayerError),
     Credentials(GuestCredentialsError),
     McpAuth(McpAuthError),
@@ -87,6 +89,7 @@ impl fmt::Display for ApiTestError {
             Self::Store(err) => err.fmt(formatter),
             Self::Git(err) => err.fmt(formatter),
             Self::Daemon(err) => err.fmt(formatter),
+            Self::Favicon(err) => err.fmt(formatter),
             Self::Harness(err) => err.fmt(formatter),
             Self::Credentials(err) => err.fmt(formatter),
             Self::McpAuth(err) => err.fmt(formatter),
@@ -114,6 +117,7 @@ impl Error for ApiTestError {
             Self::Store(err) => Some(err),
             Self::Git(err) => Some(err),
             Self::Daemon(err) => Some(err),
+            Self::Favicon(err) => Some(err),
             Self::Harness(err) => Some(err),
             Self::Credentials(err) => Some(err),
             Self::McpAuth(err) => Some(err),
@@ -148,6 +152,12 @@ impl From<GitRepoError> for ApiTestError {
 impl From<DaemonClientError> for ApiTestError {
     fn from(err: DaemonClientError) -> Self {
         Self::Daemon(err)
+    }
+}
+
+impl From<FaviconInitError> for ApiTestError {
+    fn from(err: FaviconInitError) -> Self {
+        Self::Favicon(err)
     }
 }
 
@@ -609,7 +619,7 @@ impl StopVmRouteFixture {
             voice: Arc::new(VoiceRuntime::new(&dir.path)),
             session_sockets: Arc::new(crate::session_sockets::ActiveSessionSockets::new()),
             fonts: crate::assets::FontAssetCache::new(None),
-            favicon_cache: Arc::new(crate::favicon_api::FaviconCache::new()),
+            favicon_cache: Arc::new(crate::favicon_api::FaviconCache::new()?),
             host_tls,
             tls_enabled: false,
             boot_id: Uuid::new_v4().to_string(),

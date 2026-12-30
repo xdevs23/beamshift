@@ -232,12 +232,11 @@ fn parse_json_web_search_output(trimmed: &str) -> Option<ParsedWebSearchOutput> 
         Value::String(text) => {
             return Some(parse_text_web_search_output(&text));
         }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        Value::Null | Value::Bool(_) | Value::Number(_) => {
+            return None;
+        }
     }
 
-    if sources.is_empty() && summary.is_none() {
-        return None;
-    }
     Some(ParsedWebSearchOutput { sources, summary })
 }
 
@@ -278,6 +277,24 @@ fn is_redirect_footer_note(line: &str) -> bool {
         .starts_with("note: source urls are http redirects")
 }
 
+fn find_balanced_link_close(after_open_paren: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, ch) in after_open_paren.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    return Some(idx);
+                }
+                depth -= 1;
+            }
+            '\n' | '\r' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
 fn extract_markdown_links(
     text: &str,
     seen_urls: &mut HashSet<String>,
@@ -296,7 +313,7 @@ fn extract_markdown_links(
             continue;
         }
         let after_mid = &after_open[close_bracket + 2..];
-        let Some(close_paren) = after_mid.find(')') else {
+        let Some(close_paren) = find_balanced_link_close(after_mid) else {
             cursor = after_mid;
             continue;
         };

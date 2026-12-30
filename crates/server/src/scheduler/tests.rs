@@ -1163,7 +1163,10 @@ async fn start_manager_conversation_creates_configured_conversation_and_wakes_ru
         }
     );
     assert!(!blocks[1].frontend_visible);
-    assert!(matches!(blocks[1].payload, BlockPayload::SystemPrompt { .. }));
+    assert!(matches!(
+        blocks[1].payload,
+        BlockPayload::SystemPrompt { .. }
+    ));
     assert!(blocks[2].frontend_visible);
     assert_eq!(
         blocks[2].payload,

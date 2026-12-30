@@ -34,7 +34,10 @@ use uuid::Uuid;
 use crate::auth::{AGY_AUTH_SPEC, check_agy_auth};
 #[cfg(feature = "terminal-session-import")]
 use crate::terminal_sessions::AGY_TERMINAL_SESSION_STORE;
-use crate::transcript_search::find_web_search_result_in_transcript;
+use crate::transcript_search::{
+    RecoveredTranscriptToolResult, TranscriptSearchOffsets, resolve_web_search_batch_in_transcript,
+    snapshot_transcript_offsets,
+};
 use crate::transcript_tail::{
     TranscriptTailState, default_transcript_brain_dir, inspect_transcript_tail,
     transcript_path_for_session,
@@ -2381,6 +2384,15 @@ async fn start_agy_session_with_brain_dir(
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let transcript_watcher =
         TranscriptWatcher::new(transcript_brain_dir.as_deref(), &handshake.session_id);
+    let search_transcript_offsets = {
+        let brain_dir = transcript_brain_dir.clone();
+        let session_id = handshake.session_id.clone();
+        tokio::task::spawn_blocking(move || {
+            snapshot_transcript_offsets(brain_dir.as_deref(), &session_id)
+        })
+        .await
+        .unwrap_or_default()
+    };
     let actor = AgySessionActor {
         child,
         events,
@@ -2399,8 +2411,11 @@ async fn start_agy_session_with_brain_dir(
         transcript_watcher,
         last_handled_text_only_step: None,
         consumed_search_steps: BTreeSet::new(),
+        search_transcript_offsets,
         transcript_check_generation: 0,
         pending_transcript_check: None,
+        search_lookup_generation: 0,
+        pending_search_lookup: None,
     };
     let task = tokio::spawn(actor.run(cmd_rx));
     Ok(StartedSession {
@@ -2986,6 +3001,12 @@ struct PendingTranscriptCheck {
     handle: tokio::task::JoinHandle<TranscriptTailState>,
 }
 
+struct PendingSearchLookup {
+    turn_id: String,
+    generation: u64,
+    handle: tokio::task::JoinHandle<Vec<(String, RecoveredTranscriptToolResult)>>,
+}
+
 struct AgySessionActor {
     child: ChildProcess,
     events: Arc<dyn TurnEventSink>,
@@ -3004,13 +3025,19 @@ struct AgySessionActor {
     transcript_watcher: TranscriptWatcher,
     last_handled_text_only_step: Option<u64>,
     consumed_search_steps: BTreeSet<u64>,
+    search_transcript_offsets: TranscriptSearchOffsets,
     transcript_check_generation: u64,
     pending_transcript_check: Option<PendingTranscriptCheck>,
+    search_lookup_generation: u64,
+    pending_search_lookup: Option<PendingSearchLookup>,
 }
 
 impl Drop for AgySessionActor {
     fn drop(&mut self) {
         if let Some(pending) = self.pending_transcript_check.take() {
+            pending.handle.abort();
+        }
+        if let Some(pending) = self.pending_search_lookup.take() {
             pending.handle.abort();
         }
         cleanup_scoped_mcp_schema_dirs(&self.scoped_mcp_server_names);
@@ -3022,6 +3049,25 @@ impl AgySessionActor {
         self.transcript_check_generation = self.transcript_check_generation.wrapping_add(1);
         if let Some(pending) = self.pending_transcript_check.take() {
             pending.handle.abort();
+        }
+    }
+
+    fn cancel_pending_search_lookup(&mut self) {
+        self.search_lookup_generation = self.search_lookup_generation.wrapping_add(1);
+        if let Some(pending) = self.pending_search_lookup.take() {
+            pending.handle.abort();
+        }
+    }
+
+    async fn snapshot_search_offsets(&mut self) {
+        let brain_dir = self.transcript_brain_dir.clone();
+        let session_id = self.session_id.clone();
+        if let Ok(offsets) = tokio::task::spawn_blocking(move || {
+            snapshot_transcript_offsets(brain_dir.as_deref(), &session_id)
+        })
+        .await
+        {
+            self.search_transcript_offsets = offsets;
         }
     }
 
@@ -3037,35 +3083,112 @@ impl AgySessionActor {
         }
     }
 
-    fn resolve_pending_search_results(&mut self, flush_unresolved: bool) {
+    fn apply_resolved_search_batch(
+        &mut self,
+        turn_id: &str,
+        resolved: Vec<(String, RecoveredTranscriptToolResult)>,
+    ) {
         let Some(turn) = self.active_turn.as_mut() else {
             return;
         };
-        if turn.pending_search_results.is_empty() {
+        if turn.turn_id != turn_id || turn.pending_search_results.is_empty() {
             return;
         }
+        let mut by_call: BTreeMap<String, RecoveredTranscriptToolResult> =
+            resolved.into_iter().collect();
         let pending = std::mem::take(&mut turn.pending_search_results);
-        let turn_id = turn.turn_id.clone();
         let mut still_pending = Vec::new();
         for item in pending {
-            if let Some(found) = find_web_search_result_in_transcript(
-                self.transcript_brain_dir.as_deref(),
-                &self.session_id,
-                item.query.as_deref(),
-                &self.consumed_search_steps,
-            ) {
+            if let Some(found) = by_call.remove(&item.call_id) {
                 if let Some(step) = found.step_index {
                     self.consumed_search_steps.extend(std::iter::once(step));
                 }
                 emit_turn_event(
                     self.events.as_ref(),
-                    &turn_id,
+                    turn_id,
                     HarnessTurnEvent::ToolResult {
                         call_id: item.call_id,
                         content: found.content,
                     },
                 );
-            } else if flush_unresolved {
+            } else {
+                still_pending.push(item);
+            }
+        }
+        turn.pending_search_results = still_pending;
+    }
+
+    fn schedule_pending_search_lookup(&mut self) {
+        self.cancel_pending_search_lookup();
+        let Some(turn) = self.active_turn.as_ref() else {
+            return;
+        };
+        if turn.pending_search_results.is_empty() {
+            return;
+        }
+        let turn_id = turn.turn_id.clone();
+        let queries: Vec<(String, Option<String>)> = turn
+            .pending_search_results
+            .iter()
+            .map(|item| (item.call_id.clone(), item.query.clone()))
+            .collect();
+        let brain_dir = self.transcript_brain_dir.clone();
+        let session_id = self.session_id.clone();
+        let consumed = self.consumed_search_steps.clone();
+        let offsets = self.search_transcript_offsets;
+        let generation = self.search_lookup_generation;
+        let handle = tokio::task::spawn_blocking(move || {
+            resolve_web_search_batch_in_transcript(
+                brain_dir.as_deref(),
+                &session_id,
+                &queries,
+                consumed,
+                offsets,
+            )
+        });
+        self.pending_search_lookup = Some(PendingSearchLookup {
+            turn_id,
+            generation,
+            handle,
+        });
+    }
+
+    async fn flush_pending_search_results(&mut self) {
+        self.cancel_pending_search_lookup();
+        let Some((turn_id, queries)) = self.active_turn.as_ref().and_then(|turn| {
+            (!turn.pending_search_results.is_empty()).then(|| {
+                (
+                    turn.turn_id.clone(),
+                    turn.pending_search_results
+                        .iter()
+                        .map(|item| (item.call_id.clone(), item.query.clone()))
+                        .collect::<Vec<_>>(),
+                )
+            })
+        }) else {
+            return;
+        };
+        let brain_dir = self.transcript_brain_dir.clone();
+        let session_id = self.session_id.clone();
+        let consumed = self.consumed_search_steps.clone();
+        let offsets = self.search_transcript_offsets;
+        if let Ok(resolved) = tokio::task::spawn_blocking(move || {
+            resolve_web_search_batch_in_transcript(
+                brain_dir.as_deref(),
+                &session_id,
+                &queries,
+                consumed,
+                offsets,
+            )
+        })
+        .await
+        {
+            self.apply_resolved_search_batch(&turn_id, resolved);
+        }
+        if let Some(turn) = self.active_turn.as_mut()
+            && turn.turn_id == turn_id
+        {
+            for item in std::mem::take(&mut turn.pending_search_results) {
                 emit_turn_event(
                     self.events.as_ref(),
                     &turn_id,
@@ -3074,18 +3197,13 @@ impl AgySessionActor {
                         content: String::new(),
                     },
                 );
-            } else {
-                still_pending.push(item);
             }
-        }
-        if let Some(turn) = self.active_turn.as_mut() {
-            turn.pending_search_results = still_pending;
         }
     }
 
     fn ensure_transcript_watching(&mut self) {
         if self.transcript_watcher.ensure_watching() {
-            self.resolve_pending_search_results(false);
+            self.schedule_pending_search_lookup();
             if let Some(turn_id) = self.active_turn_id_eligible_for_transcript_watch() {
                 self.schedule_transcript_check(turn_id, TranscriptCheckPurpose::CheckForWaiting);
             }
@@ -3135,6 +3253,41 @@ impl AgySessionActor {
         }
     }
 
+    fn finish_pending_search_lookup(
+        &mut self,
+        turn_id: &str,
+        generation: u64,
+        join_result: Result<Vec<(String, RecoveredTranscriptToolResult)>, tokio::task::JoinError>,
+    ) {
+        if generation != self.search_lookup_generation {
+            return;
+        }
+        match join_result {
+            Ok(resolved) => self.apply_resolved_search_batch(turn_id, resolved),
+            Err(err) => {
+                debug!(error = %err, "agy transcript search lookup task did not complete");
+            }
+        }
+    }
+
+    async fn finish_pending_transcript_check(
+        &mut self,
+        turn_id: &str,
+        generation: u64,
+        purpose: TranscriptCheckPurpose,
+        join_result: Result<TranscriptTailState, tokio::task::JoinError>,
+    ) {
+        match join_result {
+            Ok(outcome) => {
+                self.handle_transcript_check_outcome(turn_id, generation, purpose, outcome)
+                    .await;
+            }
+            Err(err) => {
+                debug!(error = %err, "agy transcript inspection task did not complete");
+            }
+        }
+    }
+
     async fn run(mut self, mut commands: mpsc::UnboundedReceiver<SessionCommand>) {
         loop {
             tokio::select! {
@@ -3142,6 +3295,7 @@ impl AgySessionActor {
                 cmd = commands.recv() => {
                     let Some(cmd) = cmd else {
                         self.cancel_pending_transcript_check();
+                        self.cancel_pending_search_lookup();
                         self.child.terminate().await;
                         break;
                     };
@@ -3153,20 +3307,36 @@ impl AgySessionActor {
                     match line {
                         Some(Ok(text)) => {
                             if !text.trim().is_empty() {
-                                self.handle_stdout_line(&text);
+                                self.handle_stdout_line(&text).await;
                             }
                         }
                         Some(Err(err)) => {
                             self.cancel_pending_transcript_check();
-                            self.fail_active_turn(err.to_string());
+                            self.fail_active_turn(err.to_string()).await;
                             self.child.terminate().await;
                             break;
                         }
                         None => {
                             self.cancel_pending_transcript_check();
-                            self.fail_active_turn("agy process exited unexpectedly".to_owned());
+                            self.fail_active_turn("agy process exited unexpectedly".to_owned()).await;
                             break;
                         }
+                    }
+                }
+                lookup = async {
+                    if let Some(pending) = self.pending_search_lookup.as_mut() {
+                        Some((
+                            pending.turn_id.clone(),
+                            pending.generation,
+                            (&mut pending.handle).await,
+                        ))
+                    } else {
+                        None
+                    }
+                }, if self.pending_search_lookup.is_some() => {
+                    self.pending_search_lookup = None;
+                    if let Some((turn_id, generation, join_result)) = lookup {
+                        self.finish_pending_search_lookup(&turn_id, generation, join_result);
                     }
                 }
                 check = async {
@@ -3183,24 +3353,12 @@ impl AgySessionActor {
                 }, if self.pending_transcript_check.is_some() => {
                     self.pending_transcript_check = None;
                     if let Some((turn_id, generation, purpose, join_result)) = check {
-                        match join_result {
-                            Ok(outcome) => {
-                                self.handle_transcript_check_outcome(
-                                    &turn_id,
-                                    generation,
-                                    purpose,
-                                    outcome,
-                                );
-                            }
-                            Err(err) => {
-                                debug!(error = %err, "agy transcript inspection task did not complete");
-                            }
-                        }
+                        self.finish_pending_transcript_check(&turn_id, generation, purpose, join_result).await;
                     }
                 }
                 changed = self.transcript_watcher.wait_for_change(), if self.transcript_watcher.is_active() => {
                     if changed {
-                        self.resolve_pending_search_results(false);
+                        self.schedule_pending_search_lookup();
                         if let Some(turn_id) = self.active_turn_id_eligible_for_transcript_watch() {
                             self.schedule_transcript_check(
                                 turn_id,
@@ -3213,7 +3371,7 @@ impl AgySessionActor {
         }
     }
 
-    fn handle_transcript_check_outcome(
+    async fn handle_transcript_check_outcome(
         &mut self,
         turn_id: &str,
         generation: u64,
@@ -3277,13 +3435,13 @@ impl AgySessionActor {
             }
         };
         if should_complete_oob {
-            self.complete_out_of_turn();
+            self.complete_out_of_turn().await;
         }
     }
 
-    fn complete_out_of_turn(&mut self) {
+    async fn complete_out_of_turn(&mut self) {
         self.cancel_pending_transcript_check();
-        self.resolve_pending_search_results(true);
+        self.flush_pending_search_results().await;
         if let Some(mut turn) = self.active_turn.take() {
             turn.flush_stream(self.events.as_ref());
             turn.flush_open_tool_calls(None, self.events.as_ref());
@@ -3308,7 +3466,7 @@ impl AgySessionActor {
                 false
             }
             SessionCommand::CancelTurn { turn_id, reply } => {
-                let outcome = self.cancel_turn(&turn_id);
+                let outcome = self.cancel_turn(&turn_id).await;
                 reply_oneshot(reply, outcome);
                 false
             }
@@ -3336,7 +3494,7 @@ impl AgySessionActor {
             }
             SessionCommand::Close { reply } => {
                 self.cancel_pending_transcript_check();
-                self.resolve_pending_search_results(true);
+                self.flush_pending_search_results().await;
                 if let Some(mut turn) = self.active_turn.take() {
                     turn.flush_stream(self.events.as_ref());
                     turn.flush_open_tool_calls(Some("Session closed"), self.events.as_ref());
@@ -3391,7 +3549,7 @@ impl AgySessionActor {
                 } else if incoming_method == "session/update"
                     && let Some(params) = incoming.params
                 {
-                    self.handle_session_update(params);
+                    self.handle_session_update(params).await;
                 }
                 continue;
             }
@@ -3405,7 +3563,8 @@ impl AgySessionActor {
                 return Ok(incoming.result.unwrap_or(Value::Null));
             }
             if let Some(other_id) = response_id {
-                self.handle_prompt_rpc_response(other_id, incoming.result, incoming.error);
+                self.handle_prompt_rpc_response(other_id, incoming.result, incoming.error)
+                    .await;
             }
         }
     }
@@ -3483,8 +3642,9 @@ impl AgySessionActor {
             &request.prompt,
             prepared,
         );
+        self.snapshot_search_offsets().await;
         self.child.send_json(&prompt_req)?;
-        self.complete_out_of_turn();
+        self.complete_out_of_turn().await;
         self.active_turn = Some(
             ActiveAgyTurn::new(request.turn_id, prompt_rpc_id)
                 .with_transcript_dir(self.transcript_brain_dir.is_some()),
@@ -3580,8 +3740,9 @@ impl AgySessionActor {
                 prompt: vec![PromptContentBlock::Text { text }],
             },
         };
+        self.snapshot_search_offsets().await;
         self.child.send_json(&prompt_req)?;
-        self.complete_out_of_turn();
+        self.complete_out_of_turn().await;
         self.active_turn = Some(
             ActiveAgyTurn::new(request.turn_id, prompt_rpc_id)
                 .with_transcript_dir(self.transcript_brain_dir.is_some()),
@@ -3590,7 +3751,7 @@ impl AgySessionActor {
         Ok(())
     }
 
-    fn cancel_turn(&mut self, turn_id: &str) -> Result<(), DriverError> {
+    async fn cancel_turn(&mut self, turn_id: &str) -> Result<(), DriverError> {
         let complete_oob_now = {
             let Some(turn) = &mut self.active_turn else {
                 return Ok(());
@@ -3611,7 +3772,7 @@ impl AgySessionActor {
         };
         let send_result = self.child.send_json(&cancel_msg);
         if complete_oob_now {
-            self.resolve_pending_search_results(true);
+            self.flush_pending_search_results().await;
             if let Some(mut turn) = self.active_turn.take() {
                 turn.flush_stream(self.events.as_ref());
                 turn.flush_open_tool_calls(Some("Tool call cancelled"), self.events.as_ref());
@@ -3661,6 +3822,7 @@ impl AgySessionActor {
         self.session_id.clone_from(&forked_id);
         self.last_handled_text_only_step = None;
         self.consumed_search_steps.clear();
+        self.snapshot_search_offsets().await;
         self.transcript_watcher =
             TranscriptWatcher::new(self.transcript_brain_dir.as_deref(), &self.session_id);
         Ok(forked_id)
@@ -3796,7 +3958,7 @@ impl AgySessionActor {
         }
     }
 
-    fn handle_stdout_line(&mut self, line: &str) {
+    async fn handle_stdout_line(&mut self, line: &str) {
         let incoming: JsonRpcIncoming = match serde_json::from_str(line) {
             Ok(msg) => msg,
             Err(err) => {
@@ -3817,7 +3979,7 @@ impl AgySessionActor {
             if method == "session/update"
                 && let Some(params) = incoming.params
             {
-                self.handle_session_update(params);
+                self.handle_session_update(params).await;
             }
             return;
         }
@@ -3826,7 +3988,8 @@ impl AgySessionActor {
         let Some(response_id) = response_id else {
             return;
         };
-        self.handle_prompt_rpc_response(response_id, incoming.result, incoming.error);
+        self.handle_prompt_rpc_response(response_id, incoming.result, incoming.error)
+            .await;
     }
 
     fn emit_failed_steer_and_restore_waiting(&mut self, error: &JsonRpcErrorBody) {
@@ -3857,7 +4020,7 @@ impl AgySessionActor {
         }
     }
 
-    fn handle_prompt_rpc_response(
+    async fn handle_prompt_rpc_response(
         &mut self,
         response_id: u64,
         result: Option<Value>,
@@ -3914,7 +4077,7 @@ impl AgySessionActor {
             return;
         }
         self.cancel_pending_transcript_check();
-        self.resolve_pending_search_results(true);
+        self.flush_pending_search_results().await;
         if let Some(mut turn) = self.active_turn.take() {
             turn.flush_stream(self.events.as_ref());
             let event = if let Some(error) = error {
@@ -3945,7 +4108,7 @@ impl AgySessionActor {
         }
     }
 
-    fn handle_session_update(&mut self, params: Value) {
+    async fn handle_session_update(&mut self, params: Value) {
         let parsed: SessionUpdateParams = match serde_json::from_value(params) {
             Ok(update) => update,
             Err(err) => {
@@ -4016,16 +4179,17 @@ impl AgySessionActor {
                 | SessionUpdateKind::StateUpdate
         );
         if should_flush_pending_searches {
-            self.resolve_pending_search_results(true);
+            self.flush_pending_search_results().await;
         }
         let outcome = match &mut self.active_turn {
             Some(turn) => turn.apply_session_update(update, self.events.as_ref()),
             None => SessionUpdateOutcome::Continue,
         };
-        self.dispatch_session_update_outcome(outcome, should_ensure_watch);
+        self.dispatch_session_update_outcome(outcome, should_ensure_watch)
+            .await;
     }
 
-    fn dispatch_session_update_outcome(
+    async fn dispatch_session_update_outcome(
         &mut self,
         outcome: SessionUpdateOutcome,
         should_ensure_watch: bool,
@@ -4037,7 +4201,7 @@ impl AgySessionActor {
                 }
             }
             SessionUpdateOutcome::ResolvePendingSearchResults => {
-                self.resolve_pending_search_results(false);
+                self.schedule_pending_search_lookup();
                 if self
                     .active_turn
                     .as_ref()
@@ -4047,7 +4211,7 @@ impl AgySessionActor {
                 }
             }
             SessionUpdateOutcome::CompleteOutOfTurn => {
-                self.complete_out_of_turn();
+                self.complete_out_of_turn().await;
             }
             SessionUpdateOutcome::CheckTranscriptForBackgroundWait => {
                 if should_ensure_watch {
@@ -4074,9 +4238,9 @@ impl AgySessionActor {
         }
     }
 
-    fn fail_active_turn(&mut self, message: String) {
+    async fn fail_active_turn(&mut self, message: String) {
         self.cancel_pending_transcript_check();
-        self.resolve_pending_search_results(true);
+        self.flush_pending_search_results().await;
         if let Some(mut turn) = self.active_turn.take() {
             turn.flush_stream(self.events.as_ref());
             turn.flush_open_tool_calls(Some(&message), self.events.as_ref());
@@ -8756,40 +8920,53 @@ done
         let logs_dir = brain_dir.join("agy-web-1").join(".system_generated/logs");
         fs::create_dir_all(&logs_dir)?;
 
-        let full_transcript = concat!(
+        let stale_transcript = concat!(
             "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"search_web\",\"args\":{\"query\":\"\\\"rust-lang.org\\\"\"}}]}\n",
-            "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"Created At: 2026-12-30T21:00:00+01:00\\nCompleted At: 2026-12-30T21:00:02+01:00\\nThe search for \\\"rust-lang.org\\\" returned the following summary:\\nOfficial Rust language website.\\n\\nSources:\\n[1] [rust-lang.org](https://www.rust-lang.org/)\"}\n"
+            "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"The search for \\\"rust-lang.org\\\" returned the following summary:\\nStale historical result.\"}\n"
         );
-        fs::write(logs_dir.join("transcript_full.jsonl"), full_transcript)?;
+        let transcript_full_path = logs_dir.join("transcript_full.jsonl");
+        fs::write(&transcript_full_path, stale_transcript)?;
+
+        let turn_transcript_file = dir.join("turn-transcript-append.jsonl");
+        let turn_transcript = concat!(
+            "{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"search_web\",\"args\":{\"query\":\"\\\"rust-lang.org\\\"\"}}]}\n",
+            "{\"step_index\":4,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"Created At: 2026-12-30T21:00:00+01:00\\nCompleted At: 2026-12-30T21:00:02+01:00\\nThe search for \\\"rust-lang.org\\\" returned the following summary:\\nOfficial Rust language website.\\n\\nSources:\\n[1] [rust-lang.org](https://www.rust-lang.org/)\"}\n"
+        );
+        fs::write(&turn_transcript_file, turn_transcript)?;
 
         let script_path = dir.join("fake-agy-search.sh");
-        let script = r#"#!/bin/sh
+        let script = format!(
+            r#"#!/bin/sh
 while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*)
-      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}'
       ;;
     *'"method":"session/new"'*)
-      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agy-web-1","configOptions":[]}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"agy-web-1","configOptions":[]}}}}'
       ;;
     *'"method":"session/set_config_option"'*)
       id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
-      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
       ;;
     *'"method":"session/prompt"'*)
       id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
-      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-web-1","update":{"sessionUpdate":"tool_call","toolCallId":"call_ws_1","name":"search_web","args":{"query":"rust-lang.org"},"status":"in_progress","kind":"search","title":"\"rust-lang.org\" on Web","rawInput":{"query":"rust-lang.org"}}}}'
-      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-web-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_ws_1","name":"search_web","status":"completed","kind":"search","title":"\"rust-lang.org\" on Web","rawInput":{"query":"rust-lang.org"}}}}'
-      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-web-1","update":{"sessionUpdate":"tool_call","toolCallId":"call_buf_2","name":"search_web","status":"in_progress","kind":"search","title":"\"buffered\" on Web","rawInput":{"query":"buffered"}}}}'
-      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-web-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_buf_2","status":"in_progress","content":[{"type":"text","text":"[Docs](https://docs.rs/)"}]}}}'
-      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-web-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_buf_2","status":"completed"}}}'
-      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-web-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}}}'
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      cat '{}' >> '{}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-web-1","update":{{"sessionUpdate":"tool_call","toolCallId":"call_ws_1","name":"search_web","args":{{"query":"rust-lang.org"}},"status":"in_progress","kind":"search","title":"\"rust-lang.org\" on Web","rawInput":{{"query":"rust-lang.org"}}}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-web-1","update":{{"sessionUpdate":"tool_call_update","toolCallId":"call_ws_1","name":"search_web","status":"completed","kind":"search","title":"\"rust-lang.org\" on Web","rawInput":{{"query":"rust-lang.org"}}}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-web-1","update":{{"sessionUpdate":"tool_call","toolCallId":"call_buf_2","name":"search_web","status":"in_progress","kind":"search","title":"\"buffered\" on Web","rawInput":{{"query":"buffered"}}}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-web-1","update":{{"sessionUpdate":"tool_call_update","toolCallId":"call_buf_2","status":"in_progress","content":[{{"type":"text","text":"[Docs](https://docs.rs/)"}}]}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-web-1","update":{{"sessionUpdate":"tool_call_update","toolCallId":"call_buf_2","status":"completed"}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-web-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Done."}}}}}}}}'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
       ;;
   esac
 done
-"#;
-        write_executable_test_script(&script_path, script)?;
+"#,
+            turn_transcript_file.display(),
+            transcript_full_path.display()
+        );
+        write_executable_test_script(&script_path, &script)?;
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         let sink: Arc<dyn TurnEventSink> = Arc::new(RecordingSink(tx));

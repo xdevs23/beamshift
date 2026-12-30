@@ -145,7 +145,7 @@ impl ImportedTerminalSessionStore for SqliteStore {
                 input.project_id.clone(),
                 ConversationKind::Coding,
                 input.worktree_id.clone(),
-                false,
+                input.in_tree,
                 now,
             )?;
             if !input.initial_blocks.is_empty() {
@@ -562,6 +562,7 @@ mod tests {
         let tx = ImportTerminalSessionTx {
             project_id: project_id.clone(),
             worktree_id: None,
+            in_tree: true,
             harness: cc,
             source_session_id: HarnessSessionId::new("cc-81f02a4b"),
             import_mode: TerminalSessionImportMode::Resume,

@@ -244,7 +244,7 @@ pub(crate) fn extract_concise_git_error(output: &CappedGitOutput) -> String {
     summarize_git_error_text(&source)
 }
 
-pub(super) fn summarize_git_error_text(raw: &str) -> String {
+pub(crate) fn summarize_git_error_text(raw: &str) -> String {
     let mut lines: Vec<&str> = Vec::new();
     for segment in raw.split('\n') {
         let resolved = segment

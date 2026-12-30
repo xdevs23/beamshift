@@ -618,6 +618,7 @@ mod tests {
             is_running: false,
             worktree_id: None,
             worktree_branch: None,
+            checkout_mode: beamshift_contracts::ConversationCheckoutMode::Worktree,
             checkout_pruned: false,
             task_id: None,
             task_key: None,

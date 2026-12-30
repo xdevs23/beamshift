@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::{BTreeSet, VecDeque};
-use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 
 use serde::Deserialize;
@@ -10,6 +10,29 @@ use serde_json::Value;
 use tracing::debug;
 
 use crate::transcript_tail::{transcript_full_path_for_session, transcript_path_for_session};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TranscriptSearchOffsets {
+    pub(crate) full_offset: u64,
+    pub(crate) compact_offset: u64,
+}
+
+#[must_use]
+pub(crate) fn snapshot_transcript_offsets(
+    brain_dir: Option<&Path>,
+    session_id: &str,
+) -> TranscriptSearchOffsets {
+    let full_offset = transcript_full_path_for_session(brain_dir, session_id)
+        .and_then(|path| fs::metadata(path).ok())
+        .map_or(0, |meta| meta.len());
+    let compact_offset = transcript_path_for_session(brain_dir, session_id)
+        .and_then(|path| fs::metadata(path).ok())
+        .map_or(0, |meta| meta.len());
+    TranscriptSearchOffsets {
+        full_offset,
+        compact_offset,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RecoveredTranscriptToolResult {
@@ -134,18 +157,12 @@ fn normalized_query_matches(candidate: &str, expected: &str) -> bool {
         && clean_candidate.eq_ignore_ascii_case(clean_expected)
 }
 
-enum GenericMatch {
-    Exact(RecoveredTranscriptToolResult),
-    Fallback(RecoveredTranscriptToolResult),
-    None,
-}
-
 fn match_generic_search_entry(
     entry: &TranscriptSearchLine,
     matched_call: Option<&PendingTranscriptCall>,
     expected_query: Option<&str>,
     consumed_steps: &BTreeSet<u64>,
-) -> GenericMatch {
+) -> Option<RecoveredTranscriptToolResult> {
     let is_non_success = entry.status.as_deref().is_some_and(|status| {
         matches!(
             status.trim().to_ascii_lowercase().as_str(),
@@ -153,50 +170,45 @@ fn match_generic_search_entry(
         )
     });
     if is_non_success {
-        return GenericMatch::None;
+        return None;
     }
     if let Some(step) = entry.step_index
         && consumed_steps.contains(&step)
     {
-        return GenericMatch::None;
+        return None;
     }
-    let Some(raw_text) = entry.content.as_ref().and_then(extract_text_content) else {
-        return GenericMatch::None;
-    };
+    let raw_text = entry.content.as_ref().and_then(extract_text_content)?;
     let cleaned = strip_timestamp_headers(&raw_text);
     if cleaned.is_empty() {
-        return GenericMatch::None;
+        return None;
     }
     let header_query = extract_summary_header_query(cleaned);
     let is_search_entry =
         matched_call.is_some_and(|call| call.is_web_search) || header_query.is_some();
     if !is_search_entry {
-        return GenericMatch::None;
+        return None;
     }
     let candidate = RecoveredTranscriptToolResult {
         step_index: entry.step_index,
         content: cleaned.to_owned(),
     };
     let Some(wanted) = expected_query else {
-        return GenericMatch::Exact(candidate);
+        return Some(candidate);
     };
     let call_matches = matched_call
         .and_then(|call| call.query.as_deref())
         .is_some_and(|q| normalized_query_matches(q, wanted));
     let header_matches = header_query.is_some_and(|q| normalized_query_matches(q, wanted));
-    if call_matches || header_matches {
-        GenericMatch::Exact(candidate)
-    } else {
-        GenericMatch::Fallback(candidate)
-    }
+    (call_matches || header_matches).then_some(candidate)
 }
 
 fn scan_transcript_for_web_search(
     path: &Path,
     expected_query: Option<&str>,
     consumed_steps: &BTreeSet<u64>,
+    min_offset: u64,
 ) -> Option<RecoveredTranscriptToolResult> {
-    let file = match File::open(path) {
+    let mut file = match File::open(path) {
         Ok(file) => file,
         Err(err) => {
             debug!(
@@ -207,9 +219,25 @@ fn scan_transcript_for_web_search(
             return None;
         }
     };
+    let file_len = file.metadata().map_or(0, |meta| meta.len());
+    let start_offset = if min_offset <= file_len {
+        min_offset
+    } else {
+        0
+    };
+    if start_offset > 0
+        && let Err(err) = file.seek(SeekFrom::Start(start_offset))
+    {
+        debug!(
+            path = %path.display(),
+            offset = start_offset,
+            error = %err,
+            "failed to seek agy transcript for web search result lookup"
+        );
+        return None;
+    }
     let reader = BufReader::new(file);
     let mut pending_calls: VecDeque<PendingTranscriptCall> = VecDeque::new();
-    let mut fallback_match: Option<RecoveredTranscriptToolResult> = None;
 
     for line_result in reader.lines() {
         let Ok(line) = line_result else {
@@ -246,24 +274,18 @@ fn scan_transcript_for_web_search(
             }
         } else if kind == "GENERIC" {
             let matched_call = pending_calls.pop_front();
-            match match_generic_search_entry(
+            if let Some(found) = match_generic_search_entry(
                 &entry,
                 matched_call.as_ref(),
                 expected_query,
                 consumed_steps,
             ) {
-                GenericMatch::Exact(found) => return Some(found),
-                GenericMatch::Fallback(candidate) => {
-                    if fallback_match.is_none() {
-                        fallback_match = Some(candidate);
-                    }
-                }
-                GenericMatch::None => {}
+                return Some(found);
             }
         }
     }
 
-    fallback_match
+    None
 }
 
 #[must_use]
@@ -272,15 +294,51 @@ pub(crate) fn find_web_search_result_in_transcript(
     session_id: &str,
     expected_query: Option<&str>,
     consumed_steps: &BTreeSet<u64>,
+    offsets: TranscriptSearchOffsets,
 ) -> Option<RecoveredTranscriptToolResult> {
     if let Some(full_path) = transcript_full_path_for_session(brain_dir, session_id)
-        && let Some(found) =
-            scan_transcript_for_web_search(&full_path, expected_query, consumed_steps)
+        && let Some(found) = scan_transcript_for_web_search(
+            &full_path,
+            expected_query,
+            consumed_steps,
+            offsets.full_offset,
+        )
     {
         return Some(found);
     }
     let compact_path = transcript_path_for_session(brain_dir, session_id)?;
-    scan_transcript_for_web_search(&compact_path, expected_query, consumed_steps)
+    scan_transcript_for_web_search(
+        &compact_path,
+        expected_query,
+        consumed_steps,
+        offsets.compact_offset,
+    )
+}
+
+#[must_use]
+pub(crate) fn resolve_web_search_batch_in_transcript(
+    brain_dir: Option<&Path>,
+    session_id: &str,
+    queries: &[(String, Option<String>)],
+    mut consumed_steps: BTreeSet<u64>,
+    offsets: TranscriptSearchOffsets,
+) -> Vec<(String, RecoveredTranscriptToolResult)> {
+    let mut resolved = Vec::new();
+    for (call_id, query) in queries {
+        if let Some(found) = find_web_search_result_in_transcript(
+            brain_dir,
+            session_id,
+            query.as_deref(),
+            &consumed_steps,
+            offsets,
+        ) {
+            if let Some(step) = found.step_index {
+                consumed_steps.extend(std::iter::once(step));
+            }
+            resolved.push((call_id.clone(), found));
+        }
+    }
+    resolved
 }
 
 #[cfg(test)]
@@ -291,7 +349,9 @@ mod tests {
 
     use uuid::Uuid;
 
-    use super::find_web_search_result_in_transcript;
+    use super::{
+        TranscriptSearchOffsets, find_web_search_result_in_transcript, snapshot_transcript_offsets,
+    };
 
     struct TempBrain {
         dir: PathBuf,
@@ -344,6 +404,7 @@ mod tests {
             sid,
             Some("rust release"),
             &consumed,
+            TranscriptSearchOffsets::default(),
         );
         let Some(first) = first else {
             return Err(std::io::Error::other("expected first search result"));
@@ -367,6 +428,7 @@ mod tests {
             sid,
             Some("rust release"),
             &consumed,
+            TranscriptSearchOffsets::default(),
         );
         let Some(second) = second else {
             return Err(std::io::Error::other("expected second search result"));
@@ -395,6 +457,7 @@ mod tests {
             sid,
             Some("cargo lints"),
             &consumed,
+            TranscriptSearchOffsets::default(),
         );
         let Some(found) = found else {
             return Err(std::io::Error::other("expected search result"));
@@ -402,6 +465,70 @@ mod tests {
         assert_eq!(found.step_index, Some(3));
         assert!(found.content.contains("Cargo lints summary."));
         assert!(!found.content.contains("[workspace]"));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_mismatched_query_and_respects_turn_start_offset() -> Result<(), std::io::Error> {
+        let brain = TempBrain::new()?;
+        let sid = "sess-search-3";
+        let turn1 = concat!(
+            "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"search_web\",\"args\":{\"query\":\"alpha\"}}]}\n",
+            "{\"step_index\":2,\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"The search for \\\"alpha\\\" returned the following summary:\\nAlpha old result.\"}\n"
+        );
+        brain.write_log(sid, "transcript_full.jsonl", turn1)?;
+
+        let consumed = BTreeSet::new();
+        assert_eq!(
+            find_web_search_result_in_transcript(
+                Some(&brain.dir),
+                sid,
+                Some("beta"),
+                &consumed,
+                TranscriptSearchOffsets::default(),
+            ),
+            None
+        );
+
+        let offsets_after_turn1 = snapshot_transcript_offsets(Some(&brain.dir), sid);
+        assert_eq!(
+            find_web_search_result_in_transcript(
+                Some(&brain.dir),
+                sid,
+                Some("alpha"),
+                &consumed,
+                offsets_after_turn1,
+            ),
+            None
+        );
+        assert_eq!(
+            find_web_search_result_in_transcript(
+                Some(&brain.dir),
+                sid,
+                None,
+                &consumed,
+                offsets_after_turn1,
+            ),
+            None
+        );
+
+        let combined = format!(
+            "{turn1}{{\"step_index\":4,\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"The search for \\\"beta\\\" returned the following summary:\\nBeta fresh result.\"}}\n"
+        );
+        brain.write_log(sid, "transcript_full.jsonl", &combined)?;
+
+        let fresh = find_web_search_result_in_transcript(
+            Some(&brain.dir),
+            sid,
+            Some("beta"),
+            &consumed,
+            offsets_after_turn1,
+        );
+        let Some(fresh) = fresh else {
+            return Err(std::io::Error::other("expected fresh beta result"));
+        };
+        assert_eq!(fresh.step_index, Some(4));
+        assert!(fresh.content.contains("Beta fresh result."));
         Ok(())
     }
 }

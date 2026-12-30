@@ -164,6 +164,44 @@ fn WebSearchInsetBody(parsed: StoredValue<ParsedWebSearchOutput>) -> impl IntoVi
     .into_any()
 }
 
+fn build_absorbed_working_shimmer(working: &InlineWorkingStatus) -> (Vec<ShimmerSegment>, String) {
+    let label = working.trimmed_label().unwrap_or("Working").to_owned();
+    let detail = working.trimmed_detail().map(str::to_owned);
+    let tooltip = match detail.as_deref() {
+        Some(extra) => format!("{label}: {extra}"),
+        None => label.clone(),
+    };
+    let mut segments = vec![
+        ShimmerSegment::new(label, "text-[12.5px] font-medium", "text-text-muted")
+            .with_title(tooltip.clone()),
+    ];
+    if let Some(extra) = detail {
+        segments.push(
+            ShimmerSegment::new(extra, "text-[12.5px]", "text-text-faint")
+                .with_title(tooltip.clone()),
+        );
+    }
+    (segments, tooltip)
+}
+
+fn render_absorbed_working_strip(
+    parts: Memo<Option<(Vec<ShimmerSegment>, String)>>,
+) -> impl IntoView {
+    move || {
+        parts.get().map(|(segments, tooltip)| {
+            view! {
+                <div class="mt-1.5 pl-1 flex items-center gap-2 min-w-0">
+                    <ShimmerLine
+                        segments=segments
+                        mode=ShimmerMode::Calm
+                        title=tooltip
+                    />
+                </div>
+            }
+        })
+    }
+}
+
 #[component]
 pub(super) fn WebSearchSpineRow(
     tool: CollapsibleTool,
@@ -181,6 +219,12 @@ pub(super) fn WebSearchSpineRow(
     let parsed = StoredValue::new(parse_web_search_output(output.as_deref()));
     let source_count = parsed.with_value(|data| data.sources.len());
     let working_memos = AbsorbedWorkingMemos::new(is_running, inline_working);
+    let absorbed_working_parts = Memo::new(move |_| {
+        (!is_running)
+            .then(|| inline_working.and_then(|signal| signal.get()))
+            .flatten()
+            .map(|working| build_absorbed_working_shimmer(&working))
+    });
     let is_row_expanded = Memo::new(move |_| item_key.with_value(|k| is_expanded(expanded, k)));
 
     view! {
@@ -214,7 +258,7 @@ pub(super) fn WebSearchSpineRow(
                                 <button
                                     type="button"
                                     aria-expanded=move || aria_expanded_str(is_row_expanded.get())
-                                    class="w-full min-h-[34px] px-[11px] py-1.5 flex items-center gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
+                                    class="w-full min-h-[34px] max-md:min-h-11 pointer-coarse:min-h-11 px-[11px] py-1.5 flex items-center gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
                                     on:click=move |_| {
                                         item_key.with_value(|ik| {
                                             chain_key.with_value(|ck| {
@@ -257,6 +301,7 @@ pub(super) fn WebSearchSpineRow(
                         .into_any()
                     }}
                 </div>
+                {render_absorbed_working_strip(absorbed_working_parts)}
                 {render_absorbed_working_sr_status(working_memos.sr_label)}
             </div>
         </div>
@@ -279,9 +324,9 @@ pub(super) fn WebSearchChainStepRow(
     let is_step_expanded = Memo::new(move |_| item_key.with_value(|k| is_expanded(expanded, k)));
 
     let row_cls = if nested {
-        "w-full min-h-[30px] px-2.5 py-1 flex items-center gap-2 min-w-0 hover:bg-hover/60 cursor-pointer transition-colors text-left"
+        "w-full min-h-[30px] max-md:min-h-11 pointer-coarse:min-h-11 px-2.5 py-1 flex items-center gap-2 min-w-0 hover:bg-hover/60 cursor-pointer transition-colors text-left"
     } else {
-        "w-full min-h-[34px] px-3 py-1.5 flex items-center gap-2 min-w-0 hover:bg-hover/70 cursor-pointer transition-colors text-left"
+        "w-full min-h-[34px] max-md:min-h-11 pointer-coarse:min-h-11 px-3 py-1.5 flex items-center gap-2 min-w-0 hover:bg-hover/70 cursor-pointer transition-colors text-left"
     };
 
     view! {

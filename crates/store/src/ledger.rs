@@ -665,6 +665,43 @@ impl LedgerStore for SqliteStore {
         })
     }
 
+    fn list_bound_worktree_ids(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<std::collections::HashSet<WorktreeId>, Self::Error> {
+        let project_id = project_id.clone();
+        self.with_connection(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT DISTINCT worktree_id
+                     FROM conversations
+                     WHERE project_id = ?1
+                       AND worktree_id IS NOT NULL;",
+                )
+                .map_err(|source| StoreError::Query {
+                    operation: "prepare list bound worktree ids",
+                    source,
+                })?;
+            let rows = stmt
+                .query_map(params![project_id.as_str()], |row| row.get::<_, String>(0))
+                .map_err(|source| StoreError::Query {
+                    operation: "list bound worktree ids",
+                    source,
+                })?;
+            let mut ids = std::collections::HashSet::new();
+            for row in rows {
+                let raw = row.map_err(|source| StoreError::Query {
+                    operation: "read bound worktree id",
+                    source,
+                })?;
+                if !raw.trim().is_empty() {
+                    ids.extend(std::iter::once(WorktreeId::new(raw)));
+                }
+            }
+            Ok(ids)
+        })
+    }
+
     fn move_conversation(
         &self,
         source_project_id: &ProjectId,

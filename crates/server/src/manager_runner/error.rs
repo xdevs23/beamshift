@@ -150,12 +150,9 @@ impl fmt::Display for ManagerRunnerError {
                     path.display()
                 )
             }
-            Self::CreateWorktree { source } => {
-                write!(
-                    formatter,
-                    "Failed to create isolated session worktree: {source}"
-                )
-            }
+            Self::CreateWorktree { .. } => formatter.write_str(
+                "Failed to create an isolated session worktree. The failure was recorded in server logs. Check the repository state or select an existing worktree, then retry.",
+            ),
             Self::CodingWorktreeMissing => formatter
                 .write_str("No existing worktree directory is available on disk for this session."),
             Self::ScratchSessionMissing => {

@@ -13,6 +13,7 @@ use beamshift_confined_fs::resolve_existing_path;
 use beamshift_contracts::{CreateWorktreeRequest, ProjectWorktreeRecord};
 use beamshift_core::access::Permission;
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
+use beamshift_core::ledger::LedgerStore;
 use beamshift_core::project::{Project, ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_core::task_checkout::TaskCheckoutStore;
 use beamshift_core::terminal::{TabMeta, TabState};
@@ -304,15 +305,19 @@ pub async fn resolve_or_create_for_session(
     worktree_id: Option<String>,
     branch: Option<String>,
     create_worktree: bool,
+    allow_create_worktree: Result<(), ApiError>,
     lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
 ) -> Result<SessionWorktree, ApiError> {
     resolve_or_create_for_session_with_policy(
         context,
         project,
-        worktree_id,
-        branch,
-        create_worktree,
-        TaskCheckoutPolicy::EnforceExclusive,
+        SessionWorktreeResolveOwned {
+            worktree_id,
+            branch,
+            create_worktree,
+            allow_create_worktree,
+            task_checkout_policy: TaskCheckoutPolicy::EnforceExclusive,
+        },
         lifecycle_guard,
     )
     .await
@@ -324,27 +329,44 @@ pub async fn resolve_or_create_for_local_shell(
     worktree_id: Option<String>,
     branch: Option<String>,
     create_worktree: bool,
+    allow_create_worktree: Result<(), ApiError>,
     lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
 ) -> Result<SessionWorktree, ApiError> {
     resolve_or_create_for_session_with_policy(
         context,
         project,
-        worktree_id,
-        branch,
-        create_worktree,
-        TaskCheckoutPolicy::AllowLocalShell,
+        SessionWorktreeResolveOwned {
+            worktree_id,
+            branch,
+            create_worktree,
+            allow_create_worktree,
+            task_checkout_policy: TaskCheckoutPolicy::AllowLocalShell,
+        },
         lifecycle_guard,
     )
     .await
 }
 
-async fn resolve_or_create_for_session_with_policy(
-    context: &ServerContext,
-    project: &Project,
+struct SessionWorktreeResolveOwned {
     worktree_id: Option<String>,
     branch: Option<String>,
     create_worktree: bool,
+    allow_create_worktree: Result<(), ApiError>,
     task_checkout_policy: TaskCheckoutPolicy,
+}
+
+struct SessionWorktreeResolveParams<'a> {
+    worktree_id: Option<&'a str>,
+    branch: Option<&'a str>,
+    create_worktree: bool,
+    allow_create_worktree: Result<(), ApiError>,
+    task_checkout_policy: TaskCheckoutPolicy,
+}
+
+async fn resolve_or_create_for_session_with_policy(
+    context: &ServerContext,
+    project: &Project,
+    request: SessionWorktreeResolveOwned,
     _lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
 ) -> Result<SessionWorktree, ApiError> {
     let store = Arc::clone(&context.store);
@@ -356,10 +378,13 @@ async fn resolve_or_create_for_session_with_policy(
             &data_dir,
             store.as_ref(),
             &project_owned,
-            worktree_id.as_deref(),
-            branch.as_deref(),
-            create_worktree,
-            task_checkout_policy,
+            SessionWorktreeResolveParams {
+                worktree_id: request.worktree_id.as_deref(),
+                branch: request.branch.as_deref(),
+                create_worktree: request.create_worktree,
+                allow_create_worktree: request.allow_create_worktree,
+                task_checkout_policy: request.task_checkout_policy,
+            },
         )
     })
     .await
@@ -379,10 +404,13 @@ fn resolve_or_create_for_session_blocking(
         data_dir,
         store,
         project,
-        worktree_id,
-        branch,
-        create_worktree,
-        TaskCheckoutPolicy::EnforceExclusive,
+        SessionWorktreeResolveParams {
+            worktree_id,
+            branch,
+            create_worktree,
+            allow_create_worktree: Ok(()),
+            task_checkout_policy: TaskCheckoutPolicy::EnforceExclusive,
+        },
     )
 }
 
@@ -390,11 +418,15 @@ fn resolve_or_create_for_session_blocking_with_policy(
     data_dir: &Path,
     store: &SqliteStore,
     project: &Project,
-    worktree_id: Option<&str>,
-    branch: Option<&str>,
-    create_worktree: bool,
-    task_checkout_policy: TaskCheckoutPolicy,
+    params: SessionWorktreeResolveParams<'_>,
 ) -> Result<SessionWorktree, ApiError> {
+    let SessionWorktreeResolveParams {
+        worktree_id,
+        branch,
+        create_worktree,
+        allow_create_worktree,
+        task_checkout_policy,
+    } = params;
     let requested_wt = worktree_id.map(str::trim).filter(|value| !value.is_empty());
     let requested_branch = branch.map(str::trim).filter(|value| !value.is_empty());
 
@@ -446,6 +478,7 @@ fn resolve_or_create_for_session_blocking_with_policy(
     }
 
     if requested_branch.is_some() || create_worktree {
+        allow_create_worktree?;
         let created = create_worktree_blocking(
             data_dir,
             store,
@@ -458,29 +491,21 @@ fn resolve_or_create_for_session_blocking_with_policy(
         return Ok(session_worktree_from_created(created));
     }
 
-    let existing = store
-        .list_worktrees(&project.id)
-        .map_err(ApiError::from_store)?;
-    let task_checkout_wt_ids: HashSet<WorktreeId> = store
-        .list_project_task_checkouts(&project.id)
-        .map_err(ApiError::from_store)?
-        .into_iter()
-        .map(|tc| tc.worktree_id)
-        .collect();
-    if let Some(selected) = select_default_session_worktree(&existing, &task_checkout_wt_ids) {
+    if let Some(selected) = select_reusable_default_session_worktree(store, project, &git_repo)? {
         if selected.is_primary && !Path::new(&selected.path).is_dir() {
-            heal_missing_primary_worktree(data_dir, &git_repo, project, selected)?;
+            heal_missing_primary_worktree(data_dir, &git_repo, project, &selected)?;
         }
         let touched = store
             .touch_worktree(&selected.id)
             .map_err(ApiError::from_store)?
-            .unwrap_or_else(|| selected.clone());
+            .unwrap_or(selected);
         return Ok(SessionWorktree {
             worktree: touched,
             rollback: None,
         });
     }
 
+    allow_create_worktree?;
     let is_primary = project.source_kind == ProjectSourceKind::ManagedGit;
     let default_branch = if is_primary {
         git_repos::read_default_branch(&git_repo).map_err(|err| map_git_repo_error(&err))?
@@ -497,6 +522,39 @@ fn resolve_or_create_for_session_blocking_with_policy(
         is_primary,
     )?;
     Ok(session_worktree_from_created(created))
+}
+
+fn select_reusable_default_session_worktree(
+    store: &SqliteStore,
+    project: &Project,
+    git_repo: &Path,
+) -> Result<Option<ProjectWorktree>, ApiError> {
+    let existing = store
+        .list_worktrees(&project.id)
+        .map_err(ApiError::from_store)?;
+    let mut excluded_wt_ids: HashSet<WorktreeId> = store
+        .list_project_task_checkouts(&project.id)
+        .map_err(ApiError::from_store)?
+        .into_iter()
+        .map(|tc| tc.worktree_id)
+        .collect();
+    let candidates: Vec<ProjectWorktree> = if project.source_kind == ProjectSourceKind::Local {
+        let bound_wt_ids = store
+            .list_bound_worktree_ids(&project.id)
+            .map_err(ApiError::from_store)?;
+        excluded_wt_ids.extend(bound_wt_ids);
+        existing
+            .into_iter()
+            .filter(|wt| !excluded_wt_ids.contains(&wt.id))
+            .filter(|wt| {
+                let state = git_repos::inspect_worktree(git_repo, &wt.id, Path::new(&wt.path));
+                state.exists && !state.dirty
+            })
+            .collect()
+    } else {
+        existing
+    };
+    Ok(select_default_session_worktree(&candidates, &excluded_wt_ids).cloned())
 }
 
 fn heal_missing_primary_worktree(
@@ -689,8 +747,17 @@ fn map_git_command_failed(operation: GitOperation, status: Option<i32>, stderr: 
         | GitOperation::WorktreePrune
         | GitOperation::BranchDelete
         | GitOperation::Status => ApiError::internal(
-            "Git operation failed on the server. The failure was recorded in server logs; retry or check the repository state.",
+            "Git operation failed on the server. The failure was recorded in server logs. Retry or check the repository state.",
         ),
+    }
+}
+
+fn format_git_sentence_with_next_step(prefix: &str, summary: &str, next_step: &str) -> String {
+    let trimmed = summary.trim();
+    if trimmed.ends_with(['.', '!', '?']) {
+        format!("{prefix}: {trimmed} {next_step}")
+    } else {
+        format!("{prefix}: {trimmed}. {next_step}")
     }
 }
 
@@ -724,7 +791,11 @@ fn format_git_clone_failure_message(summary: &str) -> String {
     } else {
         "Verify the repository URL and host Git credentials, then retry."
     };
-    format!("Failed to clone the remote Git repository: {summary} {next_step}")
+    format_git_sentence_with_next_step(
+        "Failed to clone the remote Git repository",
+        summary,
+        next_step,
+    )
 }
 
 fn format_git_worktree_remove_failure_message(summary: &str) -> String {
@@ -733,8 +804,10 @@ fn format_git_worktree_remove_failure_message(summary: &str) -> String {
             "Failed to remove Git worktree. Commit or discard remaining changes, or force-delete the worktree.",
         );
     }
-    format!(
-        "Failed to remove Git worktree: {summary} Commit or discard remaining changes, or force-delete the worktree."
+    format_git_sentence_with_next_step(
+        "Failed to remove Git worktree",
+        summary,
+        "Commit or discard remaining changes, or force-delete the worktree.",
     )
 }
 

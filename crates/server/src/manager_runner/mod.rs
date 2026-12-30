@@ -14,7 +14,8 @@ pub use events::SteerCommitLease;
 pub(crate) use liveness::BackgroundWorkFuture;
 pub use liveness::{BackgroundWorkController, WakeEligibility, WakeEligibilityError};
 pub(crate) use prompt::{
-    format_subagent_notification, resolve_vm_launch_mode, static_system_prompt_block_for_kind,
+    format_subagent_notification, resolve_vm_launch_mode, resolve_vm_launch_mode_readonly,
+    static_system_prompt_block_for_kind,
 };
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};

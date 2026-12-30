@@ -11,6 +11,7 @@ use beamshift_server::control::{ControlSocketError, DaemonLaunchError, HandoffEr
 use beamshift_store::StoreError;
 
 use crate::board_attachments::BoardAttachmentOpenError;
+use crate::favicon_api::FaviconInitError;
 use crate::guest_credentials::GuestCredentialsError;
 use crate::local_attachments::LocalAttachmentError;
 use crate::manager_attachments::ManagerAttachmentOpenError;
@@ -25,6 +26,7 @@ pub enum ServerError {
     HarnessManifest(HarnessManifestError),
     Store(StoreError),
     Tls(TlsSetupError),
+    Favicon(FaviconInitError),
     GuestCredentials(GuestCredentialsError),
     McpAuth(McpAuthError),
     ManagerVm(ManagerVmError),
@@ -56,6 +58,7 @@ impl fmt::Display for ServerError {
             }
             Self::Store(error) => write!(formatter, "store initialization failed: {error}"),
             Self::Tls(error) => write!(formatter, "TLS setup failed: {error}"),
+            Self::Favicon(error) => write!(formatter, "favicon cache setup failed: {error}"),
             Self::GuestCredentials(error) => {
                 write!(formatter, "guest credential storage setup failed: {error}")
             }
@@ -101,6 +104,7 @@ impl Error for ServerError {
             Self::HarnessManifest(source) => Some(source),
             Self::Store(source) => Some(source),
             Self::Tls(source) => Some(source),
+            Self::Favicon(source) => Some(source),
             Self::GuestCredentials(source) => Some(source),
             Self::McpAuth(source) => Some(source),
             Self::ManagerVm(source) => Some(source),

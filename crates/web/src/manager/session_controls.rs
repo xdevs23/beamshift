@@ -17,6 +17,7 @@ use crate::url_state::{ChatRouteTarget, UrlState};
 pub enum WorktreeChoice {
     #[default]
     Default,
+    InTree,
     Existing(String),
     CreateNew {
         branch: Option<String>,
@@ -25,27 +26,40 @@ pub enum WorktreeChoice {
 
 impl WorktreeChoice {
     #[must_use]
-    pub const fn creates_new_worktree(&self) -> bool {
-        matches!(self, Self::CreateNew { .. })
+    pub const fn defers_materialization_for_project(&self, is_local_project: bool) -> bool {
+        match self {
+            Self::CreateNew { .. } => true,
+            Self::Default => is_local_project,
+            Self::InTree | Self::Existing(_) => false,
+        }
     }
 
     #[must_use]
     pub fn to_create_worktree_fields_for_project(
         &self,
         git_backed: bool,
+        is_local_project: bool,
         worktrees: &[ProjectWorktreeRecord],
-    ) -> (Option<String>, Option<String>, bool) {
+    ) -> (Option<String>, Option<String>, bool, bool) {
         if !git_backed {
-            return (None, None, false);
+            return (None, None, false, false);
         }
         match self {
-            Self::Existing(id) => (Some(id.clone()), None, false),
-            Self::CreateNew { branch } => (None, branch.clone(), true),
-            Self::Default => (
-                default_project_worktree(worktrees).map(|wt| wt.id.clone()),
-                None,
-                false,
-            ),
+            Self::Existing(id) => (Some(id.clone()), None, false, false),
+            Self::CreateNew { branch } => (None, branch.clone(), true, false),
+            Self::InTree => (None, None, false, is_local_project),
+            Self::Default => {
+                if is_local_project {
+                    (None, None, false, false)
+                } else {
+                    (
+                        default_project_worktree(worktrees).map(|wt| wt.id.clone()),
+                        None,
+                        false,
+                        false,
+                    )
+                }
+            }
         }
     }
 }
@@ -128,6 +142,7 @@ pub(in crate::manager) struct CodingSessionControlsCtx {
     pub(in crate::manager) sessions_mode: Memo<SessionsMode>,
     pub(in crate::manager) terminal_count: Memo<usize>,
     pub(in crate::manager) on_select_existing_worktree: Callback<String>,
+    pub(in crate::manager) on_select_in_tree: Callback<()>,
     pub(in crate::manager) on_create_worktree: Callback<Option<String>>,
     pub(in crate::manager) on_select_sessions_mode: Callback<SessionsMode>,
     pub(in crate::manager) on_before_open_worktree_menu: Callback<()>,
@@ -216,6 +231,7 @@ struct WorktreeBadgeDisplay {
     label: String,
     is_primary: bool,
     selected_id: Option<String>,
+    is_in_tree: bool,
 }
 
 fn resolve_worktree_badge(
@@ -229,8 +245,12 @@ fn resolve_worktree_badge(
             .worktree_id
             .as_deref()
             .and_then(|id| worktrees.iter().find(|wt| wt.id == id));
-        let fallback_label = if conv.worktree_id.is_none() && is_local_project {
+        let is_in_tree =
+            conv.worktree_id.is_none() && is_local_project && conv.checkout_mode.is_in_tree();
+        let fallback_label = if is_in_tree {
             "Local checkout"
+        } else if conv.worktree_id.is_none() && is_local_project {
+            "New worktree"
         } else {
             "Worktree"
         };
@@ -245,6 +265,7 @@ fn resolve_worktree_badge(
             label,
             is_primary: matched.is_some_and(|wt| wt.is_primary),
             selected_id: conv.worktree_id.clone(),
+            is_in_tree,
         };
     }
 
@@ -259,8 +280,15 @@ fn resolve_worktree_badge(
                 label,
                 is_primary: matched.is_some_and(|wt| wt.is_primary),
                 selected_id: Some(id.clone()),
+                is_in_tree: false,
             }
         }
+        WorktreeChoice::InTree => WorktreeBadgeDisplay {
+            label: String::from("Local checkout"),
+            is_primary: false,
+            selected_id: None,
+            is_in_tree: true,
+        },
         WorktreeChoice::CreateNew { branch } => WorktreeBadgeDisplay {
             label: branch
                 .as_deref()
@@ -271,25 +299,29 @@ fn resolve_worktree_badge(
                 ),
             is_primary: false,
             selected_id: None,
+            is_in_tree: false,
         },
         WorktreeChoice::Default => {
-            if let Some(default_wt) = default_project_worktree(worktrees) {
-                WorktreeBadgeDisplay {
-                    label: worktree_branch_label(default_wt).to_owned(),
-                    is_primary: default_wt.is_primary,
-                    selected_id: Some(default_wt.id.clone()),
-                }
-            } else if is_local_project {
+            if is_local_project {
                 WorktreeBadgeDisplay {
                     label: String::from("New worktree"),
                     is_primary: false,
                     selected_id: None,
+                    is_in_tree: false,
+                }
+            } else if let Some(default_wt) = default_project_worktree(worktrees) {
+                WorktreeBadgeDisplay {
+                    label: worktree_branch_label(default_wt).to_owned(),
+                    is_primary: default_wt.is_primary,
+                    selected_id: Some(default_wt.id.clone()),
+                    is_in_tree: false,
                 }
             } else {
                 WorktreeBadgeDisplay {
                     label: String::from("Default branch"),
                     is_primary: false,
                     selected_id: None,
+                    is_in_tree: false,
                 }
             }
         }
@@ -413,6 +445,26 @@ fn SessionWorktreePopover(
             role="dialog"
             aria-label="Worktree selector"
         >
+            <Show when=move || ctx.is_local_project.get() && ctx.active_conversation.with(Option::is_none)>
+                <button
+                    type="button"
+                    class="w-full min-h-[34px] max-md:min-h-11 pointer-coarse:min-h-11 px-2 py-1 rounded-[8px] flex items-center gap-2 text-left hover:bg-hover transition-colors cursor-pointer"
+                    on:click=move |_| {
+                        ctx.worktree_menu_open.set(false);
+                        ctx.on_select_in_tree.run(());
+                    }
+                >
+                    <IconGitBranch class="!w-3.5 !h-3.5 text-text-faint flex-none" />
+                    <span class="flex-1 min-w-0 text-[12.5px] font-medium text-text-strong truncate">
+                        "Local checkout (in-tree)"
+                    </span>
+                    <Show when=move || badge.with(|b| b.is_in_tree)>
+                        <IconCheck class="!w-3.5 !h-3.5 text-brand-text flex-none" />
+                    </Show>
+                </button>
+                <div class="h-px mx-1 bg-border"></div>
+            </Show>
+
             <div class="px-2 pt-1 pb-0.5 text-[11px] font-semibold text-text-faint">
                 "Worktrees"
             </div>
@@ -540,28 +592,36 @@ mod tests {
         let list = [primary, feature];
 
         assert_eq!(
-            WorktreeChoice::Default.to_create_worktree_fields_for_project(false, &list),
-            (None, None, false)
+            WorktreeChoice::Default.to_create_worktree_fields_for_project(false, false, &list),
+            (None, None, false, false)
         );
         assert_eq!(
-            WorktreeChoice::Default.to_create_worktree_fields_for_project(true, &list),
-            (Some(String::from("wt-2")), None, false)
+            WorktreeChoice::Default.to_create_worktree_fields_for_project(true, false, &list),
+            (Some(String::from("wt-2")), None, false, false)
         );
         assert_eq!(
-            WorktreeChoice::Default.to_create_worktree_fields_for_project(true, &[]),
-            (None, None, false)
+            WorktreeChoice::Default.to_create_worktree_fields_for_project(true, true, &list),
+            (None, None, false, false)
+        );
+        assert_eq!(
+            WorktreeChoice::InTree.to_create_worktree_fields_for_project(true, true, &list),
+            (None, None, false, true)
+        );
+        assert_eq!(
+            WorktreeChoice::Default.to_create_worktree_fields_for_project(true, false, &[]),
+            (None, None, false, false)
         );
         assert_eq!(
             WorktreeChoice::Existing(String::from("wt-1"))
-                .to_create_worktree_fields_for_project(true, &list),
-            (Some(String::from("wt-1")), None, false)
+                .to_create_worktree_fields_for_project(true, true, &list),
+            (Some(String::from("wt-1")), None, false, false)
         );
         assert_eq!(
             WorktreeChoice::CreateNew {
                 branch: Some(String::from("feat/new"))
             }
-            .to_create_worktree_fields_for_project(true, &list),
-            (None, Some(String::from("feat/new")), true)
+            .to_create_worktree_fields_for_project(true, true, &list),
+            (None, Some(String::from("feat/new")), true, false)
         );
     }
 
@@ -576,20 +636,17 @@ mod tests {
         assert!(!default_badge.is_primary);
         assert_eq!(default_badge.selected_id.as_deref(), Some("wt-2"));
 
-        let local_git_existing_badge =
+        let local_git_default_badge =
             resolve_worktree_badge(None, &WorktreeChoice::Default, &list, true);
-        assert_eq!(local_git_existing_badge.label, "feat/chat");
-        assert!(!local_git_existing_badge.is_primary);
-        assert_eq!(
-            local_git_existing_badge.selected_id.as_deref(),
-            Some("wt-2")
-        );
+        assert_eq!(local_git_default_badge.label, "New worktree");
+        assert!(!local_git_default_badge.is_primary);
+        assert_eq!(local_git_default_badge.selected_id, None);
+        assert!(!local_git_default_badge.is_in_tree);
 
-        let local_git_empty_badge =
-            resolve_worktree_badge(None, &WorktreeChoice::Default, &[], true);
-        assert_eq!(local_git_empty_badge.label, "New worktree");
-        assert!(!local_git_empty_badge.is_primary);
-        assert_eq!(local_git_empty_badge.selected_id, None);
+        let local_in_tree_pending =
+            resolve_worktree_badge(None, &WorktreeChoice::InTree, &list, true);
+        assert_eq!(local_in_tree_pending.label, "Local checkout");
+        assert!(local_in_tree_pending.is_in_tree);
 
         let existing_badge = resolve_worktree_badge(
             None,
@@ -615,6 +672,7 @@ mod tests {
             is_running: false,
             worktree_id: Some(String::from("wt-1")),
             worktree_branch: Some(String::from("main")),
+            checkout_mode: beamshift_contracts::ConversationCheckoutMode::Worktree,
             checkout_pruned: false,
             task_id: None,
             task_key: None,
@@ -630,16 +688,30 @@ mod tests {
         assert!(active_badge.is_primary);
         assert_eq!(active_badge.selected_id.as_deref(), Some("wt-1"));
 
-        let mut local_manual_conv = conv;
-        local_manual_conv.worktree_id = None;
-        local_manual_conv.worktree_branch = None;
-        let local_manual_badge = resolve_worktree_badge(
-            Some(&local_manual_conv),
+        let mut local_unbound_conv = conv.clone();
+        local_unbound_conv.worktree_id = None;
+        local_unbound_conv.worktree_branch = None;
+        let local_unbound_badge = resolve_worktree_badge(
+            Some(&local_unbound_conv),
             &WorktreeChoice::Default,
             &list,
             true,
         );
-        assert_eq!(local_manual_badge.label, "Local checkout");
-        assert_eq!(local_manual_badge.selected_id, None);
+        assert_eq!(local_unbound_badge.label, "New worktree");
+        assert!(!local_unbound_badge.is_in_tree);
+
+        let mut local_in_tree_conv = conv;
+        local_in_tree_conv.worktree_id = None;
+        local_in_tree_conv.worktree_branch = None;
+        local_in_tree_conv.checkout_mode = beamshift_contracts::ConversationCheckoutMode::InTree;
+        let local_in_tree_badge = resolve_worktree_badge(
+            Some(&local_in_tree_conv),
+            &WorktreeChoice::Default,
+            &list,
+            true,
+        );
+        assert_eq!(local_in_tree_badge.label, "Local checkout");
+        assert!(local_in_tree_badge.is_in_tree);
+        assert_eq!(local_in_tree_badge.selected_id, None);
     }
 }

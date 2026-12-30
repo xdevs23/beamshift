@@ -50,9 +50,15 @@ pub(super) fn validate_http_url(raw: &str) -> Option<(String, String)> {
     {
         return None;
     }
-    let after_scheme = if trimmed.len() > 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+    let after_scheme = if let Some(prefix) = trimmed.get(..8)
+        && prefix.eq_ignore_ascii_case("https://")
+        && trimmed.len() > 8
+    {
         &trimmed[8..]
-    } else if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+    } else if let Some(prefix) = trimmed.get(..7)
+        && prefix.eq_ignore_ascii_case("http://")
+        && trimmed.len() > 7
+    {
         &trimmed[7..]
     } else {
         return None;
@@ -140,12 +146,8 @@ pub(super) fn build_source_entry(
         .as_deref()
         .and_then(normalize_favicon_candidate_host);
 
-    let effective_host = if let Some(domain) = cleaned_domain {
-        domain
-    } else if is_grounding_redirect_host(&url_host)
-        && let Some(host_from_label) = label_host
-    {
-        host_from_label
+    let effective_host = if is_grounding_redirect_host(&url_host) {
+        cleaned_domain.or(label_host).unwrap_or(url_host)
     } else {
         url_host
     };

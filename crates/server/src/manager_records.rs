@@ -168,6 +168,11 @@ pub fn conversation_to_dto_complete(
         is_running,
         worktree_id: conversation.worktree_id.map(WorktreeId::into_inner),
         worktree_branch,
+        checkout_mode: if conversation.in_tree {
+            beamshift_contracts::ConversationCheckoutMode::InTree
+        } else {
+            beamshift_contracts::ConversationCheckoutMode::Worktree
+        },
         checkout_pruned: conversation.checkout_pruned,
         task_id: None,
         task_key: None,

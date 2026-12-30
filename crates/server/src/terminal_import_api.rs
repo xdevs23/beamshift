@@ -358,10 +358,13 @@ fn persist_imported_session_tx(
         .to_owned();
     let imported_turn_count = u32::try_from(transcript.turns.len()).unwrap_or(u32::MAX);
 
+    let in_tree = project_scope.project.source_kind == ProjectSourceKind::Local
+        && resolved_worktree_id.is_none();
     let outcome = store
         .import_terminal_session_conversation(&ImportTerminalSessionTx {
             project_id: req.project_id,
             worktree_id: resolved_worktree_id,
+            in_tree,
             harness: req.harness,
             source_session_id: HarnessSessionId::new(req.session_id),
             import_mode: req.import_mode,

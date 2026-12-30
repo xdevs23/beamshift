@@ -5,6 +5,8 @@ mod tests;
 mod validate;
 
 use std::collections::HashMap;
+use std::error::Error;
+use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -26,6 +28,7 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use serde::Deserialize;
 use tokio::net::{TcpStream, lookup_host};
+use tokio::sync::watch;
 use tokio_rustls::TlsConnector;
 use tracing::debug;
 
@@ -79,32 +82,83 @@ impl CachedFaviconEntry {
     }
 }
 
+#[derive(Debug)]
+pub enum FaviconInitError {
+    TlsConfig { source: rustls::Error },
+}
+
+impl fmt::Display for FaviconInitError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TlsConfig { source } => {
+                write!(
+                    formatter,
+                    "failed to initialize favicon TLS client: {source}"
+                )
+            }
+        }
+    }
+}
+
+impl Error for FaviconInitError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::TlsConfig { source } => Some(source),
+        }
+    }
+}
+
+enum InFlightSlot {
+    Leader(watch::Sender<Option<CachedFaviconEntry>>),
+    Follower(watch::Receiver<Option<CachedFaviconEntry>>),
+}
+
+struct InFlightGuard<'a> {
+    cache: &'a FaviconCache,
+    host: String,
+    active: bool,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut in_flight = lock_unpoison(&self.cache.in_flight);
+            drop(in_flight.remove(&self.host));
+        }
+    }
+}
+
 pub struct FaviconCache {
     entries: Mutex<HashMap<String, CachedFaviconEntry>>,
+    in_flight: Mutex<HashMap<String, watch::Receiver<Option<CachedFaviconEntry>>>>,
     tls_config: Arc<ClientConfig>,
 }
 
 impl FaviconCache {
-    #[must_use]
-    pub fn new() -> Self {
+    pub fn new() -> Result<Self, FaviconInitError> {
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let tls_config =
             ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
                 .with_safe_default_protocol_versions()
-                .map_or_else(
-                    |_| {
-                        let fallback_roots = RootCertStore::empty();
-                        ClientConfig::builder()
-                            .with_root_certificates(fallback_roots)
-                            .with_no_client_auth()
-                    },
-                    |builder| builder.with_root_certificates(roots).with_no_client_auth(),
-                );
-        Self {
+                .map_err(|source| FaviconInitError::TlsConfig { source })?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        Ok(Self {
             entries: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(HashMap::new()),
             tls_config: Arc::new(tls_config),
+        })
+    }
+
+    fn acquire_in_flight(&self, host: &str) -> InFlightSlot {
+        let mut map = lock_unpoison(&self.in_flight);
+        if let Some(rx) = map.get(host) {
+            return InFlightSlot::Follower(rx.clone());
         }
+        let (tx, rx) = watch::channel(None);
+        drop(map.insert(host.to_owned(), rx));
+        InFlightSlot::Leader(tx)
     }
 
     fn get(&self, host: &str) -> Option<CachedFaviconEntry> {
@@ -307,6 +361,17 @@ fn favicon_miss_response() -> Response {
     response
 }
 
+fn favicon_entry_response(entry: CachedFaviconEntry) -> Response {
+    match entry {
+        CachedFaviconEntry::Found {
+            bytes,
+            content_type,
+            ..
+        } => favicon_hit_response(bytes, content_type),
+        CachedFaviconEntry::Missing { .. } => favicon_miss_response(),
+    }
+}
+
 pub async fn get_favicon(
     session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
@@ -317,37 +382,48 @@ pub async fn get_favicon(
         return StatusCode::BAD_REQUEST.into_response();
     };
 
-    if let Some(cached) = context.favicon_cache.get(&host) {
-        return match cached {
-            CachedFaviconEntry::Found {
-                bytes,
-                content_type,
-                ..
-            } => favicon_hit_response(bytes, content_type),
-            CachedFaviconEntry::Missing { .. } => favicon_miss_response(),
-        };
-    }
+    loop {
+        if let Some(cached) = context.favicon_cache.get(&host) {
+            return favicon_entry_response(cached);
+        }
 
-    if let Some((bytes, content_type)) =
-        fetch_favicon_from_origin(&host, &context.favicon_cache.tls_config).await
-    {
-        context.favicon_cache.insert(
-            host,
-            CachedFaviconEntry::Found {
-                bytes: bytes.clone(),
-                content_type,
-                cached_at: Instant::now(),
-            },
-        );
-        favicon_hit_response(bytes, content_type)
-    } else {
-        debug!(host = %host, "favicon unavailable for host");
-        context.favicon_cache.insert(
-            host,
-            CachedFaviconEntry::Missing {
-                cached_at: Instant::now(),
-            },
-        );
-        favicon_miss_response()
+        match context.favicon_cache.acquire_in_flight(&host) {
+            InFlightSlot::Follower(mut rx) => {
+                if let Ok(guard) = rx.wait_for(Option::is_some).await
+                    && let Some(entry) = guard.as_ref().cloned()
+                {
+                    return favicon_entry_response(entry);
+                }
+            }
+            InFlightSlot::Leader(tx) => {
+                let mut guard = InFlightGuard {
+                    cache: &context.favicon_cache,
+                    host: host.clone(),
+                    active: true,
+                };
+                let entry = if let Some((bytes, content_type)) =
+                    fetch_favicon_from_origin(&host, &context.favicon_cache.tls_config).await
+                {
+                    CachedFaviconEntry::Found {
+                        bytes,
+                        content_type,
+                        cached_at: Instant::now(),
+                    }
+                } else {
+                    debug!(host = %host, "favicon unavailable for host");
+                    CachedFaviconEntry::Missing {
+                        cached_at: Instant::now(),
+                    }
+                };
+                context.favicon_cache.insert(host.clone(), entry.clone());
+                {
+                    let mut in_flight = lock_unpoison(&context.favicon_cache.in_flight);
+                    drop(in_flight.remove(&host));
+                }
+                guard.active = false;
+                drop(tx.send(Some(entry.clone())));
+                return favicon_entry_response(entry);
+            }
+        }
     }
 }

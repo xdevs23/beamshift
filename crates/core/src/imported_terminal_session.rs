@@ -88,6 +88,7 @@ pub struct ImportedTerminalSessionRecord {
 pub struct ImportTerminalSessionTx {
     pub project_id: ProjectId,
     pub worktree_id: Option<WorktreeId>,
+    pub in_tree: bool,
     pub harness: HarnessId,
     pub source_session_id: HarnessSessionId,
     pub import_mode: TerminalSessionImportMode,

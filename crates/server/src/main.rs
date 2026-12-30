@@ -1434,7 +1434,8 @@ async fn initialize_runtime(
             boot_id,
             handoff_notice: inputs.handoff_notice,
             shutdown: inputs.shutdown,
-        });
+        })
+        .map_err(ServerError::Favicon)?;
     let (tasks, vm_bridge_handoff, hostdo_deny_handle) = finalize_runtime_tasks(
         &context,
         RuntimeTaskInputs {
@@ -1479,11 +1480,15 @@ struct ServerContextBuildInputs {
 
 fn build_server_context(
     inputs: ServerContextBuildInputs,
-) -> (
-    Arc<ServerContext>,
-    ManagerBackgroundTasks,
-    Option<VmBridgeListener>,
-) {
+) -> Result<
+    (
+        Arc<ServerContext>,
+        ManagerBackgroundTasks,
+        Option<VmBridgeListener>,
+    ),
+    favicon_api::FaviconInitError,
+> {
+    let favicon_cache = Arc::new(favicon_api::FaviconCache::new()?);
     let host_tls = Arc::new(tls::TailscaleTlsState::new(
         Arc::clone(&inputs.bus) as Arc<dyn ChangeBus>
     ));
@@ -1522,13 +1527,13 @@ fn build_server_context(
         opening_tabs: inputs.connected.opening_tabs,
         session_sockets: Arc::new(ActiveSessionSockets::new()),
         fonts: FontAssetCache::new(inputs.fonts_dir),
-        favicon_cache: Arc::new(favicon_api::FaviconCache::new()),
+        favicon_cache,
         tls_enabled: inputs.tls_enabled,
         boot_id: inputs.boot_id,
         handoff_notice: inputs.handoff_notice,
         shutdown: inputs.shutdown,
     });
-    (context, manager_tasks, vm_bridge_listener)
+    Ok((context, manager_tasks, vm_bridge_listener))
 }
 
 struct ConnectedDaemonState {

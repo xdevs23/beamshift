@@ -153,5 +153,29 @@ fn redirect_parser_rejects_non_default_ports_credentials_and_local_hosts() {
         parse_redirect_target(&base, "https://user:pass@rust-lang.org/favicon.ico"),
         None
     );
+    assert_eq!(
+        parse_redirect_target(&base, "favicon.png"),
+        Some(ValidatedTarget {
+            scheme: FetchScheme::Https,
+            host: String::from("rust-lang.org"),
+            port: 443,
+            path_and_query: String::from("/favicon.png"),
+        })
+    );
+    let nested = ValidatedTarget {
+        scheme: FetchScheme::Https,
+        host: String::from("rust-lang.org"),
+        port: 443,
+        path_and_query: String::from("/assets/icons/favicon.ico"),
+    };
+    assert_eq!(
+        parse_redirect_target(&nested, "../app-icon.png?v=2#frag"),
+        Some(ValidatedTarget {
+            scheme: FetchScheme::Https,
+            host: String::from("rust-lang.org"),
+            port: 443,
+            path_and_query: String::from("/assets/app-icon.png?v=2"),
+        })
+    );
     assert_eq!(parse_redirect_target(&base, "file:///etc/passwd"), None);
 }

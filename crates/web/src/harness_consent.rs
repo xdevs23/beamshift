@@ -550,6 +550,17 @@ fn UnlockDialogFacts(vendor: Option<String>, package: String) -> impl IntoView {
     }
 }
 
+fn unlock_dialog_subtitle(name: &str, vendor: Option<&str>) -> String {
+    match vendor {
+        Some(v) => format!(
+            "{name} is proprietary. Requests may go to {v} depending on your API URL, and telemetry may still reach {v} even when disabled."
+        ),
+        None => format!(
+            "{name} is proprietary. Telemetry may still reach its vendor even when disabled."
+        ),
+    }
+}
+
 #[component]
 pub fn HarnessUnlockDialog(ctx: HarnessConsentCtx) -> impl IntoView {
     let cancel_ref = NodeRef::<html::Button>::new();
@@ -587,14 +598,7 @@ pub fn HarnessUnlockDialog(ctx: HarnessConsentCtx) -> impl IntoView {
                     .as_ref()
                     .map_or_else(|| harness.as_str().to_owned(), |item| item.package_name.clone());
                 let title = format!("Allow {name}?");
-                let subtitle = match &vendor {
-                    Some(v) => format!(
-                        "{name} is proprietary. Requests may go to {v} depending on your API URL, and telemetry may still reach {v} even when disabled."
-                    ),
-                    None => format!(
-                        "{name} is proprietary. Telemetry may still reach its vendor even when disabled."
-                    ),
-                };
+                let subtitle = unlock_dialog_subtitle(&name, vendor.as_deref());
                 let confirm_label = format!("Allow {name}");
 
                 Some(view! {

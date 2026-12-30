@@ -63,7 +63,9 @@ use crate::fs_browse::path_has_control_chars;
 use crate::git_repos;
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_attachments::WORKSPACE_ATTACHMENTS_DIR;
-use crate::manager_runner::{ManagerRunnerError, resolve_vm_launch_mode};
+use crate::manager_runner::{
+    ManagerRunnerError, resolve_vm_launch_mode, resolve_vm_launch_mode_readonly,
+};
 use crate::mcp_auth::{McpAccessPolicy, McpAuthError, McpTokenBroker};
 use crate::private_files::{PreviousAccess, create_private_dir};
 use crate::scratch::ScratchError;
@@ -2309,9 +2311,8 @@ impl ManagerVmPool {
                 .filter(|run| run.status == SubagentStatus::Running)
                 .collect();
             running_subagents.sort_by_key(|run| (run.depth, run.id));
-            let launch_mode = match resolve_vm_launch_mode(
+            let launch_mode = match resolve_vm_launch_mode_readonly(
                 &store,
-                None,
                 project.as_ref(),
                 conv_id,
                 conversation.kind,
@@ -5943,6 +5944,7 @@ mod launch_mode_tests {
         let agy_outcome = store.import_terminal_session_conversation(&ImportTerminalSessionTx {
             project_id,
             worktree_id: None,
+            in_tree: true,
             harness: HarnessId::parse("agy")?,
             source_session_id: HarnessSessionId::new("agy-1"),
             import_mode: TerminalSessionImportMode::Fork,

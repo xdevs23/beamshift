@@ -1330,24 +1330,76 @@ async fn load_project_or_not_found(
     .await
 }
 
-async fn resolve_session_create_worktree(
-    context: &ServerContext,
-    project: &Project,
+struct SessionCreateWorktreeInput {
     worktree_id: Option<String>,
     branch: Option<String>,
     create_worktree: bool,
     in_tree: bool,
+    allow_create_worktree: Result<(), ApiError>,
+}
+
+async fn resolve_managed_git_session_create_worktree(
+    context: &ServerContext,
+    project: &Project,
+    input: SessionCreateWorktreeInput,
     lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
 ) -> Result<Option<worktrees_api::SessionWorktree>, ManagerApiError> {
-    let has_wt_opt = worktree_id
-        .as_deref()
-        .is_some_and(|value| !value.trim().is_empty())
-        || branch
+    if input.in_tree {
+        return Err(ManagerApiError::Worktree(ApiError::bad_request(
+            "in_tree_not_supported",
+            "In-tree mode is only supported on local projects.",
+        )));
+    }
+    if input.create_worktree
+        || input
+            .branch
             .as_deref()
             .is_some_and(|value| !value.trim().is_empty())
-        || create_worktree;
+    {
+        session_mutex::enforce_session_mutex(context, project, SessionLaunchKind::Managed)
+            .await
+            .map_err(ManagerApiError::Worktree)?;
+    }
+    let session_wt = worktrees_api::resolve_or_create_for_session(
+        context,
+        project,
+        input.worktree_id,
+        input.branch,
+        input.create_worktree,
+        input.allow_create_worktree,
+        lifecycle_guard,
+    )
+    .await
+    .map_err(ManagerApiError::Worktree)?;
+    if !session_wt.worktree.is_primary
+        && let Err(err) =
+            session_mutex::enforce_session_mutex(context, project, SessionLaunchKind::Managed).await
+    {
+        if let Some(rollback) = session_wt.rollback {
+            worktrees_api::rollback_created_session_worktree(context, project, rollback).await;
+        }
+        return Err(ManagerApiError::Worktree(err));
+    }
+    Ok(Some(session_wt))
+}
 
-    if in_tree && has_wt_opt {
+async fn resolve_session_create_worktree(
+    context: &ServerContext,
+    project: &Project,
+    input: SessionCreateWorktreeInput,
+    lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
+) -> Result<Option<worktrees_api::SessionWorktree>, ManagerApiError> {
+    let has_wt_opt = input
+        .worktree_id
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+        || input
+            .branch
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        || input.create_worktree;
+
+    if input.in_tree && has_wt_opt {
         return Err(ManagerApiError::Worktree(ApiError::bad_request(
             "conflicting_worktree_options",
             "Specify either in_tree or worktree options, not both.",
@@ -1356,49 +1408,11 @@ async fn resolve_session_create_worktree(
 
     match project.source_kind {
         ProjectSourceKind::ManagedGit => {
-            if in_tree {
-                return Err(ManagerApiError::Worktree(ApiError::bad_request(
-                    "in_tree_not_supported",
-                    "In-tree mode is only supported on local projects.",
-                )));
-            }
-            if create_worktree
-                || branch
-                    .as_deref()
-                    .is_some_and(|value| !value.trim().is_empty())
-            {
-                session_mutex::enforce_session_mutex(context, project, SessionLaunchKind::Managed)
-                    .await
-                    .map_err(ManagerApiError::Worktree)?;
-            }
-            let session_wt = worktrees_api::resolve_or_create_for_session(
-                context,
-                project,
-                worktree_id,
-                branch,
-                create_worktree,
-                lifecycle_guard,
-            )
-            .await
-            .map_err(ManagerApiError::Worktree)?;
-            if !session_wt.worktree.is_primary
-                && let Err(err) = session_mutex::enforce_session_mutex(
-                    context,
-                    project,
-                    SessionLaunchKind::Managed,
-                )
+            resolve_managed_git_session_create_worktree(context, project, input, lifecycle_guard)
                 .await
-            {
-                if let Some(rollback) = session_wt.rollback {
-                    worktrees_api::rollback_created_session_worktree(context, project, rollback)
-                        .await;
-                }
-                return Err(ManagerApiError::Worktree(err));
-            }
-            Ok(Some(session_wt))
         }
         ProjectSourceKind::Local => {
-            if in_tree {
+            if input.in_tree {
                 session_mutex::enforce_session_mutex(context, project, SessionLaunchKind::Manual)
                     .await
                     .map_err(ManagerApiError::Worktree)?;
@@ -1428,9 +1442,10 @@ async fn resolve_session_create_worktree(
             worktrees_api::resolve_or_create_for_session(
                 context,
                 project,
-                worktree_id,
-                branch,
-                create_worktree,
+                input.worktree_id,
+                input.branch,
+                input.create_worktree,
+                input.allow_create_worktree,
                 lifecycle_guard,
             )
             .await
@@ -1462,15 +1477,20 @@ pub async fn create_session_conversation(
         model: payload.model,
         reasoning_effort: payload.reasoning_effort,
     };
+    let allow_create_worktree =
+        session.require_project(Permission::ProjectWorktreesWrite, &project_id);
     let lifecycle_guard = context.project_lifecycle_lock.lock().await;
     let project = load_project_or_not_found(&context.store, project_id.clone()).await?;
     let resolved_worktree = resolve_session_create_worktree(
         &context,
         &project,
-        payload.worktree_id,
-        payload.branch,
-        payload.create_worktree,
-        payload.in_tree,
+        SessionCreateWorktreeInput {
+            worktree_id: payload.worktree_id,
+            branch: payload.branch,
+            create_worktree: payload.create_worktree,
+            in_tree: payload.in_tree,
+            allow_create_worktree,
+        },
         &lifecycle_guard,
     )
     .await?;
@@ -1520,10 +1540,33 @@ pub async fn create_session_conversation(
     };
     drop(lifecycle_guard);
 
+    finalize_created_session_conversation(
+        &context,
+        &session,
+        conversation.id,
+        bus_project_id,
+        created_new_worktree,
+    )
+    .await;
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateManagerConversationResponse {
+            conversation: conversation_to_dto_with_worktree(conversation, worktree_branch),
+        }),
+    ))
+}
+
+async fn finalize_created_session_conversation(
+    context: &ServerContext,
+    session: &AuthenticatedSession,
+    conversation_id: ConversationId,
+    project_id: ProjectId,
+    created_new_worktree: bool,
+) {
     context
         .manager_vms
         .record_conversation_access_binding(
-            conversation.id,
+            conversation_id,
             session.session.role_id,
             Some(session.session.link_id),
         )
@@ -1531,19 +1574,12 @@ pub async fn create_session_conversation(
     if created_new_worktree {
         context.bus.push(ChangeSignal::for_project(
             ChangeTopic::Projects,
-            bus_project_id.clone(),
+            project_id.clone(),
         ));
     }
-    context.bus.push(ChangeSignal::for_project(
-        ChangeTopic::Ledger,
-        bus_project_id,
-    ));
-    Ok((
-        StatusCode::CREATED,
-        Json(CreateManagerConversationResponse {
-            conversation: conversation_to_dto_with_worktree(conversation, worktree_branch),
-        }),
-    ))
+    context
+        .bus
+        .push(ChangeSignal::for_project(ChangeTopic::Ledger, project_id));
 }
 
 async fn create_project_conversation(
@@ -3405,6 +3441,8 @@ pub async fn update_session_worktree(
         payload.branch.as_deref(),
     )
     .map_err(ManagerApiError::Auth)?;
+    let allow_create_worktree =
+        session.require_project(Permission::ProjectWorktreesWrite, &project_id);
     let conv_id = ConversationId::new(raw_conv_id);
     let lifecycle_guard = context.project_lifecycle_lock.lock().await;
     let project = load_project_or_not_found(&context.store, project_id.clone()).await?;
@@ -3426,6 +3464,7 @@ pub async fn update_session_worktree(
                 payload.worktree_id,
                 payload.branch,
                 payload.create_worktree,
+                allow_create_worktree,
                 &lifecycle_guard,
             )
             .await
@@ -8990,6 +9029,7 @@ mod session_routes_tests {
         Store(StoreError),
         Git(GitRepoError),
         Daemon(DaemonClientError),
+        Favicon(crate::favicon_api::FaviconInitError),
         Credentials(GuestCredentialsError),
         McpAuth(McpAuthError),
         LocalAttachments(LocalAttachmentError),
@@ -9013,6 +9053,7 @@ mod session_routes_tests {
                 Self::Store(err) => err.fmt(formatter),
                 Self::Git(err) => err.fmt(formatter),
                 Self::Daemon(err) => err.fmt(formatter),
+                Self::Favicon(err) => err.fmt(formatter),
                 Self::Credentials(err) => err.fmt(formatter),
                 Self::McpAuth(err) => err.fmt(formatter),
                 Self::LocalAttachments(err) => err.fmt(formatter),
@@ -9040,6 +9081,7 @@ mod session_routes_tests {
                 Self::Store(err) => Some(err),
                 Self::Git(err) => Some(err),
                 Self::Daemon(err) => Some(err),
+                Self::Favicon(err) => Some(err),
                 Self::Credentials(err) => Some(err),
                 Self::McpAuth(err) => Some(err),
                 Self::LocalAttachments(err) => Some(err),
@@ -9395,7 +9437,9 @@ mod session_routes_tests {
             voice: Arc::new(VoiceRuntime::new(data_dir)),
             session_sockets: Arc::new(crate::session_sockets::ActiveSessionSockets::new()),
             fonts: FontAssetCache::new(None),
-            favicon_cache: Arc::new(crate::favicon_api::FaviconCache::new()),
+            favicon_cache: Arc::new(
+                crate::favicon_api::FaviconCache::new().map_err(SessionRouteTestError::Favicon)?,
+            ),
             host_tls,
             tls_enabled: false,
             boot_id: Uuid::new_v4().to_string(),

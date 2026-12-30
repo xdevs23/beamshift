@@ -29,7 +29,7 @@ use parse::{
 };
 pub(crate) use process::{
     CappedGitOutput, MAX_SMALL_OUTPUT_BYTES, MAX_STATUS_BYTES, extract_concise_git_error,
-    run_git_readonly_raw,
+    run_git_readonly_raw, summarize_git_error_text,
 };
 use process::{
     MAX_DIFF_BYTES, is_dubious_ownership_error, run_git_network_checked, run_git_readonly_checked,

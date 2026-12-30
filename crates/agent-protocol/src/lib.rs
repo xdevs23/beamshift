@@ -397,6 +397,8 @@ pub struct StartSessionSpec {
     pub harness: HarnessId,
     pub cwd: String,
     pub session_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachments_root: Option<String>,
     #[serde(default)]
     pub resume_session_id: Option<String>,
     #[serde(default)]
@@ -779,6 +781,7 @@ mod tests {
             harness,
             cwd: String::from("/workspace/sub"),
             session_dir: String::from("/sessions/sub"),
+            attachments_root: Some(String::from("/attachments/sub")),
             resume_session_id: Some(String::from("sess-prev")),
             fork_on_resume: false,
             model: String::from("model-x"),
@@ -1345,6 +1348,7 @@ mod tests {
                 harness: harness.clone(),
                 cwd: String::from("/workspace"),
                 session_dir: String::from("/sessions"),
+                attachments_root: None,
                 resume_session_id: None,
                 fork_on_resume: false,
                 model: String::from("claude-sonnet"),
@@ -1359,15 +1363,40 @@ mod tests {
                 },
             };
             let encoded = serde_json::to_string(&spec)?;
+            assert!(!encoded.contains("attachments_root"));
             let decoded: StartSessionSpec = serde_json::from_str(&encoded)?;
             assert_eq!(decoded, spec);
             assert_eq!(decoded.tool_policy.read_only, read_only);
         }
 
+        let with_attachments = StartSessionSpec {
+            harness,
+            cwd: String::from("/project"),
+            session_dir: String::from("/sessions"),
+            attachments_root: Some(String::from("/workspaces/conv-1")),
+            resume_session_id: None,
+            fork_on_resume: false,
+            model: String::from("claude-sonnet"),
+            reasoning_effort: ReasoningEffortLevel::Medium,
+            system_prompt_append: None,
+            mcp_config_path: None,
+            beamshift_mcp_config_path: None,
+            tool_policy: ProtocolToolPolicy::default(),
+        };
+        let encoded_with_attachments = serde_json::to_string(&with_attachments)?;
+        let decoded_with_attachments: StartSessionSpec =
+            serde_json::from_str(&encoded_with_attachments)?;
+        assert_eq!(decoded_with_attachments, with_attachments);
+        assert_eq!(
+            decoded_with_attachments.attachments_root.as_deref(),
+            Some("/workspaces/conv-1")
+        );
+
         let omitted: StartSessionSpec = serde_json::from_str(
             r#"{"harness":"cc","cwd":"/workspace","session_dir":"/sessions","model":"claude-sonnet","reasoning_effort":"medium"}"#,
         )?;
         assert!(!omitted.tool_policy.read_only);
+        assert!(omitted.attachments_root.is_none());
         Ok(())
     }
 }

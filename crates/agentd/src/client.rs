@@ -962,6 +962,7 @@ mod tests {
             harness: pi.clone(),
             cwd: String::from("/workspace"),
             session_dir: String::from("/sessions"),
+            attachments_root: Some(String::from("/manager-workspaces/conv-9")),
             resume_session_id: Some(String::from("sess-1")),
             fork_on_resume: true,
             model: String::from("model-a"),
@@ -979,6 +980,10 @@ mod tests {
         assert_eq!(mapped.harness, pi);
         assert_eq!(mapped.cwd, "/workspace");
         assert_eq!(mapped.session_dir, "/sessions");
+        assert_eq!(
+            mapped.attachments_root.as_deref(),
+            Some("/manager-workspaces/conv-9")
+        );
         assert_eq!(mapped.resume_session_id.as_deref(), Some("sess-1"));
         assert!(mapped.fork_on_resume);
         assert_eq!(mapped.model, "model-a");
@@ -1017,6 +1022,7 @@ mod tests {
                 harness: HarnessId::parse(harness)?,
                 cwd: String::from("/workspace"),
                 session_dir: String::from("/sessions"),
+                attachments_root: None,
                 resume_session_id: None,
                 fork_on_resume: false,
                 model: String::from("model-a"),

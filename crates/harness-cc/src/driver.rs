@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
 use std::sync::Arc;
 
 use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent};
@@ -1471,7 +1470,7 @@ impl ClaudeSessionActor {
             .await?;
 
         let prepared = prepare_turn_attachments(
-            Path::new(&self.spec.cwd),
+            self.spec.attachments_root_path(),
             &request.attachments,
             self.allow_inline_images,
         )
@@ -1497,7 +1496,7 @@ impl ClaudeSessionActor {
             return Err(DriverError::NoActiveTurn);
         }
         let prepared = prepare_turn_attachments(
-            Path::new(&self.spec.cwd),
+            self.spec.attachments_root_path(),
             &request.attachments,
             self.allow_inline_images,
         )
@@ -2976,6 +2975,7 @@ done
             harness: HarnessId::parse("cc")?,
             cwd: dir.to_string_lossy().into_owned(),
             session_dir: dir.to_string_lossy().into_owned(),
+            attachments_root: None,
             resume_session_id: None,
             fork_on_resume: false,
             model: String::from("claude-sonnet"),
@@ -3259,6 +3259,7 @@ done
             harness: HarnessId::parse("cc")?,
             cwd: dir.to_string_lossy().into_owned(),
             session_dir: dir.to_string_lossy().into_owned(),
+            attachments_root: None,
             resume_session_id: None,
             fork_on_resume: false,
             model: String::from("claude-sonnet"),
@@ -3408,6 +3409,7 @@ done
             harness: HarnessId::parse("cc")?,
             cwd: dir.to_string_lossy().into_owned(),
             session_dir: dir.to_string_lossy().into_owned(),
+            attachments_root: None,
             resume_session_id: None,
             fork_on_resume: false,
             model: String::from("claude-sonnet"),
@@ -3667,6 +3669,7 @@ done
             harness: HarnessId::parse("cc")?,
             cwd: dir.to_string_lossy().into_owned(),
             session_dir: dir.to_string_lossy().into_owned(),
+            attachments_root: None,
             resume_session_id: None,
             fork_on_resume: false,
             model: String::from("legacy-custom-alias"),
@@ -3893,6 +3896,7 @@ done
             harness: HarnessId::parse("cc")?,
             cwd: dir.0.to_string_lossy().into_owned(),
             session_dir: dir.0.to_string_lossy().into_owned(),
+            attachments_root: None,
             resume_session_id: None,
             fork_on_resume: false,
             model: String::from("claude-sonnet"),
@@ -4001,6 +4005,7 @@ done
             harness: HarnessId::parse("cc")?,
             cwd: dir.0.to_string_lossy().into_owned(),
             session_dir: dir.0.to_string_lossy().into_owned(),
+            attachments_root: None,
             resume_session_id: None,
             fork_on_resume: false,
             model: String::from("opus"),

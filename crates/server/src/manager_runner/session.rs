@@ -130,6 +130,7 @@ pub(super) fn plan_peer_session_start<'a>(
 struct SessionPaths<'a> {
     cwd: &'a str,
     session_dir: &'a str,
+    attachments_root: &'a str,
     system_prefix: &'a SealedSystemPrefix,
 }
 
@@ -144,6 +145,7 @@ struct SessionLaunch<'a> {
 struct ResolvedSessionPaths {
     session_dir: String,
     cwd: String,
+    attachments_root: String,
     system_prefix: SealedSystemPrefix,
 }
 
@@ -156,6 +158,11 @@ fn resolve_peer_session_paths(
         .session_dir
         .to_str()
         .ok_or(ManagerRunnerError::InvalidPathEncoding { kind: "session" })?
+        .to_owned();
+    let attachments_root = lease
+        .workspace_dir
+        .to_str()
+        .ok_or(ManagerRunnerError::InvalidPathEncoding { kind: "workspace" })?
         .to_owned();
     let cwd = match kind {
         ConversationKind::Coding => lease
@@ -172,11 +179,7 @@ fn resolve_peer_session_paths(
             .to_str()
             .ok_or(ManagerRunnerError::InvalidPathEncoding { kind: "scratch" })?
             .to_owned(),
-        ConversationKind::Manager | ConversationKind::Subagent => lease
-            .workspace_dir
-            .to_str()
-            .ok_or(ManagerRunnerError::InvalidPathEncoding { kind: "workspace" })?
-            .to_owned(),
+        ConversationKind::Manager | ConversationKind::Subagent => attachments_root.clone(),
     };
     let system_prefix = SealedSystemPrefix::from_ledger(blocks).unwrap_or_else(|| {
         SealedSystemPrefix::legacy_static_base(static_system_prompt_for_kind(kind))
@@ -184,6 +187,7 @@ fn resolve_peer_session_paths(
     Ok(ResolvedSessionPaths {
         session_dir,
         cwd,
+        attachments_root,
         system_prefix,
     })
 }
@@ -227,6 +231,7 @@ impl ManagerRunner {
         let paths = SessionPaths {
             cwd: &resolved_paths.cwd,
             session_dir: &resolved_paths.session_dir,
+            attachments_root: &resolved_paths.attachments_root,
             system_prefix: &resolved_paths.system_prefix,
         };
         let launch = SessionLaunch {
@@ -893,6 +898,7 @@ fn build_start_session_spec(
         harness: config.harness.clone(),
         cwd: paths.cwd.to_owned(),
         session_dir: paths.session_dir.to_owned(),
+        attachments_root: Some(paths.attachments_root.to_owned()),
         resume_session_id: resume_session_id.map(|id| id.as_str().to_owned()),
         fork_on_resume,
         model: config.model.clone(),
@@ -2257,12 +2263,17 @@ mod tests {
         let paths = super::SessionPaths {
             cwd: &sealed_paths.cwd,
             session_dir: &sealed_paths.session_dir,
+            attachments_root: &sealed_paths.attachments_root,
             system_prefix: &sealed_paths.system_prefix,
         };
         let spec = super::build_start_session_spec(&config, &paths, None, false);
         assert_eq!(spec.harness, harness);
         assert_eq!(spec.cwd, "/work/wt-1");
         assert_eq!(spec.session_dir, "/data/sessions/conv-7");
+        assert_eq!(
+            spec.attachments_root.as_deref(),
+            Some(sealed_paths.attachments_root.as_str())
+        );
         assert!(spec.tool_policy.disable_subagents);
         assert!(!spec.tool_policy.disable_tools);
         assert_eq!(spec.mcp_config_path, None);
@@ -2846,6 +2857,69 @@ mod tests {
         assert_eq!(fail_task.await?, 1);
 
         fixture.finish().await;
+        Ok(())
+    }
+
+    #[test]
+    fn coding_session_paths_set_attachments_root_to_workspace_dir_distinct_from_project_cwd()
+    -> Result<(), SessionTestError> {
+        use beamshift_core::ledger::ConversationKind;
+
+        let lease = ManagerVmLease {
+            peer_id: Uuid::new_v4(),
+            vm_id: None,
+            workspace_dir: PathBuf::from("/var/lib/beamshift/manager-workspaces/conv-409"),
+            session_dir: PathBuf::from("/var/lib/beamshift/sessions/conv-409"),
+            mounted_git_dir: None,
+            mounted_project_dir: Some(PathBuf::from("/home/dev/project-checkout")),
+            scratch_dir_recreated: false,
+        };
+        let config = ResolvedTurnConfig {
+            harness: HarnessId::parse("agy")?,
+            model: String::from("gemini-test"),
+            effort: ReasoningEffortLevel::Medium,
+        };
+
+        let coding_resolved =
+            super::resolve_peer_session_paths(ConversationKind::Coding, &[], &lease)?;
+        assert_eq!(coding_resolved.cwd, "/home/dev/project-checkout");
+        assert_eq!(
+            coding_resolved.attachments_root,
+            "/var/lib/beamshift/manager-workspaces/conv-409"
+        );
+        assert_ne!(coding_resolved.cwd, coding_resolved.attachments_root);
+
+        let coding_paths = super::SessionPaths {
+            cwd: &coding_resolved.cwd,
+            session_dir: &coding_resolved.session_dir,
+            attachments_root: &coding_resolved.attachments_root,
+            system_prefix: &coding_resolved.system_prefix,
+        };
+        let coding_spec = super::build_start_session_spec(&config, &coding_paths, None, false);
+        assert_eq!(coding_spec.cwd, "/home/dev/project-checkout");
+        assert_eq!(
+            coding_spec.attachments_root.as_deref(),
+            Some("/var/lib/beamshift/manager-workspaces/conv-409")
+        );
+
+        let scratch_resolved =
+            super::resolve_peer_session_paths(ConversationKind::Scratch, &[], &lease)?;
+        assert_eq!(scratch_resolved.cwd, "/home/dev/project-checkout");
+        assert_eq!(
+            scratch_resolved.attachments_root,
+            "/var/lib/beamshift/manager-workspaces/conv-409"
+        );
+
+        let manager_resolved =
+            super::resolve_peer_session_paths(ConversationKind::Manager, &[], &lease)?;
+        assert_eq!(
+            manager_resolved.cwd,
+            "/var/lib/beamshift/manager-workspaces/conv-409"
+        );
+        assert_eq!(
+            manager_resolved.attachments_root,
+            "/var/lib/beamshift/manager-workspaces/conv-409"
+        );
         Ok(())
     }
 }

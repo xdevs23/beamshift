@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent};
@@ -864,6 +864,7 @@ async fn start_pi_session(
     events: Arc<dyn TurnEventSink>,
     allow_inline_images: bool,
 ) -> Result<StartedSession, DriverError> {
+    let attachments_root = spec.attachments_root_path().to_path_buf();
     let mut command = Command::new(program);
     let args = build_pi_session_args(&spec);
     let configured = command.args(args).current_dir(&spec.cwd);
@@ -928,7 +929,7 @@ async fn start_pi_session(
         child,
         events,
         harness: spec.harness,
-        cwd: spec.cwd,
+        attachments_root,
         session_id: session_id.clone(),
         known_commands: commands.clone(),
         allow_inline_images,
@@ -1317,7 +1318,7 @@ struct PiSessionActor {
     child: ChildProcess,
     events: Arc<dyn TurnEventSink>,
     harness: HarnessId,
-    cwd: String,
+    attachments_root: PathBuf,
     session_id: String,
     known_commands: Vec<SlashCommandDescriptor>,
     allow_inline_images: bool,
@@ -1471,7 +1472,7 @@ impl PiSessionActor {
             .await?;
 
         let prepared = prepare_turn_attachments(
-            Path::new(&self.cwd),
+            &self.attachments_root,
             &request.attachments,
             self.allow_inline_images,
         )
@@ -1497,7 +1498,7 @@ impl PiSessionActor {
             return;
         }
         let prepared = prepare_turn_attachments(
-            Path::new(&self.cwd),
+            &self.attachments_root,
             &request.attachments,
             self.allow_inline_images,
         )
@@ -2579,6 +2580,7 @@ done
             harness: HarnessId::parse("pi")?,
             cwd: dir.to_string_lossy().into_owned(),
             session_dir: dir.to_string_lossy().into_owned(),
+            attachments_root: None,
             resume_session_id: None,
             fork_on_resume: false,
             model: String::from("demo/m1"),
@@ -2673,6 +2675,7 @@ done
             harness: HarnessId::parse("pi")?,
             cwd: dir.to_string_lossy().into_owned(),
             session_dir: dir.to_string_lossy().into_owned(),
+            attachments_root: None,
             resume_session_id: None,
             fork_on_resume: false,
             model: String::from("demo/m1"),
@@ -2746,6 +2749,7 @@ done
             harness: HarnessId::parse("pi")?,
             cwd: dir.to_string_lossy().into_owned(),
             session_dir: dir.to_string_lossy().into_owned(),
+            attachments_root: None,
             resume_session_id: Some(String::from("pi-orig-1")),
             fork_on_resume: true,
             model: String::from("demo/m1"),
@@ -2924,6 +2928,7 @@ done
             harness: HarnessId::parse("pi")?,
             cwd: dir.to_string_lossy().into_owned(),
             session_dir: dir.to_string_lossy().into_owned(),
+            attachments_root: None,
             resume_session_id: None,
             fork_on_resume: false,
             model: String::from("demo/m1"),
@@ -3114,6 +3119,7 @@ done
             harness: HarnessId::parse("pi")?,
             cwd: dir.to_string_lossy().into_owned(),
             session_dir: dir.to_string_lossy().into_owned(),
+            attachments_root: None,
             resume_session_id: None,
             fork_on_resume: false,
             model: String::from("demo/m1"),
@@ -3329,6 +3335,7 @@ done
             harness: HarnessId::parse("pi")?,
             cwd: String::from("/workspace"),
             session_dir: String::from("/sessions"),
+            attachments_root: None,
             resume_session_id: None,
             fork_on_resume: false,
             model: String::from("demo/m1"),
@@ -3470,6 +3477,7 @@ done
             harness: HarnessId::parse("pi")?,
             cwd: dir.0.to_string_lossy().into_owned(),
             session_dir: dir.0.to_string_lossy().into_owned(),
+            attachments_root: None,
             resume_session_id: None,
             fork_on_resume: false,
             model: String::from("demo/m1"),

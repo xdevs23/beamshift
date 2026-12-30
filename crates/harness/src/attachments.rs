@@ -57,16 +57,16 @@ struct ValidatedInlineImage {
 }
 
 pub async fn prepare_turn_attachments(
-    cwd: &Path,
+    attachments_root: &Path,
     attachments: &[TurnAttachment],
     allow_inline_images: bool,
 ) -> PreparedTurnAttachments {
     let mut prepared = PreparedTurnAttachments::default();
     for attachment in attachments {
         if allow_inline_images && is_model_inline_image(&attachment.media_type) {
-            let cwd_buf = cwd.to_path_buf();
+            let root_buf = attachments_root.to_path_buf();
             let raw_path = attachment.path.clone();
-            match read_confined_inline_image(cwd_buf, raw_path).await {
+            match read_confined_inline_image(root_buf, raw_path).await {
                 Ok(encoded) => {
                     prepared.images.push(encoded);
                     continue;
@@ -82,15 +82,15 @@ pub async fn prepare_turn_attachments(
 }
 
 pub async fn prepare_turn_local_images(
-    cwd: &Path,
+    attachments_root: &Path,
     attachments: &[TurnAttachment],
 ) -> PreparedLocalTurnAttachments {
     let mut prepared = PreparedLocalTurnAttachments::default();
     for attachment in attachments {
         if is_model_inline_image(&attachment.media_type) {
-            let cwd_buf = cwd.to_path_buf();
+            let root_buf = attachments_root.to_path_buf();
             let raw_path = attachment.path.clone();
-            match validate_confined_local_image(cwd_buf, raw_path).await {
+            match validate_confined_local_image(root_buf, raw_path).await {
                 Ok(local) => {
                     prepared.images.push(local);
                     continue;
@@ -177,10 +177,10 @@ fn format_file_reference(attachment: &TurnAttachment) -> String {
     )
 }
 
-fn extract_attachment_file_name(cwd: &Path, raw_path: &str) -> Option<OsString> {
+fn extract_attachment_file_name(attachments_root: &Path, raw_path: &str) -> Option<OsString> {
     let candidate = Path::new(raw_path);
     let relative = if candidate.is_absolute() {
-        candidate.strip_prefix(cwd).ok()?
+        candidate.strip_prefix(attachments_root).ok()?
     } else {
         candidate
     };
@@ -211,28 +211,32 @@ fn extract_attachment_file_name(cwd: &Path, raw_path: &str) -> Option<OsString> 
 }
 
 async fn read_confined_inline_image(
-    cwd: PathBuf,
+    attachments_root: PathBuf,
     raw_path: String,
 ) -> Result<EncodedImageAttachment, InlineImageRejection> {
-    let Some(file_name) = extract_attachment_file_name(&cwd, &raw_path) else {
+    let Some(file_name) = extract_attachment_file_name(&attachments_root, &raw_path) else {
         return Err(InlineImageRejection::OutsideAttachmentsDir);
     };
-    match task::spawn_blocking(move || read_confined_inline_image_sync(&cwd, &file_name)).await {
+    match task::spawn_blocking(move || {
+        read_confined_inline_image_sync(&attachments_root, &file_name)
+    })
+    .await
+    {
         Ok(outcome) => outcome,
         Err(err) => Err(InlineImageRejection::Io(io::Error::other(err))),
     }
 }
 
 async fn validate_confined_local_image(
-    cwd: PathBuf,
+    attachments_root: PathBuf,
     raw_path: String,
 ) -> Result<LocalImageAttachment, InlineImageRejection> {
-    let Some(file_name) = extract_attachment_file_name(&cwd, &raw_path) else {
+    let Some(file_name) = extract_attachment_file_name(&attachments_root, &raw_path) else {
         return Err(InlineImageRejection::OutsideAttachmentsDir);
     };
     match task::spawn_blocking(move || {
-        let validated = open_validated_inline_image_sync(&cwd, &file_name)?;
-        let resolved_path = cwd
+        let validated = open_validated_inline_image_sync(&attachments_root, &file_name)?;
+        let resolved_path = attachments_root
             .join(WORKSPACE_ATTACHMENTS_DIR)
             .join(&file_name)
             .to_string_lossy()
@@ -250,10 +254,10 @@ async fn validate_confined_local_image(
 }
 
 fn open_validated_inline_image_sync(
-    cwd: &Path,
+    attachments_root: &Path,
     file_name: &OsStr,
 ) -> Result<ValidatedInlineImage, InlineImageRejection> {
-    let workspace = match ConfinedDir::open_nofollow(cwd) {
+    let workspace = match ConfinedDir::open_nofollow(attachments_root) {
         Ok(dir) => dir,
         Err(ConfinedPathError::NotFound) => return Err(InlineImageRejection::NotRegularOrMissing),
         Err(err) => return Err(InlineImageRejection::Confined(err)),
@@ -308,10 +312,10 @@ fn open_validated_inline_image_sync(
 }
 
 fn read_confined_inline_image_sync(
-    cwd: &Path,
+    attachments_root: &Path,
     file_name: &OsStr,
 ) -> Result<EncodedImageAttachment, InlineImageRejection> {
-    let mut validated = open_validated_inline_image_sync(cwd, file_name)?;
+    let mut validated = open_validated_inline_image_sync(attachments_root, file_name)?;
     let mut encoder = EncoderStringWriter::new(&STANDARD);
     encoder
         .write_all(&validated.header[..validated.header_len])
@@ -517,6 +521,55 @@ mod tests {
             compose_turn_text_from_references("Look at these", &local.file_references),
             text
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn confines_inline_images_to_separate_attachments_root_and_rejects_project_cwd_files()
+    -> Result<(), std::io::Error> {
+        let root = std::env::temp_dir().join(format!("beamshift-separate-root-{}", Uuid::new_v4()));
+        let project_cwd = root.join("project-checkout");
+        let project_att_dir = project_cwd.join("attachments");
+        let workspace_root = root.join("manager-workspace");
+        let workspace_att_dir = workspace_root.join("attachments");
+        fs::create_dir_all(&project_att_dir)?;
+        fs::create_dir_all(&workspace_att_dir)?;
+
+        let png_bytes = b"\x89PNG\r\n\x1a\nworkspace-img";
+        let png_len = u64::try_from(png_bytes.len()).unwrap_or(0);
+        let workspace_img_path = workspace_att_dir.join("uploaded.png");
+        fs::write(&workspace_img_path, png_bytes)?;
+        let cwd_att_img_path = project_att_dir.join("in-project-attachments.png");
+        fs::write(&cwd_att_img_path, png_bytes)?;
+        let cwd_img_path = project_cwd.join("in-project-root.png");
+        fs::write(&cwd_img_path, png_bytes)?;
+
+        let workspace_att = make_att(&workspace_img_path, "uploaded.png", "image/png", png_len);
+        let cwd_att = make_att(
+            &cwd_att_img_path,
+            "in-project-attachments.png",
+            "image/png",
+            png_len,
+        );
+        let cwd_root_att = make_att(&cwd_img_path, "in-project-root.png", "image/png", png_len);
+        let attachments = [workspace_att.clone(), cwd_att, cwd_root_att];
+
+        let prepared = prepare_turn_attachments(&workspace_root, &attachments, true).await;
+        assert_eq!(prepared.images.len(), 1);
+        assert_eq!(prepared.images[0].media_type, "image/png");
+        assert_eq!(prepared.file_references.len(), 2);
+        let text = compose_turn_text("Inspect", &prepared);
+        assert!(!text.contains("uploaded.png"));
+        assert!(text.contains("in-project-attachments.png"));
+        assert!(text.contains("in-project-root.png"));
+
+        let local = prepare_turn_local_images(&workspace_root, &attachments).await;
+        assert_eq!(local.images.len(), 1);
+        assert_eq!(local.images[0].path, workspace_att.path);
+        assert_eq!(local.images[0].media_type, "image/png");
+        assert_eq!(local.file_references.len(), 2);
+
+        fs::remove_dir_all(&root)?;
         Ok(())
     }
 }

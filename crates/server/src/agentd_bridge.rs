@@ -2891,6 +2891,7 @@ mod tests {
             harness: HarnessId::parse("pi")?,
             cwd: cwd.to_owned(),
             session_dir: format!("{cwd}/sessions"),
+            attachments_root: None,
             resume_session_id: None,
             fork_on_resume: false,
             model: String::from("test-model"),

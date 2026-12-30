@@ -196,6 +196,7 @@ impl ReplaySandbox {
             harness: self.codex_id.clone(),
             cwd: self.project_cwd(),
             session_dir: self.root.to_string_lossy().into_owned(),
+            attachments_root: None,
             resume_session_id: None,
             fork_on_resume: false,
             model: "gpt-6.1-sol".to_owned(),

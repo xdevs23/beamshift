@@ -789,6 +789,7 @@ mod tests {
                         harness: alpha_id,
                         cwd: String::from("/tmp"),
                         session_dir: String::from("/tmp"),
+                        attachments_root: None,
                         resume_session_id: None,
                         fork_on_resume: false,
                         model: String::from("alpha-model"),

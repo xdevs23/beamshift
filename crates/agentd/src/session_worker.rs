@@ -90,6 +90,7 @@ pub(crate) fn session_spec_from_protocol(
         harness,
         cwd,
         session_dir,
+        attachments_root,
         resume_session_id,
         fork_on_resume,
         model,
@@ -111,6 +112,7 @@ pub(crate) fn session_spec_from_protocol(
         harness,
         cwd,
         session_dir,
+        attachments_root,
         resume_session_id,
         fork_on_resume,
         model,
@@ -135,7 +137,7 @@ pub(crate) enum SessionWorkerCommand {
     StartSession {
         seq: u64,
         request_id: String,
-        spec: StartSessionSpec,
+        spec: Box<StartSessionSpec>,
     },
     RunTurn {
         seq: u64,
@@ -342,7 +344,7 @@ impl SessionRegistry {
         let command = SessionWorkerCommand::StartSession {
             seq,
             request_id: request_id.clone(),
-            spec,
+            spec: Box::new(spec),
         };
         enqueue_session_command(&slot.session_tx, &self.relay, &request_id, command);
     }
@@ -935,7 +937,7 @@ async fn process_session_command(
                 request_id,
                 session_key,
                 worker_generation,
-                spec,
+                *spec,
                 layer,
                 relay,
                 session,

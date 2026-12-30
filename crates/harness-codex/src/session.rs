@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::Path;
 use std::sync::Arc;
 
 use beamshift_contracts::SlashCommandDescriptor;
@@ -251,7 +250,8 @@ impl CodexSessionActor {
         }
 
         let prepared =
-            prepare_turn_local_images(Path::new(&self.spec.cwd), &request.attachments).await;
+            prepare_turn_local_images(self.spec.attachments_root_path(), &request.attachments)
+                .await;
         let input = build_turn_input(&request.prompt, prepared);
         let rpc_id = self.alloc_rpc_id();
         let sandbox_policy =
@@ -419,7 +419,8 @@ impl CodexSessionActor {
             return;
         }
         let prepared =
-            prepare_turn_local_images(Path::new(&self.spec.cwd), &request.attachments).await;
+            prepare_turn_local_images(self.spec.attachments_root_path(), &request.attachments)
+                .await;
         let input = build_turn_input(&request.prompt, prepared);
         let Some((true, false, codex_turn_id)) = self.active_turn.as_ref().map(|turn| {
             (

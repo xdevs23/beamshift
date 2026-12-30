@@ -292,6 +292,7 @@ pub(super) fn build_isolated_title_session_spec(
         harness: request.harness.clone(),
         cwd: format!("{scratch_root}/work"),
         session_dir: format!("{scratch_root}/session"),
+        attachments_root: None,
         resume_session_id: None,
         fork_on_resume: false,
         model: request.model.clone(),

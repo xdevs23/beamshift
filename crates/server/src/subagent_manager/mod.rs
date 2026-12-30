@@ -3395,6 +3395,7 @@ fn build_subagent_start_spec(input: SubagentStartSpecInput<'_>) -> StartSessionS
         harness: input.config.harness.clone(),
         cwd: input.prepared.cwd,
         session_dir: input.prepared.session_dir,
+        attachments_root: None,
         resume_session_id: None,
         fork_on_resume: false,
         model: input.config.model.clone(),

@@ -5,7 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::future::Future;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::string::FromUtf8Error;
 use std::sync::Arc;
@@ -209,6 +209,7 @@ pub struct SessionStartSpec {
     pub harness: HarnessId,
     pub cwd: String,
     pub session_dir: String,
+    pub attachments_root: Option<String>,
     pub resume_session_id: Option<String>,
     pub fork_on_resume: bool,
     pub model: String,
@@ -220,6 +221,14 @@ pub struct SessionStartSpec {
 }
 
 impl SessionStartSpec {
+    #[must_use]
+    pub fn attachments_root_path(&self) -> &Path {
+        match self.attachments_root.as_deref() {
+            Some(raw) if !raw.is_empty() => Path::new(raw),
+            _ => Path::new(&self.cwd),
+        }
+    }
+
     pub fn effective_beamshift_mcp_config_path(&self) -> Result<Option<&str>, DriverError> {
         if self.tool_policy.disable_tools {
             Ok(None)
@@ -493,5 +502,44 @@ pub trait HarnessDriver: Send + Sync {
 pub fn reply_oneshot<T>(reply: oneshot::Sender<T>, value: T) {
     if reply.send(value).is_err() {
         warn!("caller dropped session command reply channel");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use beamshift_contracts::{HarnessId, InvalidHarnessId, ReasoningEffortLevel};
+
+    use super::SessionStartSpec;
+
+    #[test]
+    fn attachments_root_path_uses_explicit_root_when_non_empty_and_falls_back_to_cwd()
+    -> Result<(), InvalidHarnessId> {
+        let mut spec = SessionStartSpec {
+            harness: HarnessId::parse("agy")?,
+            cwd: String::from("/project/checkout"),
+            session_dir: String::from("/sessions"),
+            attachments_root: Some(String::from("/workspaces/conv-42")),
+            resume_session_id: None,
+            fork_on_resume: false,
+            model: String::from("model"),
+            reasoning_effort: ReasoningEffortLevel::Medium,
+            system_prompt_append: None,
+            mcp_config_path: None,
+            beamshift_mcp_config_path: None,
+            tool_policy: crate::SessionToolPolicy::default(),
+        };
+        assert_eq!(
+            spec.attachments_root_path(),
+            Path::new("/workspaces/conv-42")
+        );
+
+        spec.attachments_root = Some(String::new());
+        assert_eq!(spec.attachments_root_path(), Path::new("/project/checkout"));
+
+        spec.attachments_root = None;
+        assert_eq!(spec.attachments_root_path(), Path::new("/project/checkout"));
+        Ok(())
     }
 }

@@ -197,6 +197,7 @@ fn default_session_spec(
         harness: HarnessId::parse("codex")?,
         cwd: ws.root.to_string_lossy().into_owned(),
         session_dir: ws.root.to_string_lossy().into_owned(),
+        attachments_root: None,
         resume_session_id,
         fork_on_resume: false,
         model: "gpt-6.1-sol".to_owned(),

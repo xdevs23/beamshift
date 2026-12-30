@@ -2381,6 +2381,7 @@ async fn start_agy_session_with_brain_dir(
         events.record_model_aliases(handshake.observed_aliases);
     }
 
+    let attachments_root = spec.attachments_root_path().to_path_buf();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let transcript_watcher =
         TranscriptWatcher::new(transcript_brain_dir.as_deref(), &handshake.session_id);
@@ -2398,6 +2399,7 @@ async fn start_agy_session_with_brain_dir(
         events,
         harness: spec.harness,
         cwd: spec.cwd,
+        attachments_root,
         session_id: handshake.session_id.clone(),
         known_commands: handshake.commands.clone(),
         supports_image_prompt: handshake.supports_image_prompt,
@@ -3012,6 +3014,7 @@ struct AgySessionActor {
     events: Arc<dyn TurnEventSink>,
     harness: HarnessId,
     cwd: String,
+    attachments_root: PathBuf,
     session_id: String,
     known_commands: Vec<SlashCommandDescriptor>,
     supports_image_prompt: bool,
@@ -3630,7 +3633,7 @@ impl AgySessionActor {
             .await?;
 
         let prepared = prepare_turn_attachments(
-            Path::new(&self.cwd),
+            &self.attachments_root,
             &request.attachments,
             self.supports_image_prompt,
         )
@@ -3663,7 +3666,7 @@ impl AgySessionActor {
         }
         self.cancel_pending_transcript_check();
         let prepared = prepare_turn_attachments(
-            Path::new(&self.cwd),
+            &self.attachments_root,
             &request.attachments,
             self.supports_image_prompt,
         )
@@ -5235,24 +5238,8 @@ mod tests {
         use std::sync::Arc;
 
         use beamshift_contracts::ReasoningEffortLevel;
-        use beamshift_harness::{
-            DriverTurnEvent, ImagePromptSupport, SessionStartSpec, TurnEventSink,
-        };
+        use beamshift_harness::{ImagePromptSupport, SessionStartSpec, TurnEventSink};
         use tokio::sync::mpsc;
-
-        struct AgyTestSink(mpsc::UnboundedSender<DriverTurnEvent>);
-
-        impl TurnEventSink for AgyTestSink {
-            fn emit(&self, event: DriverTurnEvent) {
-                if self.0.send(event).is_err() {
-                    tracing::debug!("agy test sink receiver closed");
-                }
-            }
-
-            fn update_commands(&self, commands: Vec<SlashCommandDescriptor>) {
-                tracing::debug!(count = commands.len(), "agy test sink updated commands");
-            }
-        }
 
         let dir = std::env::temp_dir().join(format!("beamshift-agy-env-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir)?;
@@ -5297,11 +5284,12 @@ done
         )?;
 
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let sink: Arc<dyn TurnEventSink> = Arc::new(AgyTestSink(tx));
+        let sink: Arc<dyn TurnEventSink> = Arc::new(RecordingSink(tx));
         let spec = SessionStartSpec {
             harness: HarnessId::parse("agy")?,
             cwd: dir.to_string_lossy().into_owned(),
             session_dir: dir.to_string_lossy().into_owned(),
+            attachments_root: None,
             resume_session_id: None,
             fork_on_resume: false,
             model: String::from("gemini-test"),
@@ -5532,6 +5520,7 @@ done
             harness: HarnessId::parse("agy")?,
             cwd: dir.to_string_lossy().into_owned(),
             session_dir: dir.to_string_lossy().into_owned(),
+            attachments_root: None,
             resume_session_id: Some(String::from("agy-orig-1")),
             fork_on_resume: true,
             model: String::from("gemini-test"),
@@ -6041,6 +6030,7 @@ done
             harness: HarnessId::parse("agy")?,
             cwd: dir.to_string_lossy().into_owned(),
             session_dir: dir.to_string_lossy().into_owned(),
+            attachments_root: None,
             resume_session_id: None,
             fork_on_resume: false,
             model: String::from("gemini-test"),
@@ -6284,6 +6274,7 @@ done
             harness: HarnessId::parse("agy")?,
             cwd: dir.to_string_lossy().into_owned(),
             session_dir: dir.to_string_lossy().into_owned(),
+            attachments_root: None,
             resume_session_id: None,
             fork_on_resume: false,
             model: String::from("gemini-test"),
@@ -6495,6 +6486,7 @@ done
             harness: HarnessId::parse("agy")?,
             cwd: dir.to_string_lossy().into_owned(),
             session_dir: dir.to_string_lossy().into_owned(),
+            attachments_root: None,
             resume_session_id: resume_id,
             fork_on_resume: false,
             model: String::from("gemini-test"),
@@ -9023,6 +9015,221 @@ done
 
         started.handle.close().await?;
         fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    fn write_fake_agy_attachments_root_script(
+        script: &Path,
+        wire_log: &Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        write_executable_test_script(
+            script,
+            &format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"agentCapabilities":{{"promptCapabilities":{{"image":true}}}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy-att-1","configOptions":[]}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*'initial-check"'*)
+      first_prompt_id="$id"
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-att-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"working "}}}}}}}}'
+      ;;
+    *'"method":"session/prompt"'*'steer-check"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"cancelled"}}}}\n' "$first_prompt_id"
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-att-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"done"}}}}}}}}'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+                wire_log.display()
+            ),
+        )?;
+        Ok(())
+    }
+
+    fn assert_agy_prompt_inlined_and_rejected(
+        req: &serde_json::Value,
+        expected_bytes: &[u8],
+        inlined_name: &str,
+        prompt_text: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let blocks = req["params"]["prompt"]
+            .as_array()
+            .ok_or("prompt blocks missing")?;
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "image");
+        assert_eq!(blocks[0]["mimeType"], "image/png");
+        assert_eq!(blocks[0]["data"], STANDARD.encode(expected_bytes));
+        assert_eq!(blocks[1]["type"], "text");
+        let text = blocks[1]["text"].as_str().ok_or("text block missing")?;
+        assert!(!text.contains(inlined_name));
+        assert!(text.contains("cwd-only.png"));
+        assert!(text.ends_with(prompt_text));
+        Ok(())
+    }
+
+    struct AgySeparateAttachmentsFixture {
+        root: PathBuf,
+        project_cwd: PathBuf,
+        workspace_root: PathBuf,
+        turn_png: &'static [u8],
+        steer_png: &'static [u8],
+        turn_att: beamshift_agent_protocol::TurnAttachment,
+        steer_att: beamshift_agent_protocol::TurnAttachment,
+        cwd_att: beamshift_agent_protocol::TurnAttachment,
+        wire_log: PathBuf,
+        script: PathBuf,
+    }
+
+    impl AgySeparateAttachmentsFixture {
+        fn create() -> Result<Self, Box<dyn std::error::Error>> {
+            use beamshift_agent_protocol::TurnAttachment;
+
+            let root = std::env::temp_dir()
+                .join(format!("beamshift-agy-attachments-root-{}", Uuid::new_v4()));
+            let project_cwd = root.join("project-checkout");
+            let workspace_root = root.join("manager-workspace");
+            fs::create_dir_all(project_cwd.join("attachments"))?;
+            fs::create_dir_all(workspace_root.join("attachments"))?;
+
+            let turn_png = b"\x89PNG\r\n\x1a\nturn-image-payload";
+            let steer_png = b"\x89PNG\r\n\x1a\nsteer-image-payload";
+            let cwd_png = b"\x89PNG\r\n\x1a\ncwd-secret-payload";
+            let turn_path = workspace_root.join("attachments/turn-shot.png");
+            let steer_path = workspace_root.join("attachments/steer-shot.png");
+            let cwd_path = project_cwd.join("attachments/cwd-only.png");
+            fs::write(&turn_path, turn_png)?;
+            fs::write(&steer_path, steer_png)?;
+            fs::write(&cwd_path, cwd_png)?;
+
+            let wire_log = root.join("wire.log");
+            let script = root.join("fake-agy-attachments");
+            write_fake_agy_attachments_root_script(&script, &wire_log)?;
+
+            let make_png = |path: &Path, name: &str, bytes: &[u8]| TurnAttachment {
+                path: path.to_string_lossy().into_owned(),
+                display_name: name.to_owned(),
+                media_type: String::from("image/png"),
+                size_bytes: u64::try_from(bytes.len()).unwrap_or(0),
+            };
+            Ok(Self {
+                turn_att: make_png(&turn_path, "turn-shot.png", turn_png),
+                steer_att: make_png(&steer_path, "steer-shot.png", steer_png),
+                cwd_att: make_png(&cwd_path, "cwd-only.png", cwd_png),
+                root,
+                project_cwd,
+                workspace_root,
+                turn_png,
+                steer_png,
+                wire_log,
+                script,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn run_turn_and_steer_inline_images_from_separate_attachments_root_and_reject_cwd_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use beamshift_agent_protocol::HarnessTurnEvent;
+        use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
+        use beamshift_harness::{
+            ImagePromptSupport, SessionStartSpec, SteerTurnRequest, TurnEventSink, TurnRequest,
+        };
+        use tokio::sync::mpsc;
+
+        let fixture = AgySeparateAttachmentsFixture::create()?;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(RecordingSink(tx));
+        let spec = SessionStartSpec {
+            harness: HarnessId::parse("agy")?,
+            cwd: fixture.project_cwd.to_string_lossy().into_owned(),
+            session_dir: fixture.workspace_root.to_string_lossy().into_owned(),
+            attachments_root: Some(fixture.workspace_root.to_string_lossy().into_owned()),
+            resume_session_id: None,
+            fork_on_resume: false,
+            model: String::from("gemini-test"),
+            reasoning_effort: ReasoningEffortLevel::Medium,
+            system_prompt_append: None,
+            mcp_config_path: None,
+            beamshift_mcp_config_path: None,
+            tool_policy: beamshift_harness::SessionToolPolicy::default(),
+        };
+        let started = super::start_agy_session(
+            spec,
+            fixture.script.into_os_string(),
+            sink,
+            ImagePromptSupport::Negotiated,
+        )
+        .await?;
+
+        started
+            .handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("t-att-1"),
+                prompt: String::from("initial-check"),
+                attachments: vec![fixture.turn_att, fixture.cwd_att.clone()],
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+        assert!(matches!(
+            rx.recv().await.ok_or("missing text start")?.event,
+            HarnessTurnEvent::TextStart { .. }
+        ));
+        assert!(matches!(
+            rx.recv().await.ok_or("missing text delta")?.event,
+            HarnessTurnEvent::TextDelta { .. }
+        ));
+        assert_eq!(
+            started
+                .handle
+                .steer_turn(SteerTurnRequest {
+                    turn_id: String::from("t-att-1"),
+                    prompt: String::from("steer-check"),
+                    attachments: vec![fixture.steer_att, fixture.cwd_att],
+                })
+                .await?,
+            None
+        );
+        let events = collect_agy_turn_events(&mut rx).await;
+        assert_eq!(
+            events.last(),
+            Some(&HarnessTurnEvent::TurnCompleted { cancelled: false })
+        );
+        started.handle.close().await?;
+
+        let wire = fs::read_to_string(&fixture.wire_log)?;
+        fs::remove_dir_all(&fixture.root)?;
+        let prompt_reqs: Vec<serde_json::Value> = wire
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|val| val["method"] == "session/prompt")
+            .collect();
+        assert_eq!(prompt_reqs.len(), 2);
+        assert_agy_prompt_inlined_and_rejected(
+            &prompt_reqs[0],
+            fixture.turn_png,
+            "turn-shot.png",
+            "initial-check",
+        )?;
+        assert_agy_prompt_inlined_and_rejected(
+            &prompt_reqs[1],
+            fixture.steer_png,
+            "steer-shot.png",
+            "steer-check",
+        )?;
         Ok(())
     }
 }

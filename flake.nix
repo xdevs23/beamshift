@@ -549,8 +549,26 @@
           }
           python3 -c '
 import sys
-from fontTools.ttLib import TTFont
+from fontTools.ttLib import TTFont, newTable
+from fontTools.ttLib.tables import ttProgram
 font = TTFont(sys.argv[1])
+if "gasp" not in font:
+    gasp = newTable("gasp")
+    gasp.gaspRange = {0xFFFF: 0x000F}
+    font["gasp"] = gasp
+if "prep" not in font:
+    prep = newTable("prep")
+    prep.program = ttProgram.Program()
+    prep.program.fromAssembly([
+        "PUSHW[ ]",
+        "511",
+        "SCANCTRL[ ]",
+        "PUSHB[ ]",
+        "4",
+        "SCANTYPE[ ]",
+    ])
+    font["prep"] = prep
+    font["maxp"].maxStackElements = max(font["maxp"].maxStackElements, 1)
 font.flavor = "woff2"
 font.save(sys.argv[2])
 ' "${pkgs.mona-sans}/share/fonts/truetype/MonaSansVF[wdth,opsz,wght].ttf" "$out/MonaSans.woff2"

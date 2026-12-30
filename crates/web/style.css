@@ -6,7 +6,7 @@
 
 @font-face {
   font-family: "Mona Sans";
-  src: local("Mona Sans"), url("/assets/fonts/MonaSans.woff2") format("woff2");
+  src: url("/assets/fonts/MonaSans.woff2") format("woff2");
   font-weight: 200 900;
   font-stretch: 75% 125%;
   font-display: swap;

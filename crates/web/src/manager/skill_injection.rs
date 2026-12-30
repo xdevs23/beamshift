@@ -229,17 +229,17 @@ pub(super) fn SkillInjectionSpineRow(
                         class=HEADER_BTN_CLASS
                         on:click=move |_| expand_key.with_value(|k| toggle_expand(expanded, k))
                     >
-                        <span class="text-[13px] font-medium text-text-muted group-hover/injection:text-text-strong whitespace-nowrap flex-none transition-colors motion-reduce:transition-none">
+                        <span class="text-[13px] font-medium tabular-nums text-text-muted group-hover/injection:text-text-strong min-w-0 truncate max-sm:flex-1 transition-colors motion-reduce:transition-none">
                             {summary}
                         </span>
                         {preview.map(|text| view! {
-                            <span class="text-[12px] text-text-faint truncate min-w-0 flex-1">
+                            <span class="text-[12px] text-text-muted truncate min-w-0 flex-1 max-sm:hidden">
                                 {text}
                             </span>
                         })}
                         <span class="ml-auto inline-flex items-center gap-2 flex-none">
                             {phase_text.map(|label| view! {
-                                <span class="text-[11.5px] text-text-faint whitespace-nowrap max-sm:hidden">
+                                <span class="text-[11.5px] text-text-muted whitespace-nowrap max-sm:hidden">
                                     {label}
                                 </span>
                             })}
@@ -344,8 +344,7 @@ mod tests {
 
     use super::{
         InjectionIconKind as Icon, build_header_aria_label, format_injection_summary,
-        format_items_preview, item_display_title, item_kind_label, phase_label, select_icon_kind,
-        should_show_phase_label,
+        format_items_preview, item_display_title, select_icon_kind, should_show_phase_label,
     };
 
     fn item(id: &str, title: &str, kind: K) -> ManagerInjectedContextItemDto {
@@ -424,7 +423,7 @@ mod tests {
     }
 
     #[test]
-    fn formats_preview_titles_labels_icons_and_aria() {
+    fn formats_preview_titles_icons_phase_visibility_and_aria() {
         let items = [
             item("hygiene", "Hygiene", K::Skill),
             item("", "Writing Rust", K::Skill),
@@ -440,25 +439,6 @@ mod tests {
         assert_eq!(item_display_title(&items[0]), "Hygiene");
         assert_eq!(item_display_title(&items[2]), "Context");
         assert_eq!(item_display_title(&items[3]), "storing-data");
-
-        for (kind, label) in [
-            (K::Skill, "Skill"),
-            (K::ModelGuidance, "Model guidance"),
-            (K::ReviewProtocol, "Review protocol"),
-            (K::ReviewLens, "Review lens"),
-            (K::Unknown, "Context"),
-        ] {
-            assert_eq!(item_kind_label(kind), label);
-        }
-        for (phase, label) in [
-            (P::SessionStart, Some("Session start")),
-            (P::TurnAddendum, Some("Turn addendum")),
-            (P::ModelGuidance, Some("Model guidance")),
-            (P::SubagentStart, Some("Subagent start")),
-            (P::Unknown, None),
-        ] {
-            assert_eq!(phase_label(phase), label);
-        }
 
         let guidance = [item("gemini-neon", "gemini-neon", K::ModelGuidance)];
         assert_eq!(

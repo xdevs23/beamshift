@@ -270,6 +270,7 @@ pub struct UrlOverlays {
     pub import: Option<UrlImportOverlay>,
     pub transfer: Option<UrlTransferOverlay>,
     pub subagent_id: Option<i64>,
+    pub subagent_expanded_keys: Vec<ExpandKey>,
     pub draft: Option<UrlDraftOverlay>,
     pub sidepane: UrlSidepaneOverlay,
     pub switcher: Option<SwitcherDialog>,
@@ -280,6 +281,15 @@ pub struct UrlOverlays {
     pub board_view: UrlBoardView,
     pub dashboard: UrlDashboardView,
     pub supervision: UrlSupervisionView,
+}
+
+impl UrlOverlays {
+    pub fn set_subagent_id(&mut self, next: Option<i64>) {
+        if self.subagent_id != next {
+            self.subagent_expanded_keys.clear();
+        }
+        self.subagent_id = next;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -937,6 +947,7 @@ impl UrlState {
 
     pub fn clear_chat_thread_overlays(&mut self) {
         self.overlays.subagent_id = None;
+        self.overlays.subagent_expanded_keys.clear();
         self.overlays.activity = UrlActivityOverlay::default();
         self.overlays.expanded_keys.clear();
     }
@@ -1000,6 +1011,8 @@ impl UrlState {
         }
         if !self.is_chat_surface() {
             self.clear_chat_thread_overlays();
+        } else if self.overlays.subagent_id.is_none() {
+            self.overlays.subagent_expanded_keys.clear();
         }
     }
 

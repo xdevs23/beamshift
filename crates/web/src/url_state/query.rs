@@ -101,14 +101,24 @@ pub(super) fn parse_query(raw_query: &str, active_project_id: Option<&str>) -> U
         }
     }
 
+    let subagent_id = raw_params
+        .get("subagent")
+        .and_then(|v| decode_query_component(v).parse::<i64>().ok());
+    let subagent_expanded_keys = if subagent_id.is_some() {
+        raw_params
+            .get("sexp")
+            .map_or_else(Vec::new, |v| parse_expanded_keys(v))
+    } else {
+        Vec::new()
+    };
+
     UrlOverlays {
         settings: raw_params.get("settings").and_then(|v| parse_settings(v)),
         git: parse_git(&raw_params),
         import: parse_import(&raw_params),
         transfer: parse_transfer(&raw_params),
-        subagent_id: raw_params
-            .get("subagent")
-            .and_then(|v| decode_query_component(v).parse::<i64>().ok()),
+        subagent_id,
+        subagent_expanded_keys,
         draft: raw_params
             .get("draft")
             .and_then(|v| parse_draft(v, active_project_id)),
@@ -165,6 +175,12 @@ fn serialize_chat_overlays(state: &UrlState, params: &mut Vec<(&'static str, Str
     }
     if let Some(subagent_id) = overlays.subagent_id {
         params.push(("subagent", subagent_id.to_string()));
+        if !overlays.subagent_expanded_keys.is_empty() {
+            let encoded = serialize_expanded_keys(&overlays.subagent_expanded_keys);
+            if !encoded.is_empty() {
+                params.push(("sexp", encoded));
+            }
+        }
     }
 }
 

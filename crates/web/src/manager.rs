@@ -1051,7 +1051,7 @@ impl ActionCtx {
             self.url_state,
             set_url_state,
             |state| state.overlays.subagent_id,
-            |state, next| state.overlays.subagent_id = next,
+            |state, next| state.overlays.set_subagent_id(next),
         );
     }
 
@@ -1823,6 +1823,8 @@ fn ChatSessionView(
     });
     let subagent_drawer_ctx = SubagentDrawerCtx {
         role,
+        url_state,
+        set_url_state,
         inspected_id: ctx.inspected_subagent_id,
         detail: ctx.inspected_subagent_detail,
         project_id: ctx.thread.project_id,

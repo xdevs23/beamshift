@@ -12,12 +12,15 @@ use wasm_bindgen_futures::spawn_local;
 use crate::api;
 use crate::chat_role::ChatSurfaceRole;
 use crate::manager::spine::{BranchIntoDraftRequest, SpineCallbacks, SpineUiState};
+use crate::url_state::UrlState;
 
 use super::find_subagent_by_id;
 
 #[derive(Clone, Copy)]
 pub struct SubagentDrawerCtx {
     pub role: ChatSurfaceRole,
+    pub url_state: ReadSignal<UrlState>,
+    pub set_url_state: WriteSignal<UrlState>,
     pub inspected_id: RwSignal<Option<i64>>,
     pub detail: RwSignal<Option<ManagerSubagentDetailResponse>>,
     pub project_id: Memo<String>,
@@ -250,7 +253,8 @@ pub(super) fn setup_drawer_effects(ctx: SubagentDrawerCtx, signals: DetailSignal
                 signals.detail.set(None);
                 signals.set_error.set(None);
                 signals.set_loading.set(true);
-                signals.spine_ui.reset();
+                signals.spine_ui.editing.set(None);
+                signals.spine_ui.fork_menu_block.set(None);
             } else {
                 let needs_fetch = signals.detail.with_untracked(|cur| {
                     should_refetch_open_subagent(cur.as_ref(), live_summary.as_ref())

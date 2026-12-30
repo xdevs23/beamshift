@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::HashSet;
+
 use leptos::html;
 use leptos::prelude::*;
 
@@ -11,7 +13,9 @@ use crate::manager::spine::SpineUiState;
 use crate::manager::thread_scroll::{
     ThreadViewport, observe_thread_resize, scroll_element_to_bottom,
 };
+use crate::manager::tool_view::ExpandKey;
 use crate::styles::{GLASS_SHEET, RimTone};
+use crate::url_state::{normalize_expanded_keys, sync_hash_set_with_url};
 
 use super::drawer_sections::{
     DrawerChildSubagents, DrawerFailureBanner, DrawerHeader, DrawerSubmittedResult,
@@ -133,12 +137,46 @@ fn DrawerScrollableBody(
     }
 }
 
+fn init_drawer_spine_ui(ctx: SubagentDrawerCtx) -> SpineUiState {
+    let spine_ui = SpineUiState::new();
+    let initial_expanded: HashSet<ExpandKey> = ctx.url_state.with_untracked(|state| {
+        if state.overlays.subagent_id.is_some() {
+            state
+                .overlays
+                .subagent_expanded_keys
+                .iter()
+                .cloned()
+                .collect()
+        } else {
+            HashSet::new()
+        }
+    });
+    if !initial_expanded.is_empty() {
+        spine_ui.expanded.set(initial_expanded);
+    }
+    sync_hash_set_with_url(
+        spine_ui.expanded,
+        ctx.url_state,
+        ctx.set_url_state,
+        |state| state.overlays.subagent_expanded_keys.clone(),
+        |state, next| {
+            if state.overlays.subagent_id.is_some() {
+                state.overlays.subagent_expanded_keys = next;
+            } else {
+                state.overlays.subagent_expanded_keys.clear();
+            }
+        },
+        normalize_expanded_keys,
+    );
+    spine_ui
+}
+
 #[component]
 pub fn SubagentInspectDrawer(ctx: SubagentDrawerCtx) -> impl IntoView {
     let (loading, set_loading) = signal(false);
     let (error, set_error) = signal(Option::<String>::None);
     let loader_state = StoredValue::new(DrawerLoaderState::new());
-    let spine_ui = SpineUiState::new();
+    let spine_ui = init_drawer_spine_ui(ctx);
     let dialog_ref = NodeRef::<html::Aside>::new();
     let close_btn_ref = NodeRef::<html::Button>::new();
     let signals = DetailSignals {

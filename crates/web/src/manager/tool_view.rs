@@ -1044,9 +1044,9 @@ pub fn working_spine_dot_node(
 
 pub const fn rotating_chevron_class(open: bool) -> &'static str {
     if open {
-        "inline-flex rotate-90 transition-transform text-text-muted flex-none"
+        "inline-flex rotate-90 transition-transform motion-reduce:transition-none text-text-muted flex-none"
     } else {
-        "inline-flex transition-transform text-text-muted flex-none"
+        "inline-flex transition-transform motion-reduce:transition-none text-text-muted flex-none"
     }
 }
 

@@ -733,3 +733,71 @@ fn scratch_chat_urls_round_trip_and_preserve_scratch_terminal_tabs() {
     assert_eq!(nav.overlays.import, None);
     assert_eq!(nav.to_url(), "/scratch/chat/88");
 }
+
+#[test]
+fn subagent_drawer_expanded_keys_round_trip_and_scope_to_open_subagent() {
+    let mut state = UrlState::parse_url("/p/beamshift/chat/58");
+    state.overlays.subagent_id = Some(91);
+    let keys = HashSet::from([
+        ExpandKey::SkillInjection(404),
+        ExpandKey::Tool(ToolStableId::Block(17)),
+    ]);
+    state.overlays.subagent_expanded_keys = normalize_expanded_keys(&keys);
+
+    let encoded = state.to_url();
+    assert_eq!(
+        encoded,
+        "/p/beamshift/chat/58?sexp=I:404,T:b:17&subagent=91"
+    );
+
+    let reparsed = UrlState::parse_url(&encoded);
+    assert_eq!(reparsed, state);
+    assert_eq!(
+        reparsed.overlays.subagent_expanded_keys,
+        vec![
+            ExpandKey::SkillInjection(404),
+            ExpandKey::Tool(ToolStableId::Block(17)),
+        ]
+    );
+
+    let direct_skill = UrlState::parse_url("/p/beamshift/sessions/chat/12?subagent=7&sexp=I:88");
+    assert_eq!(direct_skill.overlays.subagent_id, Some(7));
+    assert_eq!(
+        direct_skill.overlays.subagent_expanded_keys,
+        vec![ExpandKey::SkillInjection(88)]
+    );
+    assert_eq!(
+        direct_skill.to_url(),
+        "/p/beamshift/sessions/chat/12?sexp=I:88&subagent=7"
+    );
+
+    let orphan = UrlState::parse_url("/p/beamshift/chat/58?sexp=I:88");
+    assert_eq!(orphan.overlays.subagent_id, None);
+    assert!(orphan.overlays.subagent_expanded_keys.is_empty());
+    assert_eq!(orphan.to_url(), "/p/beamshift/chat/58");
+
+    let board = UrlState::parse_url("/p/beamshift/board?subagent=7&sexp=I:88");
+    assert_eq!(board.overlays.subagent_id, None);
+    assert!(board.overlays.subagent_expanded_keys.is_empty());
+    assert_eq!(board.to_url(), "/p/beamshift/board");
+
+    let mut switching = reparsed;
+    switching.overlays.set_subagent_id(Some(91));
+    assert_eq!(switching.overlays.subagent_expanded_keys.len(), 2);
+
+    switching.overlays.set_subagent_id(Some(92));
+    assert_eq!(switching.overlays.subagent_id, Some(92));
+    assert!(switching.overlays.subagent_expanded_keys.is_empty());
+    assert_eq!(switching.to_url(), "/p/beamshift/chat/58?subagent=92");
+
+    switching.overlays.subagent_expanded_keys = vec![ExpandKey::SkillInjection(505)];
+    switching.overlays.set_subagent_id(None);
+    assert_eq!(switching.overlays.subagent_id, None);
+    assert!(switching.overlays.subagent_expanded_keys.is_empty());
+    assert_eq!(switching.to_url(), "/p/beamshift/chat/58");
+
+    let mut stage_leave = UrlState::parse_url("/p/beamshift/chat/58?subagent=91&sexp=I:404");
+    stage_leave.enter_project_stage(String::from("beamshift"), Stage::Board);
+    assert_eq!(stage_leave.overlays.subagent_id, None);
+    assert!(stage_leave.overlays.subagent_expanded_keys.is_empty());
+}

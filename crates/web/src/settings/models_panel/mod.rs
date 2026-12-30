@@ -28,7 +28,9 @@ pub(super) fn ModelsPanel(ctx: SettingsCtx) -> impl IntoView {
     state.setup_loader();
     state.register_escape_handler();
 
-    let busy = Signal::derive(move || state.loading().get() || state.mutating().get());
+    let busy = Signal::derive(move || {
+        state.loading().get() || state.mutating().get() || state.catalog_refreshing().get()
+    });
     let enabled_count = Memo::new(move |_| state.models().with(|list| count_enabled_models(list)));
     let total_count = Memo::new(move |_| state.models().with(Vec::len));
     let filtered_models = Memo::new(move |_| {

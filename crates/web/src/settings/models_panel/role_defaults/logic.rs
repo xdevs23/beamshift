@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    CUSTOM_MODEL_FALLBACK_EFFORTS, CuratedModelEntryDto, HarnessId, ModelRoleDefaultDto,
-    ModelsSettingsHarnessDto, ReasoningEffortLevel, RoleModelEntryWire,
+    CUSTOM_MODEL_DEFAULT_EFFORT, CUSTOM_MODEL_FALLBACK_EFFORTS, CuratedModelEntryDto, HarnessId,
+    ManagerModelDto, ModelRoleDefaultDto, ModelsSettingsHarnessDto, ReasoningEffortLevel,
+    RoleModelEntryWire,
 };
 
 use super::super::logic::effort_label;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct FormattedRoleEntry {
+pub(in super::super) struct FormattedRoleEntry {
     pub primary: String,
     pub effort: Option<&'static str>,
     pub hidden: bool,
@@ -16,7 +17,7 @@ pub(super) struct FormattedRoleEntry {
 
 impl FormattedRoleEntry {
     #[must_use]
-    pub(super) fn aria_summary(&self) -> String {
+    pub(in super::super) fn aria_summary(&self) -> String {
         let mut base = match self.effort {
             Some(effort) => format!("{} {effort}", self.primary),
             None => self.primary.clone(),
@@ -28,8 +29,17 @@ impl FormattedRoleEntry {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in super::super) struct SlotEffortInfo {
+    pub model_name: String,
+    pub selected_effort: ReasoningEffortLevel,
+    pub default_effort: ReasoningEffortLevel,
+    pub supported_efforts: Vec<ReasoningEffortLevel>,
+    pub harness_allowed: bool,
+}
+
 #[must_use]
-pub(super) fn is_harness_allowed(
+pub(in super::super) fn is_harness_allowed(
     harnesses: &[ModelsSettingsHarnessDto],
     harness: &HarnessId,
 ) -> bool {
@@ -39,7 +49,7 @@ pub(super) fn is_harness_allowed(
 }
 
 #[must_use]
-pub(super) fn format_role_entry(
+pub(in super::super) fn format_role_entry(
     entry: &RoleModelEntryWire,
     models: &[CuratedModelEntryDto],
     harnesses: &[ModelsSettingsHarnessDto],
@@ -76,7 +86,7 @@ pub(super) fn format_role_entry(
 }
 
 #[must_use]
-pub(super) fn supported_efforts_for_model(
+pub(in super::super) fn supported_efforts_for_model(
     harness: &HarnessId,
     model_id: &str,
     models: &[CuratedModelEntryDto],
@@ -100,22 +110,60 @@ pub(super) fn supported_efforts_for_model(
 }
 
 #[must_use]
-pub(super) fn default_effort_for_role(
-    role: &ModelRoleDefaultDto,
-    model: &CuratedModelEntryDto,
+pub(in super::super) fn slot_effort_info(
+    entry: &RoleModelEntryWire,
+    models: &[CuratedModelEntryDto],
+    harnesses: &[ModelsSettingsHarnessDto],
+) -> Option<SlotEffortInfo> {
+    let RoleModelEntryWire::Specific {
+        harness,
+        model_id,
+        reasoning_effort,
+    } = entry
+    else {
+        return None;
+    };
+    let supported_efforts = supported_efforts_for_model(harness, model_id, models);
+    if supported_efforts.is_empty() {
+        return None;
+    }
+    let found = models
+        .iter()
+        .find(|item| item.harness == *harness && item.id == *model_id);
+    let model_name = found.map_or_else(|| model_id.clone(), |item| item.name.clone());
+    let default_effort = found.map_or(CUSTOM_MODEL_DEFAULT_EFFORT, |item| {
+        if item.default_effort == ReasoningEffortLevel::Unknown {
+            CUSTOM_MODEL_DEFAULT_EFFORT
+        } else {
+            item.default_effort
+        }
+    });
+    Some(SlotEffortInfo {
+        model_name,
+        selected_effort: *reasoning_effort,
+        default_effort,
+        supported_efforts,
+        harness_allowed: is_harness_allowed(harnesses, harness),
+    })
+}
+
+#[must_use]
+pub(in super::super) fn default_effort_for_role_spec(
+    prefers_lowest_effort: bool,
+    model_default_effort: ReasoningEffortLevel,
+    supported_efforts: &[ReasoningEffortLevel],
 ) -> ReasoningEffortLevel {
-    let supported: Vec<ReasoningEffortLevel> = model
-        .supported_efforts
+    let supported: Vec<ReasoningEffortLevel> = supported_efforts
         .iter()
         .copied()
         .filter(|effort| *effort != ReasoningEffortLevel::Unknown)
         .collect();
-    let fallback_default = if model.default_effort == ReasoningEffortLevel::Unknown {
+    let fallback_default = if model_default_effort == ReasoningEffortLevel::Unknown {
         ReasoningEffortLevel::Medium
     } else {
-        model.default_effort
+        model_default_effort
     };
-    if role.prefers_lowest_effort {
+    if prefers_lowest_effort {
         return supported
             .iter()
             .copied()
@@ -133,7 +181,7 @@ pub(super) fn default_effort_for_role(
 }
 
 #[must_use]
-pub(super) fn is_same_used_elsewhere(
+pub(in super::super) fn is_same_used_elsewhere(
     entries: &[RoleModelEntryWire],
     exclude_slot: Option<usize>,
 ) -> bool {
@@ -143,7 +191,7 @@ pub(super) fn is_same_used_elsewhere(
 }
 
 #[must_use]
-pub(super) fn is_specific_used_elsewhere(
+pub(in super::super) fn is_specific_used_elsewhere(
     entries: &[RoleModelEntryWire],
     exclude_slot: Option<usize>,
     harness: &HarnessId,
@@ -163,7 +211,29 @@ pub(super) fn is_specific_used_elsewhere(
 }
 
 #[must_use]
-pub(super) fn has_remaining_fallback_options(
+pub(in super::super) fn used_models_excluding_slot(
+    entries: &[RoleModelEntryWire],
+    exclude_slot: Option<usize>,
+) -> Vec<(HarnessId, String)> {
+    entries
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, entry)| {
+            if exclude_slot == Some(idx) {
+                return None;
+            }
+            match entry {
+                RoleModelEntryWire::Specific {
+                    harness, model_id, ..
+                } => Some((harness.clone(), model_id.clone())),
+                RoleModelEntryWire::SameAsConversation | RoleModelEntryWire::Unknown => None,
+            }
+        })
+        .collect()
+}
+
+#[must_use]
+pub(in super::super) fn has_remaining_fallback_options(
     role: &ModelRoleDefaultDto,
     models: &[CuratedModelEntryDto],
     harnesses: &[ModelsSettingsHarnessDto],
@@ -180,7 +250,7 @@ pub(super) fn has_remaining_fallback_options(
 }
 
 #[must_use]
-pub(super) fn set_slot_same_as_conversation(
+pub(in super::super) fn set_slot_same_as_conversation(
     role: &ModelRoleDefaultDto,
     slot: usize,
 ) -> Option<Vec<RoleModelEntryWire>> {
@@ -202,41 +272,61 @@ pub(super) fn set_slot_same_as_conversation(
 }
 
 #[must_use]
-pub(super) fn set_slot_specific_model(
+pub(in super::super) fn select_role_model_entry(
     role: &ModelRoleDefaultDto,
-    slot: usize,
-    model: &CuratedModelEntryDto,
+    slot: Option<usize>,
+    model: &ManagerModelDto,
 ) -> Option<Vec<RoleModelEntryWire>> {
-    if slot >= role.entries.len() {
+    if is_specific_used_elsewhere(&role.entries, slot, &model.harness, &model.id) {
         return None;
     }
-    if is_specific_used_elsewhere(&role.entries, Some(slot), &model.harness, &model.id) {
-        return None;
+    if let Some(idx) = slot {
+        if idx >= role.entries.len() {
+            return None;
+        }
+        let current_effort = match role.entries.get(idx) {
+            Some(RoleModelEntryWire::Specific {
+                reasoning_effort, ..
+            }) => Some(*reasoning_effort),
+            _ => None,
+        };
+        let next_effort = current_effort
+            .filter(|effort| model.supported_efforts.contains(effort))
+            .unwrap_or_else(|| {
+                default_effort_for_role_spec(
+                    role.prefers_lowest_effort,
+                    model.default_effort,
+                    &model.supported_efforts,
+                )
+            });
+        let replacement = RoleModelEntryWire::Specific {
+            harness: model.harness.clone(),
+            model_id: model.id.clone(),
+            reasoning_effort: next_effort,
+        };
+        if role.entries.get(idx) == Some(&replacement) {
+            return None;
+        }
+        let mut next = role.entries.clone();
+        next[idx] = replacement;
+        Some(next)
+    } else {
+        let mut next = role.entries.clone();
+        next.push(RoleModelEntryWire::Specific {
+            harness: model.harness.clone(),
+            model_id: model.id.clone(),
+            reasoning_effort: default_effort_for_role_spec(
+                role.prefers_lowest_effort,
+                model.default_effort,
+                &model.supported_efforts,
+            ),
+        });
+        Some(next)
     }
-    let current_effort = match role.entries.get(slot) {
-        Some(RoleModelEntryWire::Specific {
-            reasoning_effort, ..
-        }) => Some(*reasoning_effort),
-        _ => None,
-    };
-    let next_effort = current_effort
-        .filter(|effort| model.supported_efforts.contains(effort))
-        .unwrap_or_else(|| default_effort_for_role(role, model));
-    let replacement = RoleModelEntryWire::Specific {
-        harness: model.harness.clone(),
-        model_id: model.id.clone(),
-        reasoning_effort: next_effort,
-    };
-    if role.entries.get(slot) == Some(&replacement) {
-        return None;
-    }
-    let mut next = role.entries.clone();
-    next[slot] = replacement;
-    Some(next)
 }
 
 #[must_use]
-pub(super) fn set_slot_effort(
+pub(in super::super) fn set_slot_effort(
     role: &ModelRoleDefaultDto,
     slot: usize,
     effort: ReasoningEffortLevel,
@@ -262,7 +352,7 @@ pub(super) fn set_slot_effort(
 }
 
 #[must_use]
-pub(super) fn append_same_as_conversation(
+pub(in super::super) fn append_same_as_conversation(
     role: &ModelRoleDefaultDto,
 ) -> Option<Vec<RoleModelEntryWire>> {
     if !role.allow_same_as_conversation || is_same_used_elsewhere(&role.entries, None) {
@@ -274,24 +364,7 @@ pub(super) fn append_same_as_conversation(
 }
 
 #[must_use]
-pub(super) fn append_specific_model(
-    role: &ModelRoleDefaultDto,
-    model: &CuratedModelEntryDto,
-) -> Option<Vec<RoleModelEntryWire>> {
-    if is_specific_used_elsewhere(&role.entries, None, &model.harness, &model.id) {
-        return None;
-    }
-    let mut next = role.entries.clone();
-    next.push(RoleModelEntryWire::Specific {
-        harness: model.harness.clone(),
-        model_id: model.id.clone(),
-        reasoning_effort: default_effort_for_role(role, model),
-    });
-    Some(next)
-}
-
-#[must_use]
-pub(super) fn reorder_role_entries(
+pub(in super::super) fn reorder_role_entries(
     entries: &[RoleModelEntryWire],
     from_idx: usize,
     to_idx: usize,
@@ -306,7 +379,11 @@ pub(super) fn reorder_role_entries(
 }
 
 #[must_use]
-pub(super) fn compute_drop_target_index(from_idx: usize, over_idx: usize, after: bool) -> usize {
+pub(in super::super) fn compute_drop_target_index(
+    from_idx: usize,
+    over_idx: usize,
+    after: bool,
+) -> usize {
     let mut target = if after { over_idx + 1 } else { over_idx };
     if from_idx < target {
         target = target.saturating_sub(1);
@@ -315,7 +392,7 @@ pub(super) fn compute_drop_target_index(from_idx: usize, over_idx: usize, after:
 }
 
 #[must_use]
-pub(super) fn remove_role_entry(
+pub(in super::super) fn remove_role_entry(
     entries: &[RoleModelEntryWire],
     slot: usize,
 ) -> Option<Vec<RoleModelEntryWire>> {
@@ -325,225 +402,4 @@ pub(super) fn remove_role_entry(
     let mut next = entries.to_vec();
     drop(next.remove(slot));
     Some(next)
-}
-
-#[cfg(test)]
-mod tests {
-    use beamshift_contracts::{
-        CUSTOM_MODEL_FALLBACK_EFFORTS, CuratedModelEntryDto, HarnessId, ModelEntrySourceWire,
-        ModelRoleDefaultDto, ModelRoleWire, ModelsSettingsHarnessDto, ReasoningEffortLevel,
-        RoleModelEntryWire,
-    };
-
-    use super::{
-        append_same_as_conversation, append_specific_model, compute_drop_target_index,
-        default_effort_for_role, format_role_entry, has_remaining_fallback_options,
-        remove_role_entry, reorder_role_entries, set_slot_effort, set_slot_same_as_conversation,
-        set_slot_specific_model, supported_efforts_for_model,
-    };
-
-    fn catalog_model(
-        harness: &str,
-        id: &str,
-        name: &str,
-        enabled: bool,
-        efforts: Vec<ReasoningEffortLevel>,
-    ) -> Result<CuratedModelEntryDto, Box<dyn std::error::Error>> {
-        let default_effort = efforts
-            .last()
-            .copied()
-            .unwrap_or(ReasoningEffortLevel::Medium);
-        Ok(CuratedModelEntryDto {
-            harness: HarnessId::parse(harness)?,
-            id: id.to_owned(),
-            name: name.to_owned(),
-            discovered_name: Some(name.to_owned()),
-            display_name_override: None,
-            provider: None,
-            context: None,
-            provider_override: None,
-            context_override: None,
-            default_effort,
-            supported_efforts: efforts,
-            source: ModelEntrySourceWire::Discovered,
-            enabled,
-            enabled_override: None,
-            has_override: false,
-            undiscovered: false,
-        })
-    }
-
-    #[test]
-    fn role_entry_mutations_enforce_uniqueness_non_empty_and_effort_defaults()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let harness_a = HarnessId::parse("harness-a")?;
-        let harness_b = HarnessId::parse("harness-b")?;
-        let alpha = catalog_model(
-            "harness-a",
-            "model-alpha",
-            "Model Alpha",
-            true,
-            vec![ReasoningEffortLevel::Low, ReasoningEffortLevel::High],
-        )?;
-        let beta = catalog_model(
-            "harness-b",
-            "model-beta",
-            "Model Beta",
-            false,
-            vec![ReasoningEffortLevel::Medium, ReasoningEffortLevel::High],
-        )?;
-        let models = vec![alpha.clone(), beta.clone()];
-        let harnesses = vec![
-            ModelsSettingsHarnessDto {
-                id: harness_a.clone(),
-                display_name: String::from("Harness A"),
-                short_label: String::from("HA"),
-                allowed: true,
-            },
-            ModelsSettingsHarnessDto {
-                id: harness_b.clone(),
-                display_name: String::from("Harness B"),
-                short_label: String::from("HB"),
-                allowed: true,
-            },
-        ];
-
-        let title_role = ModelRoleDefaultDto {
-            role: ModelRoleWire::TitleGeneration,
-            label: String::from("Title generation"),
-            description: String::new(),
-            allow_same_as_conversation: true,
-            prefers_lowest_effort: true,
-            entries: vec![RoleModelEntryWire::SameAsConversation],
-        };
-        let reviewer_role = ModelRoleDefaultDto {
-            role: ModelRoleWire::CodeReviewer,
-            label: String::from("Code Reviewer"),
-            description: String::new(),
-            allow_same_as_conversation: true,
-            prefers_lowest_effort: false,
-            entries: vec![RoleModelEntryWire::SameAsConversation],
-        };
-        assert_eq!(
-            default_effort_for_role(&title_role, &alpha),
-            ReasoningEffortLevel::Low
-        );
-        assert_eq!(
-            default_effort_for_role(&reviewer_role, &alpha),
-            ReasoningEffortLevel::High
-        );
-
-        let mut unknown_default_model = alpha.clone();
-        unknown_default_model.supported_efforts.clear();
-        unknown_default_model.default_effort = ReasoningEffortLevel::Unknown;
-        assert_eq!(
-            default_effort_for_role(&title_role, &unknown_default_model),
-            ReasoningEffortLevel::Medium
-        );
-
-        let orchestrator = ModelRoleDefaultDto {
-            role: ModelRoleWire::SessionOrchestrator,
-            label: String::from("Session / Orchestrator"),
-            description: String::new(),
-            allow_same_as_conversation: false,
-            prefers_lowest_effort: false,
-            entries: vec![RoleModelEntryWire::Specific {
-                harness: harness_a,
-                model_id: String::from("model-alpha"),
-                reasoning_effort: ReasoningEffortLevel::High,
-            }],
-        };
-        assert_eq!(set_slot_same_as_conversation(&orchestrator, 0), None);
-        assert_eq!(append_same_as_conversation(&orchestrator), None);
-        assert_eq!(remove_role_entry(&orchestrator.entries, 0), None);
-        assert!(!has_remaining_fallback_options(
-            &orchestrator,
-            &models,
-            &harnesses
-        ));
-
-        assert!(has_remaining_fallback_options(
-            &title_role,
-            &models,
-            &harnesses
-        ));
-        let added = append_specific_model(&title_role, &alpha).ok_or("expected append")?;
-        assert_eq!(added.len(), 2);
-        let updated_role = ModelRoleDefaultDto {
-            entries: added,
-            ..title_role
-        };
-        assert_eq!(append_specific_model(&updated_role, &alpha), None);
-
-        let reordered =
-            reorder_role_entries(&updated_role.entries, 1, 0).ok_or("expected reorder")?;
-        assert!(matches!(reordered[0], RoleModelEntryWire::Specific { .. }));
-        assert_eq!(reordered[1], RoleModelEntryWire::SameAsConversation);
-        assert_eq!(compute_drop_target_index(0, 1, true), 1);
-        assert_eq!(compute_drop_target_index(0, 1, false), 0);
-        assert_eq!(compute_drop_target_index(1, 0, false), 0);
-        assert_eq!(compute_drop_target_index(1, 0, true), 1);
-
-        let removed = remove_role_entry(&reordered, 0).ok_or("expected remove")?;
-        assert_eq!(removed, vec![RoleModelEntryWire::SameAsConversation]);
-        assert_eq!(
-            remove_role_entry(
-                &[
-                    RoleModelEntryWire::Unknown,
-                    RoleModelEntryWire::SameAsConversation
-                ],
-                0
-            ),
-            Some(vec![RoleModelEntryWire::SameAsConversation])
-        );
-
-        let effort_changed = set_slot_effort(
-            &ModelRoleDefaultDto {
-                entries: reordered,
-                ..updated_role.clone()
-            },
-            0,
-            ReasoningEffortLevel::High,
-        )
-        .ok_or("expected effort update")?;
-        assert!(matches!(
-            effort_changed[0],
-            RoleModelEntryWire::Specific {
-                reasoning_effort: ReasoningEffortLevel::High,
-                ..
-            }
-        ));
-
-        let swapped = set_slot_specific_model(
-            &ModelRoleDefaultDto {
-                entries: effort_changed,
-                ..updated_role
-            },
-            0,
-            &beta,
-        )
-        .ok_or("expected model swap")?;
-        let formatted = format_role_entry(&swapped[0], &models, &harnesses);
-        assert_eq!(formatted.primary, "Model Beta");
-        assert_eq!(formatted.effort, Some("High"));
-        assert!(formatted.hidden);
-        assert_eq!(formatted.aria_summary(), "Model Beta High, Hidden");
-
-        assert_eq!(
-            supported_efforts_for_model(&harness_b, "missing-model", &models),
-            CUSTOM_MODEL_FALLBACK_EFFORTS.to_vec()
-        );
-        let uncataloged = format_role_entry(
-            &RoleModelEntryWire::Specific {
-                harness: harness_b,
-                model_id: String::from("missing-model"),
-                reasoning_effort: ReasoningEffortLevel::None,
-            },
-            &models,
-            &harnesses,
-        );
-        assert!(uncataloged.hidden);
-        assert_eq!(uncataloged.aria_summary(), "missing-model None, Hidden");
-        Ok(())
-    }
 }

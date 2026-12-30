@@ -143,6 +143,7 @@ pub(super) enum SettingsPopover {
     ModelFormHarnessPicker,
     ModelFormDefaultEffortPicker,
     RoleModelPicker(ModelRoleWire, RolePickerSlot),
+    RoleEffortPicker(ModelRoleWire, usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

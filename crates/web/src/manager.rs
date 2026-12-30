@@ -13,7 +13,7 @@ mod model_selection;
 mod new_chat;
 mod owning_vm;
 mod pagination;
-mod pickers;
+pub(crate) mod pickers;
 mod prefetch;
 mod railbar;
 mod rich_copy;
@@ -55,7 +55,7 @@ use crate::attachment_blocks::QueuedAttachmentBadges;
 use crate::chat_role::{ChatScope, ChatSurfaceRole};
 use crate::client_state::{
     ChatDraftKey, ManagerModelPrefs, PersistedManagerTarget, ProjectUiState, ScratchUiState,
-    SessionsMode,
+    SessionsMode, SharedManagerModelPrefs,
 };
 use crate::draft_sync::{
     DraftSnapshot, DraftSyncController, DraftSyncTarget, SendClearOutcome, SendClearToken,
@@ -2541,7 +2541,7 @@ impl ManagerModelState {
             effort,
             set_effort,
             pending_select_harness: RwSignal::new(None),
-            prefs: RwSignal::new(ManagerModelPrefs::load()),
+            prefs: SharedManagerModelPrefs::use_or_load(),
         }
     }
 }

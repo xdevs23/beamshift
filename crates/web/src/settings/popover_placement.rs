@@ -116,6 +116,14 @@ impl PopoverPlacement {
         }
     }
 
+    pub(super) const fn is_upward(self) -> bool {
+        self.upward
+    }
+
+    pub(super) const fn align(self) -> PopoverHorizontalAlign {
+        self.align
+    }
+
     pub(super) const fn popover_class(self) -> &'static str {
         match (self.upward, self.align) {
             (false, PopoverHorizontalAlign::Left) => POPOVER_DOWN_LEFT,

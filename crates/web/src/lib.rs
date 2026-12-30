@@ -276,6 +276,7 @@ fn App() -> impl IntoView {
         show_toast,
     );
     provide_context(harness_auth);
+    provide_context(client_state::SharedManagerModelPrefs::load());
     provide_context(ManagerMaterializerCtx::new());
     setup_harness_consent_loader(catalog_rev, harness_consent);
     let host_commands = HostCommandsCtx::new(show_toast, url_state, set_url_state);

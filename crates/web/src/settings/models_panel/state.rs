@@ -29,6 +29,9 @@ struct ModelsPanelData {
     can_manage: Memo<bool>,
     has_loaded: RwSignal<bool>,
     loading: RwSignal<bool>,
+    catalog_refreshing: RwSignal<bool>,
+    refresh_queued: RwSignal<bool>,
+    discovering_harnesses: RwSignal<Vec<HarnessId>>,
     mutating: RwSignal<bool>,
     error: RwSignal<Option<String>>,
     saved_hint: RwSignal<Option<i64>>,
@@ -62,6 +65,9 @@ impl ModelsPanelState {
             can_manage,
             has_loaded: RwSignal::new(false),
             loading: RwSignal::new(true),
+            catalog_refreshing: RwSignal::new(false),
+            refresh_queued: RwSignal::new(false),
+            discovering_harnesses: RwSignal::new(Vec::new()),
             mutating: RwSignal::new(false),
             error: RwSignal::new(None),
             saved_hint: RwSignal::new(None),
@@ -99,6 +105,14 @@ impl ModelsPanelState {
 
     pub(super) fn loading(self) -> RwSignal<bool> {
         self.0.with_value(|d| d.loading)
+    }
+
+    pub(super) fn catalog_refreshing(self) -> RwSignal<bool> {
+        self.0.with_value(|d| d.catalog_refreshing)
+    }
+
+    pub(super) fn discovering_harnesses(self) -> RwSignal<Vec<HarnessId>> {
+        self.0.with_value(|d| d.discovering_harnesses)
     }
 
     pub(super) fn mutating(self) -> RwSignal<bool> {
@@ -255,11 +269,125 @@ impl ModelsPanelState {
         });
     }
 
-    pub(super) fn retry(self) {
+    pub(super) fn reload(self) {
         self.error().set(None);
+        self.loading().set(true);
         self.0
             .with_value(|d| d.retry_rev)
             .update(|rev| *rev = rev.wrapping_add(1));
+    }
+
+    pub(super) fn refresh_catalog(self) {
+        self.refresh_catalog_with_target(None);
+    }
+
+    pub(super) fn refresh_catalog_for_harness(self, harness: HarnessId) {
+        self.refresh_catalog_with_target(Some(harness));
+    }
+
+    fn refresh_catalog_with_target(self, target_harness: Option<HarnessId>) {
+        if !self.can_manage().get_untracked() {
+            return;
+        }
+        let mut added_new_target = false;
+        if let Some(harness) = target_harness {
+            self.discovering_harnesses().update(|list| {
+                if !list.contains(&harness) {
+                    list.push(harness);
+                    added_new_target = true;
+                }
+            });
+        }
+        let refresh_queued = self.0.with_value(|d| d.refresh_queued);
+        if self.catalog_refreshing().get_untracked() {
+            if added_new_target && !refresh_queued.is_disposed() {
+                refresh_queued.set(true);
+            }
+            return;
+        }
+        self.error().set(None);
+        self.catalog_refreshing().set(true);
+        spawn_local(async move {
+            loop {
+                if self.0.is_disposed() {
+                    return;
+                }
+                if !refresh_queued.is_disposed() {
+                    refresh_queued.set(false);
+                }
+                match api::refresh_manager_catalog().await {
+                    Ok(loaded) => {
+                        if self.0.is_disposed() {
+                            return;
+                        }
+                        self.load_settings_snapshot().await;
+                        if !self.0.is_disposed()
+                            && !self.discovering_harnesses().is_disposed()
+                            && (refresh_queued.is_disposed() || !refresh_queued.get_untracked())
+                        {
+                            self.discovering_harnesses()
+                                .set(loaded.discovering_harnesses);
+                        }
+                    }
+                    Err(err) => {
+                        if self.0.is_disposed() {
+                            return;
+                        }
+                        if !self.discovering_harnesses().is_disposed() {
+                            self.discovering_harnesses().set(Vec::new());
+                        }
+                        let message = err.to_string();
+                        if !self.error().is_disposed() {
+                            self.error().set(Some(message.clone()));
+                        }
+                        self.ctx().show_toast().run((message, true));
+                        break;
+                    }
+                }
+                if self.0.is_disposed()
+                    || refresh_queued.is_disposed()
+                    || !refresh_queued.get_untracked()
+                {
+                    break;
+                }
+            }
+            if !self.0.is_disposed() && !self.catalog_refreshing().is_disposed() {
+                self.catalog_refreshing().set(false);
+            }
+        });
+    }
+
+    async fn load_settings_snapshot(self) {
+        if self.0.is_disposed() {
+            return;
+        }
+        let req_seq = self.0.with_value(|d| d.req_seq);
+        if req_seq.is_disposed() {
+            return;
+        }
+        let seq = req_seq.get_untracked().wrapping_add(1);
+        req_seq.set(seq);
+        let outcome = api::fetch_models_settings().await;
+        if self.0.is_disposed()
+            || req_seq.try_get_untracked() != Some(seq)
+            || self.loading().is_disposed()
+        {
+            return;
+        }
+        match outcome {
+            Ok(response) => {
+                self.apply_snapshot(response);
+                self.error().set(None);
+            }
+            Err(err) => {
+                self.error().set(Some(err.to_string()));
+            }
+        }
+        self.loading().set(false);
+    }
+
+    pub(super) fn retry(self) {
+        self.reload();
     }
 
     fn apply_snapshot(self, response: ModelsSettingsResponse) {
@@ -314,7 +442,6 @@ impl ModelsPanelState {
     pub(super) fn setup_loader(self) {
         let catalog_rev = self.ctx().catalog_rev();
         let retry_rev = self.0.with_value(|d| d.retry_rev);
-        let req_seq = self.0.with_value(|d| d.req_seq);
         let loader = Effect::new(move |_| {
             catalog_rev.track();
             retry_rev.track();
@@ -322,26 +449,11 @@ impl ModelsPanelState {
                 self.loading().set(false);
                 return;
             }
-            let seq = req_seq.get_untracked().wrapping_add(1);
-            req_seq.set(seq);
             if !self.has_loaded().get_untracked() {
                 self.loading().set(true);
             }
             spawn_local(async move {
-                let outcome = api::fetch_models_settings().await;
-                if req_seq.try_get_untracked() != Some(seq) || self.loading().is_disposed() {
-                    return;
-                }
-                match outcome {
-                    Ok(response) => {
-                        self.apply_snapshot(response);
-                        self.error().set(None);
-                    }
-                    Err(err) => {
-                        self.error().set(Some(err.to_string()));
-                    }
-                }
-                self.loading().set(false);
+                self.load_settings_snapshot().await;
             });
         });
         on_cleanup(move || loader.stop());

@@ -163,6 +163,21 @@ impl ManagerModelPrefs {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct SharedManagerModelPrefs(pub RwSignal<ManagerModelPrefs>);
+
+impl SharedManagerModelPrefs {
+    #[must_use]
+    pub fn load() -> Self {
+        Self(RwSignal::new(ManagerModelPrefs::load()))
+    }
+
+    #[must_use]
+    pub fn use_or_load() -> RwSignal<ManagerModelPrefs> {
+        use_context::<Self>().map_or_else(|| RwSignal::new(ManagerModelPrefs::load()), |ctx| ctx.0)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PersistedManagerTarget {
     Latest,

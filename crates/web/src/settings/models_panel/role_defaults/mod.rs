@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub(super) mod catalog;
 mod chain;
-mod logic;
+mod effort_picker;
+pub(super) mod logic;
 mod picker;
 mod tw;
 

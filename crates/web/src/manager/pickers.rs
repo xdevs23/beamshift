@@ -101,7 +101,7 @@ pub const fn effort_short_label(effort: ReasoningEffortLevel) -> &'static str {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::manager) enum EffortDialTone {
+pub(crate) enum EffortDialTone {
     Off,
     Subtle,
     Neutral,
@@ -138,12 +138,13 @@ impl EffortDialTone {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::manager) struct EffortDialSpec {
+pub(crate) struct EffortDialSpec {
     pub fill_pct: u8,
     pub tone: EffortDialTone,
 }
 
-pub(in crate::manager) fn effort_dial_spec(
+#[must_use]
+pub(crate) fn effort_dial_spec(
     effort: ReasoningEffortLevel,
     supported_efforts: &[ReasoningEffortLevel],
 ) -> EffortDialSpec {
@@ -273,46 +274,69 @@ fn wire_model_picker_effects(
     });
 }
 
-#[component]
-pub fn ModelPickerPopover(
-    catalog: ReadSignal<Option<ManagerCatalogResponse>>,
-    catalog_refreshing: ReadSignal<bool>,
-    selected_harness: ReadSignal<Option<HarnessId>>,
-    selected_model_id: ReadSignal<String>,
-    pending_select_harness: RwSignal<Option<HarnessId>>,
-    prefs: RwSignal<ManagerModelPrefs>,
-    on_select: Callback<ManagerModelDto>,
-    on_refresh: Callback<()>,
-    on_close: Callback<()>,
-) -> impl IntoView {
-    let rail = RwSignal::new(RailFilter::All);
-    let query = RwSignal::new(String::new());
-    let hi_index = RwSignal::new(0_usize);
-    let keyboard_scroll_tick = RwSignal::new(0_u64);
-    let search_ref = NodeRef::<Input>::new();
-    let consent = use_context::<HarnessConsentCtx>();
+#[derive(Clone, Copy)]
+pub struct PinnedSameOption {
+    pub selected: Signal<bool>,
+    pub disabled: Signal<bool>,
+    pub on_select: Callback<()>,
+}
 
-    let guarded_close = Callback::new(move |()| {
+const DEFAULT_MODEL_PICKER_PLACEMENT: &str = "absolute bottom-[calc(100%+8px)] left-0 max-sm:left-0 max-sm:right-0 max-sm:w-full w-[min(444px,calc(100vw-32px))] max-h-[380px] max-md:max-h-[356px] z-[60]";
+const MODEL_PICKER_SURFACE: &str = "flex flex-row overflow-hidden rounded-[16px] bg-glass-sheet backdrop-blur-2xl shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--card-border),0_22px_54px_-18px_var(--shade)] motion-safe:animate-rise";
+
+const DEFAULT_EFFORT_PICKER_PLACEMENT: &str = "absolute bottom-[calc(100%+8px)] left-0 max-md:left-auto max-md:right-0 max-sm:left-0 max-sm:right-0 max-sm:w-full w-[min(296px,calc(100vw-32px))] z-[60]";
+const EFFORT_PICKER_SURFACE: &str = "flex flex-col overflow-hidden rounded-[14px] bg-glass-sheet backdrop-blur-2xl shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--card-border),0_22px_54px_-18px_var(--shade)] outline-none motion-safe:animate-rise";
+
+#[derive(Clone, Copy)]
+struct ModelPickerSectionInputs {
+    catalog: Signal<Option<ManagerCatalogResponse>>,
+    harnesses: Memo<Vec<ManagerHarnessDto>>,
+    consent: Option<HarnessConsentCtx>,
+    rail: RwSignal<RailFilter>,
+    query: RwSignal<String>,
+    prefs: RwSignal<ManagerModelPrefs>,
+    allow_custom_slug: bool,
+    pinned_same_option: Option<PinnedSameOption>,
+    show_pinned_same: Memo<bool>,
+    used_models: Option<Signal<Vec<(HarnessId, String)>>>,
+}
+
+fn attach_guarded_picker_escape(consent: Option<HarnessConsentCtx>, on_close: Callback<()>) {
+    attach_window_escape(Callback::new(move |()| {
         if consent.is_some_and(|ctx| ctx.is_unlock_open()) {
             return;
         }
         on_close.run(());
-    });
-    attach_window_escape(guarded_close);
+    }));
+}
 
-    let harnesses =
-        Memo::new(move |_| catalog.with(|cat| resolve_harness_dtos(cat.as_ref(), consent)));
-
-    let catalog_has_models = Memo::new(move |_| {
-        catalog.with(|cat| cat.as_ref().is_some_and(|item| !item.models.is_empty()))
-    });
-
-    let sections = Memo::new(move |_| {
+fn build_model_picker_sections(inputs: ModelPickerSectionInputs) -> Memo<ModelSections> {
+    let ModelPickerSectionInputs {
+        catalog,
+        harnesses,
+        consent,
+        rail,
+        query,
+        prefs,
+        allow_custom_slug,
+        pinned_same_option,
+        show_pinned_same,
+        used_models,
+    } = inputs;
+    Memo::new(move |_| {
         let search = query.get();
         let active_rail = rail.get();
         let current_prefs = prefs.get();
         let available_harnesses = harnesses.get();
         let unlocked = unlocked_harness_ids(&available_harnesses, consent);
+        let excluded = used_models.map_or_else(Vec::new, |sig| sig.get());
+        let pinned_selectable =
+            show_pinned_same.get() && pinned_same_option.is_some_and(|opt| !opt.disabled.get());
+        let options = ModelFilterOptions {
+            allow_custom_slug,
+            pinned_same_selectable: pinned_selectable,
+            used_models: &excluded,
+        };
         catalog.with(|cat| {
             filter_model_sections(
                 cat.as_ref(),
@@ -320,70 +344,178 @@ pub fn ModelPickerPopover(
                 &unlocked,
                 &search,
                 &current_prefs,
+                options,
             )
         })
+    })
+}
+
+#[derive(Clone, Copy)]
+struct ModelPickerState {
+    rail: RwSignal<RailFilter>,
+    query: RwSignal<String>,
+    hi_index: RwSignal<usize>,
+    keyboard_scroll_tick: RwSignal<u64>,
+    search_ref: NodeRef<Input>,
+    consent: Option<HarnessConsentCtx>,
+    harnesses: Memo<Vec<ManagerHarnessDto>>,
+    catalog_has_models: Memo<bool>,
+    show_pinned_same: Memo<bool>,
+    sections: Memo<ModelSections>,
+}
+
+fn init_model_picker_state(
+    catalog: Signal<Option<ManagerCatalogResponse>>,
+    prefs: RwSignal<ManagerModelPrefs>,
+    allow_custom_slug: bool,
+    pinned_same_option: Option<PinnedSameOption>,
+    used_models: Option<Signal<Vec<(HarnessId, String)>>>,
+    on_close: Callback<()>,
+) -> ModelPickerState {
+    let rail = RwSignal::new(RailFilter::All);
+    let query = RwSignal::new(String::new());
+    let hi_index = RwSignal::new(0_usize);
+    let keyboard_scroll_tick = RwSignal::new(0_u64);
+    let search_ref = NodeRef::<Input>::new();
+    let consent = use_context::<HarnessConsentCtx>();
+    attach_guarded_picker_escape(consent, on_close);
+
+    let harnesses =
+        Memo::new(move |_| catalog.with(|cat| resolve_harness_dtos(cat.as_ref(), consent)));
+    let catalog_has_models = Memo::new(move |_| {
+        catalog.with(|cat| cat.as_ref().is_some_and(|item| !item.models.is_empty()))
     });
-
+    let show_pinned_same = Memo::new(move |_| {
+        pinned_same_option.is_some() && pinned_same_matches_filter(&rail.get(), &query.get())
+    });
+    let sections = build_model_picker_sections(ModelPickerSectionInputs {
+        catalog,
+        harnesses,
+        consent,
+        rail,
+        query,
+        prefs,
+        allow_custom_slug,
+        pinned_same_option,
+        show_pinned_same,
+        used_models,
+    });
     wire_model_picker_effects(search_ref, consent, rail, hi_index, sections);
+    ModelPickerState {
+        rail,
+        query,
+        hi_index,
+        keyboard_scroll_tick,
+        search_ref,
+        consent,
+        harnesses,
+        catalog_has_models,
+        show_pinned_same,
+        sections,
+    }
+}
 
-    let on_keydown = move |event: KeyboardEvent| {
-        if consent.is_some_and(|ctx| ctx.is_unlock_open()) {
-            return;
-        }
-        handle_model_picker_keydown(
-            &event,
-            sections,
-            hi_index,
-            keyboard_scroll_tick,
-            on_select,
-            on_close,
+#[component]
+pub fn ModelPickerPopover(
+    #[prop(into)] catalog: Signal<Option<ManagerCatalogResponse>>,
+    #[prop(into)] catalog_refreshing: Signal<bool>,
+    #[prop(into)] selected_harness: Signal<Option<HarnessId>>,
+    #[prop(into)] selected_model_id: Signal<String>,
+    pending_select_harness: RwSignal<Option<HarnessId>>,
+    prefs: RwSignal<ManagerModelPrefs>,
+    on_select: Callback<ManagerModelDto>,
+    on_refresh: Callback<()>,
+    on_close: Callback<()>,
+    #[prop(optional, into)] placement_class: Option<Signal<String>>,
+    #[prop(default = true)] allow_custom_slug: bool,
+    #[prop(default = None)] pinned_same_option: Option<PinnedSameOption>,
+    #[prop(optional, into)] used_models: Option<Signal<Vec<(HarnessId, String)>>>,
+    #[prop(optional)] container_ref: Option<NodeRef<Div>>,
+) -> impl IntoView {
+    let popover_div_ref = container_ref.unwrap_or_default();
+    let state = init_model_picker_state(
+        catalog,
+        prefs,
+        allow_custom_slug,
+        pinned_same_option,
+        used_models,
+        on_close,
+    );
+    let pinned_same_select = pinned_same_option.map(|opt| opt.on_select);
+    let container_class = move || {
+        let placement = placement_class.map_or_else(
+            || DEFAULT_MODEL_PICKER_PLACEMENT.to_owned(),
+            |sig| sig.get(),
         );
+        format!("{placement} {MODEL_PICKER_SURFACE}")
+    };
+    let on_keydown = move |event: KeyboardEvent| {
+        if !state.consent.is_some_and(|ctx| ctx.is_unlock_open()) {
+            handle_model_picker_keydown(
+                &event,
+                state.sections,
+                state.hi_index,
+                state.keyboard_scroll_tick,
+                on_select,
+                pinned_same_select,
+                on_close,
+            );
+        }
     };
 
     view! {
         <div
-            class="absolute bottom-[calc(100%+8px)] left-0 max-sm:left-0 max-sm:right-0 max-sm:w-full w-[min(444px,calc(100vw-32px))] max-h-[380px] max-md:max-h-[356px] z-[60] flex flex-row overflow-hidden rounded-[16px] bg-glass-sheet backdrop-blur-2xl shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--card-border),0_22px_54px_-18px_var(--shade)] motion-safe:animate-rise"
+            node_ref=popover_div_ref
+            class=container_class
             role="dialog"
             aria-label="Model picker"
             on:click=move |event| event.stop_propagation()
             on:keydown=on_keydown
         >
             <ModelPickerRail
-                harnesses=harnesses
-                rail=rail
-                hi_index=hi_index
-                search_ref=search_ref
+                harnesses=state.harnesses
+                rail=state.rail
+                hi_index=state.hi_index
+                search_ref=state.search_ref
                 pending_select_harness=pending_select_harness
-                consent=consent
+                consent=state.consent
             />
             <div class="flex-1 min-w-0 flex flex-col min-h-0">
                 <ModelPickerSearch
                     catalog=catalog
-                    search_ref=search_ref
-                    rail=rail
-                    query=query
-                    hi_index=hi_index
+                    search_ref=state.search_ref
+                    rail=state.rail
+                    query=state.query
+                    hi_index=state.hi_index
                     catalog_refreshing=catalog_refreshing
+                    allow_custom_slug=allow_custom_slug
                     on_refresh=on_refresh
                 />
                 <ModelPickerList
                     catalog=catalog
-                    harnesses=harnesses
-                    sections=sections
-                    catalog_has_models=catalog_has_models
-                    rail=rail
-                    query=query
-                    search_ref=search_ref
+                    harnesses=state.harnesses
+                    sections=state.sections
+                    catalog_has_models=state.catalog_has_models
+                    rail=state.rail
+                    query=state.query
+                    search_ref=state.search_ref
                     selected_harness=selected_harness
                     selected_model_id=selected_model_id
                     pending_select_harness=pending_select_harness
                     prefs=prefs
-                    consent=consent
-                    hi_index=hi_index
-                    keyboard_scroll_tick=keyboard_scroll_tick
+                    consent=state.consent
+                    hi_index=state.hi_index
+                    keyboard_scroll_tick=state.keyboard_scroll_tick
+                    allow_custom_slug=allow_custom_slug
+                    pinned_same_option=pinned_same_option
+                    show_pinned_same=state.show_pinned_same
                     on_select=on_select
                 />
-                <ModelPickerMatchCount query=query sections=sections />
+                <ModelPickerMatchCount
+                    query=state.query
+                    sections=state.sections
+                    show_pinned_same=state.show_pinned_same
+                />
             </div>
         </div>
     }
@@ -406,7 +538,11 @@ fn match_count_label(count: usize, has_custom: bool) -> String {
 }
 
 #[component]
-fn ModelPickerMatchCount(query: RwSignal<String>, sections: Memo<ModelSections>) -> impl IntoView {
+fn ModelPickerMatchCount(
+    query: RwSignal<String>,
+    sections: Memo<ModelSections>,
+    show_pinned_same: Memo<bool>,
+) -> impl IntoView {
     view! {
         <Show when=move || !query.with(|q| q.trim().is_empty())>
             <div
@@ -414,8 +550,12 @@ fn ModelPickerMatchCount(query: RwSignal<String>, sections: Memo<ModelSections>)
                 aria-live="polite"
             >
                 {move || {
-                    let (count, has_custom) =
-                        sections.with(|sec| (sec.all.len(), sec.custom.is_some()));
+                    let (count, has_custom) = sections.with(|sec| {
+                        (
+                            sec.all.len() + usize::from(show_pinned_same.get()),
+                            sec.custom.is_some(),
+                        )
+                    });
                     match_count_label(count, has_custom)
                 }}
             </div>
@@ -429,6 +569,7 @@ fn handle_model_picker_keydown(
     hi_index: RwSignal<usize>,
     keyboard_scroll_tick: RwSignal<u64>,
     on_select: Callback<ManagerModelDto>,
+    pinned_same_select: Option<Callback<()>>,
     on_close: Callback<()>,
 ) {
     let total = sections.with_untracked(ModelSections::total_rows);
@@ -451,8 +592,14 @@ fn handle_model_picker_keydown(
         "Enter" if total > 0 && !event_target_is_button(event) => {
             event.prevent_default();
             let target = hi_index.get_untracked();
-            if let Some(model) = sections.with_untracked(|sec| sec.model_at(target)) {
-                on_select.run(model);
+            match sections.with_untracked(|sec| sec.row_at(target)) {
+                Some(PickerRowTarget::PinnedSame) => {
+                    if let Some(callback) = pinned_same_select {
+                        callback.run(());
+                    }
+                }
+                Some(PickerRowTarget::Model(model)) => on_select.run(model),
+                None => {}
             }
         }
         _ => {}
@@ -493,7 +640,7 @@ fn ModelPickerRail(
 ) -> impl IntoView {
     view! {
         <div
-            class="w-12 max-md:w-11 flex-none py-2.5 max-md:py-2 px-1.5 border-r border-divider flex flex-col items-center gap-1 max-md:gap-[3px] overflow-y-auto"
+            class="w-12 max-[820px]:w-14 [@media(pointer:coarse)]:w-14 flex-none py-2.5 max-[820px]:py-2 px-1.5 border-r border-divider flex flex-col items-center gap-1 overflow-y-auto"
             role="tablist"
             aria-label="Model filters"
         >
@@ -626,19 +773,20 @@ fn ModelPickerRail(
 
 #[component]
 fn ModelPickerSearch(
-    catalog: ReadSignal<Option<ManagerCatalogResponse>>,
+    catalog: Signal<Option<ManagerCatalogResponse>>,
     search_ref: NodeRef<Input>,
     rail: RwSignal<RailFilter>,
     query: RwSignal<String>,
     hi_index: RwSignal<usize>,
-    catalog_refreshing: ReadSignal<bool>,
+    catalog_refreshing: Signal<bool>,
+    allow_custom_slug: bool,
     on_refresh: Callback<()>,
 ) -> impl IntoView {
     let allowlist_enforced = Memo::new(move |_| {
         catalog.with(|cat| cat.as_ref().is_some_and(|item| item.enforce_allowlist))
     });
     view! {
-        <div class="flex-none flex items-center gap-2 px-3.5 py-2.5 max-md:px-3 border-b border-divider text-text-muted focus-within:text-text-strong transition-colors">
+        <div class="flex-none flex items-center gap-2 max-[820px]:gap-1 [@media(pointer:coarse)]:gap-1 px-3.5 py-2.5 max-[820px]:px-2.5 max-[820px]:py-1 [@media(pointer:coarse)]:px-2.5 [@media(pointer:coarse)]:py-1 border-b border-divider text-text-muted focus-within:text-text-strong transition-colors">
             <IconSearch class="!w-3.5 !h-3.5 flex-none" />
             <input
                 node_ref=search_ref
@@ -646,7 +794,8 @@ fn ModelPickerSearch(
                 autocomplete="off"
                 aria-label="Filter models"
                 placeholder=move || {
-                    if !allowlist_enforced.get()
+                    if allow_custom_slug
+                        && !allowlist_enforced.get()
                         && rail.with(|active| matches!(active, RailFilter::Harness(_)))
                     {
                         "Filter or enter model slug…"
@@ -654,7 +803,7 @@ fn ModelPickerSearch(
                         "Filter models…"
                     }
                 }
-                class="flex-1 min-w-0 bg-transparent border-0 outline-none text-[13.5px] leading-[1.4] text-text-strong placeholder:text-text-muted"
+                class="flex-1 min-w-0 bg-transparent border-0 outline-none text-[13.5px] max-[820px]:text-[16px] [@media(pointer:coarse)]:text-[16px] max-[820px]:min-h-11 [@media(pointer:coarse)]:min-h-11 leading-[1.4] text-text-strong placeholder:text-text-muted"
                 prop:value=move || query.get()
                 on:input=move |event| {
                     query.set(event_target_value(&event));
@@ -666,7 +815,7 @@ fn ModelPickerSearch(
                     type="button"
                     aria-label="Clear search"
                     title="Clear search"
-                    class="w-[22px] h-[22px] rounded-[6px] grid place-items-center text-text-muted hover:bg-hover hover:text-text-strong flex-none cursor-pointer transition-colors"
+                    class="w-[22px] h-[22px] max-[820px]:min-w-11 max-[820px]:min-h-11 [@media(pointer:coarse)]:min-w-11 [@media(pointer:coarse)]:min-h-11 rounded-[6px] grid place-items-center text-text-muted hover:bg-hover hover:text-text-strong flex-none cursor-pointer transition-colors"
                     on:click=move |_| {
                         query.set(String::new());
                         hi_index.set(0);
@@ -680,7 +829,7 @@ fn ModelPickerSearch(
                 disabled=move || catalog_refreshing.get()
                 aria-label="Refresh models"
                 title="Refresh models"
-                class="w-[24px] h-[24px] rounded-[6px] grid place-items-center text-text-muted hover:bg-hover hover:text-text-strong disabled:opacity-50 disabled:cursor-default flex-none cursor-pointer transition-colors"
+                class="w-[24px] h-[24px] max-[820px]:min-w-11 max-[820px]:min-h-11 [@media(pointer:coarse)]:min-w-11 [@media(pointer:coarse)]:min-h-11 rounded-[6px] grid place-items-center text-text-muted hover:bg-hover hover:text-text-strong disabled:opacity-50 disabled:cursor-default flex-none cursor-pointer transition-colors"
                 on:click=move |_| on_refresh.run(())
             >
                 <Show
@@ -698,8 +847,8 @@ fn ModelPickerSearch(
 struct ModelRowSignals {
     harnesses: Memo<Vec<ManagerHarnessDto>>,
     sections: Memo<ModelSections>,
-    selected_harness: ReadSignal<Option<HarnessId>>,
-    selected_model_id: ReadSignal<String>,
+    selected_harness: Signal<Option<HarnessId>>,
+    selected_model_id: Signal<String>,
     prefs: RwSignal<ManagerModelPrefs>,
     hi_index: RwSignal<usize>,
     keyboard_scroll_tick: RwSignal<u64>,
@@ -717,20 +866,23 @@ enum HarnessGroupState {
 
 #[component]
 fn ModelPickerList(
-    catalog: ReadSignal<Option<ManagerCatalogResponse>>,
+    catalog: Signal<Option<ManagerCatalogResponse>>,
     harnesses: Memo<Vec<ManagerHarnessDto>>,
     sections: Memo<ModelSections>,
     catalog_has_models: Memo<bool>,
     rail: RwSignal<RailFilter>,
     query: RwSignal<String>,
     search_ref: NodeRef<Input>,
-    selected_harness: ReadSignal<Option<HarnessId>>,
-    selected_model_id: ReadSignal<String>,
+    selected_harness: Signal<Option<HarnessId>>,
+    selected_model_id: Signal<String>,
     pending_select_harness: RwSignal<Option<HarnessId>>,
     prefs: RwSignal<ManagerModelPrefs>,
     consent: Option<HarnessConsentCtx>,
     hi_index: RwSignal<usize>,
     keyboard_scroll_tick: RwSignal<u64>,
+    allow_custom_slug: bool,
+    pinned_same_option: Option<PinnedSameOption>,
+    show_pinned_same: Memo<bool>,
     on_select: Callback<ManagerModelDto>,
 ) -> impl IntoView {
     let list_ref = NodeRef::<Div>::new();
@@ -800,13 +952,15 @@ fn ModelPickerList(
     });
 
     let custom_model = Memo::new(move |_| sections.with(|sec| sec.custom.clone()));
-    let has_above_custom =
-        Memo::new(move |_| has_recent.get() || !visible_groups.with(Vec::is_empty));
-    let is_empty = Memo::new(move |_| {
-        !has_recent.get()
-            && visible_groups.with(Vec::is_empty)
-            && custom_model.with(Option::is_none)
+    let has_above_custom = Memo::new(move |_| {
+        show_pinned_same.get() || has_recent.get() || !visible_groups.with(Vec::is_empty)
     });
+    let has_below_pinned = Memo::new(move |_| {
+        has_recent.get()
+            || !visible_groups.with(Vec::is_empty)
+            || custom_model.with(Option::is_some)
+    });
+    let is_empty = Memo::new(move |_| !show_pinned_same.get() && !has_below_pinned.get());
 
     view! {
         <div
@@ -842,7 +996,9 @@ fn ModelPickerList(
                         }
                     };
                     let show_custom_hint = move || {
-                        !catalog.with(|cat| cat.as_ref().is_some_and(|item| item.enforce_allowlist))
+                        allow_custom_slug
+                            && !catalog
+                                .with(|cat| cat.as_ref().is_some_and(|item| item.enforce_allowlist))
                             && matches!(rail.get(), RailFilter::All | RailFilter::Starred)
                             && query.with(|q| normalize_custom_model_slug(q).is_some())
                     };
@@ -858,6 +1014,20 @@ fn ModelPickerList(
                     }
                 }
             >
+                {pinned_same_option.map(|option| {
+                    view! {
+                        <Show when=move || show_pinned_same.get()>
+                            <PinnedSamePickerRow
+                                option=option
+                                has_below=has_below_pinned
+                                sections=sections
+                                hi_index=hi_index
+                                keyboard_scroll_tick=keyboard_scroll_tick
+                                list_ref=list_ref
+                            />
+                        </Show>
+                    }
+                })}
                 <Show when=move || has_recent.get()>
                     <div class="flex items-baseline gap-1.5 px-2.5 pt-1 pb-1 text-[11.5px] font-medium text-text-muted">
                         <span>"Recent"</span>
@@ -886,7 +1056,8 @@ fn ModelPickerList(
                         let hid = harness.id;
                         let hid_first = hid.clone();
                         let is_first = Memo::new(move |_| {
-                            !has_recent.get()
+                            !show_pinned_same.get()
+                                && !has_recent.get()
                                 && visible_groups.with(|list| {
                                     list.first().is_some_and(|(first, _)| first.id == hid_first)
                                 })
@@ -1007,6 +1178,85 @@ fn ModelPickerList(
                         signals=row_signals
                     />
                 </Show>
+            </Show>
+        </div>
+    }
+}
+
+#[component]
+fn PinnedSamePickerRow(
+    option: PinnedSameOption,
+    has_below: Memo<bool>,
+    sections: Memo<ModelSections>,
+    hi_index: RwSignal<usize>,
+    keyboard_scroll_tick: RwSignal<u64>,
+    list_ref: NodeRef<Div>,
+) -> impl IntoView {
+    let row_ref = NodeRef::<Div>::new();
+    let is_highlighted = Memo::new(move |_| {
+        let active = hi_index.get();
+        sections.with(ModelSections::pinned_same_index) == Some(active)
+    });
+
+    let scroll_watch = Effect::new(move |_| {
+        let tick = keyboard_scroll_tick.get();
+        if tick > 0
+            && is_highlighted.get_untracked()
+            && let (Some(row), Some(list)) = (row_ref.get_untracked(), list_ref.get_untracked())
+        {
+            scroll_row_within_container(row.as_ref(), list.as_ref());
+        }
+    });
+    on_cleanup(move || scroll_watch.stop());
+
+    view! {
+        <div class="flex flex-col gap-0.5">
+            <div
+                node_ref=row_ref
+                role="option"
+                aria-selected=move || if option.selected.get() { "true" } else { "false" }
+                aria-disabled=move || if option.disabled.get() { "true" } else { "false" }
+                class=move || {
+                    if option.disabled.get() {
+                        MODEL_ROW_DISABLED_CLASS
+                    } else {
+                        model_row_class(option.selected.get(), is_highlighted.get())
+                    }
+                }
+                on:mouseenter=move |_| {
+                    if !option.disabled.get_untracked()
+                        && let Some(pos) = sections.with_untracked(ModelSections::pinned_same_index)
+                    {
+                        hi_index.set(pos);
+                    }
+                }
+                on:click=move |_| {
+                    if !option.disabled.get_untracked() {
+                        option.on_select.run(());
+                    }
+                }
+            >
+                <span class="w-4 h-4 flex-none grid place-items-center text-brand-text" aria-hidden="true">
+                    <Show when=move || option.selected.get()>
+                        <IconCheck class="!w-3.5 !h-3.5" />
+                    </Show>
+                </span>
+                <div class="flex-1 min-w-0 flex flex-col gap-0.5">
+                    <span class="text-[13.5px] font-semibold text-text-strong leading-[1.3] truncate">
+                        "Same as conversation"
+                    </span>
+                    <span class="text-[12px] text-text-muted leading-[1.3] truncate">
+                        "Follow active conversation model"
+                    </span>
+                </div>
+                <Show when=move || option.disabled.get()>
+                    <span class="text-[11px] font-medium text-text-muted whitespace-nowrap flex-none">
+                        "In list"
+                    </span>
+                </Show>
+            </div>
+            <Show when=move || has_below.get()>
+                <div class="h-px mx-2 my-1 bg-divider flex-none" aria-hidden="true"></div>
             </Show>
         </div>
     }
@@ -1167,7 +1417,16 @@ fn ModelPickerRow(
             model_id.with_value(|id| signals.prefs.with(|p| p.is_starred(hid, id)))
         })
     });
+    let is_used = Memo::new(move |_| {
+        !in_recent
+            && harness_id.with_value(|hid| {
+                model_id.with_value(|id| signals.sections.with(|sec| sec.is_used(hid, id)))
+            })
+    });
     let is_highlighted = Memo::new(move |_| {
+        if is_used.get() {
+            return false;
+        }
         let active = signals.hi_index.get();
         harness_id.with_value(|hid| {
             model_id.with_value(|id| {
@@ -1205,8 +1464,18 @@ fn ModelPickerRow(
             node_ref=row_ref
             role="option"
             aria-selected=move || if is_selected.get() { "true" } else { "false" }
-            class=move || model_row_class(is_selected.get(), is_highlighted.get())
+            aria-disabled=move || if is_used.get() { "true" } else { "false" }
+            class=move || {
+                if is_used.get() {
+                    MODEL_ROW_DISABLED_CLASS
+                } else {
+                    model_row_class(is_selected.get(), is_highlighted.get())
+                }
+            }
             on:mouseenter=move |_| {
+                if is_used.get_untracked() {
+                    return;
+                }
                 let idx = harness_id.with_value(|hid| {
                     model_id.with_value(|id| {
                         signals
@@ -1219,7 +1488,9 @@ fn ModelPickerRow(
                 }
             }
             on:click=move |_| {
-                if let Some(current) = live_model.get_untracked() {
+                if !is_used.get_untracked()
+                    && let Some(current) = live_model.get_untracked()
+                {
                     signals.on_select.run(current);
                 }
             }
@@ -1265,34 +1536,49 @@ fn ModelPickerRow(
                             }
                         })
                 }}
-                <button
-                    type="button"
-                    aria-pressed=move || if is_starred.get() { "true" } else { "false" }
-                    aria-label=move || if is_starred.get() { "Unstar model" } else { "Star model" }
-                    title=move || if is_starred.get() { "Unstar model" } else { "Star model" }
-                    class=move || {
-                        if is_starred.get() {
-                            "w-[26px] h-[26px] rounded-[7px] grid place-items-center text-brand-text hover:bg-hover cursor-pointer transition-colors flex-none"
-                        } else {
-                            "w-[26px] h-[26px] rounded-[7px] grid place-items-center text-text-muted opacity-35 group-hover:opacity-100 hover:bg-hover hover:text-text-strong focus-visible:opacity-100 cursor-pointer transition-all flex-none"
+                <Show
+                    when=move || is_used.get()
+                    fallback=move || {
+                        view! {
+                            <button
+                                type="button"
+                                aria-pressed=move || if is_starred.get() { "true" } else { "false" }
+                                aria-label=move || if is_starred.get() { "Unstar model" } else { "Star model" }
+                                title=move || if is_starred.get() { "Unstar model" } else { "Star model" }
+                                class=move || model_star_button_class(is_starred.get())
+                                on:click=move |event| {
+                                    event.stop_propagation();
+                                    signals
+                                        .toggle_star
+                                        .run((harness_id.get_value(), model_id.get_value()));
+                                }
+                            >
+                                <Show
+                                    when=move || is_starred.get()
+                                    fallback=|| view! { <IconStar class="!w-[13px] !h-[13px]" /> }
+                                >
+                                    <IconStar class="!w-[13px] !h-[13px] fill-current" />
+                                </Show>
+                            </button>
                         }
                     }
-                    on:click=move |event| {
-                        event.stop_propagation();
-                        signals
-                            .toggle_star
-                            .run((harness_id.get_value(), model_id.get_value()));
-                    }
                 >
-                    <Show
-                        when=move || is_starred.get()
-                        fallback=|| view! { <IconStar class="!w-[13px] !h-[13px]" /> }
-                    >
-                        <IconStar class="!w-[13px] !h-[13px] fill-current" />
-                    </Show>
-                </button>
+                    <span class="text-[11px] font-medium text-text-muted whitespace-nowrap flex-none">
+                        "In list"
+                    </span>
+                </Show>
             </div>
         </div>
+    }
+}
+
+const MODEL_ROW_DISABLED_CLASS: &str = "group w-full px-2.5 py-2 max-md:px-2 max-md:py-2 max-[820px]:min-h-11 [@media(pointer:coarse)]:min-h-11 rounded-[10px] flex items-center gap-2.5 max-md:gap-2 min-w-0 opacity-50 cursor-default transition-colors";
+
+const fn model_star_button_class(starred: bool) -> &'static str {
+    if starred {
+        "w-[26px] h-[26px] max-[820px]:min-w-11 max-[820px]:min-h-11 [@media(pointer:coarse)]:min-w-11 [@media(pointer:coarse)]:min-h-11 rounded-[7px] grid place-items-center text-brand-text hover:bg-hover cursor-pointer transition-colors flex-none"
+    } else {
+        "w-[26px] h-[26px] max-[820px]:min-w-11 max-[820px]:min-h-11 [@media(pointer:coarse)]:min-w-11 [@media(pointer:coarse)]:min-h-11 rounded-[7px] grid place-items-center text-text-muted opacity-35 [@media(hover:none)]:opacity-60 [@media(pointer:coarse)]:opacity-60 group-hover:opacity-100 hover:bg-hover hover:text-text-strong focus-visible:opacity-100 cursor-pointer transition-all flex-none"
     }
 }
 
@@ -1311,11 +1597,11 @@ pub(in crate::manager) fn scroll_row_within_container(row: &HtmlElement, contain
 
 pub(in crate::manager) const fn model_row_class(selected: bool, highlighted: bool) -> &'static str {
     if selected {
-        "group w-full px-2.5 py-2 max-md:px-2 max-md:py-2 rounded-[10px] flex items-center gap-2.5 max-md:gap-2 min-w-0 bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] cursor-pointer transition-colors"
+        "group w-full px-2.5 py-2 max-md:px-2 max-md:py-2 max-[820px]:min-h-11 [@media(pointer:coarse)]:min-h-11 rounded-[10px] flex items-center gap-2.5 max-md:gap-2 min-w-0 bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] cursor-pointer transition-colors"
     } else if highlighted {
-        "group w-full px-2.5 py-2 max-md:px-2 max-md:py-2 rounded-[10px] flex items-center gap-2.5 max-md:gap-2 min-w-0 bg-hover cursor-pointer transition-colors"
+        "group w-full px-2.5 py-2 max-md:px-2 max-md:py-2 max-[820px]:min-h-11 [@media(pointer:coarse)]:min-h-11 rounded-[10px] flex items-center gap-2.5 max-md:gap-2 min-w-0 bg-hover cursor-pointer transition-colors"
     } else {
-        "group w-full px-2.5 py-2 max-md:px-2 max-md:py-2 rounded-[10px] flex items-center gap-2.5 max-md:gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors"
+        "group w-full px-2.5 py-2 max-md:px-2 max-md:py-2 max-[820px]:min-h-11 [@media(pointer:coarse)]:min-h-11 rounded-[10px] flex items-center gap-2.5 max-md:gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors"
     }
 }
 
@@ -1338,82 +1624,94 @@ fn model_row_subtitle(
     parts.join(" · ")
 }
 
-#[component]
-pub fn EffortPickerPopover(
-    model_name: String,
-    default_effort: ReasoningEffortLevel,
-    supported_efforts: Vec<ReasoningEffortLevel>,
-    selected_effort: ReadSignal<ReasoningEffortLevel>,
+fn handle_effort_picker_keydown(
+    event: &KeyboardEvent,
+    supported_efforts: Signal<Vec<ReasoningEffortLevel>>,
+    hi_index: RwSignal<usize>,
     on_select: Callback<ReasoningEffortLevel>,
     on_close: Callback<()>,
+) {
+    let total = supported_efforts.with_untracked(Vec::len);
+    match event.key().as_str() {
+        "Escape" => {
+            event.prevent_default();
+            event.stop_propagation();
+            on_close.run(());
+        }
+        "ArrowDown" if total > 0 => {
+            event.prevent_default();
+            hi_index.update(|idx| *idx = (*idx + 1) % total);
+        }
+        "ArrowUp" if total > 0 => {
+            event.prevent_default();
+            hi_index.update(|idx| *idx = if *idx == 0 { total - 1 } else { *idx - 1 });
+        }
+        "Enter" if total > 0 && !event_target_is_button(event) => {
+            event.prevent_default();
+            let target = hi_index.get_untracked();
+            if let Some(effort) = supported_efforts.with_untracked(|opts| opts.get(target).copied())
+            {
+                on_select.run(effort);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[component]
+pub fn EffortPickerPopover(
+    #[prop(into)] model_name: Signal<String>,
+    #[prop(into)] default_effort: Signal<ReasoningEffortLevel>,
+    #[prop(into)] supported_efforts: Signal<Vec<ReasoningEffortLevel>>,
+    #[prop(into)] selected_effort: Signal<ReasoningEffortLevel>,
+    on_select: Callback<ReasoningEffortLevel>,
+    on_close: Callback<()>,
+    #[prop(optional, into)] placement_class: Option<Signal<String>>,
+    #[prop(optional)] container_ref: Option<NodeRef<Div>>,
 ) -> impl IntoView {
-    let container_ref = NodeRef::<Div>::new();
-    let initial_hi = supported_efforts
-        .iter()
-        .position(|opt| *opt == selected_effort.get_untracked())
-        .unwrap_or(0);
+    let popover_div_ref = container_ref.unwrap_or_default();
+    let initial_hi = supported_efforts.with_untracked(|efforts| {
+        efforts
+            .iter()
+            .position(|opt| *opt == selected_effort.get_untracked())
+            .unwrap_or(0)
+    });
     let hi_index = RwSignal::new(initial_hi);
-    let option_views = supported_efforts
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(idx, effort)| {
-            let spec = effort_dial_spec(effort, &supported_efforts);
-            render_effort_option(
-                idx,
-                effort,
-                spec,
-                effort == default_effort,
-                selected_effort,
-                hi_index,
-                on_select,
-            )
-        })
-        .collect_view();
-    let list_options = StoredValue::new(supported_efforts);
 
     attach_window_escape(on_close);
 
     let focus_container = Effect::new(move |_| {
-        if let Some(el) = container_ref.get()
+        if let Some(el) = popover_div_ref.get()
             && let Err(err) = el.focus()
         {
             web_sys::console::warn_2(&"effort picker focus failed".into(), &err);
         }
     });
-    on_cleanup(move || focus_container.stop());
+    let clamp_hi = Effect::new(move |_| {
+        let total = supported_efforts.with(Vec::len);
+        if total == 0 {
+            hi_index.set(0);
+        } else if hi_index.get_untracked() >= total {
+            hi_index.set(total - 1);
+        }
+    });
+    on_cleanup(move || {
+        focus_container.stop();
+        clamp_hi.stop();
+    });
 
     let on_keydown = move |event: KeyboardEvent| {
-        let total = list_options.with_value(Vec::len);
-        match event.key().as_str() {
-            "Escape" => {
-                event.prevent_default();
-                event.stop_propagation();
-                on_close.run(());
-            }
-            "ArrowDown" if total > 0 => {
-                event.prevent_default();
-                hi_index.update(|idx| *idx = (*idx + 1) % total);
-            }
-            "ArrowUp" if total > 0 => {
-                event.prevent_default();
-                hi_index.update(|idx| *idx = if *idx == 0 { total - 1 } else { *idx - 1 });
-            }
-            "Enter" if total > 0 && !event_target_is_button(&event) => {
-                event.prevent_default();
-                let target = hi_index.get_untracked();
-                if let Some(effort) = list_options.with_value(|opts| opts.get(target).copied()) {
-                    on_select.run(effort);
-                }
-            }
-            _ => {}
-        }
+        handle_effort_picker_keydown(&event, supported_efforts, hi_index, on_select, on_close);
     };
 
     view! {
         <div
-            node_ref=container_ref
-            class="absolute bottom-[calc(100%+8px)] left-0 max-md:left-auto max-md:right-0 max-sm:left-0 max-sm:right-0 max-sm:w-full w-[min(296px,calc(100vw-32px))] z-[60] flex flex-col overflow-hidden rounded-[14px] bg-glass-sheet backdrop-blur-2xl shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--card-border),0_22px_54px_-18px_var(--shade)] outline-none motion-safe:animate-rise"
+            node_ref=popover_div_ref
+            class=move || {
+                let placement = placement_class
+                    .map_or_else(|| DEFAULT_EFFORT_PICKER_PLACEMENT.to_owned(), |sig| sig.get());
+                format!("{placement} {EFFORT_PICKER_SURFACE}")
+            }
             role="dialog"
             aria-label="Reasoning effort"
             tabindex="-1"
@@ -1422,10 +1720,30 @@ pub fn EffortPickerPopover(
         >
             <div class="px-3 py-2.5 border-b border-divider text-[12px] font-medium text-text-muted flex items-center gap-1.5 min-w-0">
                 <span class="flex-none">"Reasoning effort ·"</span>
-                <span class="text-text-strong truncate">{model_name}</span>
+                <span class="text-text-strong truncate">{move || model_name.get()}</span>
             </div>
-            <div class="p-1.5 flex flex-col gap-[3px]" role="menu">
-                {option_views}
+            <div class="p-1.5 flex flex-col gap-[3px] min-h-0 overflow-y-auto" role="menu">
+                {move || {
+                    let efforts = supported_efforts.get();
+                    let default_val = default_effort.get();
+                    efforts
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .map(|(idx, effort)| {
+                            let spec = effort_dial_spec(effort, &efforts);
+                            render_effort_option(
+                                idx,
+                                effort,
+                                spec,
+                                effort == default_val,
+                                selected_effort,
+                                hi_index,
+                                on_select,
+                            )
+                        })
+                        .collect_view()
+                }}
             </div>
         </div>
     }
@@ -1436,7 +1754,7 @@ fn render_effort_option(
     effort: ReasoningEffortLevel,
     spec: EffortDialSpec,
     is_default: bool,
-    selected_effort: ReadSignal<ReasoningEffortLevel>,
+    selected_effort: Signal<ReasoningEffortLevel>,
     hi_index: RwSignal<usize>,
     on_select: Callback<ReasoningEffortLevel>,
 ) -> impl IntoView {
@@ -1468,11 +1786,11 @@ fn render_effort_option(
 
 const fn effort_option_class(checked: bool, highlighted: bool) -> &'static str {
     if checked {
-        "w-full h-9 px-2.5 rounded-[8px] flex items-center gap-2.5 text-[13px] font-semibold text-brand-text bg-active shadow-[inset_0_0_0_1px_var(--border-strong)] cursor-pointer transition-colors"
+        "w-full h-9 max-[820px]:min-h-11 max-[820px]:h-auto [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:h-auto px-2.5 rounded-[8px] flex items-center gap-2.5 text-[13px] font-semibold text-brand-text bg-active shadow-[inset_0_0_0_1px_var(--border-strong)] cursor-pointer transition-colors"
     } else if highlighted {
-        "w-full h-9 px-2.5 rounded-[8px] flex items-center gap-2.5 text-[13px] font-medium text-text-strong bg-hover cursor-pointer transition-colors"
+        "w-full h-9 max-[820px]:min-h-11 max-[820px]:h-auto [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:h-auto px-2.5 rounded-[8px] flex items-center gap-2.5 text-[13px] font-medium text-text-strong bg-hover cursor-pointer transition-colors"
     } else {
-        "w-full h-9 px-2.5 rounded-[8px] flex items-center gap-2.5 text-[13px] font-medium text-text hover:bg-hover hover:text-text-strong cursor-pointer transition-colors"
+        "w-full h-9 max-[820px]:min-h-11 max-[820px]:h-auto [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:h-auto px-2.5 rounded-[8px] flex items-center gap-2.5 text-[13px] font-medium text-text hover:bg-hover hover:text-text-strong cursor-pointer transition-colors"
     }
 }
 
@@ -1537,47 +1855,125 @@ pub(in crate::manager) fn custom_model_dto(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PickerRowTarget {
+    PinnedSame,
+    Model(ManagerModelDto),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ModelFilterOptions<'a> {
+    allow_custom_slug: bool,
+    pinned_same_selectable: bool,
+    used_models: &'a [(HarnessId, String)],
+}
+
+impl Default for ModelFilterOptions<'_> {
+    fn default() -> Self {
+        Self {
+            allow_custom_slug: true,
+            pinned_same_selectable: false,
+            used_models: &[],
+        }
+    }
+}
+
+fn pinned_same_matches_filter(rail: &RailFilter, query: &str) -> bool {
+    if *rail != RailFilter::All {
+        return false;
+    }
+    let q = query.trim().to_lowercase();
+    q.is_empty()
+        || "same as conversation".contains(&q)
+        || "follow active conversation model".contains(&q)
+}
+
+fn is_model_used(used_models: &[(HarnessId, String)], harness: &HarnessId, model_id: &str) -> bool {
+    used_models
+        .iter()
+        .any(|(used_harness, used_id)| used_harness == harness && used_id == model_id)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ModelSections {
+    pinned_same_selectable: bool,
     recent: Vec<ManagerModelDto>,
     all: Vec<ManagerModelDto>,
+    used_models: Vec<(HarnessId, String)>,
     custom: Option<ManagerModelDto>,
 }
 
 impl ModelSections {
-    fn total_rows(&self) -> usize {
-        self.recent.len() + self.all.len() + usize::from(self.custom.is_some())
+    fn pinned_offset(&self) -> usize {
+        usize::from(self.pinned_same_selectable)
     }
 
-    fn model_at(&self, index: usize) -> Option<ManagerModelDto> {
-        if index < self.recent.len() {
-            self.recent.get(index).cloned()
-        } else if index < self.recent.len() + self.all.len() {
-            self.all.get(index - self.recent.len()).cloned()
-        } else if index == self.recent.len() + self.all.len() {
-            self.custom.clone()
+    fn pinned_same_index(&self) -> Option<usize> {
+        self.pinned_same_selectable.then_some(0)
+    }
+
+    fn is_used(&self, harness: &HarnessId, model_id: &str) -> bool {
+        is_model_used(&self.used_models, harness, model_id)
+    }
+
+    fn selectable_all_count(&self) -> usize {
+        self.all
+            .iter()
+            .filter(|model| !self.is_used(&model.harness, &model.id))
+            .count()
+    }
+
+    fn total_rows(&self) -> usize {
+        self.pinned_offset()
+            + self.recent.len()
+            + self.selectable_all_count()
+            + usize::from(self.custom.is_some())
+    }
+
+    fn row_at(&self, index: usize) -> Option<PickerRowTarget> {
+        if self.pinned_same_selectable && index == 0 {
+            return Some(PickerRowTarget::PinnedSame);
+        }
+        let rem = index - self.pinned_offset();
+        if rem < self.recent.len() {
+            return self.recent.get(rem).cloned().map(PickerRowTarget::Model);
+        }
+        let all_rem = rem - self.recent.len();
+        if let Some(model) = self
+            .all
+            .iter()
+            .filter(|model| !self.is_used(&model.harness, &model.id))
+            .nth(all_rem)
+        {
+            return Some(PickerRowTarget::Model(model.clone()));
+        }
+        if all_rem == self.selectable_all_count() {
+            self.custom.clone().map(PickerRowTarget::Model)
         } else {
             None
         }
     }
 
     fn index_of(&self, in_recent: bool, harness: &HarnessId, model_id: &str) -> Option<usize> {
+        let offset = self.pinned_offset();
         if in_recent {
             self.recent
                 .iter()
                 .position(|item| item.harness == *harness && item.id == model_id)
+                .map(|idx| offset + idx)
         } else {
             self.all
                 .iter()
+                .filter(|item| !self.is_used(&item.harness, &item.id))
                 .position(|item| item.harness == *harness && item.id == model_id)
-                .map(|idx| self.recent.len() + idx)
+                .map(|idx| offset + self.recent.len() + idx)
         }
     }
 
     fn custom_index(&self) -> Option<usize> {
         self.custom
             .as_ref()
-            .map(|_| self.recent.len() + self.all.len())
+            .map(|_| self.pinned_offset() + self.recent.len() + self.selectable_all_count())
     }
 }
 
@@ -1665,15 +2061,18 @@ fn resolve_recent_models(
     unlocked_harnesses: &[HarnessId],
     all: &[ManagerModelDto],
     prefs: &ManagerModelPrefs,
+    options: ModelFilterOptions<'_>,
 ) -> Vec<ManagerModelDto> {
     let mut resolved: Vec<ManagerModelDto> = Vec::new();
     for recent_key in prefs.recent() {
         if !matches_recent_rail(rail, &recent_key.harness)
             || !unlocked_harnesses.contains(&recent_key.harness)
+            || is_model_used(options.used_models, &recent_key.harness, &recent_key.id)
         {
             continue;
         }
-        let allow_custom_recent = !catalog.is_some_and(|cat| cat.enforce_allowlist);
+        let allow_custom_recent =
+            options.allow_custom_slug && !catalog.is_some_and(|cat| cat.enforce_allowlist);
         let candidate = all
             .iter()
             .find(|model| recent_key.matches(&model.harness, &model.id))
@@ -1705,6 +2104,7 @@ fn filter_model_sections(
     unlocked_harnesses: &[HarnessId],
     query: &str,
     prefs: &ManagerModelPrefs,
+    options: ModelFilterOptions<'_>,
 ) -> ModelSections {
     let q = query.trim().to_lowercase();
     let mut all: Vec<ManagerModelDto> = catalog
@@ -1751,7 +2151,7 @@ fn filter_model_sections(
     }
 
     let recent = if q.is_empty() && *rail != RailFilter::Starred {
-        resolve_recent_models(catalog, rail, unlocked_harnesses, &all, prefs)
+        resolve_recent_models(catalog, rail, unlocked_harnesses, &all, prefs, options)
     } else {
         Vec::new()
     };
@@ -1761,12 +2161,15 @@ fn filter_model_sections(
         _ => None,
     };
 
-    let allow_custom = !catalog.is_some_and(|cat| cat.enforce_allowlist);
+    let allow_custom =
+        options.allow_custom_slug && !catalog.is_some_and(|cat| cat.enforce_allowlist);
     let custom = unlocked_rail_harness
         .filter(|_| allow_custom)
         .and_then(|harness_id| {
             let slug = normalize_custom_model_slug(query)?;
-            if catalog.is_some_and(|cat| cat.is_model_disabled(harness_id, slug)) {
+            if is_model_used(options.used_models, harness_id, slug)
+                || catalog.is_some_and(|cat| cat.is_model_disabled(harness_id, slug))
+            {
                 return None;
             }
             let exact_exists = catalog.is_some_and(|cat| {
@@ -1780,8 +2183,10 @@ fn filter_model_sections(
         });
 
     ModelSections {
+        pinned_same_selectable: options.pinned_same_selectable,
         recent,
         all,
+        used_models: options.used_models.to_vec(),
         custom,
     }
 }
@@ -1801,9 +2206,9 @@ fn harness_matches_query(harness: &ManagerHarnessDto, query: &str) -> bool {
 
 const fn rail_button_class(selected: bool) -> &'static str {
     if selected {
-        "relative w-9 h-9 max-md:w-8 max-md:h-8 rounded-[9px] max-md:rounded-[8px] grid place-items-center bg-surface-hi text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] before:content-[''] before:absolute before:-left-1 before:top-2 before:bottom-2 max-md:before:top-[7px] max-md:before:bottom-[7px] before:w-[2px] before:rounded-[2px] before:bg-brand cursor-pointer transition-colors"
+        "relative w-9 h-9 max-[820px]:w-11 max-[820px]:h-11 [@media(pointer:coarse)]:w-11 [@media(pointer:coarse)]:h-11 flex-none rounded-[9px] grid place-items-center bg-surface-hi text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] before:content-[''] before:absolute before:-left-1 before:top-2 before:bottom-2 before:w-[2px] before:rounded-[2px] before:bg-brand cursor-pointer transition-colors"
     } else {
-        "relative w-9 h-9 max-md:w-8 max-md:h-8 rounded-[9px] max-md:rounded-[8px] grid place-items-center text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors"
+        "relative w-9 h-9 max-[820px]:w-11 max-[820px]:h-11 [@media(pointer:coarse)]:w-11 [@media(pointer:coarse)]:h-11 flex-none rounded-[9px] grid place-items-center text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors"
     }
 }
 
@@ -1819,9 +2224,9 @@ fn safe_accent_css_var(raw: &str) -> &str {
 
 const fn harness_tile_class(selected: bool) -> &'static str {
     if selected {
-        "w-7 h-7 max-md:w-6 max-md:h-6 aspect-square rounded-[7px] max-md:rounded-[6px] inline-flex items-center justify-center font-sans text-[9.5px] max-md:text-[8.5px] font-bold tracking-[-0.01em] leading-none bg-[color-mix(in_oklch,var(--harness-accent)_20%,transparent)] text-[var(--harness-accent)] shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_color-mix(in_oklch,var(--harness-accent)_38%,transparent)] transition-colors"
+        "w-7 h-7 aspect-square rounded-[7px] inline-flex items-center justify-center font-sans text-[9.5px] font-bold tracking-[-0.01em] leading-none bg-[color-mix(in_oklch,var(--harness-accent)_20%,transparent)] text-[var(--harness-accent)] shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_color-mix(in_oklch,var(--harness-accent)_38%,transparent)] transition-colors"
     } else {
-        "w-7 h-7 max-md:w-6 max-md:h-6 aspect-square rounded-[7px] max-md:rounded-[6px] inline-flex items-center justify-center font-sans text-[9.5px] max-md:text-[8.5px] font-bold tracking-[-0.01em] leading-none bg-[color-mix(in_oklch,var(--harness-accent)_11%,transparent)] text-[color-mix(in_oklch,var(--harness-accent)_85%,var(--text-strong))] shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_color-mix(in_oklch,var(--harness-accent)_24%,transparent)] transition-colors"
+        "w-7 h-7 aspect-square rounded-[7px] inline-flex items-center justify-center font-sans text-[9.5px] font-bold tracking-[-0.01em] leading-none bg-[color-mix(in_oklch,var(--harness-accent)_11%,transparent)] text-[color-mix(in_oklch,var(--harness-accent)_85%,var(--text-strong))] shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_color-mix(in_oklch,var(--harness-accent)_24%,transparent)] transition-colors"
     }
 }
 
@@ -1836,8 +2241,8 @@ mod tests {
     };
 
     use super::{
-        RailFilter, custom_model_dto, filter_model_sections, match_count_label, model_row_subtitle,
-        safe_accent_css_var,
+        ModelFilterOptions, PickerRowTarget, RailFilter, custom_model_dto, filter_model_sections,
+        match_count_label, model_row_subtitle, pinned_same_matches_filter, safe_accent_css_var,
     };
     use crate::client_state::ManagerModelPrefs;
 
@@ -1980,14 +2385,15 @@ mod tests {
             &all_unlocked,
             "deepseek/deepseek-v4.1-flash-1214",
             &prefs,
+            ModelFilterOptions::default(),
         );
         assert_eq!(no_match_sections.all.len(), 0);
         assert_eq!(no_match_sections.total_rows(), 1);
         assert_eq!(no_match_sections.custom_index(), Some(0));
-        let enter_pick = no_match_sections.model_at(0);
+        let enter_pick = no_match_sections.row_at(0);
         assert_eq!(
             enter_pick,
-            Some(ManagerModelDto {
+            Some(PickerRowTarget::Model(ManagerModelDto {
                 id: String::from("deepseek/deepseek-v4.1-flash-1214"),
                 name: String::from("deepseek/deepseek-v4.1-flash-1214"),
                 harness: cc.clone(),
@@ -2000,7 +2406,7 @@ mod tests {
                     ReasoningEffortLevel::High,
                     ReasoningEffortLevel::Maximum,
                 ],
-            })
+            }))
         );
         assert_eq!(
             match_count_label(
@@ -2016,17 +2422,31 @@ mod tests {
             &all_unlocked,
             "claude-sonnet",
             &prefs,
+            ModelFilterOptions::default(),
         );
         assert_eq!(partial_sections.all.len(), 1);
         assert_eq!(partial_sections.total_rows(), 2);
         assert_eq!(partial_sections.custom_index(), Some(1));
         assert_eq!(
-            partial_sections.model_at(0).map(|m| m.id),
-            Some(String::from("claude-sonnet-4-6"))
+            partial_sections.row_at(0),
+            Some(PickerRowTarget::Model(catalog.models[0].clone()))
         );
         assert_eq!(
-            partial_sections.model_at(1).map(|m| m.id),
-            Some(String::from("claude-sonnet"))
+            partial_sections.row_at(1),
+            Some(PickerRowTarget::Model(ManagerModelDto {
+                id: String::from("claude-sonnet"),
+                name: String::from("claude-sonnet"),
+                harness: cc.clone(),
+                provider: None,
+                context: None,
+                default_effort: ReasoningEffortLevel::High,
+                supported_efforts: vec![
+                    ReasoningEffortLevel::Low,
+                    ReasoningEffortLevel::Medium,
+                    ReasoningEffortLevel::High,
+                    ReasoningEffortLevel::Maximum,
+                ],
+            }))
         );
         assert_eq!(
             match_count_label(
@@ -2042,6 +2462,7 @@ mod tests {
             &all_unlocked,
             "claude-sonnet-4-6",
             &prefs,
+            ModelFilterOptions::default(),
         );
         assert_eq!(exact_match_sections.all.len(), 1);
         assert_eq!(exact_match_sections.custom, None);
@@ -2053,6 +2474,7 @@ mod tests {
             &all_unlocked,
             "custom/proxy-slug",
             &prefs,
+            ModelFilterOptions::default(),
         );
         assert_eq!(all_rail_sections.custom, None);
         assert_eq!(all_rail_sections.total_rows(), 0);
@@ -2063,6 +2485,7 @@ mod tests {
             &only_pi_unlocked,
             "custom/proxy-slug",
             &prefs,
+            ModelFilterOptions::default(),
         );
         assert_eq!(locked_harness_sections.custom, None);
         assert_eq!(locked_harness_sections.total_rows(), 0);
@@ -2124,8 +2547,14 @@ mod tests {
         )?;
 
         let all_unlocked = vec![cc.clone(), pi.clone()];
-        let all_rail =
-            filter_model_sections(Some(&catalog), &RailFilter::All, &all_unlocked, "", &prefs);
+        let all_rail = filter_model_sections(
+            Some(&catalog),
+            &RailFilter::All,
+            &all_unlocked,
+            "",
+            &prefs,
+            ModelFilterOptions::default(),
+        );
         assert_eq!(all_rail.recent.len(), 2);
         assert_eq!(
             all_rail.recent[0],
@@ -2150,8 +2579,8 @@ mod tests {
             Some(0)
         );
         assert_eq!(
-            all_rail.model_at(0).map(|m| m.id),
-            Some(String::from("deepseek/deepseek-v4.1-flash-1214"))
+            all_rail.row_at(0),
+            Some(PickerRowTarget::Model(all_rail.recent[0].clone()))
         );
 
         let cc_rail = filter_model_sections(
@@ -2160,6 +2589,7 @@ mod tests {
             &all_unlocked,
             "",
             &prefs,
+            ModelFilterOptions::default(),
         );
         assert_eq!(cc_rail.recent.len(), 1);
         assert_eq!(cc_rail.recent[0].id, "deepseek/deepseek-v4.1-flash-1214");
@@ -2170,6 +2600,7 @@ mod tests {
             &all_unlocked,
             "",
             &prefs,
+            ModelFilterOptions::default(),
         );
         assert_eq!(pi_rail.recent.len(), 1);
         assert_eq!(pi_rail.recent[0].id, "pi-default");
@@ -2181,6 +2612,7 @@ mod tests {
             &only_pi_unlocked,
             "",
             &prefs,
+            ModelFilterOptions::default(),
         );
         assert_eq!(locked_cc.recent.len(), 1);
         assert_eq!(locked_cc.recent[0].id, "pi-default");
@@ -2191,6 +2623,7 @@ mod tests {
             &only_pi_unlocked,
             "",
             &prefs,
+            ModelFilterOptions::default(),
         );
         assert!(locked_cc_rail.recent.is_empty());
 
@@ -2200,6 +2633,7 @@ mod tests {
             &all_unlocked,
             "",
             &prefs,
+            ModelFilterOptions::default(),
         );
         assert_eq!(empty_catalog_recent.recent.len(), 1);
         assert_eq!(
@@ -2212,8 +2646,10 @@ mod tests {
         );
         assert_eq!(empty_catalog_recent.total_rows(), 1);
         assert_eq!(
-            empty_catalog_recent.model_at(0).map(|m| m.id),
-            Some(String::from("deepseek/deepseek-v4.1-flash-1214"))
+            empty_catalog_recent.row_at(0),
+            Some(PickerRowTarget::Model(
+                empty_catalog_recent.recent[0].clone()
+            ))
         );
 
         let searching_same_slug = filter_model_sections(
@@ -2222,13 +2658,17 @@ mod tests {
             &all_unlocked,
             "deepseek/deepseek-v4.1-flash-1214",
             &prefs,
+            ModelFilterOptions::default(),
         );
         assert!(searching_same_slug.recent.is_empty());
         assert_eq!(searching_same_slug.custom_index(), Some(0));
         assert_eq!(searching_same_slug.total_rows(), 1);
         assert_eq!(
-            searching_same_slug.model_at(0).map(|m| m.id),
-            Some(String::from("deepseek/deepseek-v4.1-flash-1214"))
+            searching_same_slug.row_at(0),
+            searching_same_slug
+                .custom
+                .clone()
+                .map(PickerRowTarget::Model)
         );
         Ok(())
     }
@@ -2293,6 +2733,7 @@ mod tests {
             &unlocked,
             "gateway",
             &prefs,
+            ModelFilterOptions::default(),
         );
         assert_eq!(by_provider.all.len(), 1);
         assert_eq!(by_provider.all[0].id, "provider-two/alpha");
@@ -2303,6 +2744,7 @@ mod tests {
             &unlocked,
             "OPENROUTER",
             &prefs,
+            ModelFilterOptions::default(),
         );
         assert_eq!(by_openrouter.all.len(), 1);
         assert_eq!(by_openrouter.all[0].id, "openrouter/minimax/minimax-m2.5");
@@ -2347,6 +2789,7 @@ mod tests {
             &unlocked,
             "deepseek/deepseek-v4.1-flash-1214",
             &prefs,
+            ModelFilterOptions::default(),
         );
         assert_eq!(sections.custom, None);
         assert_eq!(sections.total_rows(), 0);
@@ -2357,6 +2800,7 @@ mod tests {
             &unlocked,
             "",
             &prefs,
+            ModelFilterOptions::default(),
         );
         assert_eq!(recent_all.recent.len(), 1);
         assert_eq!(recent_all.recent[0].id, "pi-default");
@@ -2375,6 +2819,7 @@ mod tests {
             &unlocked,
             "deepseek/deepseek-v4.1-flash-1214",
             &prefs,
+            ModelFilterOptions::default(),
         );
         assert_eq!(open_disabled_sections.custom, None);
         let open_disabled_recent = filter_model_sections(
@@ -2383,9 +2828,126 @@ mod tests {
             &unlocked,
             "",
             &prefs,
+            ModelFilterOptions::default(),
         );
         assert_eq!(open_disabled_recent.recent.len(), 1);
         assert_eq!(open_disabled_recent.recent[0].id, "pi-default");
+        Ok(())
+    }
+
+    #[test]
+    fn role_picker_options_disable_custom_slug_mark_used_models_unselectable_and_index_pinned_same()
+    -> Result<(), PickerTestError> {
+        let cc = HarnessId::parse("cc")?;
+        let pi = HarnessId::parse("pi")?;
+        let unlocked = vec![cc.clone(), pi.clone()];
+        let catalog = ManagerCatalogResponse {
+            harnesses: vec![
+                make_harness(&cc, "Claude Code", true, true),
+                make_harness(&pi, "Pi", false, true),
+            ],
+            models: vec![
+                make_model(
+                    &cc,
+                    "claude-sonnet-4-6",
+                    "Claude Sonnet 4.6",
+                    ReasoningEffortLevel::High,
+                    vec![ReasoningEffortLevel::Medium, ReasoningEffortLevel::High],
+                ),
+                make_model(
+                    &pi,
+                    "pi-default",
+                    "Pi Default",
+                    ReasoningEffortLevel::Medium,
+                    vec![ReasoningEffortLevel::Low, ReasoningEffortLevel::Medium],
+                ),
+            ],
+            discovering_harnesses: Vec::new(),
+            enforce_allowlist: false,
+            disabled_models: Vec::new(),
+        };
+        let prefs: ManagerModelPrefs = serde_json::from_str(
+            r#"{
+                "recent": [
+                    {"harness": "cc", "id": "claude-sonnet-4-6"},
+                    {"harness": "cc", "id": "custom/proxy-slug"},
+                    {"harness": "pi", "id": "pi-default"}
+                ]
+            }"#,
+        )?;
+        let used = vec![(cc.clone(), String::from("claude-sonnet-4-6"))];
+
+        let with_pinned = filter_model_sections(
+            Some(&catalog),
+            &RailFilter::All,
+            &unlocked,
+            "",
+            &prefs,
+            ModelFilterOptions {
+                allow_custom_slug: false,
+                pinned_same_selectable: true,
+                used_models: &used,
+            },
+        );
+        assert_eq!(with_pinned.pinned_same_index(), Some(0));
+        assert_eq!(with_pinned.row_at(0), Some(PickerRowTarget::PinnedSame));
+        assert_eq!(with_pinned.recent.len(), 1);
+        assert_eq!(with_pinned.recent[0].id, "pi-default");
+        assert_eq!(with_pinned.all.len(), 2);
+        assert!(with_pinned.is_used(&cc, "claude-sonnet-4-6"));
+        assert!(!with_pinned.is_used(&pi, "pi-default"));
+        assert_eq!(with_pinned.index_of(false, &cc, "claude-sonnet-4-6"), None);
+        assert_eq!(with_pinned.index_of(true, &pi, "pi-default"), Some(1));
+        assert_eq!(with_pinned.index_of(false, &pi, "pi-default"), Some(2));
+        assert_eq!(with_pinned.total_rows(), 3);
+        assert_eq!(
+            with_pinned.row_at(1),
+            Some(PickerRowTarget::Model(catalog.models[1].clone()))
+        );
+        assert_eq!(
+            with_pinned.row_at(2),
+            Some(PickerRowTarget::Model(catalog.models[1].clone()))
+        );
+        assert_eq!(with_pinned.row_at(3), None);
+
+        let used_only_rail = filter_model_sections(
+            Some(&catalog),
+            &RailFilter::Harness(cc.clone()),
+            &unlocked,
+            "",
+            &prefs,
+            ModelFilterOptions {
+                allow_custom_slug: false,
+                pinned_same_selectable: false,
+                used_models: &used,
+            },
+        );
+        assert_eq!(used_only_rail.all.len(), 1);
+        assert_eq!(used_only_rail.all[0].id, "claude-sonnet-4-6");
+        assert!(used_only_rail.is_used(&cc, "claude-sonnet-4-6"));
+        assert_eq!(used_only_rail.total_rows(), 0);
+        assert_eq!(used_only_rail.row_at(0), None);
+
+        let no_custom = filter_model_sections(
+            Some(&catalog),
+            &RailFilter::Harness(cc),
+            &unlocked,
+            "custom/proxy-slug",
+            &prefs,
+            ModelFilterOptions {
+                allow_custom_slug: false,
+                pinned_same_selectable: false,
+                used_models: &used,
+            },
+        );
+        assert_eq!(no_custom.custom, None);
+        assert_eq!(no_custom.total_rows(), 0);
+
+        assert!(pinned_same_matches_filter(&RailFilter::All, ""));
+        assert!(pinned_same_matches_filter(&RailFilter::All, "CONVERSATION"));
+        assert!(!pinned_same_matches_filter(&RailFilter::All, "claude"));
+        assert!(!pinned_same_matches_filter(&RailFilter::Starred, ""));
+        assert!(!pinned_same_matches_filter(&RailFilter::Harness(pi), ""));
         Ok(())
     }
 

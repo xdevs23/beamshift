@@ -4,7 +4,7 @@ use beamshift_contracts::{ModelRoleDefaultDto, ModelRoleWire};
 use leptos::html;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
-use web_sys::{DragEvent, Element, HtmlElement, KeyboardEvent};
+use web_sys::{DragEvent, Element};
 
 use crate::icons::{
     IconArrowDown, IconArrowUp, IconChevronDown, IconClose, IconGripVertical, IconPlus,
@@ -12,11 +12,12 @@ use crate::icons::{
 use crate::settings::{RolePickerSlot, SettingsPopover};
 
 use super::super::state::ModelsPanelState;
+use super::effort_picker::RoleEffortTrigger;
 use super::logic::{
     compute_drop_target_index, format_role_entry, has_remaining_fallback_options,
-    remove_role_entry, reorder_role_entries,
+    remove_role_entry, reorder_role_entries, slot_effort_info,
 };
-use super::picker::RoleModelPicker;
+use super::picker::{RoleModelPicker, attach_trigger_focus_restore};
 use super::tw;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,21 +76,13 @@ pub(super) fn RoleChainPanel(state: ModelsPanelState, role: ModelRoleWire) -> im
     });
     let disabled = Memo::new(move |_| !state.can_manage().get() || state.mutating().get());
 
-    let restore_add_focus = Effect::new(move |was_open: Option<bool>| {
-        let open_now = add_open.get();
-        if was_open == Some(true)
-            && !open_now
-            && let Some(btn) = add_btn_ref.get_untracked()
-        {
-            let el: &HtmlElement = btn.as_ref();
-            if let Err(err) = el.focus() {
-                web_sys::console::warn_2(&"add fallback focus restore failed".into(), &err);
-            }
-        }
-        open_now
-    });
+    attach_trigger_focus_restore(
+        state,
+        add_open,
+        add_btn_ref,
+        "add fallback focus restore failed",
+    );
     on_cleanup(move || {
-        restore_add_focus.stop();
         if !state.role_drag().is_disposed() {
             state.role_drag().set(None);
         }
@@ -108,7 +101,6 @@ pub(super) fn RoleChainPanel(state: ModelsPanelState, role: ModelRoleWire) -> im
             }}
 
             <div
-                node_ref=add_anchor_ref
                 class=move || {
                     if add_open.get() {
                         tw::ROLE_ADD_ANCHOR_OPEN
@@ -117,35 +109,37 @@ pub(super) fn RoleChainPanel(state: ModelsPanelState, role: ModelRoleWire) -> im
                     }
                 }
             >
-                <button
-                    node_ref=add_btn_ref
-                    type="button"
-                    class=tw::ROLE_ADD_BTN
-                    aria-expanded=move || if add_open.get() { "true" } else { "false" }
-                    disabled=move || disabled.get() || !can_add.get()
-                    on:keydown=move |event| focus_picker_from_trigger(&event, add_anchor_ref)
-                    on:click=move |event| {
-                        event.stop_propagation();
-                        let target = SettingsPopover::RoleModelPicker(role, RolePickerSlot::Add);
-                        let pop = state.ctx().open_popover();
-                        if pop.get_untracked() == target {
-                            pop.set(SettingsPopover::None);
-                        } else {
-                            pop.set(target);
+                <div node_ref=add_anchor_ref class=tw::ROLE_ADD_TRIGGER_ANCHOR>
+                    <button
+                        node_ref=add_btn_ref
+                        type="button"
+                        class=tw::ROLE_ADD_BTN
+                        aria-haspopup="dialog"
+                        aria-expanded=move || if add_open.get() { "true" } else { "false" }
+                        disabled=move || disabled.get() || !can_add.get()
+                        on:click=move |event| {
+                            event.stop_propagation();
+                            let target = SettingsPopover::RoleModelPicker(role, RolePickerSlot::Add);
+                            let pop = state.ctx().open_popover();
+                            if pop.get_untracked() == target {
+                                pop.set(SettingsPopover::None);
+                            } else {
+                                pop.set(target);
+                            }
                         }
-                    }
-                >
-                    <IconPlus class="!w-[13px] !h-[13px]" />
-                    <span>"Add fallback"</span>
-                </button>
-                <Show when=move || add_open.get()>
-                    <RoleModelPicker
-                        state=state
-                        role=role
-                        target=RolePickerSlot::Add
-                        anchor_ref=add_anchor_ref
-                    />
-                </Show>
+                    >
+                        <IconPlus class="!w-[13px] !h-[13px]" />
+                        <span>"Add fallback"</span>
+                    </button>
+                    <Show when=move || add_open.get()>
+                        <RoleModelPicker
+                            state=state
+                            role=role
+                            target=RolePickerSlot::Add
+                            anchor_ref=add_anchor_ref
+                        />
+                    </Show>
+                </div>
             </div>
         </div>
     }
@@ -161,12 +155,18 @@ fn RoleChainItem(
     let slot_anchor_ref = NodeRef::<html::Div>::new();
     let trigger_ref = NodeRef::<html::Button>::new();
     let drag_armed = RwSignal::new(false);
-    let picker_open = Memo::new(move |_| {
+
+    let model_picker_open = Memo::new(move |_| {
         state.ctx().open_popover().get()
             == SettingsPopover::RoleModelPicker(role, RolePickerSlot::Slot(index))
     });
+    let effort_picker_open = Memo::new(move |_| {
+        state.ctx().open_popover().get() == SettingsPopover::RoleEffortPicker(role, index)
+    });
+    let any_picker_open = Memo::new(move |_| model_picker_open.get() || effort_picker_open.get());
     let disabled = Memo::new(move |_| !state.can_manage().get() || state.mutating().get());
     let live_role = Memo::new(move |_| state.find_role_default(role));
+
     let formatted = Memo::new(move |_| {
         live_role.with(|item| {
             item.as_ref()
@@ -180,6 +180,19 @@ fn RoleChainItem(
                 })
         })
     });
+    let effort_info = Memo::new(move |_| {
+        live_role.with(|item| {
+            item.as_ref()
+                .and_then(|dto| dto.entries.get(index))
+                .and_then(|entry| {
+                    state.models().with(|models| {
+                        state
+                            .harnesses()
+                            .with(|harnesses| slot_effort_info(entry, models, harnesses))
+                    })
+                })
+        })
+    });
     let role_label = Memo::new(move |_| {
         live_role.with(|item| {
             item.as_ref()
@@ -187,28 +200,20 @@ fn RoleChainItem(
         })
     });
 
-    let restore_slot_focus = Effect::new(move |was_open: Option<bool>| {
-        let open_now = picker_open.get();
-        if was_open == Some(true)
-            && !open_now
-            && let Some(btn) = trigger_ref.get_untracked()
-        {
-            let el: &HtmlElement = btn.as_ref();
-            if let Err(err) = el.focus() {
-                web_sys::console::warn_2(&"slot trigger focus restore failed".into(), &err);
-            }
-        }
-        open_now
-    });
-    on_cleanup(move || restore_slot_focus.stop());
+    attach_trigger_focus_restore(
+        state,
+        model_picker_open,
+        trigger_ref,
+        "slot trigger focus restore failed",
+    );
 
     let item_class = Memo::new(move |_| {
         let mut classes = String::from(tw::ROLE_CHAIN_ITEM);
         if index > 0 {
             classes.push_str(" border-t border-divider");
         }
-        if picker_open.get() {
-            classes.push_str(" z-20");
+        if any_picker_open.get() {
+            classes.push_str(" z-30");
         }
         if let Some(drag) = state.role_drag().get()
             && drag.role == role
@@ -337,7 +342,8 @@ fn RoleChainItem(
                     node_ref=trigger_ref
                     type="button"
                     class=tw::ROLE_TRIGGER
-                    aria-expanded=move || if picker_open.get() { "true" } else { "false" }
+                    aria-haspopup="dialog"
+                    aria-expanded=move || if model_picker_open.get() { "true" } else { "false" }
                     aria-label=move || {
                         let summary = formatted
                             .get()
@@ -346,7 +352,6 @@ fn RoleChainItem(
                         format!("{} priority {}: {summary}", role_label.get(), index + 1)
                     }
                     disabled=move || disabled.get()
-                    on:keydown=move |event| focus_picker_from_trigger(&event, slot_anchor_ref)
                     on:click=move |event| {
                         event.stop_propagation();
                         let target =
@@ -365,15 +370,10 @@ fn RoleChainItem(
                     <Show when=move || formatted.with(|item| item.as_ref().is_some_and(|f| f.hidden))>
                         <span class=tw::ROLE_OPT_META>"Hidden"</span>
                     </Show>
-                    <Show when=move || formatted.with(|item| item.as_ref().and_then(|f| f.effort).is_some())>
-                        <span class=tw::ROLE_EFFORT>
-                            {move || formatted.get().and_then(|item| item.effort).unwrap_or("")}
-                        </span>
-                    </Show>
                     <IconChevronDown class=tw::ROLE_CARET />
                 </button>
 
-                <Show when=move || picker_open.get()>
+                <Show when=move || model_picker_open.get()>
                     <RoleModelPicker
                         state=state
                         role=role
@@ -382,6 +382,16 @@ fn RoleChainItem(
                     />
                 </Show>
             </div>
+
+            <RoleEffortTrigger
+                state=state
+                role=role
+                index=index
+                role_label=role_label
+                effort_info=effort_info
+                effort_picker_open=effort_picker_open
+                disabled=disabled
+            />
 
             <div class=tw::ROLE_SLOT_ACTIONS>
                 <button
@@ -422,33 +432,6 @@ fn RoleChainItem(
                 </Show>
             </div>
         </div>
-    }
-}
-
-fn focus_picker_from_trigger(event: &KeyboardEvent, anchor_ref: NodeRef<html::Div>) {
-    let key = event.key();
-    if !matches!(key.as_str(), "ArrowDown" | "ArrowUp") {
-        return;
-    }
-    let Some(anchor) = anchor_ref.get_untracked() else {
-        return;
-    };
-    let anchor_el: &Element = anchor.as_ref();
-    let Ok(node_list) = anchor_el.query_selector_all("[data-role-opt]:not(:disabled)") else {
-        return;
-    };
-    let count = node_list.length();
-    if count == 0 {
-        return;
-    }
-    let target_idx = if key == "ArrowUp" { count - 1 } else { 0 };
-    if let Some(node) = node_list.item(target_idx)
-        && let Ok(html_el) = node.dyn_into::<HtmlElement>()
-    {
-        if let Err(err) = html_el.focus() {
-            web_sys::console::warn_2(&"role picker trigger focus jump failed".into(), &err);
-        }
-        event.prevent_default();
     }
 }
 

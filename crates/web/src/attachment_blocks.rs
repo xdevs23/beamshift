@@ -14,7 +14,7 @@ use crate::staged_attachments_ui::render_file_kind_icon;
 
 const LIGHTBOX_TABBABLE_SELECTOR: &str = "a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]";
 
-const BENTO_TILE_BASE_CLASS: &str = "group relative block w-full min-w-0 min-h-0 overflow-hidden rounded-[12px] bg-well shadow-[0_6px_18px_-12px_var(--shade)] hover:shadow-[0_10px_24px_-12px_var(--shade)] cursor-pointer text-left motion-safe:transition-shadow focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus";
+const BENTO_TILE_BASE_CLASS: &str = "group/tile relative block w-full min-w-0 min-h-0 overflow-hidden rounded-[12px] bg-well shadow-[0_6px_18px_-12px_var(--shade)] hover:shadow-[0_10px_24px_-12px_var(--shade)] cursor-pointer text-left motion-safe:transition-shadow focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BentoColumns {
@@ -347,14 +347,14 @@ fn ImageAttachmentBlockCard(
                             src=src
                             alt=display_name.get_value()
                             loading="lazy"
-                            class="w-full h-full object-cover block motion-safe:group-hover:scale-[1.02] motion-safe:transition-transform motion-safe:duration-150"
+                            class="w-full h-full object-cover block motion-safe:group-hover/tile:scale-[1.02] motion-safe:transition-transform motion-safe:duration-150"
                         />
                     }
                 })
             }}
             <span
                 aria-hidden="true"
-                class="pointer-events-none absolute inset-0 rounded-[inherit] shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--border-strong)] group-hover:shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--focus)] motion-safe:transition-shadow"
+                class="pointer-events-none absolute inset-0 rounded-[inherit] shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--border-strong)] group-hover/tile:shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--focus)] motion-safe:transition-shadow"
             ></span>
             <div class="pointer-events-none absolute inset-x-0 bottom-0 px-2.5 pt-5 pb-1.5 flex items-end justify-between gap-2 bg-gradient-to-t from-media-scrim-strong via-media-scrim-mid to-transparent">
                 <span class="text-[11px] font-medium text-media-scrim-text truncate min-w-0 drop-shadow-sm">

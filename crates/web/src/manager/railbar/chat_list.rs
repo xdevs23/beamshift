@@ -10,8 +10,8 @@ use web_sys::{HtmlInputElement, KeyboardEvent, MouseEvent};
 
 use crate::dom_events::update_rim_pointer;
 use crate::icons::{
-    IconAlertCircle, IconArrowUpRight, IconCheck, IconClose, IconColumns, IconPencil,
-    IconRefreshCw, IconTrash,
+    IconAlertCircle, IconArrowDownToLine, IconArrowUpRight, IconCheck, IconClose, IconColumns,
+    IconPencil, IconRefreshCw, IconTrash,
 };
 use crate::manager::railbar::delete_flow::RailbarDeleteController;
 use crate::manager::railbar::rename_flow::{
@@ -23,6 +23,7 @@ use crate::manager::railbar::tree::{
 };
 use crate::manager::railbar::{focus_and_select_input, focus_html_element};
 use crate::project_display::{BranchPill, BranchPillStyle};
+use crate::session_import::format_imported_origin_banner;
 use crate::spinner::Spinner;
 use crate::styles::RimTone;
 
@@ -240,9 +241,16 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
         Memo::new(move |_| props.transferring_conversation_id.get() == Some(conv_id));
     let is_unread = Memo::new(move |_| current_entry.with(|entry| entry.is_unread));
     let is_running = Memo::new(move |_| current_entry.with(|entry| entry.conversation.is_running));
-    let is_imported = Memo::new(move |_| {
-        current_entry.with(|entry| entry.conversation.imported_origin.is_some())
+    let imported_tooltip = Memo::new(move |_| {
+        current_entry.with(|entry| {
+            entry
+                .conversation
+                .imported_origin
+                .as_ref()
+                .map(format_imported_origin_banner)
+        })
     });
+    let is_imported = Memo::new(move |_| imported_tooltip.with(Option::is_some));
     let has_forked_children =
         Memo::new(move |_| current_entry.with(|entry| entry.has_forked_children));
     let worktree_branch = Memo::new(move |_| {
@@ -486,10 +494,15 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
                                         }}
                                     </span>
                                     {move || {
-                                        is_imported.get().then(|| {
+                                        imported_tooltip.get().map(|tooltip| {
                                             view! {
-                                                <span class="text-[10.8px] font-medium text-text-faint flex-none">
-                                                    "Imported"
+                                                <span
+                                                    class="inline-flex items-center text-text-faint flex-none"
+                                                    role="img"
+                                                    title=tooltip.clone()
+                                                    aria-label=tooltip
+                                                >
+                                                    <IconArrowDownToLine class="!w-3 !h-3" />
                                                 </span>
                                             }
                                         })

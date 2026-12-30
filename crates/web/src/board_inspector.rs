@@ -445,6 +445,30 @@ fn format_mutex_blocked_notice(block: &TaskMutexBlock) -> String {
     }
 }
 
+fn format_claimed_subtasks_notice(claimed_subtasks: usize, action: &str) -> String {
+    let noun = if claimed_subtasks == 1 {
+        "sub-task"
+    } else {
+        "sub-tasks"
+    };
+    format!("Finish or release {claimed_subtasks} claimed {noun} before {action} this task.")
+}
+
+fn format_task_launch_lock_tooltip(
+    claimed_subtasks: usize,
+    mutex_block: Option<&TaskMutexBlock>,
+    action: &str,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if claimed_subtasks > 0 {
+        parts.push(format_claimed_subtasks_notice(claimed_subtasks, action));
+    }
+    if let Some(block) = mutex_block {
+        parts.push(format_mutex_blocked_notice(block));
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
 #[component]
 fn AgentSessionForTaskCard(
     sidepane: SidepaneCtx,
@@ -772,7 +796,11 @@ fn AgentSessionForTaskCard(
                     claimed_subtasks,
                 } => {
                     let blocked = mutex_block.is_some() || claimed_subtasks > 0;
-                    let mutex_notice = mutex_block.as_ref().map(format_mutex_blocked_notice);
+                    let lock_tooltip = format_task_launch_lock_tooltip(
+                        claimed_subtasks,
+                        mutex_block.as_ref(),
+                        "resuming",
+                    );
                     let branch = checkout.branch.clone();
                     let path = checkout.path.clone();
                     let path_title = path.clone();
@@ -820,7 +848,8 @@ fn AgentSessionForTaskCard(
                                     <Show when=move || can_resume && can_start_session.get()>
                                         <button
                                             type="button"
-                                            class=format!("{BTN_PRIMARY} !min-h-7 !px-2.5 !text-[12.2px] !gap-1.5")
+                                            class=format!("{BTN_PRIMARY} !min-h-7 !px-2.5 !text-[12.2px] !gap-1.5 disabled:!cursor-not-allowed")
+                                            title=lock_tooltip.clone()
                                             disabled=move || blocked || busy()
                                             on:click=move |_| on_start_or_resume.run(())
                                         >
@@ -871,21 +900,6 @@ fn AgentSessionForTaskCard(
                                         </button>
                                     </Show>
                                 </div>
-                                {(claimed_subtasks > 0).then(|| {
-                                    let noun = if claimed_subtasks == 1 { "sub-task" } else { "sub-tasks" };
-                                    view! {
-                                        <p class="inline-flex items-start gap-1.5 text-[11.8px] text-warn">
-                                            <IconAlertCircle class="!w-3.5 !h-3.5 flex-none mt-0.5" />
-                                            <span>{format!("Finish or release {claimed_subtasks} claimed {noun} before resuming this task.")}</span>
-                                        </p>
-                                    }
-                                })}
-                                {mutex_notice.map(|notice| view! {
-                                    <p class="inline-flex items-start gap-1.5 text-[11.8px] text-warn">
-                                        <IconAlertCircle class="!w-3.5 !h-3.5 flex-none mt-0.5" />
-                                        <span>{notice}</span>
-                                    </p>
-                                })}
                                 {move || action_error.get().map(|msg| view! {
                                     <p class="text-[12px] text-danger-text">{msg}</p>
                                 })}
@@ -900,7 +914,11 @@ fn AgentSessionForTaskCard(
                     claimed_subtasks,
                 } => {
                     let blocked = mutex_block.is_some() || claimed_subtasks > 0;
-                    let mutex_notice = mutex_block.as_ref().map(format_mutex_blocked_notice);
+                    let lock_tooltip = format_task_launch_lock_tooltip(
+                        claimed_subtasks,
+                        mutex_block.as_ref(),
+                        "starting",
+                    );
                     let has_dead_claim = dead_claim.is_some();
                     let dead_owner = dead_claim.as_ref().map(|c| c.owner_label.clone());
                     let busy = move || starting.get() || releasing.get();
@@ -932,7 +950,8 @@ fn AgentSessionForTaskCard(
                                     <Show when=move || can_start_session.get()>
                                         <button
                                             type="button"
-                                            class=format!("{BTN_PRIMARY} !min-h-7 !px-2.5 !text-[12.2px] !gap-1.5")
+                                            class=format!("{BTN_PRIMARY} !min-h-7 !px-2.5 !text-[12.2px] !gap-1.5 disabled:!cursor-not-allowed")
+                                            title=lock_tooltip.clone()
                                             disabled=move || blocked || busy()
                                             on:click=move |_| on_start_or_resume.run(())
                                         >
@@ -960,21 +979,6 @@ fn AgentSessionForTaskCard(
                                 <p class="text-[11.8px] text-text-muted">
                                     "Provisions an isolated task checkout and claims this task automatically."
                                 </p>
-                                {(claimed_subtasks > 0).then(|| {
-                                    let noun = if claimed_subtasks == 1 { "sub-task" } else { "sub-tasks" };
-                                    view! {
-                                        <p class="inline-flex items-start gap-1.5 text-[11.8px] text-warn">
-                                            <IconAlertCircle class="!w-3.5 !h-3.5 flex-none mt-0.5" />
-                                            <span>{format!("Finish or release {claimed_subtasks} claimed {noun} before starting this task.")}</span>
-                                        </p>
-                                    }
-                                })}
-                                {mutex_notice.map(|notice| view! {
-                                    <p class="inline-flex items-start gap-1.5 text-[11.8px] text-warn">
-                                        <IconAlertCircle class="!w-3.5 !h-3.5 flex-none mt-0.5" />
-                                        <span>{notice}</span>
-                                    </p>
-                                })}
                                 {move || action_error.get().map(|msg| view! {
                                     <p class="text-[12px] text-danger-text">{msg}</p>
                                 })}

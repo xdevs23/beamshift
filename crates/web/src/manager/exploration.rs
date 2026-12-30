@@ -36,6 +36,8 @@ use crate::manager::tool_view::{
     resolve_read_file_image_preview, rotating_chevron_class, spine_item_class, spine_status_node,
     toggle_expand, toggle_standalone_expand,
 };
+use crate::manager::web_search::{WebSearchChainStepRow, WebSearchSpineRow};
+use crate::manager::web_search_parse::is_web_search_tool;
 use crate::markdown::MarkdownFileScope;
 use crate::shimmer::{ShimmerLine, ShimmerMode, ShimmerSegment};
 
@@ -536,6 +538,17 @@ pub(super) fn StandaloneToolRow(
     file_scope: ExplorationFileScope,
     inline_working: Option<Memo<Option<InlineWorkingStatus>>>,
 ) -> impl IntoView {
+    if is_web_search_tool(&tool.tool) {
+        return view! {
+            <WebSearchSpineRow
+                tool=tool
+                has_next=has_next
+                expanded=expanded
+                inline_working=inline_working
+            />
+        }
+        .into_any();
+    }
     let stable_id = tool.stable_id();
     let item_key = StoredValue::new(ExpandKey::Tool(stable_id.clone()));
     let chain_key = StoredValue::new(ExpandKey::Chain(ChainStableId::Tool(stable_id)));
@@ -618,6 +631,7 @@ pub(super) fn StandaloneToolRow(
             </div>
         </div>
     }
+    .into_any()
 }
 
 #[component]
@@ -1075,6 +1089,16 @@ fn ChainStepRow(
     file_scope: ExplorationFileScope,
     nested: bool,
 ) -> impl IntoView {
+    if is_web_search_tool(&tool.tool) {
+        return view! {
+            <WebSearchChainStepRow
+                tool=tool
+                expanded=expanded
+                nested=nested
+            />
+        }
+        .into_any();
+    }
     let item_key = StoredValue::new(ExpandKey::Tool(tool.stable_id()));
     let is_running = tool.is_running();
     let kind = tool.kind;
@@ -1174,6 +1198,7 @@ fn ChainStepRow(
             </Show>
         </div>
     }
+    .into_any()
 }
 
 #[component]
@@ -1287,8 +1312,9 @@ fn render_group_node_icon(kind: ChainIconKind) -> AnyView {
         ChainIconKind::Command => view! { <IconTerminal class="!w-3.5 !h-3.5" /> }.into_any(),
         ChainIconKind::Edit => view! { <IconPencil class="!w-3.5 !h-3.5" /> }.into_any(),
         ChainIconKind::BoardRead => view! { <IconColumns class="!w-3.5 !h-3.5" /> }.into_any(),
-        ChainIconKind::Web => view! { <IconExternalLink class="!w-3.5 !h-3.5" /> }.into_any(),
-        ChainIconKind::Search => view! { <IconSearch class="!w-3.5 !h-3.5" /> }.into_any(),
+        ChainIconKind::Web | ChainIconKind::Search => {
+            view! { <IconSearch class="!w-3.5 !h-3.5" /> }.into_any()
+        }
         ChainIconKind::Schema => view! { <IconBraces class="!w-3.5 !h-3.5" /> }.into_any(),
         ChainIconKind::FileRead | ChainIconKind::MixedExplore => {
             view! { <IconFileSearch class="!w-3.5 !h-3.5" /> }.into_any()

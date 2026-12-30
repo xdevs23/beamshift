@@ -36,6 +36,7 @@ mod dashboard;
 mod draft_storage;
 mod drafts_api;
 mod error;
+mod favicon_api;
 mod file_share;
 mod files_api;
 mod fs_browse;
@@ -1521,6 +1522,7 @@ fn build_server_context(
         opening_tabs: inputs.connected.opening_tabs,
         session_sockets: Arc::new(ActiveSessionSockets::new()),
         fonts: FontAssetCache::new(inputs.fonts_dir),
+        favicon_cache: Arc::new(favicon_api::FaviconCache::new()),
         tls_enabled: inputs.tls_enabled,
         boot_id: inputs.boot_id,
         handoff_notice: inputs.handoff_notice,

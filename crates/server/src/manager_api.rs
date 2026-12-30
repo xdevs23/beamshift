@@ -9395,6 +9395,7 @@ mod session_routes_tests {
             voice: Arc::new(VoiceRuntime::new(data_dir)),
             session_sockets: Arc::new(crate::session_sockets::ActiveSessionSockets::new()),
             fonts: FontAssetCache::new(None),
+            favicon_cache: Arc::new(crate::favicon_api::FaviconCache::new()),
             host_tls,
             tls_enabled: false,
             boot_id: Uuid::new_v4().to_string(),

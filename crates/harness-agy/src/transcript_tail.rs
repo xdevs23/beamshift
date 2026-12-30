@@ -10,6 +10,7 @@ use tracing::debug;
 
 pub(crate) const TRANSCRIPT_LOGS_REL_DIR: &str = ".system_generated/logs";
 pub(crate) const TRANSCRIPT_FILE_NAME: &str = "transcript.jsonl";
+pub(crate) const TRANSCRIPT_FULL_FILE_NAME: &str = "transcript_full.jsonl";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TranscriptTailState {
@@ -103,6 +104,15 @@ pub(crate) fn transcript_path_for_session(
 ) -> Option<PathBuf> {
     transcript_logs_dir_for_session(brain_dir, session_id)
         .map(|logs_dir| logs_dir.join(TRANSCRIPT_FILE_NAME))
+}
+
+#[must_use]
+pub(crate) fn transcript_full_path_for_session(
+    brain_dir: Option<&Path>,
+    session_id: &str,
+) -> Option<PathBuf> {
+    transcript_logs_dir_for_session(brain_dir, session_id)
+        .map(|logs_dir| logs_dir.join(TRANSCRIPT_FULL_FILE_NAME))
 }
 
 fn parse_last_non_blank_line(line_bytes: &[u8]) -> Option<TranscriptTailState> {

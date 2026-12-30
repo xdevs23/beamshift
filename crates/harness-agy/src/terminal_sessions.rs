@@ -31,6 +31,8 @@ use crate::AGY_DESCRIPTOR;
 
 const AGY_DB_FILE: &str = "conversation_summaries.db";
 const AGY_TRANSCRIPT_REL_SEGMENTS: [&str; 3] = [".system_generated", "logs", "transcript.jsonl"];
+const AGY_TRANSCRIPT_FULL_REL_SEGMENTS: [&str; 3] =
+    [".system_generated", "logs", "transcript_full.jsonl"];
 const SQLITE_PROGRESS_INTERVAL: i32 = 10_000;
 const SQLITE_MAX_PROGRESS_TICKS: usize = 500;
 
@@ -662,6 +664,23 @@ fn agy_transcript_path(root: &Path, session_id: &str) -> PathBuf {
     path
 }
 
+fn agy_transcript_full_path(root: &Path, session_id: &str) -> PathBuf {
+    let mut path = root.join("brain").join(session_id);
+    for segment in AGY_TRANSCRIPT_FULL_REL_SEGMENTS {
+        path.push(segment);
+    }
+    path
+}
+
+fn resolve_preferred_agy_transcript_file(root: &Path, session_id: &str) -> Option<PathBuf> {
+    let full_candidate = agy_transcript_full_path(root, session_id);
+    if let Some(safe_full) = resolve_confined_regular_file(root, &full_candidate) {
+        return Some(safe_full);
+    }
+    let compact_candidate = agy_transcript_path(root, session_id);
+    resolve_confined_regular_file(root, &compact_candidate)
+}
+
 fn extract_workspace_uri_paths(raw: &str) -> Vec<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1162,7 +1181,16 @@ pub(crate) fn read_agy_terminal_transcript(
     session: &DiscoveredTerminalSession,
 ) -> Result<TerminalSessionTranscript, TerminalSessionError> {
     let tx_path = if let Some(path) = session.source_file.as_ref() {
-        path.clone()
+        let preferred_full = path.with_file_name("transcript_full.jsonl");
+        if resolve_confined_regular_file(&session.source_root, &preferred_full).is_some() {
+            preferred_full
+        } else {
+            path.clone()
+        }
+    } else if let Some(preferred) =
+        resolve_preferred_agy_transcript_file(&session.source_root, &session.session_id)
+    {
+        preferred
     } else {
         let candidate = agy_transcript_path(&session.source_root, &session.session_id);
         if fs::symlink_metadata(&candidate).is_err() {
@@ -1707,6 +1735,59 @@ mod tests {
                 },
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn read_agy_terminal_transcript_prefers_untruncated_full_transcript_for_web_search_sources()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = TempDir::new("beamshift-agy-full-transcript-import")?;
+        let state_home = root.path.join("state");
+        let project = root.path.join("workspace/demo");
+        fs::create_dir_all(&project)?;
+
+        let vm_state = agentic_vm_project_state_dir(&state_home, "agy", &project)
+            .ok_or("failed to compute state dir")?;
+        seed_summary_db(
+            &vm_state,
+            &[(
+                "agy-search-full-1",
+                "Web search import",
+                "Search rust",
+                3,
+                1_797_843_600,
+                "",
+                &project,
+            )],
+        )?;
+        let logs_dir = vm_state.join("brain/agy-search-full-1/.system_generated/logs");
+        fs::create_dir_all(&logs_dir)?;
+        fs::write(
+            logs_dir.join("transcript.jsonl"),
+            concat!(
+                "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"search_web\",\"args\":{\"query\":\"\\\"rust\\\"\"}}]}\n",
+                "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"Created At: 2026-12-30\\nTruncated summary\"}\n"
+            ),
+        )?;
+        fs::write(
+            logs_dir.join("transcript_full.jsonl"),
+            concat!(
+                "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"search_web\",\"args\":{\"query\":\"\\\"rust\\\"\"}}]}\n",
+                "{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"Created At: 2026-12-30\\nFull summary\\n\\nSources:\\n[1] [rust-lang.org](https://www.rust-lang.org/)\"}\n"
+            ),
+        )?;
+
+        let env = TerminalSessionDiscoveryEnv::isolated(None, Some(state_home), BTreeMap::new());
+        let found =
+            find_agy_terminal_session(std::slice::from_ref(&project), "agy-search-full-1", &env)
+                .ok_or("session not found")?;
+        let tx = read_agy_terminal_transcript(&found)?;
+        assert!(tx.blocks.iter().any(|block| matches!(
+            block,
+            TerminalSessionImportBlock::ToolResult { content, .. }
+                if content.contains("Full summary")
+                    && content.contains("[rust-lang.org](https://www.rust-lang.org/)")
+        )));
         Ok(())
     }
 }

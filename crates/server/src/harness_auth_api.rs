@@ -677,6 +677,7 @@ mod tests {
                 voice: Arc::new(VoiceRuntime::new(&dir.path)),
                 session_sockets: Arc::new(ActiveSessionSockets::new()),
                 fonts: crate::assets::FontAssetCache::new(None),
+                favicon_cache: Arc::new(crate::favicon_api::FaviconCache::new()),
                 host_tls,
                 tls_enabled: false,
                 boot_id: String::from("test-boot"),

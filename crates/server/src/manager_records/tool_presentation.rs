@@ -423,7 +423,7 @@ pub(super) fn canonical_tool_name(raw: &str) -> Cow<'_, str> {
         "MultiEdit" => Cow::Borrowed("multi_edit"),
         "NotebookEdit" => Cow::Borrowed("notebook_edit"),
         "Write" => Cow::Borrowed("write"),
-        "WebSearch" => Cow::Borrowed("web_search"),
+        "WebSearch" | "search_web" => Cow::Borrowed("web_search"),
         "WebFetch" => Cow::Borrowed("web_fetch"),
         "KillShell" => Cow::Borrowed("kill_shell"),
         "BashOutput" => Cow::Borrowed("bash_output"),
@@ -1507,6 +1507,12 @@ mod tests {
         assert_eq!(title_only.kind, ManagerToolKind::Web);
         assert_eq!(title_only.label, query);
         assert_eq!(title_only.summary, query);
+
+        assert_eq!(canonical_tool_name("search_web"), "web_search");
+        let agy_imported = build_tool_presentation("search_web", &input, None, &[]);
+        assert_eq!(agy_imported.kind, ManagerToolKind::Web);
+        assert_eq!(agy_imported.label, query);
+        assert_eq!(agy_imported.summary, query);
     }
 
     #[test]

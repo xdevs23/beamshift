@@ -44,6 +44,7 @@ use crate::bus::ChangeHub;
 use crate::clipboard::{self, ClipboardBroker};
 use crate::dashboard::{self, DashboardHub};
 use crate::drafts_api;
+use crate::favicon_api::{self, FaviconCache};
 use crate::file_share::{self, FileShareBroker};
 use crate::files_api;
 use crate::guest_credentials::GuestCredentials;
@@ -116,6 +117,7 @@ pub struct ServerContext {
     pub voice: Arc<VoiceRuntime>,
     pub session_sockets: Arc<ActiveSessionSockets>,
     pub fonts: FontAssetCache,
+    pub favicon_cache: Arc<FaviconCache>,
     pub host_tls: Arc<TailscaleTlsState>,
     pub tls_enabled: bool,
     pub boot_id: String,
@@ -206,6 +208,7 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
             post(files_api::check_tab_paths),
         )
         .route("/api/voice/status", get(voice_api::voice_status))
+        .route("/api/web/favicon", get(favicon_api::get_favicon))
         .route("/api/fs/browse", get(api::browse_fs))
         .route("/api/fs/mkdir", post(api::create_fs_directory))
         .route("/api/dashboard", get(dashboard::get_dashboard))

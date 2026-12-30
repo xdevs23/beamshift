@@ -15,7 +15,9 @@ mod platform {
     use tokio::sync::mpsc;
     use tracing::{debug, warn};
 
-    use crate::transcript_tail::{TRANSCRIPT_FILE_NAME, transcript_logs_dir_for_session};
+    use crate::transcript_tail::{
+        TRANSCRIPT_FILE_NAME, TRANSCRIPT_FULL_FILE_NAME, transcript_logs_dir_for_session,
+    };
 
     const LOGS_DIR_WATCH_MASK: AddWatchFlags = AddWatchFlags::IN_MODIFY
         .union(AddWatchFlags::IN_CLOSE_WRITE)
@@ -170,6 +172,8 @@ mod platform {
                                 WatchTarget::LogsDir { wd } if event.wd == *wd => {
                                     if event.name.as_deref()
                                         == Some(OsStr::new(TRANSCRIPT_FILE_NAME))
+                                        || event.name.as_deref()
+                                            == Some(OsStr::new(TRANSCRIPT_FULL_FILE_NAME))
                                     {
                                         summary.saw_transcript_event = true;
                                     }

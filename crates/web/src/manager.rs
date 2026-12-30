@@ -30,6 +30,8 @@ mod thread_scroll;
 mod time_format;
 mod tool_view;
 mod transfer_modal;
+mod web_search;
+mod web_search_parse;
 
 use std::collections::{HashMap, HashSet};
 

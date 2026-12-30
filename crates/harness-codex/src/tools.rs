@@ -214,9 +214,17 @@ pub(crate) fn extract_tool_outcome(item: &CodexThreadItem) -> Result<String, Str
             error,
             ..
         } => extract_mcp_outcome(*status, result.as_ref(), error.as_ref()),
-        CodexThreadItem::WebSearch { query, results, .. } => match results {
+        CodexThreadItem::WebSearch {
+            query,
+            action,
+            results,
+            ..
+        } => match results {
             Some(items) if !items.is_empty() => Ok(encode_json_or_empty(items)),
-            _ => Ok(query.clone()),
+            _ => Ok(extract_codex_web_search_action_output(
+                action.as_ref(),
+                query,
+            )),
         },
         CodexThreadItem::DynamicToolCall {
             status,
@@ -407,4 +415,42 @@ fn extract_collab_outcome(
 
 fn encode_json_or_empty<T: Serialize>(value: &T) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "{}".to_owned())
+}
+
+#[derive(Deserialize)]
+struct CodexWebSearchAction {
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+}
+
+#[derive(Serialize)]
+struct CodexWebSearchFallbackItem<'a> {
+    title: &'a str,
+    url: &'a str,
+}
+
+fn extract_codex_web_search_action_output(action: Option<&Value>, query: &str) -> String {
+    if let Some(raw_action) = action
+        && let Ok(parsed) = serde_json::from_value::<CodexWebSearchAction>(raw_action.clone())
+        && let Some(url) = parsed
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    {
+        let title = parsed
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                let q = query.trim();
+                (!q.is_empty()).then_some(q)
+            })
+            .unwrap_or(url);
+        return encode_json_or_empty(&[CodexWebSearchFallbackItem { title, url }]);
+    }
+    String::new()
 }

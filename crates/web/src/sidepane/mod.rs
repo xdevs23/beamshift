@@ -158,11 +158,6 @@ impl SidepaneCtx {
         self.state.with(|state| state.is_active_open(&target))
     }
 
-    pub fn is_item_open(self, project_id: &str, item: BoardItem) -> bool {
-        let target = SidepaneTab::from_board_item(project_id, item);
-        self.state.with(|state| state.contains(&target))
-    }
-
     pub fn is_preview(self, tab: &SidepaneTab) -> bool {
         self.state.with(|state| state.is_preview(tab))
     }
@@ -644,7 +639,6 @@ impl SidepaneCtx {
         let pid_open_explicit = project_id.clone();
         let pid_open_draft = project_id.clone();
         let pid_selected = project_id.clone();
-        let pid_is_open = project_id.clone();
         let pid_live = project_id.clone();
         let pid_claim = project_id.clone();
         let pid_clear_claim = project_id.clone();
@@ -673,9 +667,6 @@ impl SidepaneCtx {
             close_draft: Callback::new(move |()| self.close_draft()),
             is_item_selected: Callback::new(move |item: BoardItem| {
                 self.is_item_selected(&pid_selected, item)
-            }),
-            is_item_open: Callback::new(move |item: BoardItem| {
-                self.is_item_open(&pid_is_open, item)
             }),
             live_title: Callback::new(move |item: BoardItem| {
                 self.live_title_for_item(&pid_live, item)

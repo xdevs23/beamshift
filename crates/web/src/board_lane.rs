@@ -712,7 +712,6 @@ fn TaskCard(
 ) -> impl IntoView {
     let card = Memo::new(move |_| cards.with(|map| map.get(&id).cloned()));
     let is_selected = Memo::new(move |_| ctx.is_item_selected(BoardItem::Task(id)));
-    let is_open = Memo::new(move |_| ctx.is_item_open(BoardItem::Task(id)));
     let live_title = Memo::new(move |_| ctx.live_title(BoardItem::Task(id)));
     let can_write = can_project_memo(ctx.project_id, AccessCtx::can_project_board_write);
     let is_dragging = Memo::new(move |_| drag.dragging.get() == Some(id));
@@ -817,7 +816,6 @@ fn TaskCard(
                 } else {
                     "text-text-strong font-[540]"
                 };
-                let open_in_sidepane = is_open.get();
                 view! {
                     <TaskCardWatermark task_type=card.task_type />
                     <div class="relative z-[1] flex items-center justify-between gap-1.5 min-h-5">
@@ -826,9 +824,6 @@ fn TaskCard(
                             <TaskTypeBadge task_type=card.task_type />
                         </div>
                         <div class="inline-flex items-center gap-1.5 flex-none">
-                            {open_in_sidepane.then(|| view! {
-                                <span class="text-[11px] font-[540] text-info">"Open"</span>
-                            })}
                             <CardTrackBadge status=card.status track=card.track />
                         </div>
                     </div>

@@ -142,11 +142,6 @@ fn build_board_callbacks(
                 .get()
                 .is_some_and(|pid| sidepane.is_item_selected(&pid, item))
         }),
-        is_item_open: Callback::new(move |item: BoardItem| {
-            project_id
-                .get()
-                .is_some_and(|pid| sidepane.is_item_open(&pid, item))
-        }),
         live_title: Callback::new(move |item: BoardItem| {
             project_id
                 .get()

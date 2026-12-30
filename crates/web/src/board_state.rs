@@ -615,7 +615,6 @@ pub struct BoardCtxCallbacks {
     pub open_draft: Callback<i64>,
     pub close_draft: Callback<()>,
     pub is_item_selected: Callback<BoardItem, bool>,
-    pub is_item_open: Callback<BoardItem, bool>,
     pub live_title: Callback<BoardItem, Option<String>>,
     pub open_claim_session: Callback<ClaimJumpTargetWire>,
     pub clear_task_claim: Callback<i64>,
@@ -686,10 +685,6 @@ impl BoardCtx {
 
     pub fn is_item_selected(self, item: BoardItem) -> bool {
         self.callbacks.get_value().is_item_selected.run(item)
-    }
-
-    pub fn is_item_open(self, item: BoardItem) -> bool {
-        self.callbacks.get_value().is_item_open.run(item)
     }
 
     pub fn live_title(self, item: BoardItem) -> Option<String> {

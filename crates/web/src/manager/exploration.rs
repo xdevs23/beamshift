@@ -679,7 +679,7 @@ fn running_chain_header_shimmer_parts(
     show_live_target: bool,
 ) -> (ShimmerMode, Vec<ShimmerSegment>, String) {
     let tooltip = match header.live_target.as_deref() {
-        Some(target) => format!("{} — {target}", header.title),
+        Some(target) => format!("{}: {target}", header.title),
         None => header.title.clone(),
     };
     let fitted_text = format_fitted_chain_text(fitted);
@@ -1721,7 +1721,7 @@ mod tests {
             "block truncate flex-1 min-w-0 leading-[20px]",
         );
         assert_single_active_shimmer_sweep(&chain_layout, ShimmerMode::Calm);
-        assert_eq!(chain_tooltip, "Reading 2 files — crates/web/src/shimmer.rs");
+        assert_eq!(chain_tooltip, "Reading 2 files: crates/web/src/shimmer.rs");
         assert_eq!(chain_layout.segments.len(), 2);
         assert_eq!(chain_layout.segments[0].text, "Reading 2 files");
         assert_eq!(chain_layout.segments[1].text, "crates/web/src/shimmer.rs");

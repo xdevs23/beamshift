@@ -320,8 +320,6 @@
   --container-mobile-dock-row: 38rem;
 
   --animate-rise: rise 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
-  --animate-shimmer-fast: shimmer-sweep-fast 1.2s linear var(--shimmer-delay, 0s) infinite;
-  --animate-shimmer-calm: shimmer-sweep 3.2s linear var(--shimmer-delay, 0s) infinite;
   --animate-live-pulse: live-pulse 1.5s ease-in-out infinite;
   --animate-caret-blink: caret-blink 1.8s steps(1, end) forwards;
   --animate-rail-sweep: bs-rail-sweep 3.6s cubic-bezier(0.37, 0, 0.63, 1) infinite;
@@ -350,6 +348,11 @@
     0% { transform: translateX(-105%); }
     100% { transform: translateX(178%); }
   }
+}
+
+@theme inline {
+  --animate-shimmer-fast: shimmer-sweep-fast 1.2s linear var(--shimmer-delay, 0s) infinite;
+  --animate-shimmer-calm: shimmer-sweep 3.2s linear var(--shimmer-delay, 0s) infinite;
 }
 
 @property --spinner-cutout-angle {

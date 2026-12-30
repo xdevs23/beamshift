@@ -8,9 +8,9 @@ use super::phase_clock::{
     format_shimmer_delay_css, negative_delay_ms,
 };
 use super::{
-    DEFAULT_SHIMMER_LINE_CONTAINER_CLASS, ShimmerLineLayout, ShimmerLineState, ShimmerMode,
-    ShimmerPace, ShimmerSegment, build_shimmer_line_layout, shimmer_container_class,
-    shimmer_segment_class,
+    DEFAULT_SHIMMER_LINE_CONTAINER_CLASS, ShimmerDomSyncAction, ShimmerLineLayout,
+    ShimmerLineState, ShimmerMode, ShimmerPace, ShimmerSegment, build_shimmer_line_layout,
+    shimmer_container_class, shimmer_dom_sync_action, shimmer_segment_class,
 };
 
 pub(crate) fn assert_single_active_shimmer_sweep(
@@ -314,43 +314,105 @@ fn phase_clock_preserves_continuous_phase_across_remounts_and_pace_switches() {
 
     let d0 = clock.transition(ShimmerMode::None, ShimmerMode::Calm, 800.0);
     assert_close(d0.unwrap_or(1.0), -800.0);
-    assert_close(clock.phase_at(800.0), 0.25);
+    assert_close(clock.phase_at_pace(ShimmerPace::Calm, 800.0), 0.25);
 
     let d1 = clock.transition(ShimmerMode::Calm, ShimmerMode::None, 2_000.0);
     assert_eq!(d1, None);
     let d2 = clock.transition(ShimmerMode::None, ShimmerMode::Calm, 2_000.0);
     assert_close(d2.unwrap_or(1.0), -2_000.0);
-    assert_close(clock.phase_at(2_000.0), 0.625);
+    assert_close(clock.phase_at_pace(ShimmerPace::Calm, 2_000.0), 0.625);
 
     let d_fast = clock.transition(ShimmerMode::Calm, ShimmerMode::Fast, 2_400.0);
-    assert_close(clock.phase_at(2_400.0), 0.75);
+    assert_close(clock.phase_at_pace(ShimmerPace::Fast, 2_400.0), 0.75);
     assert_close(d_fast.unwrap_or(1.0), -900.0);
 
-    assert_close(clock.phase_at(3_000.0), 0.25);
+    assert_close(clock.phase_at_pace(ShimmerPace::Fast, 3_000.0), 0.25);
     let d_calm = clock.transition(ShimmerMode::Fast, ShimmerMode::Calm, 3_000.0);
     assert_close(d_calm.unwrap_or(1.0), -800.0);
-    assert_close(clock.phase_at(3_800.0), 0.5);
+    assert_close(clock.phase_at_pace(ShimmerPace::Calm, 3_800.0), 0.5);
 }
 
 #[test]
-fn phase_clock_handles_mount_before_unmount_and_concurrent_expanded_chain_paces() {
+fn phase_clock_keeps_concurrent_fast_and_calm_lanes_independent_on_remount() {
     let mut clock = ShimmerPhaseClock::new();
 
     let d_calm = clock.transition(ShimmerMode::None, ShimmerMode::Calm, 1_600.0);
     assert_close(d_calm.unwrap_or(1.0), -1_600.0);
-    assert_close(clock.phase_at(1_600.0), 0.5);
+    assert_close(clock.phase_at_pace(ShimmerPace::Calm, 1_600.0), 0.5);
 
     let d_fast_child = clock.transition(ShimmerMode::None, ShimmerMode::Fast, 1_600.0);
     assert_close(d_fast_child.unwrap_or(1.0), -600.0);
-    assert_close(clock.phase_at(2_400.0), 0.75);
+    assert_close(clock.phase_at_pace(ShimmerPace::Fast, 1_600.0), 0.5);
+
+    let expected_fast_phase_at_2400 = (0.5 + 800.0 / SHIMMER_FAST_PERIOD_MS).rem_euclid(1.0);
+    assert_close(clock.phase_at_pace(ShimmerPace::Calm, 2_400.0), 0.75);
+    assert_close(
+        clock.phase_at_pace(ShimmerPace::Fast, 2_400.0),
+        expected_fast_phase_at_2400,
+    );
+
+    clock.release(ShimmerMode::Fast, 2_400.0);
+    let d_fast_remount = clock.transition(ShimmerMode::None, ShimmerMode::Fast, 2_400.0);
+    assert_close(
+        d_fast_remount.unwrap_or(1.0),
+        -expected_fast_phase_at_2400 * SHIMMER_FAST_PERIOD_MS,
+    );
 
     clock.release(ShimmerMode::Calm, 2_400.0);
-    assert_close(clock.phase_at(2_400.0), 0.75);
-    assert_close(clock.phase_at(3_000.0), 0.25);
+    let expected_fast_phase_at_3000 =
+        (expected_fast_phase_at_2400 + 600.0 / SHIMMER_FAST_PERIOD_MS).rem_euclid(1.0);
+    assert_close(
+        clock.phase_at_pace(ShimmerPace::Fast, 3_000.0),
+        expected_fast_phase_at_3000,
+    );
+
+    clock.release(ShimmerMode::Fast, 3_000.0);
+    let d_calm_handoff = clock.transition(ShimmerMode::None, ShimmerMode::Calm, 3_000.0);
+    assert_close(
+        d_calm_handoff.unwrap_or(1.0),
+        -expected_fast_phase_at_3000 * SHIMMER_CALM_PERIOD_MS,
+    );
 
     let live_delay = clock.transition(ShimmerMode::None, ShimmerMode::Live, 3_000.0);
     assert_close(live_delay.unwrap_or(1.0), -3_000.0);
-    assert_close(clock.phase_at(3_300.0), 0.5);
+}
+
+#[test]
+fn shimmer_dom_sync_preserves_delay_on_in_place_rebuild_and_applies_on_mount_or_mode_change() {
+    assert_eq!(
+        shimmer_dom_sync_action(None, ShimmerMode::Calm, Some(String::from("-800.0ms"))),
+        ShimmerDomSyncAction::Apply {
+            attr: "calm",
+            delay_css: String::from("-800.0ms"),
+        }
+    );
+    assert_eq!(
+        shimmer_dom_sync_action(
+            Some("calm"),
+            ShimmerMode::Calm,
+            Some(String::from("-1400.0ms"))
+        ),
+        ShimmerDomSyncAction::Preserve
+    );
+    assert_eq!(
+        shimmer_dom_sync_action(
+            Some("calm"),
+            ShimmerMode::Fast,
+            Some(String::from("-450.0ms"))
+        ),
+        ShimmerDomSyncAction::Apply {
+            attr: "fast",
+            delay_css: String::from("-450.0ms"),
+        }
+    );
+    assert_eq!(
+        shimmer_dom_sync_action(Some("fast"), ShimmerMode::None, None),
+        ShimmerDomSyncAction::Clear
+    );
+    assert_eq!(
+        shimmer_dom_sync_action(None, ShimmerMode::None, None),
+        ShimmerDomSyncAction::Preserve
+    );
 }
 
 #[test]
@@ -373,8 +435,14 @@ fn negative_delay_and_css_formatting_handle_boundaries_and_non_finite_values() {
             .unwrap_or(1.0),
         -1_000.0,
     );
-    assert_close(clock.phase_at(500.0), 1_000.0 / SHIMMER_CALM_PERIOD_MS);
-    assert_close(clock.phase_at(f64::NAN), 1_000.0 / SHIMMER_CALM_PERIOD_MS);
+    assert_close(
+        clock.phase_at_pace(ShimmerPace::Calm, 500.0),
+        1_000.0 / SHIMMER_CALM_PERIOD_MS,
+    );
+    assert_close(
+        clock.phase_at_pace(ShimmerPace::Calm, f64::NAN),
+        1_000.0 / SHIMMER_CALM_PERIOD_MS,
+    );
 }
 
 #[test]

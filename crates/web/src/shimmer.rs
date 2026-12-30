@@ -5,12 +5,16 @@ mod phase_clock;
 pub(crate) mod tests;
 
 use beamshift_contracts::ManagerToolKind;
+use leptos::html;
 use leptos::prelude::*;
 
 use phase_clock::{
     SHIMMER_CALM_PERIOD_MS, SHIMMER_FAST_PERIOD_MS, SHIMMER_LIVE_PERIOD_MS,
     delay_css_for_global_mode, release_global_shimmer_mode, transition_global_shimmer_mode,
 };
+
+const SHIMMER_MODE_ATTR: &str = "data-shimmer-mode";
+const SHIMMER_DELAY_PROP: &str = "--shimmer-delay";
 
 const SHIMMER_FAST_TEXT_CLASS: &str = "bg-[linear-gradient(110deg,var(--text-muted)_35%,var(--text-strong)_50%,var(--text-muted)_65%)] bg-[length:720px_100%] bg-clip-text text-transparent motion-safe:animate-shimmer-fast motion-reduce:bg-none motion-reduce:text-text-muted";
 const SHIMMER_CALM_TEXT_CLASS: &str = "bg-[linear-gradient(110deg,var(--text-muted)_20%,var(--text-strong)_50%,var(--text-muted)_80%)] bg-[length:720px_100%] bg-clip-text text-transparent motion-safe:animate-shimmer-calm motion-reduce:bg-none motion-reduce:text-text-muted";
@@ -108,6 +112,16 @@ impl ShimmerMode {
             Self::Calm => SHIMMER_CALM_TEXT_CLASS,
             Self::Fast => SHIMMER_FAST_TEXT_CLASS,
             Self::Live => SHIMMER_LIVE_TEXT_CLASS,
+        }
+    }
+
+    #[must_use]
+    pub const fn attr_value(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Calm => Some("calm"),
+            Self::Fast => Some("fast"),
+            Self::Live => Some("live"),
         }
     }
 }
@@ -224,7 +238,45 @@ pub fn build_shimmer_line_layout(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ShimmerDomSyncAction {
+    Preserve,
+    Apply {
+        attr: &'static str,
+        delay_css: String,
+    },
+    Clear,
+}
+
+#[must_use]
+pub(crate) fn shimmer_dom_sync_action(
+    current_dom_mode: Option<&str>,
+    next_mode: ShimmerMode,
+    delay_css: Option<String>,
+) -> ShimmerDomSyncAction {
+    match next_mode.attr_value() {
+        Some(attr) => {
+            if current_dom_mode == Some(attr) {
+                ShimmerDomSyncAction::Preserve
+            } else {
+                ShimmerDomSyncAction::Apply {
+                    attr,
+                    delay_css: delay_css.unwrap_or_else(|| String::from("0ms")),
+                }
+            }
+        }
+        None => {
+            if current_dom_mode.is_some() {
+                ShimmerDomSyncAction::Clear
+            } else {
+                ShimmerDomSyncAction::Preserve
+            }
+        }
+    }
+}
+
 pub(crate) struct ShimmerLineState {
+    pub(crate) active_mode: Memo<ShimmerMode>,
     pub(crate) container_class: Memo<String>,
     pub(crate) segments: Memo<Vec<ResolvedShimmerSegment>>,
     pub(crate) delay_css: Memo<Option<String>>,
@@ -261,9 +313,39 @@ impl ShimmerLineState {
             }
         });
         Self {
+            active_mode,
             container_class,
             segments: resolved_segments,
             delay_css,
+        }
+    }
+}
+
+fn sync_shimmer_dom_delay(
+    el: &web_sys::HtmlSpanElement,
+    next_mode: ShimmerMode,
+    delay_css: Option<String>,
+) {
+    let html_el: &web_sys::HtmlElement = el.as_ref();
+    let style = html_el.style();
+    let current_dom_mode = el.get_attribute(SHIMMER_MODE_ATTR);
+    match shimmer_dom_sync_action(current_dom_mode.as_deref(), next_mode, delay_css) {
+        ShimmerDomSyncAction::Preserve => {}
+        ShimmerDomSyncAction::Apply { attr, delay_css } => {
+            if let Err(err) = style.set_property(SHIMMER_DELAY_PROP, &delay_css) {
+                web_sys::console::warn_2(&"shimmer delay update failed".into(), &err);
+            }
+            if let Err(err) = el.set_attribute(SHIMMER_MODE_ATTR, attr) {
+                web_sys::console::warn_2(&"shimmer mode attribute update failed".into(), &err);
+            }
+        }
+        ShimmerDomSyncAction::Clear => {
+            if let Err(err) = style.remove_property(SHIMMER_DELAY_PROP) {
+                web_sys::console::warn_2(&"shimmer delay clear failed".into(), &err);
+            }
+            if let Err(err) = el.remove_attribute(SHIMMER_MODE_ATTR) {
+                web_sys::console::warn_2(&"shimmer mode attribute clear failed".into(), &err);
+            }
         }
     }
 }
@@ -276,11 +358,23 @@ pub fn ShimmerLine(
     #[prop(optional, into)] title: MaybeProp<String>,
 ) -> impl IntoView {
     let state = ShimmerLineState::new(segments, mode, container_class);
+    let span_ref = NodeRef::<html::Span>::new();
+
+    let sync_dom = Effect::new(move |_| {
+        let next_mode = state.active_mode.get();
+        let next_delay = state.delay_css.get();
+        if let Some(el) = span_ref.get() {
+            sync_shimmer_dom_delay(&el, next_mode, next_delay);
+        }
+    });
+    on_cleanup(move || {
+        sync_dom.stop();
+    });
 
     view! {
         <span
+            node_ref=span_ref
             class=move || state.container_class.get()
-            style:--shimmer-delay=move || state.delay_css.get()
             title=move || title.get()
         >
             {move || {

@@ -5015,22 +5015,22 @@ mod tests {
                 queued_from: None,
             },
         }];
-        let idle_prose_list = build_turns_with_running(&prose_blocks, &[], false);
-        let Some(idle_prose_last) = idle_prose_list.last() else {
+        let idle_prose_turns = build_turns_with_running(&prose_blocks, &[], false);
+        let Some(idle_prose_tail) = idle_prose_turns.last() else {
             return Err("expected assistant prose turn");
         };
-        assert!(!show_standalone_working_row(&idle_prose_list, false));
+        assert!(!show_standalone_working_row(&idle_prose_turns, false));
         assert_eq!(
-            assistant_working_placement(idle_prose_last, true, false),
+            assistant_working_placement(idle_prose_tail, true, false),
             ActiveWorkingPlacement::None
         );
 
-        let active_prose_list = build_turns_with_running(&prose_blocks, &[], true);
-        let Some(active_prose_last) = active_prose_list.last() else {
+        let active_prose_turns = build_turns_with_running(&prose_blocks, &[], true);
+        let Some(active_prose_tail) = active_prose_turns.last() else {
             return Err("expected running assistant prose turn");
         };
         assert_eq!(
-            assistant_working_placement(active_prose_last, true, true),
+            assistant_working_placement(active_prose_tail, true, true),
             ActiveWorkingPlacement::WorkingRow
         );
 
@@ -5062,21 +5062,21 @@ mod tests {
                 },
             },
         ];
-        let idle_quiet_list = build_turns_with_running(&quiet_blocks, &[], false);
-        let Some(idle_quiet_last) = idle_quiet_list.last() else {
+        let idle_quiet_turns = build_turns_with_running(&quiet_blocks, &[], false);
+        let Some(idle_quiet_tail) = idle_quiet_turns.last() else {
             return Err("expected trailing quiet turn");
         };
         assert_eq!(
-            assistant_working_placement(idle_quiet_last, true, false),
+            assistant_working_placement(idle_quiet_tail, true, false),
             ActiveWorkingPlacement::None
         );
 
-        let active_quiet_list = build_turns_with_running(&quiet_blocks, &[], true);
-        let Some(active_quiet_last) = active_quiet_list.last() else {
+        let active_quiet_turns = build_turns_with_running(&quiet_blocks, &[], true);
+        let Some(active_quiet_tail) = active_quiet_turns.last() else {
             return Err("expected running trailing quiet turn");
         };
         assert_eq!(
-            assistant_working_placement(active_quiet_last, true, true),
+            assistant_working_placement(active_quiet_tail, true, true),
             ActiveWorkingPlacement::TrailingQuietNode
         );
 

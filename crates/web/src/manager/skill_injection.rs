@@ -394,7 +394,7 @@ mod tests {
             summary_for(P::SessionStart, &[K::Environment, K::Skill, K::Skill]),
             "Injected workspace environment & 2 skills"
         );
-        let (s, g, r, l, u) = (
+        let (skill, guidance, protocol, lens, unknown) = (
             K::Skill,
             K::ModelGuidance,
             K::ReviewProtocol,
@@ -402,34 +402,42 @@ mod tests {
             K::Unknown,
         );
         let cases: &[(P, &[K], &str)] = &[
-            (P::SessionStart, &[s], "Injected 1 skill"),
-            (P::SessionStart, &[s; 4], "Injected 4 skills"),
-            (P::ModelGuidance, &[g], "Injected model guidance"),
-            (P::ModelGuidance, &[g; 2], "Injected 2 model guidance items"),
-            (P::SubagentStart, &[r], "Injected review protocol"),
-            (P::SubagentStart, &[r; 2], "Injected 2 review protocols"),
-            (P::SubagentStart, &[l], "Injected 1 review lens"),
-            (P::SubagentStart, &[l; 2], "Injected 2 review lenses"),
-            (P::Unknown, &[u], "Injected 1 context item"),
-            (P::Unknown, &[u; 2], "Injected 2 context items"),
+            (P::SessionStart, &[skill], "Injected 1 skill"),
+            (P::SessionStart, &[skill; 4], "Injected 4 skills"),
+            (P::ModelGuidance, &[guidance], "Injected model guidance"),
+            (
+                P::ModelGuidance,
+                &[guidance; 2],
+                "Injected 2 model guidance items",
+            ),
+            (P::SubagentStart, &[protocol], "Injected review protocol"),
+            (
+                P::SubagentStart,
+                &[protocol; 2],
+                "Injected 2 review protocols",
+            ),
+            (P::SubagentStart, &[lens], "Injected 1 review lens"),
+            (P::SubagentStart, &[lens; 2], "Injected 2 review lenses"),
+            (P::Unknown, &[unknown], "Injected 1 context item"),
+            (P::Unknown, &[unknown; 2], "Injected 2 context items"),
             (
                 P::SessionStart,
-                &[s, s, s, g],
+                &[skill, skill, skill, guidance],
                 "Injected 3 skills & guidance",
             ),
             (
                 P::SubagentStart,
-                &[r, l, l],
+                &[protocol, lens, lens],
                 "Injected review protocol & 2 review lenses",
             ),
             (
                 P::TurnAddendum,
-                &[s, r, l],
+                &[skill, protocol, lens],
                 "Injected 1 skill, review protocol & 1 review lens",
             ),
             (
                 P::TurnAddendum,
-                &[g, u],
+                &[guidance, unknown],
                 "Injected model guidance & 1 context item",
             ),
         ];

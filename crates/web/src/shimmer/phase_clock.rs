@@ -9,12 +9,59 @@ pub const SHIMMER_CALM_PERIOD_MS: f64 = 3_200.0;
 pub const SHIMMER_LIVE_PERIOD_MS: f64 = 4_000.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ShimmerPhaseClock {
+struct PaceLane {
     anchor_ms: Option<f64>,
     anchor_phase: f64,
-    pace: ShimmerPace,
-    active_calm: usize,
-    active_fast: usize,
+    active: usize,
+}
+
+impl PaceLane {
+    const fn new() -> Self {
+        Self {
+            anchor_ms: None,
+            anchor_phase: 0.0,
+            active: 0,
+        }
+    }
+
+    fn phase_at(&self, pace: ShimmerPace, now_ms: f64) -> f64 {
+        let period_ms = pace.period_ms();
+        let Some(anchor_ms) = self.anchor_ms else {
+            let safe_now = sanitize_now_ms(now_ms, 0.0);
+            return (safe_now / period_ms).rem_euclid(1.0);
+        };
+        let safe_now = sanitize_now_ms(now_ms, anchor_ms);
+        let elapsed_ms = safe_now - anchor_ms;
+        (self.anchor_phase + elapsed_ms / period_ms).rem_euclid(1.0)
+    }
+
+    fn seed(&mut self, now_ms: f64, phase: f64) {
+        self.anchor_ms = Some(now_ms);
+        self.anchor_phase = phase.rem_euclid(1.0);
+    }
+}
+
+const fn other_pace(pace: ShimmerPace) -> ShimmerPace {
+    match pace {
+        ShimmerPace::Calm => ShimmerPace::Fast,
+        ShimmerPace::Fast => ShimmerPace::Calm,
+    }
+}
+
+fn sanitize_now_ms(now_ms: f64, floor: f64) -> f64 {
+    if now_ms.is_finite() {
+        now_ms.max(floor)
+    } else {
+        floor
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShimmerPhaseClock {
+    calm: PaceLane,
+    fast: PaceLane,
+    last_now_ms: f64,
+    last_released_pace: Option<ShimmerPace>,
 }
 
 impl Default for ShimmerPhaseClock {
@@ -27,102 +74,91 @@ impl ShimmerPhaseClock {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            anchor_ms: None,
-            anchor_phase: 0.0,
-            pace: ShimmerPace::Calm,
-            active_calm: 0,
-            active_fast: 0,
+            calm: PaceLane::new(),
+            fast: PaceLane::new(),
+            last_now_ms: 0.0,
+            last_released_pace: None,
         }
     }
 
-    const fn desired_pace(&self) -> Option<ShimmerPace> {
-        if self.active_calm > 0 {
-            Some(ShimmerPace::Calm)
-        } else if self.active_fast > 0 {
-            Some(ShimmerPace::Fast)
-        } else {
-            None
+    const fn lane(&self, pace: ShimmerPace) -> &PaceLane {
+        match pace {
+            ShimmerPace::Calm => &self.calm,
+            ShimmerPace::Fast => &self.fast,
         }
     }
 
-    fn sanitize_now_ms(now_ms: f64, floor: f64) -> f64 {
-        if now_ms.is_finite() {
-            now_ms.max(floor)
-        } else {
-            floor
+    const fn lane_mut(&mut self, pace: ShimmerPace) -> &mut PaceLane {
+        match pace {
+            ShimmerPace::Calm => &mut self.calm,
+            ShimmerPace::Fast => &mut self.fast,
         }
     }
 
     #[must_use]
-    pub fn phase_at(&self, now_ms: f64) -> f64 {
-        let Some(anchor_ms) = self.anchor_ms else {
-            let safe_now = Self::sanitize_now_ms(now_ms, 0.0);
-            return (safe_now / self.pace.period_ms()).rem_euclid(1.0);
-        };
-        let safe_now = Self::sanitize_now_ms(now_ms, anchor_ms);
-        let elapsed_ms = safe_now - anchor_ms;
-        (self.anchor_phase + elapsed_ms / self.pace.period_ms()).rem_euclid(1.0)
+    pub fn phase_at_pace(&self, pace: ShimmerPace, now_ms: f64) -> f64 {
+        let safe_now = sanitize_now_ms(now_ms, self.last_now_ms);
+        self.lane(pace).phase_at(pace, safe_now)
     }
 
     #[must_use]
     pub fn delay_ms_for_mode(&self, mode: ShimmerMode, now_ms: f64) -> Option<f64> {
-        match mode {
-            ShimmerMode::None => None,
-            ShimmerMode::Calm | ShimmerMode::Fast => {
-                let period_ms = mode.period_ms()?;
-                Some(negative_delay_ms(self.phase_at(now_ms), period_ms))
-            }
-            ShimmerMode::Live => {
-                let safe_now = Self::sanitize_now_ms(now_ms, 0.0);
-                let phase = (safe_now / SHIMMER_LIVE_PERIOD_MS).rem_euclid(1.0);
-                Some(negative_delay_ms(phase, SHIMMER_LIVE_PERIOD_MS))
-            }
-        }
-    }
-
-    fn clamp_now(&self, now_ms: f64) -> f64 {
-        match self.anchor_ms {
-            Some(anchor) => Self::sanitize_now_ms(now_ms, anchor),
-            None => Self::sanitize_now_ms(now_ms, 0.0),
-        }
+        let safe_now = sanitize_now_ms(now_ms, self.last_now_ms);
+        let period_ms = mode.period_ms()?;
+        let phase = match mode.pace() {
+            Some(pace) => self.phase_at_pace(pace, safe_now),
+            None => (safe_now / period_ms).rem_euclid(1.0),
+        };
+        Some(negative_delay_ms(phase, period_ms))
     }
 
     fn apply_mode_change(&mut self, prev: ShimmerMode, next: ShimmerMode, safe_now: f64) {
-        let phase_before = self.phase_at(safe_now);
+        let prev_pace = prev.pace();
+        let next_pace = next.pace();
 
-        match prev {
-            ShimmerMode::Calm => self.active_calm = self.active_calm.saturating_sub(1),
-            ShimmerMode::Fast => self.active_fast = self.active_fast.saturating_sub(1),
-            ShimmerMode::None | ShimmerMode::Live => {}
-        }
-        match next {
-            ShimmerMode::Calm => self.active_calm = self.active_calm.saturating_add(1),
-            ShimmerMode::Fast => self.active_fast = self.active_fast.saturating_add(1),
-            ShimmerMode::None | ShimmerMode::Live => {}
+        if let Some(pace) = prev_pace {
+            let lane = self.lane_mut(pace);
+            lane.active = lane.active.saturating_sub(1);
         }
 
-        if prev.pace().is_some() || next.pace().is_some() {
-            if let Some(target_pace) = self.desired_pace() {
-                if self.anchor_ms.is_none() || self.pace != target_pace {
-                    self.anchor_ms = Some(safe_now);
-                    self.anchor_phase = phase_before;
-                    self.pace = target_pace;
-                }
-            } else if self.anchor_ms.is_none() {
-                self.anchor_ms = Some(safe_now);
-                self.anchor_phase = phase_before;
+        if let Some(target_pace) = next_pace {
+            let peer_pace = other_pace(target_pace);
+            let target_active = self.lane(target_pace).active;
+            let target_unanchored = self.lane(target_pace).anchor_ms.is_none();
+            let peer_lane = *self.lane(peer_pace);
+
+            let should_seed_from_peer = target_active == 0
+                && peer_lane.anchor_ms.is_some()
+                && (prev_pace == Some(peer_pace)
+                    || self.last_released_pace == Some(peer_pace)
+                    || (peer_lane.active > 0 && self.last_released_pace != Some(target_pace)));
+
+            if should_seed_from_peer {
+                let peer_phase = peer_lane.phase_at(peer_pace, safe_now);
+                self.lane_mut(target_pace).seed(safe_now, peer_phase);
+            } else if target_unanchored {
+                let initial_phase = (safe_now / target_pace.period_ms()).rem_euclid(1.0);
+                self.lane_mut(target_pace).seed(safe_now, initial_phase);
             }
+
+            let target = self.lane_mut(target_pace);
+            target.active = target.active.saturating_add(1);
+            self.last_released_pace = None;
+        } else if let Some(released_pace) = prev_pace {
+            self.last_released_pace = Some(released_pace);
         }
     }
 
     pub fn transition(&mut self, prev: ShimmerMode, next: ShimmerMode, now_ms: f64) -> Option<f64> {
-        let safe_now = self.clamp_now(now_ms);
+        let safe_now = sanitize_now_ms(now_ms, self.last_now_ms);
+        self.last_now_ms = safe_now;
         self.apply_mode_change(prev, next, safe_now);
         self.delay_ms_for_mode(next, safe_now)
     }
 
     pub fn release(&mut self, prev: ShimmerMode, now_ms: f64) {
-        let safe_now = self.clamp_now(now_ms);
+        let safe_now = sanitize_now_ms(now_ms, self.last_now_ms);
+        self.last_now_ms = safe_now;
         self.apply_mode_change(prev, ShimmerMode::None, safe_now);
     }
 }

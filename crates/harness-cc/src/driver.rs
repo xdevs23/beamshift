@@ -763,6 +763,7 @@ async fn wait_control_response(
 
 const CLAUDE_SUBAGENT_TOOLS: &[&str] = &["Agent", "Task", "TeamCreate", "SendMessage"];
 const CLAUDE_READ_ONLY_DISALLOWED_TOOLS: &[&str] = &["Edit", "Write", "NotebookEdit", "Bash"];
+const CLAUDE_INTERACTIVE_QUESTION_TOOLS: &[&str] = &["AskUserQuestion"];
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -898,10 +899,9 @@ fn spawn_claude_live(
         } else if spec.tool_policy.disable_subagents {
             disallowed.extend_from_slice(CLAUDE_SUBAGENT_TOOLS);
         }
-        if !disallowed.is_empty() {
-            args.push("--disallowedTools".to_owned());
-            args.extend(disallowed.into_iter().map(str::to_owned));
-        }
+        disallowed.extend_from_slice(CLAUDE_INTERACTIVE_QUESTION_TOOLS);
+        args.push("--disallowedTools".to_owned());
+        args.extend(disallowed.into_iter().map(str::to_owned));
     }
     if let Some(resume_id) = &spec.resume_session_id {
         args.push("--resume".to_owned());
@@ -3035,8 +3035,14 @@ done
             .position(|arg| arg == "--disallowedTools")
             .ok_or("missing --disallowedTools")?;
         assert_eq!(
-            &recorded_args[disallowed_idx + 1..disallowed_idx + 5],
-            &["Agent", "Task", "TeamCreate", "SendMessage"]
+            &recorded_args[disallowed_idx + 1..disallowed_idx + 6],
+            &[
+                "Agent",
+                "Task",
+                "TeamCreate",
+                "SendMessage",
+                "AskUserQuestion",
+            ]
         );
         assert!(
             !recorded_args
@@ -3794,7 +3800,7 @@ done
             .position(|arg| arg == "--disallowedTools")
             .ok_or("missing --disallowedTools")?;
         assert_eq!(
-            &recorded_args[disallowed_idx + 1..disallowed_idx + 9],
+            &recorded_args[disallowed_idx + 1..disallowed_idx + 10],
             &[
                 "Edit",
                 "Write",
@@ -3804,6 +3810,7 @@ done
                 "Task",
                 "TeamCreate",
                 "SendMessage",
+                "AskUserQuestion",
             ]
         );
         assert_cc_read_only_mcp_config(
@@ -4042,6 +4049,84 @@ done
             .map_err(|_| "alias mutex poisoned")?
             .clone();
         assert!(aliases.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn start_claude_session_default_mode_disallows_ask_user_question()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::{Arc, Mutex};
+
+        use beamshift_contracts::ReasoningEffortLevel;
+        use beamshift_harness::{SessionStartSpec, TurnEventSink};
+        use tokio::sync::mpsc;
+
+        struct TempDirGuard(PathBuf);
+
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                if std::fs::remove_dir_all(&self.0).is_err() {}
+            }
+        }
+
+        let dir = TempDirGuard(
+            std::env::temp_dir().join(format!("beamshift-cc-no-ask-{}", Uuid::new_v4())),
+        );
+        std::fs::create_dir_all(&dir.0)?;
+        let args_log = dir.0.join("args.log");
+        let script = dir.0.join("fake-claude");
+        write_executable_test_script(
+            &script,
+            &format!(
+                r#"#!/bin/sh
+printf '%s\n' "$@" > '{}'
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      printf '%s\n' '{{"type":"control_response","session_id":"cc-no-ask-1","response":{{"subtype":"success","request_id":"init-1","response":{{"models":[],"commands":[]}}}}}}'
+      ;;
+  esac
+done
+"#,
+                args_log.display()
+            ),
+        )?;
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(RecordingSink {
+            tx,
+            aliases: Arc::new(Mutex::new(Vec::new())),
+        });
+        let spec = SessionStartSpec {
+            harness: HarnessId::parse("cc")?,
+            cwd: dir.0.to_string_lossy().into_owned(),
+            session_dir: dir.0.to_string_lossy().into_owned(),
+            attachments_root: None,
+            resume_session_id: None,
+            fork_on_resume: false,
+            model: String::from("opus"),
+            reasoning_effort: ReasoningEffortLevel::High,
+            system_prompt_append: None,
+            mcp_config_path: None,
+            beamshift_mcp_config_path: None,
+            tool_policy: beamshift_harness::SessionToolPolicy::default(),
+        };
+        let started =
+            super::start_claude_session(spec, script.into_os_string(), sink, true).await?;
+        started.handle.close().await?;
+
+        let recorded_args: Vec<String> = std::fs::read_to_string(&args_log)?
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let disallowed_idx = recorded_args
+            .iter()
+            .position(|arg| arg == "--disallowedTools")
+            .ok_or("missing --disallowedTools")?;
+        assert_eq!(
+            recorded_args.get(disallowed_idx + 1).map(String::as_str),
+            Some("AskUserQuestion")
+        );
         Ok(())
     }
 }

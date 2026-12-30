@@ -21,14 +21,8 @@ pub(crate) struct CodexThreadConfig {
     pub(crate) read_only: bool,
 }
 
-impl CodexThreadConfig {
-    #[must_use]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.mcp_servers.is_empty() && !self.disable_multi_agent && !self.read_only
-    }
-}
-
 const DISABLED_MULTI_AGENT_FEATURES: &[&str] = &["features.multi_agent", "features.multi_agent_v2"];
+const DISABLED_QUESTION_FEATURE: &str = "features.default_mode_request_user_input";
 const EMPTY_PROJECT_ROOT_MARKERS: &[&str] = &[];
 
 impl Serialize for CodexThreadConfig {
@@ -39,8 +33,9 @@ impl Serialize for CodexThreadConfig {
             &[]
         };
         if self.read_only {
-            let len = feature_entries.len() + 5;
+            let len = feature_entries.len() + 6;
             let mut map = serializer.serialize_map(Some(len))?;
+            map.serialize_entry(DISABLED_QUESTION_FEATURE, &false)?;
             for key in feature_entries {
                 map.serialize_entry(key, &false)?;
             }
@@ -51,8 +46,9 @@ impl Serialize for CodexThreadConfig {
             map.serialize_entry("mcp_servers", &self.mcp_servers)?;
             return map.end();
         }
-        let len = self.mcp_servers.len() + feature_entries.len();
+        let len = self.mcp_servers.len() + feature_entries.len() + 1;
         let mut map = serializer.serialize_map(Some(len))?;
+        map.serialize_entry(DISABLED_QUESTION_FEATURE, &false)?;
         for key in feature_entries {
             map.serialize_entry(key, &false)?;
         }
@@ -170,16 +166,11 @@ fn build_read_only_thread_config(
         } else {
             BTreeMap::new()
         };
-    let config = CodexThreadConfig {
+    Ok(Some(CodexThreadConfig {
         mcp_servers,
         disable_multi_agent: disable_subagents,
         read_only: true,
-    };
-    if config.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(config))
-    }
+    }))
 }
 
 pub(crate) fn build_thread_config_from_path(
@@ -198,16 +189,11 @@ pub(crate) fn build_thread_config_from_path(
             }
         }
     }
-    let config = CodexThreadConfig {
+    Ok(Some(CodexThreadConfig {
         mcp_servers,
         disable_multi_agent: disable_subagents,
         read_only: false,
-    };
-    if config.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(config))
-    }
+    }))
 }
 
 pub(crate) fn parse_mcp_servers_json(

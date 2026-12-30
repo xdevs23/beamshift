@@ -1974,9 +1974,15 @@ fn build_session_meta(
     }
     if spec.tool_policy.disable_tools {
         parts.push("Do not call any tools or run commands.".to_owned());
-    } else if spec.tool_policy.read_only {
+    } else {
+        if spec.tool_policy.read_only {
+            parts.push(
+                "You are running in strictly read-only mode. Do not edit, create, or delete files, do not run shell commands, and do not mutate repository or board state."
+                    .to_owned(),
+            );
+        }
         parts.push(
-            "You are running in strictly read-only mode. Do not edit, create, or delete files, do not run shell commands, and do not mutate repository or board state."
+            "Do not call the native `ask_question` tool. Ask any clarifying questions directly in plain text in your reply."
                 .to_owned(),
         );
     }
@@ -9242,6 +9248,39 @@ done
             "steer-shot.png",
             "steer-check",
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn build_session_meta_disables_native_ask_question_unless_tools_disabled()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut spec = agy_steer_test_spec(Path::new("/tmp"))?;
+        let init_caps = super::AgyInitCapabilities {
+            supports_system_prompt_append: true,
+            ..super::AgyInitCapabilities::default()
+        };
+
+        let meta = super::build_session_meta(&spec, &[], init_caps)
+            .ok_or("expected session meta for default spec")?;
+        let append = meta
+            .antigravity
+            .system_prompt
+            .as_ref()
+            .map(|prompt| prompt.append.as_str())
+            .ok_or("expected system_prompt append")?;
+        assert!(append.contains("ask_question"));
+
+        spec.tool_policy.disable_tools = true;
+        let disabled_meta = super::build_session_meta(&spec, &[], init_caps)
+            .ok_or("expected session meta when tools disabled")?;
+        let disabled_append = disabled_meta
+            .antigravity
+            .system_prompt
+            .as_ref()
+            .map(|prompt| prompt.append.as_str())
+            .ok_or("expected system_prompt append when tools disabled")?;
+        assert!(disabled_append.contains("Do not call any tools"));
+        assert!(!disabled_append.contains("ask_question"));
         Ok(())
     }
 }

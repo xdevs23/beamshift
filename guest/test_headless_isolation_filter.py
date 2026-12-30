@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -150,6 +151,21 @@ class HeadlessIsolationFilterTests(unittest.TestCase):
             )
             self.assertFalse((data_dir / "claude-settings-local.json").exists())
             self.assertIn(f"rule\thidden\t{home}/.claude/settings.local.json", out)
+            agy_hooks_path = data_dir / "agy-hooks.json"
+            self.assertEqual(stat.S_IMODE(os.stat(agy_hooks_path).st_mode), 0o600)
+            self.assertIn(
+                f"rule\tro\t{home}/.gemini/config/hooks.json\t{agy_hooks_path}",
+                out,
+            )
+            agy_hooks = json.loads(agy_hooks_path.read_text(encoding="utf-8"))
+            pre_tool_use = agy_hooks["beamshift-disable-ask-question"]["PreToolUse"]
+            self.assertEqual(len(pre_tool_use), 1)
+            self.assertEqual(pre_tool_use[0]["matcher"], "ask_question")
+            hook_cmd = pre_tool_use[0]["hooks"][0]["command"]
+            hook_out = subprocess.check_output(["sh", "-c", hook_cmd], text=True)
+            hook_reply = json.loads(hook_out)
+            self.assertEqual(hook_reply["decision"], "deny")
+            self.assertIn("plain text", hook_reply["reason"])
 
             with self.assertRaises(ValueError):
                 MOD.filter_stream(f"share\t{pi_dir}\t/root/.pi/agent\trw", data_dir, expected)

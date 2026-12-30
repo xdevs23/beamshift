@@ -747,6 +747,8 @@ async fn discover_pi(program: OsString) -> Result<HarnessDiscovery, DriverError>
     })
 }
 
+const PI_EXCLUDED_QUESTION_TOOLS: &str = "ask_question,ask_user_question,AskUserQuestion,question";
+
 fn build_pi_read_only_tools_arg() -> String {
     let mut tools = vec![
         String::from("read"),
@@ -800,9 +802,16 @@ fn build_pi_session_args(spec: &SessionStartSpec) -> Vec<String> {
         args.extend([
             "--tools".to_owned(),
             build_pi_read_only_tools_arg(),
+            "--exclude-tools".to_owned(),
+            PI_EXCLUDED_QUESTION_TOOLS.to_owned(),
             "--no-extensions".to_owned(),
             "-e".to_owned(),
             "builtin:mcp".to_owned(),
+        ]);
+    } else {
+        args.extend([
+            "--exclude-tools".to_owned(),
+            PI_EXCLUDED_QUESTION_TOOLS.to_owned(),
         ]);
     }
     let mut prompt_parts = Vec::new();
@@ -3397,9 +3406,31 @@ done
             args.get(ext_idx + 1).map(String::as_str),
             Some("builtin:mcp")
         );
+        let exclude_idx = args
+            .iter()
+            .position(|arg| arg == "--exclude-tools")
+            .ok_or("missing --exclude-tools")?;
+        assert_eq!(
+            args.get(exclude_idx + 1).map(String::as_str),
+            Some(super::PI_EXCLUDED_QUESTION_TOOLS)
+        );
         assert!(!args.iter().any(|arg| arg == "--no-tools"));
         assert!(!args.iter().any(|arg| arg == "--no-mcp"));
         assert!(!args.iter().any(|arg| arg == "--no-session"));
+
+        let mut writable_spec = read_only_spec.clone();
+        writable_spec.tool_policy.read_only = false;
+        let writable_args = super::build_pi_session_args(&writable_spec);
+        let writable_exclude_idx = writable_args
+            .iter()
+            .position(|arg| arg == "--exclude-tools")
+            .ok_or("missing --exclude-tools in writable mode")?;
+        assert_eq!(
+            writable_args
+                .get(writable_exclude_idx + 1)
+                .map(String::as_str),
+            Some(super::PI_EXCLUDED_QUESTION_TOOLS)
+        );
 
         let mut empty_session_dir_spec = read_only_spec.clone();
         empty_session_dir_spec.session_dir = String::new();
@@ -3413,6 +3444,7 @@ done
         assert!(disabled_args.iter().any(|arg| arg == "--no-tools"));
         assert!(disabled_args.iter().any(|arg| arg == "--no-mcp"));
         assert!(!disabled_args.iter().any(|arg| arg == "--tools"));
+        assert!(!disabled_args.iter().any(|arg| arg == "--exclude-tools"));
         assert!(!disabled_args.iter().any(|arg| arg == "builtin:mcp"));
         Ok(())
     }

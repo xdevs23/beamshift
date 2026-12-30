@@ -304,6 +304,7 @@ fn mcp_config_and_disable_subagents_serialize_to_dotted_config_keys_and_reject_i
     let combined =
         build_thread_config_from_path(cfg_path.to_str(), Some("/run/subagent-11.json"), true)?;
     let encoded = serde_json::to_value(combined)?;
+    assert_eq!(encoded["features.default_mode_request_user_input"], false);
     assert_eq!(encoded["features.multi_agent"], false);
     assert_eq!(encoded["features.multi_agent_v2"], false);
     assert!(encoded.get("features").is_none());
@@ -336,8 +337,12 @@ fn mcp_config_and_disable_subagents_serialize_to_dotted_config_keys_and_reject_i
     let neither_err = parse_mcp_servers_json(r#"{"mcpServers":{"empty":{}}}"#);
     assert!(matches!(neither_err, Err(DriverError::Protocol { .. })));
 
-    let none_cfg = build_thread_config_from_path(None, None, false)?;
-    assert_eq!(none_cfg, None);
+    let minimal_cfg = build_thread_config_from_path(None, None, false)?;
+    let minimal_encoded = serde_json::to_value(minimal_cfg)?;
+    assert_eq!(
+        minimal_encoded,
+        json!({ "features.default_mode_request_user_input": false })
+    );
     Ok(())
 }
 
@@ -2484,6 +2489,10 @@ fn read_only_thread_config_includes_beamshift_mcp_and_excludes_foreign_servers()
             .get("mcp_servers.remote_foreign")
             .is_none()
     );
+    assert_eq!(
+        read_only_encoded["features.default_mode_request_user_input"],
+        false
+    );
     assert_eq!(read_only_encoded["project_root_markers"], json!([]));
     assert_eq!(read_only_encoded["features.hooks"], false);
     assert_eq!(read_only_encoded["features.plugins"], false);
@@ -2503,6 +2512,10 @@ fn read_only_thread_config_includes_beamshift_mcp_and_excludes_foreign_servers()
         writable_encoded["mcp_servers.remote_foreign"]["url"],
         "https://example.invalid/mcp"
     );
+    assert_eq!(
+        writable_encoded["features.default_mode_request_user_input"],
+        false
+    );
     assert!(writable_encoded.get("mcp_servers").is_none());
     assert!(writable_encoded.get("project_root_markers").is_none());
     Ok(())
@@ -2516,7 +2529,6 @@ fn read_only_and_disabled_thread_config_emit_empty_mcp_servers_and_hardened_feat
         disable_multi_agent: false,
         read_only: true,
     };
-    assert!(!empty_read_only.is_empty());
     let empty_read_only_encoded = serde_json::to_value(&empty_read_only)?;
     assert_eq!(empty_read_only_encoded["mcp_servers"], json!({}));
     assert_eq!(empty_read_only_encoded["project_root_markers"], json!([]));
@@ -2532,6 +2544,10 @@ fn read_only_and_disabled_thread_config_emit_empty_mcp_servers_and_hardened_feat
     spec.tool_policy.disable_tools = true;
     let disabled_config = build_thread_config(&spec)?;
     let disabled_encoded = serde_json::to_value(disabled_config)?;
+    assert_eq!(
+        disabled_encoded["features.default_mode_request_user_input"],
+        false
+    );
     assert_eq!(disabled_encoded["mcp_servers"], json!({}));
     assert_eq!(disabled_encoded["project_root_markers"], json!([]));
     assert_eq!(disabled_encoded["features.hooks"], false);

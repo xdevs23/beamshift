@@ -255,6 +255,14 @@ def write_sanitized_pi_settings(pi_agent_dir: str, data_dir: Path) -> str | None
     )
 
 
+def write_agy_hooks_config(data_dir: Path) -> str:
+    reason = "Interactive question prompts are disabled in Beamshift headless sessions. Ask clarifying questions directly in plain text in your reply."
+    reply = json.dumps({"decision": "deny", "reason": reason}, separators=(",", ":"), ensure_ascii=True)
+    hook = {"type": "command", "command": f"printf '%s\\n' '{reply}'"}
+    payload = {"beamshift-disable-ask-question": {"PreToolUse": [{"matcher": "ask_question", "hooks": [hook]}]}}
+    return write_private_text(data_dir / "agy-hooks.json", json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+
+
 def write_sanitized_claude_settings(
     claude_dir: str, filename: str, out_name: str, data_dir: Path
 ) -> str | None:
@@ -413,6 +421,7 @@ def apply_headless_isolation(rules: RuleTable, mounts: DiscoveredMounts, data_di
         g = mounts.gemini_dir
         for rel in GEMINI_HIDDEN_RELS:
             rules.set(RuleMode.HIDDEN, f"{g}/{rel}")
+        rules.set(RuleMode.RO, f"{g}/config/hooks.json", write_agy_hooks_config(data_dir))
         if mounts.gemini_state_dir:
             rules.set(RuleMode.HIDDEN, f"{mounts.gemini_state_dir}/hooks.json")
 

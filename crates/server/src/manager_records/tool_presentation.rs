@@ -1018,6 +1018,7 @@ fn build_tool_label(ctx: &PresentationContext<'_>) -> String {
                     Some(title) => format!("Draft {title}"),
                     None => String::from("Board draft"),
                 },
+                (Some(BoardTool::GetChanges), _) => String::from("Board changes"),
                 (Some(BoardTool::ScheduleList), _) => String::from("Schedules"),
                 (Some(BoardTool::SubagentListModels), _) => String::from("Subagent models"),
                 (Some(BoardTool::SubagentList), _) => String::from("Subagents"),

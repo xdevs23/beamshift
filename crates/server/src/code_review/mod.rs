@@ -250,6 +250,8 @@ pub async fn run_code_review(
 fn enforce_caller_access(principal: &McpPrincipal) -> Result<(), CodeReviewError> {
     let err = if !principal.has_permission(Perm::SubagentsManage) {
         SubagentRuntimeError::PermissionDenied(Perm::SubagentsManage)
+    } else if !principal.has_permission(Perm::GitRead) {
+        SubagentRuntimeError::PermissionDenied(Perm::GitRead)
     } else if !principal.sub.can_manage_subagents() {
         SubagentRuntimeError::RequiresManagerOrSubagentSession
     } else if principal.subagent_depth >= MAX_SUBAGENT_DEPTH {

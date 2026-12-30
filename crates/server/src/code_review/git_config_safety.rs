@@ -41,7 +41,7 @@ pub(super) fn verify_git_dir_internals(
                 if name == "objects" {
                     verify_git_objects_alternates(&subdir)?;
                 }
-                verify_dir_tree_no_symlinks(subdir)?;
+                verify_dir_tree_no_symlinks(&subdir)?;
             }
             Err(ConfinedPathError::NotFound) => {}
             Err(_) => {
@@ -88,33 +88,30 @@ fn verify_git_objects_alternates(objects_dir: &ConfinedDir) -> Result<(), DiffIn
     }
 }
 
-fn verify_dir_tree_no_symlinks(root: ConfinedDir) -> Result<(), DiffInspectError> {
-    let mut stack = vec![root];
-    while let Some(dir) = stack.pop() {
-        let names = dir
-            .list_entry_names()
-            .map_err(|_| DiffInspectError::UnsafeGitConfig {
-                path: dir.as_path().to_path_buf(),
-            })?;
-        for name in names {
-            match dir.open_subdir_nofollow(&name) {
-                Ok(child_dir) => stack.push(child_dir),
-                Err(ConfinedPathError::NotDirectory(_)) => {
-                    match dir.verify_regular_file_nofollow(&name) {
-                        Ok(()) | Err(ConfinedPathError::NotFound) => {}
-                        Err(_) => {
-                            return Err(DiffInspectError::UnsafeGitConfig {
-                                path: dir.as_path().join(&name),
-                            });
-                        }
+fn verify_dir_tree_no_symlinks(dir: &ConfinedDir) -> Result<(), DiffInspectError> {
+    let names = dir
+        .list_entry_names()
+        .map_err(|_| DiffInspectError::UnsafeGitConfig {
+            path: dir.as_path().to_path_buf(),
+        })?;
+    for name in names {
+        match dir.open_subdir_nofollow(&name) {
+            Ok(child_dir) => verify_dir_tree_no_symlinks(&child_dir)?,
+            Err(ConfinedPathError::NotDirectory(_)) => {
+                match dir.verify_regular_file_nofollow(&name) {
+                    Ok(()) | Err(ConfinedPathError::NotFound) => {}
+                    Err(_) => {
+                        return Err(DiffInspectError::UnsafeGitConfig {
+                            path: dir.as_path().join(&name),
+                        });
                     }
                 }
-                Err(ConfinedPathError::NotFound) => {}
-                Err(_) => {
-                    return Err(DiffInspectError::UnsafeGitConfig {
-                        path: dir.as_path().join(&name),
-                    });
-                }
+            }
+            Err(ConfinedPathError::NotFound) => {}
+            Err(_) => {
+                return Err(DiffInspectError::UnsafeGitConfig {
+                    path: dir.as_path().join(&name),
+                });
             }
         }
     }

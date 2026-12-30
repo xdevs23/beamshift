@@ -9,7 +9,7 @@ use std::sync::Arc;
 use beamshift_core::HarnessId;
 use beamshift_core::board::{BoardStore, NewTask, TaskStatus, TaskTrack};
 use beamshift_core::ledger::{LedgerStore, ReasoningEffort};
-use beamshift_core::mcp_auth::{McpPrincipal, McpRole, McpSubject};
+use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpRole, McpSubject};
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_core::subagent::{NewSubagentRun, SubagentId, SubagentStore};
 use beamshift_core::task_checkout::{NewTaskCheckout, TaskCheckoutStore};
@@ -389,5 +389,108 @@ async fn associated_task_checkout_worktree_enforces_cleanliness_without_active_c
         .set_status(&actor, BoardTool::UpdateTask, task_id, "in_review")
         .await?;
     assert!(!assert_ok(&allowed)?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn combined_reparent_and_in_review_checks_new_parents_dirty_worktree()
+-> Result<(), Box<dyn Error>> {
+    let fx = RepoFixture::new("beamshift-review-git-reparent")?;
+    let actor = manual_principal(&fx.project_id, 18);
+    let parent_id = fx.create_task(None, TaskStatus::Ready, "Parent")?;
+    fx.claim(&actor, parent_id, "worktree", Some(&fx.wt))
+        .await?;
+    fs::write(fx.wt.join("parent-wip.rs"), "fn wip() {}\n")?;
+
+    let child_id = fx.create_task(None, TaskStatus::InProgress, "Detached child")?;
+    let rejected = fx
+        .call(
+            &actor,
+            BoardTool::UpdateTask,
+            json!({
+                "task_id": child_id.as_i64(),
+                "parent_task_id": parent_id.as_i64(),
+                "status": "in_review",
+            }),
+        )
+        .await?;
+    let msg = assert_err(&rejected)?;
+    assert!(msg.contains("parent-wip.rs"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn forged_gitfile_and_missing_git_read_permission_fail_closed() -> Result<(), Box<dyn Error>>
+{
+    let fx = RepoFixture::new("beamshift-review-git-confinement")?;
+    let mut no_git_read = manual_principal(&fx.project_id, 19);
+    assert!(no_git_read.permissions.remove(&McpPermission::GitRead));
+
+    let secret_task = fx.create_task(None, TaskStatus::InProgress, "Redacted paths")?;
+    fs::write(fx.primary.join("secret-file.rs"), "fn hidden() {}\n")?;
+    let redacted = fx
+        .set_status(
+            &no_git_read,
+            BoardTool::MoveTaskStatus,
+            secret_task,
+            "in_review",
+        )
+        .await?;
+    let redacted_msg = assert_err(&redacted)?;
+    assert!(redacted_msg.contains("1 uncommitted change"));
+    assert!(!redacted_msg.contains("secret-file.rs"));
+
+    let escaped_dir = TempDir::new("beamshift-review-git-forged")?;
+    let outside_repo = escaped_dir.0.join("outside-repo");
+    fs::create_dir_all(&outside_repo)?;
+    run_git(&outside_repo, &["init"])?;
+    run_git(&outside_repo, &["config", "user.email", "t@example.com"])?;
+    run_git(&outside_repo, &["config", "user.name", "Test"])?;
+    fs::write(outside_repo.join("outside-secret.txt"), "secret\n")?;
+    run_git(&outside_repo, &["add", "outside-secret.txt"])?;
+    run_git(&outside_repo, &["commit", "-m", "Init outside"])?;
+
+    let forged_project_dir = escaped_dir.0.join("forged-project");
+    fs::create_dir_all(&forged_project_dir)?;
+    fs::write(
+        forged_project_dir.join(".git"),
+        format!("gitdir: {}\n", outside_repo.join(".git").display()),
+    )?;
+
+    let store = Arc::new(SqliteStore::open(&escaped_dir.0.join("data"))?);
+    let project_id = ProjectId::new(String::from("proj-forged"));
+    let created = store.create_project(&NewProject {
+        id: project_id.clone(),
+        name: String::from("Forged"),
+        root_path: forged_project_dir.to_string_lossy().into_owned(),
+        source_kind: ProjectSourceKind::Local,
+        remote_url: None,
+    })?;
+    assert_eq!(created.id, project_id);
+    let forged_task = store.create_task(
+        &NewTask {
+            project_id: project_id.clone(),
+            milestone_id: None,
+            parent_task_id: None,
+            title: String::from("Forged task"),
+            description: String::new(),
+            status: Some(TaskStatus::InProgress),
+            track: Some(TaskTrack::Manual),
+            task_type: None,
+        },
+        None,
+    )?;
+    let actor = manual_principal(&project_id, 20);
+    let forged_res = invoke_tool(
+        &store,
+        &forged_project_dir,
+        &actor,
+        BoardTool::MoveTaskStatus,
+        json!({ "task_id": forged_task.id.as_i64(), "status": "in_review" }),
+    )
+    .await?;
+    let forged_msg = assert_err(&forged_res)?;
+    assert!(forged_msg.contains("safety confinement"));
+    assert!(!forged_msg.contains("outside-secret.txt"));
     Ok(())
 }

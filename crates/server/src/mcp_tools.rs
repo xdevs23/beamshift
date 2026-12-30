@@ -35,10 +35,10 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use beamshift_core::board::{
-    AuthorKind, AuthorLabelRejection, BoardAuthor, BoardStore, BoardTextRejection, MilestoneId,
-    MilestonePatch, NewMilestone, NewTask, NewTaskRelation, ProjectBoard, Task, TaskId, TaskPatch,
-    TaskRelation, TaskRelationId, TaskRelationKind, TaskRelationKindParseError, TaskStatus,
-    TaskStatusParseError, TaskTrack, TaskTrackParseError, TaskType, TaskTypeParseError,
+    AuthorKind, AuthorLabelRejection, BoardAuthor, BoardStore, BoardTextRejection, FieldPatch,
+    MilestoneId, MilestonePatch, NewMilestone, NewTask, NewTaskRelation, ProjectBoard, Task,
+    TaskId, TaskPatch, TaskRelation, TaskRelationId, TaskRelationKind, TaskRelationKindParseError,
+    TaskStatus, TaskStatusParseError, TaskTrack, TaskTrackParseError, TaskType, TaskTypeParseError,
     validate_board_description, validate_board_title,
 };
 use beamshift_core::board_comment::{NewTaskComment, TaskCommentId, TaskCommentRejection};
@@ -496,8 +496,14 @@ impl BoardTool {
                 principal.has_permission(McpPermission::SubagentsManage)
                     && principal.sub.can_manage_subagents()
             }
-            Self::SubagentSpawn | Self::CodeReview => {
+            Self::SubagentSpawn => {
                 principal.has_permission(McpPermission::SubagentsManage)
+                    && principal.subagent_depth < MAX_SUBAGENT_DEPTH
+                    && principal.sub.can_manage_subagents()
+            }
+            Self::CodeReview => {
+                principal.has_permission(McpPermission::SubagentsManage)
+                    && principal.has_permission(McpPermission::GitRead)
                     && principal.subagent_depth < MAX_SUBAGENT_DEPTH
                     && principal.sub.can_manage_subagents()
             }
@@ -1723,10 +1729,18 @@ async fn handle_update_task_with_liveness(
         args.parent_task_id.is_changed(),
     )
     .await?;
+    let parent_changed = args.parent_task_id.is_changed();
+    let parent_task_patch = args.parent_task_id.into_field_patch(TaskId::new);
     if status == Some(TaskStatus::InReview) {
-        review_git::ensure_clean_git_for_in_review(claim_runtime, principal, task_id).await?;
+        review_git::ensure_clean_git_for_in_review(
+            claim_runtime,
+            principal,
+            task_id,
+            parent_task_patch,
+        )
+        .await?;
     }
-    let guard = principal.task_write_guard(status.is_some() || args.parent_task_id.is_changed());
+    let guard = principal.task_write_guard(status.is_some() || parent_changed);
     let patch = TaskPatch {
         title,
         description,
@@ -1734,7 +1748,7 @@ async fn handle_update_task_with_liveness(
         track,
         task_type,
         milestone_id: args.milestone_id.into_field_patch(MilestoneId::new),
-        parent_task_id: args.parent_task_id.into_field_patch(TaskId::new),
+        parent_task_id: parent_task_patch,
     };
     let store = Arc::clone(claim_runtime.store());
     let updated = run_store(move || store.update_task(task_id, &patch, Some(&guard))).await?;
@@ -1775,7 +1789,13 @@ async fn handle_move_task_status_with_liveness(
     )
     .await?;
     if status == TaskStatus::InReview {
-        review_git::ensure_clean_git_for_in_review(claim_runtime, principal, task_id).await?;
+        review_git::ensure_clean_git_for_in_review(
+            claim_runtime,
+            principal,
+            task_id,
+            FieldPatch::Unchanged,
+        )
+        .await?;
     }
     let guard = principal.task_write_guard(true);
     let patch = TaskPatch {

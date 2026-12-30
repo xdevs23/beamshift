@@ -191,6 +191,7 @@ pub(super) async fn handle_code_review(
     arguments: Option<Value>,
 ) -> Result<CallToolResult, ToolCallError> {
     require_permission(principal, McpPermission::SubagentsManage)?;
+    require_permission(principal, McpPermission::GitRead)?;
     let args: CodeReviewArgs = parse_args(arguments)?;
     let lenses: Option<BTreeSet<String>> = args.lenses.map(|items| {
         items

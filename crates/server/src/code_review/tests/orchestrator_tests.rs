@@ -68,6 +68,15 @@ async fn run_code_review_enforces_permissions_depth_and_lens_validation()
             if matches!(inner.as_ref(), SubagentRuntimeError::PermissionDenied(McpPermission::SubagentsManage))
     ));
 
+    let mut no_git_read = pm.clone();
+    assert!(no_git_read.permissions.remove(&McpPermission::GitRead));
+    let err = run_code_review(fx.deps(&no_git_read), CodeReviewRequest::default()).await;
+    assert!(matches!(
+        err,
+        Err(CodeReviewError::Subagent(ref inner))
+            if matches!(inner.as_ref(), SubagentRuntimeError::PermissionDenied(McpPermission::GitRead))
+    ));
+
     let mut tab_principal = pm.clone();
     tab_principal.sub = McpSubject::Tab(TabId::new("tab-1"));
     let err = run_code_review(fx.deps(&tab_principal), CodeReviewRequest::default()).await;
@@ -348,7 +357,7 @@ async fn run_code_review_rejects_unauthorized_task_id_and_gates_board_drafts_rea
     scoped_agent.scoped_task_id = Some(task_a.id);
     scoped_agent
         .permissions
-        .extend([McpPermission::SubagentsManage]);
+        .extend([McpPermission::SubagentsManage, McpPermission::GitRead]);
 
     let unauth_err = run_code_review(
         fx.deps(&scoped_agent),

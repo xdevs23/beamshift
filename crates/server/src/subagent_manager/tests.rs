@@ -23,8 +23,9 @@ use beamshift_agent_protocol::{
 use beamshift_contracts::{HarnessId, InvalidHarnessId};
 use beamshift_core::change::ChangeTopic;
 use beamshift_core::ledger::{
-    BlockPayload, ConversationId, LedgerStore, NewBlock, ReasoningEffort, Role, StatusKind,
-    StreamId, StreamingDelta, StreamingKind,
+    BlockPayload, ConversationId, InjectedContextItem, InjectedItemKind, LedgerStore, NewBlock,
+    ReasoningEffort, Role, SkillInjectionPhase, StatusKind, StreamId, StreamingDelta,
+    StreamingKind,
 };
 use beamshift_core::manager_catalog::{CatalogModel, CatalogWriteGate, ManagerCatalogStore};
 use beamshift_core::manager_session::{VmId, VmIdError};
@@ -898,7 +899,25 @@ async fn subagent_spawn_stream_submit_paginate_revoke_and_wake_parent()
     assert_eq!(started.principal.subagent_depth, 1);
 
     let (turn_id, prompt) = accept_turn(&mut ws, &started.session_key).await?;
-    assert_eq!(prompt, "Audit storage migrations");
+    let sys_append =
+        started
+            .system_prompt_append
+            .as_deref()
+            .ok_or(SubagentTestError::Unexpected(
+                "missing system_prompt_append",
+            ))?;
+    assert!(!sys_append.contains("# Beamshift Engineering Guidance"));
+    assert!(!sys_append.contains("# Subagent Context & Guidance"));
+    assert!(prompt.contains("Audit storage migrations"));
+    let running_run = fx
+        .store
+        .get_subagent(subagent_id)?
+        .ok_or(SubagentTestError::Unexpected("missing running subagent"))?;
+    let initial_blocks = fx.store.list_blocks(running_run.ledger_conversation_id)?;
+    assert_eq!(
+        prompt,
+        super::prompt::project_subagent_initial_turn_prompt(&initial_blocks)
+    );
     stream_sample_events_and_wait(&fx, &mut ws, subagent_id, &started.session_key, &turn_id)
         .await?;
 
@@ -3214,7 +3233,7 @@ async fn subagent_list_models_and_spawn_respect_model_curation_and_allowlist()
                 attenuation: SubagentAttenuation::default(),
                 read_only: false,
                 skip_default_skills: false,
-                extra_system_prompt: None,
+                extra_context_items: Vec::new(),
             },
         )
         .await;
@@ -3261,7 +3280,7 @@ async fn subagent_list_models_and_spawn_respect_model_curation_and_allowlist()
                 attenuation: SubagentAttenuation::default(),
                 read_only: false,
                 skip_default_skills: false,
-                extra_system_prompt: None,
+                extra_context_items: Vec::new(),
             },
         )
         .await;
@@ -3692,16 +3711,104 @@ fn seed_fallback_implementer_models(fx: &SubagentFixture) -> Result<(), Subagent
     Ok(())
 }
 
-#[tokio::test]
-async fn reviewer_subagent_enforces_read_only_and_uses_code_reviewer_role_chain()
--> Result<(), SubagentTestError> {
-    use beamshift_contracts::ReasoningEffortLevel;
-    use beamshift_core::model_roles::{ModelRole, ModelRolesStore, RoleModelEntry};
-    use beamshift_core::subagent::SubagentAttenuation;
+fn assert_sealed_prefix_and_subagent_start_injection<'a>(
+    blocks: &'a [beamshift_core::ledger::Block],
+    system_prompt: &str,
+) -> Result<&'a [InjectedContextItem], SubagentTestError> {
+    let Some(first_block) = blocks.first() else {
+        return Err(SubagentTestError::Unexpected(
+            "missing Block 1 SystemPrompt",
+        ));
+    };
+    assert!(!first_block.frontend_visible);
+    assert!(matches!(
+        &first_block.payload,
+        BlockPayload::SystemPrompt { content } if content == system_prompt
+    ));
+    blocks
+        .iter()
+        .find_map(|block| match &block.payload {
+            BlockPayload::SkillInjection {
+                phase: SkillInjectionPhase::SubagentStart,
+                items,
+            } => {
+                assert!(block.frontend_visible);
+                Some(items.as_slice())
+            }
+            _ => None,
+        })
+        .ok_or(SubagentTestError::Unexpected(
+            "missing visible SubagentStart SkillInjection block",
+        ))
+}
 
-    let fx = SubagentFixture::new("beamshift-subagent-reviewer-ro").await?;
-    let pm = fx.provision_manager_principal(fx.conv_id).await?;
-    let mut ws = fx.connect_mock_peer(fx.conv_id).await?;
+async fn assert_reviewer_principal_is_read_only(
+    fx: &SubagentFixture,
+    spec: &beamshift_agent_protocol::StartSessionSpec,
+) -> Result<(), SubagentTestError> {
+    let reviewer_principal = authenticate_spec_mcp_principal(fx, spec)?;
+    assert!(reviewer_principal.has_permission(McpPermission::BoardTasksRead));
+    assert!(reviewer_principal.has_permission(McpPermission::SubagentSubmitResult));
+    assert!(!reviewer_principal.has_permission(McpPermission::BoardTasksCreate));
+    assert!(!reviewer_principal.has_permission(McpPermission::BoardCommentsCreate));
+    assert!(!reviewer_principal.has_permission(McpPermission::SubagentsManage));
+
+    let spawn_denied = fx
+        .call_err(
+            &reviewer_principal,
+            BoardTool::SubagentSpawn,
+            json!({ "role": "child", "prompt": "Should fail" }),
+        )
+        .await?;
+    assert!(spawn_denied.contains("Permission denied"));
+    let create_denied = fx
+        .call_err(
+            &reviewer_principal,
+            BoardTool::CreateTask,
+            json!({ "title": "Should fail" }),
+        )
+        .await?;
+    assert!(create_denied.contains("Permission denied"));
+    Ok(())
+}
+
+async fn ready_session_and_accept_initial_prompt(
+    fx: &SubagentFixture,
+    ws: &mut MockWsStream,
+    request_id: String,
+    session_key: &SessionKey,
+    session_id: &str,
+) -> Result<String, SubagentTestError> {
+    send_agentd_msg(
+        ws,
+        &AgentdToHost::SessionReady {
+            request_id,
+            session_key: session_key.clone(),
+            harness: fx.harness.clone(),
+            session_id: session_id.to_owned(),
+            commands: Vec::new(),
+        },
+    )
+    .await?;
+    let (_, initial_prompt) = accept_turn(ws, session_key).await?;
+    Ok(initial_prompt)
+}
+
+fn assert_injected_item(
+    items: &[InjectedContextItem],
+    kind: InjectedItemKind,
+    id: &str,
+    expected_content: &str,
+) {
+    assert!(
+        items
+            .iter()
+            .any(|item| item.kind == kind && item.id == id && item.content == expected_content)
+    );
+}
+
+fn seed_reviewer_role_model(fx: &SubagentFixture) -> Result<(), SubagentTestError> {
+    use beamshift_core::model_roles::{ModelRole, ModelRolesStore, RoleModelEntry};
 
     assert!(fx.store.replace_harness_models_if_allowed(
         &fx.harness,
@@ -3719,6 +3826,19 @@ async fn reviewer_subagent_enforces_read_only_and_uses_code_reviewer_role_chain(
             reasoning_effort: ReasoningEffort::High,
         }],
     )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn reviewer_subagent_enforces_read_only_and_uses_code_reviewer_role_chain()
+-> Result<(), SubagentTestError> {
+    use beamshift_contracts::ReasoningEffortLevel;
+    use beamshift_core::subagent::SubagentAttenuation;
+
+    let fx = SubagentFixture::new("beamshift-subagent-reviewer-ro").await?;
+    let pm = fx.provision_manager_principal(fx.conv_id).await?;
+    let mut ws = fx.connect_mock_peer(fx.conv_id).await?;
+    seed_reviewer_role_model(&fx)?;
 
     let run = fx
         .runtime
@@ -3749,19 +3869,24 @@ async fn reviewer_subagent_enforces_read_only_and_uses_code_reviewer_role_chain(
                 },
                 read_only: false,
                 skip_default_skills: false,
-                extra_system_prompt: Some(String::from("Focus on concurrency hazards.")),
+                extra_context_items: vec![InjectedContextItem {
+                    id: String::from("concurrency-audit"),
+                    title: String::from("Concurrency Audit"),
+                    kind: InjectedItemKind::ReviewLens,
+                    content: String::from("Focus on concurrency hazards."),
+                }],
             },
         )
         .await?;
-    assert_eq!(run.harness, fx.harness);
-    assert_eq!(run.model, "pi-reviewer");
-    assert_eq!(run.reasoning_effort, ReasoningEffort::High);
+    assert_eq!(
+        (&run.harness, run.model.as_str(), run.reasoning_effort),
+        (&fx.harness, "pi-reviewer", ReasoningEffort::High)
+    );
 
-    let (_, _, spec) = recv_start_session_spec(&mut ws).await?;
+    let (start_req_id, session_key, spec) = recv_start_session_spec(&mut ws).await?;
     assert_eq!(spec.model, "pi-reviewer");
     assert_eq!(spec.reasoning_effort, ReasoningEffortLevel::High);
-    assert!(spec.tool_policy.disable_subagents);
-    assert!(spec.tool_policy.read_only);
+    assert!(spec.tool_policy.disable_subagents && spec.tool_policy.read_only);
     let system_prompt =
         spec.system_prompt_append
             .as_deref()
@@ -3769,32 +3894,42 @@ async fn reviewer_subagent_enforces_read_only_and_uses_code_reviewer_role_chain(
                 "missing system_prompt_append",
             ))?;
     assert!(system_prompt.contains("strict read-only mode"));
-    assert!(system_prompt.contains(beamshift_skills::review_protocol()));
-    assert!(system_prompt.contains("Focus on concurrency hazards."));
+    for forbidden in [
+        beamshift_skills::review_protocol(),
+        "Focus on concurrency hazards.",
+        "# Beamshift Engineering Guidance",
+    ] {
+        assert!(!system_prompt.contains(forbidden));
+    }
 
-    let reviewer_principal = authenticate_spec_mcp_principal(&fx, &spec)?;
-    assert!(reviewer_principal.has_permission(McpPermission::BoardTasksRead));
-    assert!(reviewer_principal.has_permission(McpPermission::SubagentSubmitResult));
-    assert!(!reviewer_principal.has_permission(McpPermission::BoardTasksCreate));
-    assert!(!reviewer_principal.has_permission(McpPermission::BoardCommentsCreate));
-    assert!(!reviewer_principal.has_permission(McpPermission::SubagentsManage));
+    let sub_blocks = fx.store.list_blocks(run.ledger_conversation_id)?;
+    let injected = assert_sealed_prefix_and_subagent_start_injection(&sub_blocks, system_prompt)?;
+    assert_injected_item(
+        injected,
+        InjectedItemKind::ReviewProtocol,
+        "review-protocol",
+        beamshift_skills::review_protocol(),
+    );
+    assert_injected_item(
+        injected,
+        InjectedItemKind::ReviewLens,
+        "concurrency-audit",
+        "Focus on concurrency hazards.",
+    );
 
-    let spawn_denied = fx
-        .call_err(
-            &reviewer_principal,
-            BoardTool::SubagentSpawn,
-            json!({ "role": "child", "prompt": "Should fail" }),
-        )
-        .await?;
-    assert!(spawn_denied.contains("Permission denied"));
-    let create_denied = fx
-        .call_err(
-            &reviewer_principal,
-            BoardTool::CreateTask,
-            json!({ "title": "Should fail" }),
-        )
-        .await?;
-    assert!(create_denied.contains("Permission denied"));
+    let initial_prompt = ready_session_and_accept_initial_prompt(
+        &fx,
+        &mut ws,
+        start_req_id,
+        &session_key,
+        "sess-reviewer-ro",
+    )
+    .await?;
+    assert_eq!(
+        initial_prompt,
+        super::prompt::project_subagent_initial_turn_prompt(&sub_blocks)
+    );
+    assert_reviewer_principal_is_read_only(&fx, &spec).await?;
 
     drop(ws);
     fx.finish().await
@@ -4090,7 +4225,7 @@ async fn subagent_role_chain_fallback_advances_on_unrecoverable_turn_failure()
     .await?;
 
     let (turn1, prompt1, model1) = recv_run_turn_with_model(&mut ws, &key1).await?;
-    assert_eq!(prompt1, "Implement fallback test A");
+    assert!(prompt1.contains("Implement fallback test A"));
     assert_eq!(model1.as_deref(), Some("pi-primary"));
     send_agentd_msg(
         &mut ws,
@@ -4109,6 +4244,7 @@ async fn subagent_role_chain_fallback_advances_on_unrecoverable_turn_failure()
     assert_eq!(key2, key1);
     assert_eq!(spec2.model, "pi-backup");
     assert_eq!(spec2.reasoning_effort, ReasoningEffortLevel::Medium);
+    assert_eq!(spec2.system_prompt_append, spec1.system_prompt_append);
     let principal = authenticate_spec_mcp_principal(&fx, &spec2)?;
     send_agentd_msg(
         &mut ws,
@@ -4123,7 +4259,8 @@ async fn subagent_role_chain_fallback_advances_on_unrecoverable_turn_failure()
     .await?;
 
     let (_, prompt2, model2) = recv_run_turn_with_model(&mut ws, &key2).await?;
-    assert_eq!(prompt2, "Implement fallback test A");
+    assert_eq!(prompt2, prompt1);
+    assert!(prompt2.contains("Implement fallback test A"));
     assert_eq!(model2.as_deref(), Some("pi-backup"));
     let submitted: SubmitOutput = fx
         .call_ok(
@@ -4676,13 +4813,18 @@ async fn reviewer_skip_default_skills_omits_default_skills_and_review_protocol()
                 attenuation: SubagentAttenuation::default(),
                 read_only: true,
                 skip_default_skills: true,
-                extra_system_prompt: Some(String::from("Custom lens system prompt")),
+                extra_context_items: vec![InjectedContextItem {
+                    id: String::from("custom-lens"),
+                    title: String::from("Custom Lens"),
+                    kind: InjectedItemKind::ReviewLens,
+                    content: String::from("Custom lens instructions"),
+                }],
             },
         )
         .await?;
     assert_eq!(run.status, SubagentStatus::Running);
 
-    let (_, _, spec) = recv_start_session_spec(&mut ws).await?;
+    let (start_req_id, session_key, spec) = recv_start_session_spec(&mut ws).await?;
     assert!(spec.tool_policy.read_only);
     let system_prompt =
         spec.system_prompt_append
@@ -4690,9 +4832,46 @@ async fn reviewer_skip_default_skills_omits_default_skills_and_review_protocol()
             .ok_or(SubagentTestError::Unexpected(
                 "missing system_prompt_append",
             ))?;
-    assert!(system_prompt.contains("Custom lens system prompt"));
+    assert!(!system_prompt.contains("Custom lens instructions"));
     assert!(!system_prompt.contains(beamshift_skills::review_protocol()));
     assert!(!system_prompt.contains("# Beamshift Engineering Guidance"));
+
+    let blocks = fx.store.list_blocks(run.ledger_conversation_id)?;
+    let injected = blocks
+        .iter()
+        .find_map(|block| match &block.payload {
+            BlockPayload::SkillInjection {
+                phase: SkillInjectionPhase::SubagentStart,
+                items,
+            } => {
+                assert!(block.frontend_visible);
+                Some(items)
+            }
+            _ => None,
+        })
+        .ok_or(SubagentTestError::Unexpected(
+            "expected SkillInjection block for custom lens",
+        ))?;
+    assert_eq!(injected.len(), 1);
+    assert_eq!(injected[0].kind, InjectedItemKind::ReviewLens);
+    assert_eq!(injected[0].id, "custom-lens");
+    assert_eq!(injected[0].content, "Custom lens instructions");
+
+    send_agentd_msg(
+        &mut ws,
+        &AgentdToHost::SessionReady {
+            request_id: start_req_id,
+            session_key: session_key.clone(),
+            harness: fx.harness.clone(),
+            session_id: String::from("sess-skip-skills"),
+            commands: Vec::new(),
+        },
+    )
+    .await?;
+    let (_, initial_prompt) = accept_turn(&mut ws, &session_key).await?;
+    assert!(initial_prompt.contains("Custom lens instructions"));
+    assert!(initial_prompt.contains("Audit lens"));
+    assert!(!initial_prompt.contains(beamshift_skills::review_protocol()));
 
     drop(ws);
     fx.finish().await
@@ -4727,7 +4906,7 @@ async fn read_only_coding_subagent_rejects_missing_subdir_without_creating_it()
                 attenuation: SubagentAttenuation::default(),
                 read_only: true,
                 skip_default_skills: false,
-                extra_system_prompt: None,
+                extra_context_items: Vec::new(),
             },
         )
         .await;
@@ -4755,7 +4934,7 @@ async fn read_only_coding_subagent_rejects_missing_subdir_without_creating_it()
                 attenuation: SubagentAttenuation::default(),
                 read_only: true,
                 skip_default_skills: false,
-                extra_system_prompt: None,
+                extra_context_items: Vec::new(),
             },
         )
         .await?;
@@ -4795,7 +4974,7 @@ async fn read_only_manager_subagent_keeps_workspace_root_without_creating_subdir
                 attenuation: SubagentAttenuation::default(),
                 read_only: true,
                 skip_default_skills: false,
-                extra_system_prompt: None,
+                extra_context_items: Vec::new(),
             },
         )
         .await?;
@@ -4902,5 +5081,338 @@ async fn subagent_blocks_disabled_model_across_sibling_aliases_and_variants()
         assert_model_not_allowed(&role_err, inherited);
     }
 
+    fx.finish().await
+}
+
+fn sample_sealed_prefix_extra_items() -> Vec<InjectedContextItem> {
+    vec![
+        InjectedContextItem {
+            id: String::from("lens-safety"),
+            title: String::from("Safety Lens"),
+            kind: InjectedItemKind::ReviewLens,
+            content: String::from("Inspect every invariant boundary."),
+        },
+        InjectedContextItem {
+            id: String::from("author-watchpoint"),
+            title: String::from("author-watchpoint"),
+            kind: InjectedItemKind::ModelGuidance,
+            content: String::from("Verify error paths are not silently dropped."),
+        },
+    ]
+}
+
+fn assert_sealed_prefix_ledger_and_prompt(
+    blocks: &[beamshift_core::ledger::Block],
+    sys_prompt: &str,
+    initial_prompt: &str,
+) -> Result<(), SubagentTestError> {
+    assert!(sys_prompt.contains("strict read-only mode"));
+    for forbidden in [
+        "writing-rust",
+        beamshift_skills::review_protocol(),
+        "Inspect every invariant boundary.",
+        "Verify error paths are not silently dropped.",
+        "# Beamshift Engineering Guidance",
+        "# Subagent Context & Guidance",
+    ] {
+        assert!(!sys_prompt.contains(forbidden));
+    }
+
+    let items = assert_sealed_prefix_and_subagent_start_injection(blocks, sys_prompt)?;
+    assert!(
+        items
+            .iter()
+            .any(|item| item.kind == InjectedItemKind::Skill && item.id == "writing-rust")
+    );
+    assert_injected_item(
+        items,
+        InjectedItemKind::ReviewProtocol,
+        "review-protocol",
+        beamshift_skills::review_protocol(),
+    );
+    assert_injected_item(
+        items,
+        InjectedItemKind::ReviewLens,
+        "lens-safety",
+        "Inspect every invariant boundary.",
+    );
+    assert_injected_item(
+        items,
+        InjectedItemKind::ModelGuidance,
+        "author-watchpoint",
+        "Verify error paths are not silently dropped.",
+    );
+    assert_eq!(
+        initial_prompt,
+        super::prompt::project_subagent_initial_turn_prompt(blocks)
+    );
+    for expected in [
+        "# Subagent Context & Guidance",
+        "writing-rust",
+        beamshift_skills::review_protocol(),
+        "Inspect every invariant boundary.",
+        "Verify error paths are not silently dropped.",
+    ] {
+        assert!(initial_prompt.contains(expected));
+    }
+    assert!(initial_prompt.ends_with("Review src/lib.rs for safety"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn subagent_sealed_system_prefix_excludes_skills_and_projects_initial_turn_from_ledger()
+-> Result<(), SubagentTestError> {
+    use beamshift_core::subagent::SubagentAttenuation;
+
+    let fx = SubagentFixture::new("beamshift-subagent-sealed-prefix").await?;
+    let project_root = TempDirGuard::new("beamshift-subagent-sealed-proj")?;
+    fs::create_dir_all(project_root.path.join("src"))?;
+    fs::write(project_root.path.join("src/lib.rs"), "pub fn check() {}\n")?;
+    let (coding_conv_id, coding_principal) =
+        setup_coding_subagent_caller(&fx, &project_root.path).await?;
+    let mut ws = fx.connect_mock_peer(coding_conv_id).await?;
+
+    let run = fx
+        .runtime
+        .subagents
+        .spawn_subagent(
+            &coding_principal,
+            super::SpawnSubagentRequest {
+                role: String::from("reviewer"),
+                skill_role: Some(beamshift_skills::SkillRole::Reviewer),
+                actions: std::collections::BTreeSet::new(),
+                prompt: String::from("Review src/lib.rs for safety"),
+                model: None,
+                reasoning_effort: None,
+                workspace_subdir: String::new(),
+                attenuation: SubagentAttenuation::default(),
+                read_only: true,
+                skip_default_skills: false,
+                extra_context_items: sample_sealed_prefix_extra_items(),
+            },
+        )
+        .await?;
+
+    let (start_req, session_key, spec) = recv_start_session_spec(&mut ws).await?;
+    let sys_prompt = spec
+        .system_prompt_append
+        .as_deref()
+        .ok_or(SubagentTestError::Unexpected(
+            "missing system_prompt_append",
+        ))?;
+    let blocks = fx.store.list_blocks(run.ledger_conversation_id)?;
+    let initial_prompt = ready_session_and_accept_initial_prompt(
+        &fx,
+        &mut ws,
+        start_req,
+        &session_key,
+        "sess-sealed-prefix",
+    )
+    .await?;
+    assert_sealed_prefix_ledger_and_prompt(&blocks, sys_prompt, &initial_prompt)?;
+
+    drop(ws);
+    fx.finish().await
+}
+
+async fn spawn_nested_opus_child(
+    fx: &SubagentFixture,
+    parent_principal: &McpPrincipal,
+    ws: &mut MockWsStream,
+    role: &str,
+    prompt: &str,
+    session_id: &str,
+) -> Result<(SubagentId, StartedSubagentSession), SubagentTestError> {
+    let spawned: SpawnOutput = fx
+        .call_ok(
+            parent_principal,
+            BoardTool::SubagentSpawn,
+            json!({
+                "role": role,
+                "prompt": prompt,
+                "model": "claude-opus-5-5"
+            }),
+        )
+        .await?;
+    let session = accept_started_session(fx, ws, session_id).await?;
+    let (turn_id, _) = accept_turn(ws, &session.session_key).await?;
+    assert!(!turn_id.is_empty());
+    Ok((SubagentId::new(spawned.subagent_id), session))
+}
+
+fn assert_parent_subagent_child_ledger_state(
+    blocks: &[beamshift_core::ledger::Block],
+    expected_child_id: SubagentId,
+    expected_summary: &str,
+    expected_guidance_blocks: usize,
+) {
+    assert!(blocks.iter().any(|block| {
+        block.frontend_visible
+            && matches!(
+                &block.payload,
+                BlockPayload::SubagentNotification {
+                    subagent_id: Some(id),
+                    summary,
+                    ..
+                } if *id == expected_child_id && summary == expected_summary
+            )
+    }));
+    let guidance_blocks = blocks
+        .iter()
+        .filter(|block| {
+            block.frontend_visible
+                && matches!(
+                    &block.payload,
+                    BlockPayload::SkillInjection {
+                        phase: SkillInjectionPhase::ModelGuidance,
+                        items,
+                    } if items.iter().any(|item| {
+                        item.kind == InjectedItemKind::ModelGuidance && item.id == "claude-opus"
+                    })
+                )
+        })
+        .count();
+    assert_eq!(guidance_blocks, expected_guidance_blocks);
+    let user_text_count = blocks
+        .iter()
+        .filter(|block| {
+            matches!(
+                block.payload,
+                BlockPayload::Text {
+                    role: Role::User,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(user_text_count, 1);
+}
+
+async fn complete_turn_and_submit_child(
+    fx: &SubagentFixture,
+    ws: &mut MockWsStream,
+    parent_key: &SessionKey,
+    parent_turn_id: String,
+    child_principal: &McpPrincipal,
+    summary: &str,
+    content: &str,
+) -> Result<(String, String), SubagentTestError> {
+    send_agentd_msg(
+        ws,
+        &AgentdToHost::TurnEvent {
+            session_key: parent_key.clone(),
+            turn_id: parent_turn_id,
+            event_seq: None,
+            event: HarnessTurnEvent::TurnCompleted { cancelled: false },
+        },
+    )
+    .await?;
+    let submitted: SubmitOutput = fx
+        .call_ok(
+            child_principal,
+            BoardTool::SubagentSubmitResult,
+            json!({ "summary": summary, "content": content }),
+        )
+        .await?;
+    assert_eq!(submitted.status, "completed");
+    accept_turn_for_key(ws, parent_key).await
+}
+
+#[tokio::test]
+async fn nested_child_completion_persists_notification_and_deduplicates_model_guidance_in_parent_ledger()
+-> Result<(), SubagentTestError> {
+    let fx = SubagentFixture::new("beamshift-subagent-nested-guidance").await?;
+    assert!(fx.store.replace_harness_models_if_allowed(
+        &fx.harness,
+        CatalogWriteGate::Unconditional,
+        &[
+            catalog_model_entry(&fx.harness, "pi-fast", "Pi Fast"),
+            catalog_model_entry(&fx.harness, "claude-opus-5-5", "Claude Opus 5.5"),
+        ],
+    )?);
+
+    let pm = fx.provision_manager_principal(fx.conv_id).await?;
+    let mut ws = fx.connect_mock_peer(fx.conv_id).await?;
+
+    let parent_spawn: SpawnOutput = fx
+        .call_ok(
+            &pm,
+            BoardTool::SubagentSpawn,
+            json!({
+                "role": "coordinator",
+                "prompt": "Coordinate two opus workers",
+                "allow_nested_subagents": true
+            }),
+        )
+        .await?;
+    let parent_run = fx
+        .store
+        .get_subagent(SubagentId::new(parent_spawn.subagent_id))?
+        .ok_or(SubagentTestError::Unexpected("missing parent subagent"))?;
+    let parent_session = accept_started_session(&fx, &mut ws, "sess-nested-parent").await?;
+    let (parent_turn_1, _) = accept_turn(&mut ws, &parent_session.session_key).await?;
+
+    let (child_1_id, child_1_session) = spawn_nested_opus_child(
+        &fx,
+        &parent_session.principal,
+        &mut ws,
+        "worker-1",
+        "First opus audit",
+        "sess-nested-child-1",
+    )
+    .await?;
+    let (child_2_id, child_2_session) = spawn_nested_opus_child(
+        &fx,
+        &parent_session.principal,
+        &mut ws,
+        "worker-2",
+        "Second opus audit",
+        "sess-nested-child-2",
+    )
+    .await?;
+
+    let (parent_turn_2, wake_prompt_1) = complete_turn_and_submit_child(
+        &fx,
+        &mut ws,
+        &parent_session.session_key,
+        parent_turn_1,
+        &child_1_session.principal,
+        "First child complete",
+        "Child 1 findings",
+    )
+    .await?;
+    assert!(wake_prompt_1.contains("First child complete"));
+    assert!(wake_prompt_1.contains("# Model Guidance"));
+    assert!(wake_prompt_1.contains("## claude-opus"));
+    let parent_blocks_first = fx.store.list_blocks(parent_run.ledger_conversation_id)?;
+    assert_parent_subagent_child_ledger_state(
+        &parent_blocks_first,
+        child_1_id,
+        "First child complete",
+        1,
+    );
+
+    let (_, wake_prompt_2) = complete_turn_and_submit_child(
+        &fx,
+        &mut ws,
+        &parent_session.session_key,
+        parent_turn_2,
+        &child_2_session.principal,
+        "Second child complete",
+        "Child 2 findings",
+    )
+    .await?;
+    assert!(wake_prompt_2.contains("Second child complete"));
+    assert!(!wake_prompt_2.contains("# Model Guidance"));
+    assert!(!wake_prompt_2.contains("## claude-opus"));
+    let parent_blocks_second = fx.store.list_blocks(parent_run.ledger_conversation_id)?;
+    assert_parent_subagent_child_ledger_state(
+        &parent_blocks_second,
+        child_2_id,
+        "Second child complete",
+        1,
+    );
+
+    drop(ws);
     fx.finish().await
 }

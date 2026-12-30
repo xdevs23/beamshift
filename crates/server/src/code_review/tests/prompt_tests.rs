@@ -3,10 +3,13 @@
 use std::collections::BTreeSet;
 use std::error::Error;
 
+use beamshift_core::ledger::{InjectedItemKind, SkillInjectionPhase};
 use beamshift_skills::{
     ModelGuidanceEntry, SkillResolutionRequest, SkillRole, SkillTier, all_review_lenses,
     extract_extensions_from_paths, resolve_skills, review_protocol,
 };
+
+use crate::ledger_projection::project_skill_injection_block;
 
 use super::super::author_model::normalize_explicit_author_model;
 use super::super::diff::WorkspaceDiffSnapshot;
@@ -83,34 +86,51 @@ fn prompt_framing_marks_author_summary_untrusted_and_renders_single_protocol()
         previous_findings: Some("1. Missing symlink check on AGENTS.md"),
     });
 
-    assert_eq!(
-        built
-            .extra_system_prompt
-            .matches(review_protocol().trim())
-            .count(),
-        1
-    );
-    assert_eq!(
-        built
-            .extra_system_prompt
-            .matches("# Review Protocol")
-            .count(),
-        1
-    );
-    assert!(built.extra_system_prompt.contains("#356"));
+    let protocol_items: Vec<_> = built
+        .injected_items
+        .iter()
+        .filter(|item| item.kind == InjectedItemKind::ReviewProtocol)
+        .collect();
+    assert_eq!(protocol_items.len(), 1);
+    assert_eq!(protocol_items[0].content.trim(), review_protocol().trim());
+
+    let lens_items: Vec<_> = built
+        .injected_items
+        .iter()
+        .filter(|item| item.kind == InjectedItemKind::ReviewLens)
+        .collect();
+    assert_eq!(lens_items.len(), 1);
+    assert_eq!(lens_items[0].id, board_lens.id);
+    assert_eq!(lens_items[0].content, board_lens.body);
+
+    let guidance_items: Vec<_> = built
+        .injected_items
+        .iter()
+        .filter(|item| item.kind == InjectedItemKind::ModelGuidance)
+        .collect();
+    assert_eq!(guidance_items.len(), 1);
+    assert_eq!(guidance_items[0].id, "synthetic-author-model");
+    assert!(guidance_items[0].content.contains("synthetic-model-1"));
     assert!(
-        built
-            .extra_system_prompt
-            .contains("Verbatim user requirement quote.")
-    );
-    assert!(built.extra_system_prompt.contains("Review Panel Layout"));
-    assert!(built.extra_system_prompt.contains("Keep density compact."));
-    assert!(built.extra_system_prompt.contains("synthetic-model-1"));
-    assert!(
-        built
-            .extra_system_prompt
+        guidance_items[0]
+            .content
             .contains("Watch for silently swallowed errors")
     );
+
+    let projected =
+        project_skill_injection_block(SkillInjectionPhase::SubagentStart, &built.injected_items);
+    assert_eq!(projected.matches(review_protocol().trim()).count(), 1);
+    assert!(projected.contains(&format!("Review Lens: {}", board_lens.title)));
+    assert!(projected.contains("synthetic-model-1"));
+
+    assert!(built.user_prompt.contains("#356"));
+    assert!(
+        built
+            .user_prompt
+            .contains("Verbatim user requirement quote.")
+    );
+    assert!(built.user_prompt.contains("Review Panel Layout"));
+    assert!(built.user_prompt.contains("Keep density compact."));
     assert!(
         built
             .user_prompt
@@ -163,8 +183,14 @@ fn prompt_framing_gates_board_context_and_agents_md_per_lens() -> Result<(), Box
     });
     assert!(
         agents_built
-            .extra_system_prompt
+            .user_prompt
             .contains("No prose comments allowed.")
+    );
+    assert!(
+        agents_built
+            .injected_items
+            .iter()
+            .any(|item| item.kind == InjectedItemKind::ReviewLens && item.id == agents_lens.id)
     );
 
     let non_board_built = build_reviewer_prompt(&ReviewerPromptInputs {
@@ -181,7 +207,7 @@ fn prompt_framing_gates_board_context_and_agents_md_per_lens() -> Result<(), Box
     });
     assert!(
         !non_board_built
-            .extra_system_prompt
+            .user_prompt
             .contains("Verbatim user requirement quote.")
     );
     Ok(())

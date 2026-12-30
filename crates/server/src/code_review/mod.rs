@@ -390,7 +390,7 @@ async fn spawn_reviewers_in_parallel(
                 workspace_subdir: prompt_ctx.diff.workspace_subdir.clone(),
                 attenuation,
                 read_only: true,
-                extra_system_prompt: Some(built.extra_system_prompt),
+                extra_context_items: built.injected_items,
                 skip_default_skills: true,
             };
             (lens, subagents.spawn_subagent(principal, req).await)

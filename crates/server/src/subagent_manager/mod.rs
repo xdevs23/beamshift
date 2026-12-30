@@ -21,7 +21,9 @@ use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
 use beamshift_core::board::MAX_AUTHOR_LABEL_CHARS;
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{
-    BlockPayload, ConversationId, ConversationKind, LedgerStore, NewBlock, ReasoningEffort, Role,
+    Block, BlockId, BlockPayload, CasOutcome, ConversationId, ConversationKind,
+    InjectedContextItem, InjectedItemKind, LedgerStore, NewBlock, ReasoningEffort, Role,
+    SkillInjectionPhase,
 };
 use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_core::manager_session::TurnId;
@@ -52,15 +54,19 @@ use uuid::Uuid;
 use crate::agentd_bridge::AgentdBroker;
 use crate::bus::{ChangeHub, push_conversation_ledger};
 use crate::harness_policy::HarnessPolicy;
+use crate::ledger_projection::{
+    SealedSystemPrefix, announced_injection_keys, build_model_guidance_items,
+    build_skill_injection_items,
+};
 use crate::manager_catalog::{
     CatalogCurationData, CatalogSelectionContext, CatalogSelectionError, ConversationConfig,
     config_block, effort_to_wire, filter_allowed_models, load_catalog_curation_data,
     resolve_config, wire_to_effort,
 };
+use crate::manager_conversation::{MAX_CAS_ATTEMPTS, observed_state};
 use crate::manager_records::active_conversation_config;
 use crate::manager_runner::{
     BackgroundWorkController, BackgroundWorkFuture, ManagerRunner, WakeEligibility,
-    format_subagent_notification,
 };
 use crate::manager_vm::{
     ActiveConversationVmPaths, ConversationWorkspaceKind, ManagerVmLeaseError, ManagerVmPool,
@@ -74,8 +80,12 @@ use crate::model_roles::{
 };
 
 pub use error::SubagentRuntimeError;
+pub(crate) use prompt::review_protocol_injection_item;
 
-use prompt::{SubagentPromptMounts, SubagentSystemPromptInput, build_subagent_system_prompt};
+use prompt::{
+    SubagentPromptMounts, SubagentSystemPromptInput, build_subagent_system_prompt,
+    deduplicate_injected_items, project_subagent_steering_blocks,
+};
 use runner::{
     SubagentLaunch, SubagentReattachLaunch, run_reattached_subagent_lifecycle,
     run_subagent_lifecycle,
@@ -132,7 +142,12 @@ pub struct SpawnSubagentRequest {
     pub attenuation: SubagentAttenuation,
     pub read_only: bool,
     pub skip_default_skills: bool,
-    pub extra_system_prompt: Option<String>,
+    pub extra_context_items: Vec<InjectedContextItem>,
+}
+
+pub(super) enum SubagentSteering {
+    UserMessage(String),
+    CommittedLedgerPrompt(String),
 }
 
 pub struct SubagentManagerConfig {
@@ -154,7 +169,7 @@ struct ActiveSubagentHandle {
     session_key: SessionKey,
     current_turn_id: Option<TurnId>,
     cancel: CancellationToken,
-    steering_tx: mpsc::UnboundedSender<String>,
+    steering_tx: mpsc::UnboundedSender<SubagentSteering>,
     done_rx: watch::Receiver<bool>,
 }
 
@@ -987,24 +1002,33 @@ impl SubagentManager {
             .resolve_spawn_vm_paths(validated.new_run.parent_conversation_id)
             .await?;
 
-        let prompt_mounts = resolve_subagent_prompt_mounts(
-            validated.new_run.parent_conversation_id,
-            validated.parent_conversation_kind,
-            &vm_paths.kind,
-        )?;
-        let skills_section = if validated.skip_default_skills {
-            String::new()
-        } else {
-            render_subagent_skills_section(&validated, &vm_paths.kind).await
-        };
+        let base_system_prompt = build_initial_subagent_system_prompt(&validated, &vm_paths.kind)?;
+        let injected_items = collect_initial_injected_items(&validated, &vm_paths.kind).await;
 
-        let (run, mut spawn_guard) = self
-            .create_subagent_record(validated.new_run, validated.config.clone())
+        let CreatedSubagentRecord {
+            run,
+            committed_blocks,
+            guard: mut spawn_guard,
+        } = self
+            .create_subagent_record(
+                validated.new_run,
+                validated.config.clone(),
+                base_system_prompt,
+                injected_items,
+            )
             .await?;
         self.bus.push(ChangeSignal::for_project(
             ChangeTopic::Ledger,
             run.project_id.clone(),
         ));
+
+        let Some(system_prefix) = SealedSystemPrefix::from_ledger(&committed_blocks) else {
+            let err = SubagentRuntimeError::MissingSealedSystemPrefix {
+                subagent_id: run.id,
+            };
+            self.cleanup_failed_spawn(run.id, &err.to_string()).await;
+            return Err(err);
+        };
 
         let prepared = match self
             .prepare_subagent_environment(
@@ -1030,18 +1054,11 @@ impl SubagentManager {
                 return Err(err);
             }
         };
-        let include_review_protocol =
-            !validated.skip_default_skills && validated.skill_role == SkillRole::Reviewer;
         let start_spec = build_subagent_start_spec(SubagentStartSpecInput {
-            run: &run,
             config: &validated.config,
             prepared,
-            prompt_mounts,
-            can_spawn_nested: validated.can_spawn_nested,
+            system_prefix: &system_prefix,
             read_only: validated.read_only,
-            include_review_protocol,
-            skills_section: &skills_section,
-            extra_system_prompt: validated.extra_system_prompt.as_deref(),
         });
 
         let (cancel, steering_rx, done_tx) =
@@ -1056,9 +1073,9 @@ impl SubagentManager {
                 }
             };
 
-        let manager = Arc::clone(self);
-        let launch = SubagentLaunch {
+        self.spawn_lifecycle_task(SubagentLaunch {
             run: run.clone(),
+            committed_blocks,
             peer_id: validated.peer_id,
             session_key,
             start_spec,
@@ -1067,20 +1084,25 @@ impl SubagentManager {
             cancel,
             steering_rx,
             done_tx,
-        };
-        let handle = self.tasks.spawn(async move {
-            run_subagent_lifecycle(manager, launch).await;
         });
-        debug!(
-            subagent_id = run.id.as_i64(),
-            task_id = %handle.id(),
-            "spawned subagent lifecycle task"
-        );
 
         self.manager_runner
             .notify_background_work_changed(run.parent_conversation_id)
             .await;
         Ok(run)
+    }
+
+    fn spawn_lifecycle_task(self: &Arc<Self>, launch: SubagentLaunch) {
+        let subagent_id = launch.run.id;
+        let manager = Arc::clone(self);
+        let handle = self.tasks.spawn(async move {
+            run_subagent_lifecycle(manager, launch).await;
+        });
+        debug!(
+            subagent_id = subagent_id.as_i64(),
+            task_id = %handle.id(),
+            "spawned subagent lifecycle task"
+        );
     }
 
     async fn prepare_spawn_plan(
@@ -1176,7 +1198,7 @@ impl SubagentManager {
             can_spawn_nested,
             read_only: effective_read_only,
             skip_default_skills: request.skip_default_skills,
-            extra_system_prompt: request.extra_system_prompt,
+            extra_context_items: request.extra_context_items,
         })
     }
 
@@ -1188,7 +1210,7 @@ impl SubagentManager {
     ) -> Result<
         (
             CancellationToken,
-            mpsc::UnboundedReceiver<String>,
+            mpsc::UnboundedReceiver<SubagentSteering>,
             watch::Sender<bool>,
         ),
         SubagentRuntimeError,
@@ -1267,10 +1289,12 @@ impl SubagentManager {
         }
         let queued = {
             let state = lock_unpoison(&self.state);
-            state
-                .active
-                .get(&subagent_id)
-                .is_some_and(|handle| handle.steering_tx.send(trimmed.to_owned()).is_ok())
+            state.active.get(&subagent_id).is_some_and(|handle| {
+                handle
+                    .steering_tx
+                    .send(SubagentSteering::UserMessage(trimmed.to_owned()))
+                    .is_ok()
+            })
         };
         if !queued {
             let refreshed = self.get_owned_subagent(principal, subagent_id).await?;
@@ -1882,6 +1906,104 @@ impl SubagentManager {
         }
     }
 
+    async fn deliver_child_notification_to_parent_subagent(
+        &self,
+        parent_sub_id: SubagentId,
+        run: &SubagentRun,
+    ) -> bool {
+        let canonical_model = self.canonical_model_slug(&run.harness, &run.model).await;
+        let parent_ledger_conv_id = {
+            let state = lock_unpoison(&self.state);
+            state
+                .active
+                .get(&parent_sub_id)
+                .map(|handle| handle.ledger_conversation_id)
+        };
+        let Some(parent_ledger_conv_id) = parent_ledger_conv_id else {
+            return false;
+        };
+        let (summary, notified_at) =
+            match (format_terminal_notification_summary(run), run.finished_at) {
+                (Ok(summary), Some(notified_at)) => (summary, notified_at),
+                (Err(err), _) => {
+                    warn!(
+                        subagent_id = run.id.as_i64(),
+                        error = &err as &dyn Error,
+                        "cannot format child subagent terminal notification summary"
+                    );
+                    return false;
+                }
+                (Ok(_), None) => {
+                    warn!(
+                        subagent_id = run.id.as_i64(),
+                        status = %run.status,
+                        "terminal child subagent is missing finished_at timestamp"
+                    );
+                    return false;
+                }
+            };
+        let store = Arc::clone(&self.store);
+        let input = ChildNotificationPersist {
+            parent_ledger_conv_id,
+            child_id: run.id,
+            child_role: run.role.clone(),
+            child_status: run.status,
+            summary,
+            notified_at,
+            canonical_model: canonical_model.as_str().to_owned(),
+        };
+        let committed = match task::spawn_blocking(move || {
+            persist_child_notification_to_parent_ledger(&store, &input)
+        })
+        .await
+        {
+            Ok(Ok(ParentLedgerNotificationOutcome::Committed(committed))) => committed,
+            Ok(Ok(ParentLedgerNotificationOutcome::ParentConversationMissing)) => {
+                warn!(
+                    subagent_id = run.id.as_i64(),
+                    parent_subagent_id = parent_sub_id.as_i64(),
+                    "parent subagent ledger conversation missing when delivering child notification"
+                );
+                return false;
+            }
+            Ok(Ok(ParentLedgerNotificationOutcome::CasExhausted)) => {
+                warn!(
+                    subagent_id = run.id.as_i64(),
+                    parent_subagent_id = parent_sub_id.as_i64(),
+                    "exhausted CAS retries persisting child notification into parent subagent ledger"
+                );
+                return false;
+            }
+            Ok(Err(err)) => {
+                warn!(
+                    subagent_id = run.id.as_i64(),
+                    parent_subagent_id = parent_sub_id.as_i64(),
+                    error = &err as &dyn Error,
+                    "failed to persist child subagent notification into parent subagent ledger"
+                );
+                return false;
+            }
+            Err(err) => {
+                warn!(
+                    subagent_id = run.id.as_i64(),
+                    parent_subagent_id = parent_sub_id.as_i64(),
+                    %err,
+                    "persist child subagent notification task ended abnormally"
+                );
+                return false;
+            }
+        };
+        push_conversation_ledger(&self.store, &self.bus, parent_ledger_conv_id).await;
+        let steering_message = project_subagent_steering_blocks(&committed);
+        let state = lock_unpoison(&self.state);
+        state.active.get(&parent_sub_id).is_some_and(|handle| {
+            handle
+                .steering_tx
+                .send(SubagentSteering::CommittedLedgerPrompt(steering_message))
+                .is_ok()
+        })
+    }
+
     async fn notify_parent_terminal(
         &self,
         run: &SubagentRun,
@@ -1894,42 +2016,9 @@ impl SubagentManager {
             return;
         }
         if let Some(parent_sub_id) = run.parent_subagent_id {
-            let canonical_model = self.canonical_model_slug(&run.harness, &run.model).await;
-            let delivered = match (format_terminal_notification_summary(run), run.finished_at) {
-                (Ok(summary), Some(notified_at)) => {
-                    let steering_message = crate::skill_detect::append_model_guidance_section(
-                        format_subagent_notification(
-                            Some(run.id),
-                            &run.role,
-                            run.status,
-                            &summary,
-                            notified_at,
-                        ),
-                        [canonical_model.as_str()],
-                    );
-                    let state = lock_unpoison(&self.state);
-                    state
-                        .active
-                        .get(&parent_sub_id)
-                        .is_some_and(|handle| handle.steering_tx.send(steering_message).is_ok())
-                }
-                (Err(err), _) => {
-                    warn!(
-                        subagent_id = run.id.as_i64(),
-                        error = &err as &dyn Error,
-                        "cannot format child subagent terminal notification summary"
-                    );
-                    false
-                }
-                (Ok(_), None) => {
-                    warn!(
-                        subagent_id = run.id.as_i64(),
-                        status = %run.status,
-                        "terminal child subagent is missing finished_at timestamp"
-                    );
-                    false
-                }
-            };
+            let delivered = self
+                .deliver_child_notification_to_parent_subagent(parent_sub_id, run)
+                .await;
             if let Some(guard) = pending_guard {
                 guard.finish();
             }
@@ -2130,53 +2219,68 @@ impl SubagentManager {
         &self,
         new_run: NewSubagentRun,
         config: ConversationConfig,
-    ) -> Result<(SubagentRun, SpawningSubagentGuard), SubagentRuntimeError> {
+        base_system_prompt: String,
+        injected_items: Vec<InjectedContextItem>,
+    ) -> Result<CreatedSubagentRecord, SubagentRuntimeError> {
         let store = Arc::clone(&self.store);
         let state = Arc::clone(&self.state);
         let reconcile_read = self.reconcile_lock.read().await;
-        let outcome = task::spawn_blocking(
-            move || -> Result<(SubagentRun, SpawningSubagentGuard), (Option<SubagentId>, SubagentRuntimeError)> {
-                let run = store
-                    .create_subagent(&new_run)
-                    .map_err(|err| (None, map_subagent_store_error(err)))?;
-                let guard = {
-                    let mut locked = lock_unpoison(&state);
-                    if !locked.spawning_subagents.insert(run.id) {
-                        debug!(
-                            subagent_id = run.id.as_i64(),
-                            "spawning subagent id was already registered"
-                        );
-                    }
-                    SpawningSubagentGuard {
-                        state: Arc::clone(&state),
-                        subagent_id: run.id,
-                        armed: true,
-                    }
-                };
-                let initial_blocks = vec![
-                    config_block(config),
-                    NewBlock::visible(BlockPayload::Text {
-                        role: Role::User,
-                        content: run.task_prompt.clone(),
-                        queued_from: None,
-                    }),
-                ];
-                let appended = store
-                    .append_blocks(run.ledger_conversation_id, &initial_blocks)
-                    .map_err(|err| (Some(run.id), SubagentRuntimeError::Store(err)))?;
-                debug!(
-                    subagent_id = run.id.as_i64(),
-                    appended = appended.len(),
-                    "persisted initial subagent ledger blocks"
-                );
-                Ok((run, guard))
-            },
-        )
+        let outcome = task::spawn_blocking(move || -> CreateSubagentOutcome {
+            let run = store
+                .create_subagent(&new_run)
+                .map_err(|err| (None, map_subagent_store_error(err)))?;
+            let guard = {
+                let mut locked = lock_unpoison(&state);
+                if !locked.spawning_subagents.insert(run.id) {
+                    debug!(
+                        subagent_id = run.id.as_i64(),
+                        "spawning subagent id was already registered"
+                    );
+                }
+                SpawningSubagentGuard {
+                    state: Arc::clone(&state),
+                    subagent_id: run.id,
+                    armed: true,
+                }
+            };
+            let mut initial_blocks = Vec::with_capacity(4);
+            initial_blocks.push(NewBlock::hidden(BlockPayload::SystemPrompt {
+                content: base_system_prompt,
+            }));
+            initial_blocks.push(config_block(config));
+            if !injected_items.is_empty() {
+                initial_blocks.push(NewBlock::visible(BlockPayload::SkillInjection {
+                    phase: SkillInjectionPhase::SubagentStart,
+                    items: injected_items,
+                }));
+            }
+            initial_blocks.push(NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: run.task_prompt.clone(),
+                queued_from: None,
+            }));
+            let appended = store
+                .append_blocks(run.ledger_conversation_id, &initial_blocks)
+                .map_err(|err| (Some(run.id), SubagentRuntimeError::Store(err)))?;
+            let committed_blocks = store
+                .list_blocks(run.ledger_conversation_id)
+                .map_err(|err| (Some(run.id), SubagentRuntimeError::Store(err)))?;
+            debug!(
+                subagent_id = run.id.as_i64(),
+                appended = appended.len(),
+                "persisted initial subagent ledger blocks"
+            );
+            Ok(CreatedSubagentRecord {
+                run,
+                committed_blocks,
+                guard,
+            })
+        })
         .await;
         drop(reconcile_read);
         let outcome = outcome.map_err(|source| SubagentRuntimeError::BlockingTask { source })?;
         match outcome {
-            Ok(pair) => Ok(pair),
+            Ok(record) => Ok(record),
             Err((Some(subagent_id), err)) => {
                 self.cleanup_failed_spawn(subagent_id, &err.to_string())
                     .await;
@@ -2824,7 +2928,7 @@ struct ValidatedSpawnPlan {
     can_spawn_nested: bool,
     read_only: bool,
     skip_default_skills: bool,
-    extra_system_prompt: Option<String>,
+    extra_context_items: Vec<InjectedContextItem>,
 }
 
 struct PreparedSubagentEnvStrings {
@@ -2833,16 +2937,88 @@ struct PreparedSubagentEnvStrings {
     mcp_config_path: String,
 }
 
+struct CreatedSubagentRecord {
+    run: SubagentRun,
+    committed_blocks: Vec<Block>,
+    guard: SpawningSubagentGuard,
+}
+
+type CreateSubagentOutcome =
+    Result<CreatedSubagentRecord, (Option<SubagentId>, SubagentRuntimeError)>;
+
 struct SubagentStartSpecInput<'a> {
-    run: &'a SubagentRun,
     config: &'a ConversationConfig,
     prepared: PreparedSubagentEnvStrings,
-    prompt_mounts: SubagentPromptMounts,
-    can_spawn_nested: bool,
+    system_prefix: &'a SealedSystemPrefix,
     read_only: bool,
-    include_review_protocol: bool,
-    skills_section: &'a str,
-    extra_system_prompt: Option<&'a str>,
+}
+
+enum ParentLedgerNotificationOutcome {
+    Committed(Vec<Block>),
+    ParentConversationMissing,
+    CasExhausted,
+}
+
+struct ChildNotificationPersist {
+    parent_ledger_conv_id: ConversationId,
+    child_id: SubagentId,
+    child_role: String,
+    child_status: SubagentStatus,
+    summary: String,
+    notified_at: i64,
+    canonical_model: String,
+}
+
+fn persist_child_notification_to_parent_ledger(
+    store: &SqliteStore,
+    input: &ChildNotificationPersist,
+) -> Result<ParentLedgerNotificationOutcome, StoreError> {
+    let resolved_guidance = beamshift_skills::resolve_model_guidance(&input.canonical_model);
+    for _ in 0..MAX_CAS_ATTEMPTS {
+        let Some(conversation) = store.get_conversation(input.parent_ledger_conv_id)? else {
+            return Ok(ParentLedgerNotificationOutcome::ParentConversationMissing);
+        };
+        let blocks = store.list_blocks(input.parent_ledger_conv_id)?;
+        let announced = announced_injection_keys(&blocks);
+        let unannounced: Vec<_> = resolved_guidance
+            .iter()
+            .copied()
+            .filter(|entry| {
+                !announced.contains(&(InjectedItemKind::ModelGuidance, entry.id.to_owned()))
+            })
+            .collect();
+        let guidance_items = build_model_guidance_items(&unannounced);
+
+        let mut batch = Vec::with_capacity(2);
+        batch.push(NewBlock::visible(BlockPayload::SubagentNotification {
+            subagent_id: Some(input.child_id),
+            role: input.child_role.clone(),
+            status: input.child_status,
+            summary: input.summary.clone(),
+            notified_at: input.notified_at,
+        }));
+        if !guidance_items.is_empty() {
+            batch.push(NewBlock::visible(BlockPayload::SkillInjection {
+                phase: SkillInjectionPhase::ModelGuidance,
+                items: guidance_items,
+            }));
+        }
+
+        let observed = observed_state(&conversation, &blocks);
+        match store.append_blocks_if_unchanged(input.parent_ledger_conv_id, observed, &batch)? {
+            CasOutcome::Appended(appended_ids) => {
+                let id_set: HashSet<BlockId> = appended_ids.into_iter().collect();
+                let committed = store
+                    .list_blocks(input.parent_ledger_conv_id)?
+                    .into_iter()
+                    .filter(|block| id_set.contains(&block.id))
+                    .collect();
+                return Ok(ParentLedgerNotificationOutcome::Committed(committed));
+            }
+            CasOutcome::Stale { .. } => {}
+        }
+    }
+    Ok(ParentLedgerNotificationOutcome::CasExhausted)
 }
 
 const fn skill_role_to_model_role(role: SkillRole) -> Option<ModelRole> {
@@ -3074,10 +3250,45 @@ fn map_skipped_role_chain_error(
     SubagentRuntimeError::ConfigSelection { source }
 }
 
-async fn render_subagent_skills_section(
+fn build_initial_subagent_system_prompt(
     validated: &ValidatedSpawnPlan,
     workspace_kind: &ConversationWorkspaceKind,
-) -> String {
+) -> Result<String, SubagentRuntimeError> {
+    let prompt_mounts = resolve_subagent_prompt_mounts(
+        validated.new_run.parent_conversation_id,
+        validated.parent_conversation_kind,
+        workspace_kind,
+    )?;
+    Ok(build_subagent_system_prompt(&SubagentSystemPromptInput {
+        role: &validated.new_run.role,
+        workspace_subdir: &validated.new_run.workspace_subdir,
+        mounts: prompt_mounts,
+        can_spawn_nested: validated.can_spawn_nested,
+        read_only: validated.read_only,
+    }))
+}
+
+async fn collect_initial_injected_items(
+    validated: &ValidatedSpawnPlan,
+    workspace_kind: &ConversationWorkspaceKind,
+) -> Vec<InjectedContextItem> {
+    let mut items = if validated.skip_default_skills {
+        Vec::new()
+    } else {
+        let mut resolved = resolve_subagent_skill_items(validated, workspace_kind).await;
+        if validated.skill_role == SkillRole::Reviewer {
+            resolved.push(review_protocol_injection_item());
+        }
+        resolved
+    };
+    items.extend(validated.extra_context_items.iter().cloned());
+    deduplicate_injected_items(items)
+}
+
+async fn resolve_subagent_skill_items(
+    validated: &ValidatedSpawnPlan,
+    workspace_kind: &ConversationWorkspaceKind,
+) -> Vec<InjectedContextItem> {
     let skill_role = validated.skill_role;
     let needs_scan = beamshift_skills::role_uses_language_skills(skill_role)
         || beamshift_skills::role_uses_context_triggers(skill_role);
@@ -3106,18 +3317,18 @@ async fn render_subagent_skills_section(
                 .with_context_text(task_prompt)
                 .with_actions(actions),
         );
-        beamshift_skills::render_skills_prompt(&resolved)
+        build_skill_injection_items(&resolved.active)
     })
     .await
     {
-        Ok(rendered) => rendered,
+        Ok(items) => items,
         Err(err) => {
             warn!(
                 role = %validated.new_run.role,
                 %err,
                 "subagent workspace skill detection task ended abnormally"
             );
-            String::new()
+            Vec::new()
         }
     }
 }
@@ -3131,16 +3342,7 @@ fn build_subagent_start_spec(input: SubagentStartSpecInput<'_>) -> StartSessionS
         fork_on_resume: false,
         model: input.config.model.clone(),
         reasoning_effort: effort_to_wire(input.config.reasoning_effort),
-        system_prompt_append: Some(build_subagent_system_prompt(&SubagentSystemPromptInput {
-            role: &input.run.role,
-            workspace_subdir: &input.run.workspace_subdir,
-            mounts: input.prompt_mounts,
-            can_spawn_nested: input.can_spawn_nested,
-            read_only: input.read_only,
-            include_review_protocol: input.include_review_protocol,
-            skills_section: input.skills_section,
-            extra_system_prompt: input.extra_system_prompt,
-        })),
+        system_prompt_append: Some(input.system_prefix.as_str().to_owned()),
         mcp_config_path: None,
         beamshift_mcp_config_path: Some(input.prepared.mcp_config_path),
         tool_policy: beamshift_agent_protocol::ProtocolToolPolicy {

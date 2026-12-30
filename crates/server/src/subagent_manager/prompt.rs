@@ -1,8 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::BTreeSet;
+
+use beamshift_core::ledger::{Block, BlockPayload, InjectedContextItem, InjectedItemKind, Role};
+
+use crate::ledger_projection::project_skill_injection_block;
+use crate::manager_runner::format_subagent_notification;
 use crate::manager_vm::MANAGER_PROJECT_MOUNT_PATH;
 
 pub const MAX_SUBAGENT_NUDGES: u32 = 2;
+
+const REVIEW_PROTOCOL_ITEM_ID: &str = "review-protocol";
+const REVIEW_PROTOCOL_ITEM_TITLE: &str = "Review Protocol";
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum SubagentPromptMounts {
@@ -19,9 +28,6 @@ pub(super) struct SubagentSystemPromptInput<'a> {
     pub(super) mounts: SubagentPromptMounts,
     pub(super) can_spawn_nested: bool,
     pub(super) read_only: bool,
-    pub(super) include_review_protocol: bool,
-    pub(super) skills_section: &'a str,
-    pub(super) extra_system_prompt: Option<&'a str>,
 }
 
 #[must_use]
@@ -64,20 +70,92 @@ pub(super) fn build_subagent_system_prompt(input: &SubagentSystemPromptInput<'_>
             );
         }
     }
-    let prompt = crate::skill_detect::append_markdown_block(prompt, input.skills_section);
-    let prompt = if input.include_review_protocol {
-        let protocol_block = format!(
-            "# Review Protocol\n\n{}",
-            beamshift_skills::review_protocol()
-        );
-        crate::skill_detect::append_markdown_block(prompt, &protocol_block)
-    } else {
-        prompt
-    };
-    match input.extra_system_prompt {
-        Some(extra) => crate::skill_detect::append_markdown_block(prompt, extra),
-        None => prompt,
+    prompt
+}
+
+#[must_use]
+pub(crate) fn review_protocol_injection_item() -> InjectedContextItem {
+    InjectedContextItem {
+        id: String::from(REVIEW_PROTOCOL_ITEM_ID),
+        title: String::from(REVIEW_PROTOCOL_ITEM_TITLE),
+        kind: InjectedItemKind::ReviewProtocol,
+        content: beamshift_skills::review_protocol().to_owned(),
     }
+}
+
+#[must_use]
+pub(super) fn deduplicate_injected_items(
+    items: Vec<InjectedContextItem>,
+) -> Vec<InjectedContextItem> {
+    let mut seen = BTreeSet::new();
+    let mut deduped = Vec::with_capacity(items.len());
+    for item in items {
+        if seen.insert((item.kind, item.id.clone())) {
+            deduped.push(item);
+        }
+    }
+    deduped
+}
+
+#[must_use]
+pub(super) fn project_subagent_initial_turn_prompt(blocks: &[Block]) -> String {
+    let mut parts = Vec::new();
+    for block in blocks {
+        match &block.payload {
+            BlockPayload::SkillInjection { phase, items } => {
+                let projected = project_skill_injection_block(*phase, items);
+                let trimmed = projected.trim();
+                if !trimmed.is_empty() {
+                    parts.push(trimmed.to_owned());
+                }
+            }
+            BlockPayload::Text {
+                role: Role::User,
+                content,
+                ..
+            } => {
+                let trimmed = content.trim();
+                if !trimmed.is_empty() {
+                    parts.push(trimmed.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    parts.join("\n\n")
+}
+
+#[must_use]
+pub(super) fn project_subagent_steering_blocks(blocks: &[Block]) -> String {
+    let mut parts = Vec::new();
+    for block in blocks {
+        match &block.payload {
+            BlockPayload::SubagentNotification {
+                subagent_id,
+                role,
+                status,
+                summary,
+                notified_at,
+            } => {
+                parts.push(format_subagent_notification(
+                    *subagent_id,
+                    role,
+                    *status,
+                    summary,
+                    *notified_at,
+                ));
+            }
+            BlockPayload::SkillInjection { phase, items } => {
+                let projected = project_skill_injection_block(*phase, items);
+                let trimmed = projected.trim();
+                if !trimmed.is_empty() {
+                    parts.push(trimmed.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    parts.join("\n\n")
 }
 
 #[must_use]

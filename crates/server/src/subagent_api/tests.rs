@@ -1190,7 +1190,7 @@ async fn stop_live_parent_subagent_via_ui_route_cancels_parent_and_child()
                 },
                 read_only: false,
                 skip_default_skills: false,
-                extra_system_prompt: None,
+                extra_context_items: Vec::new(),
             },
         )
         .await?;
@@ -1213,7 +1213,7 @@ async fn stop_live_parent_subagent_via_ui_route_cancels_parent_and_child()
                 attenuation: SubagentAttenuation::default(),
                 read_only: false,
                 skip_default_skills: false,
-                extra_system_prompt: None,
+                extra_context_items: Vec::new(),
             },
         )
         .await?;

@@ -2,16 +2,18 @@
 
 use beamshift_core::board::{ProjectBoard, Task, TaskId};
 use beamshift_core::board_draft::{DraftStatus, DraftTarget};
+use beamshift_core::ledger::{InjectedContextItem, InjectedItemKind};
 use beamshift_core::mcp_auth::{McpPrincipal, McpSubject};
 use beamshift_core::project::ProjectId;
 use beamshift_core::task_claim::TaskClaim;
 use beamshift_skills::{
     ModelGuidanceEntry, ReviewLensEntry, SkillEntry, SkillResolutionRequest, SkillRole, SkillTier,
-    render_model_guidance_prompt, render_review_lens_prompt, resolve_skills,
+    resolve_skills,
 };
 
+use crate::ledger_projection::build_skill_injection_items;
 use crate::mcp_tools::scope::{TaskScopeInfo, index_task_scopes, is_task_authorized_in_snapshot};
-use crate::skill_detect::append_markdown_block;
+use crate::subagent_manager::review_protocol_injection_item;
 
 use super::CodeReviewRequest;
 use super::diff::WorkspaceDiffSnapshot;
@@ -232,52 +234,45 @@ pub(crate) struct ReviewerPromptInputs<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BuiltReviewerPrompt {
-    pub(crate) extra_system_prompt: String,
+    pub(crate) injected_items: Vec<InjectedContextItem>,
     pub(crate) user_prompt: String,
 }
 
 #[must_use]
 pub(crate) fn build_reviewer_prompt(inputs: &ReviewerPromptInputs<'_>) -> BuiltReviewerPrompt {
     BuiltReviewerPrompt {
-        extra_system_prompt: build_extra_system_prompt(inputs),
+        injected_items: build_injected_items(inputs),
         user_prompt: build_user_prompt(inputs),
     }
 }
 
-fn build_extra_system_prompt(inputs: &ReviewerPromptInputs<'_>) -> String {
-    let lens_language_skills: &[&SkillEntry] = if inputs.lens.include_language_skills() {
-        inputs.language_skills
-    } else {
-        &[]
-    };
-    let lens_prompt = render_review_lens_prompt(inputs.lens, lens_language_skills);
-    let mut out = append_markdown_block(String::new(), &lens_prompt);
+fn build_injected_items(inputs: &ReviewerPromptInputs<'_>) -> Vec<InjectedContextItem> {
+    let mut items = Vec::new();
+    items.push(review_protocol_injection_item());
+    items.push(InjectedContextItem {
+        id: inputs.lens.id.to_owned(),
+        title: inputs.lens.title.to_owned(),
+        kind: InjectedItemKind::ReviewLens,
+        content: inputs.lens.body.to_owned(),
+    });
 
-    if inputs.lens.include_board_context()
-        && let Some(task) = inputs.board_task
-    {
-        out = append_markdown_block(out, &render_board_task_context(task));
+    if inputs.lens.include_language_skills() && !inputs.language_skills.is_empty() {
+        items.extend(build_skill_injection_items(inputs.language_skills));
     }
 
-    if inputs.lens.include_agents_md()
-        && let Some(agents_md) = inputs.diff.agents_md.as_deref()
-    {
-        let mut block = String::from("# Repository AGENTS.md\n\n");
-        block.push_str(agents_md.trim());
-        out = append_markdown_block(out, &block);
-    }
-
-    if !inputs.author_model_guidance.is_empty() {
-        let rendered = render_model_guidance_prompt(inputs.author_model_guidance);
-        if !rendered.trim().is_empty() {
-            out = append_markdown_block(
-                out,
-                &render_author_model_watchpoints(inputs.author_model, &rendered),
-            );
+    for entry in inputs.author_model_guidance {
+        let trimmed_body = entry.body.trim();
+        if !trimmed_body.is_empty() {
+            items.push(InjectedContextItem {
+                id: entry.id.to_owned(),
+                title: entry.id.to_owned(),
+                kind: InjectedItemKind::ModelGuidance,
+                content: render_author_model_watchpoint_body(inputs.author_model, trimmed_body),
+            });
         }
     }
 
-    out
+    items
 }
 
 fn build_user_prompt(inputs: &ReviewerPromptInputs<'_>) -> String {
@@ -288,6 +283,17 @@ fn build_user_prompt(inputs: &ReviewerPromptInputs<'_>) -> String {
         inputs.selection_reason.trim()
     );
     append_diff_scope(&mut out, inputs.diff);
+    if inputs.lens.include_board_context()
+        && let Some(task) = inputs.board_task
+    {
+        out.push_str("\n\n");
+        out.push_str(&render_board_task_context(task));
+    }
+    if inputs.lens.include_agents_md()
+        && let Some(agents_md) = inputs.diff.agents_md.as_deref()
+    {
+        append_optional_section(&mut out, "## Repository AGENTS.md", Some(agents_md));
+    }
     append_optional_section(&mut out, "## Review Focus", inputs.focus);
     append_touched_files(&mut out, &inputs.diff.touched_paths);
     append_fenced_section(&mut out, "## Diff Stat", "text", &inputs.diff.diff_stat);
@@ -299,17 +305,17 @@ fn build_user_prompt(inputs: &ReviewerPromptInputs<'_>) -> String {
 
 fn render_board_task_context(task: &BoardTaskContext) -> String {
     let mut out = format!(
-        "# Active Board Task Context\n\nTask: {} (ID {}) — {}",
+        "## Active Board Task Context\n\nTask: {} (ID {}) — {}",
         task.key,
         task.id,
         task.title.trim()
     );
     if !task.description.trim().is_empty() {
-        out.push_str("\n\n## Task Description\n\n");
+        out.push_str("\n\n### Task Description\n\n");
         out.push_str(task.description.trim());
     }
     if !task.snippets.is_empty() {
-        out.push_str("\n\n## Verbatim User Snippets\n");
+        out.push_str("\n\n### Verbatim User Snippets\n");
         for snippet in &task.snippets {
             out.push('\n');
             if !snippet.source.trim().is_empty() {
@@ -323,7 +329,7 @@ fn render_board_task_context(task: &BoardTaskContext) -> String {
         }
     }
     if !task.approved_drafts.is_empty() {
-        out.push_str("\n\n## Approved Design Drafts\n");
+        out.push_str("\n\n### Approved Design Drafts\n");
         for draft in &task.approved_drafts {
             out.push_str("\n- Draft #");
             out.push_str(&draft.id.to_string());
@@ -343,8 +349,8 @@ fn render_board_task_context(task: &BoardTaskContext) -> String {
     out
 }
 
-fn render_author_model_watchpoints(author_model: Option<&str>, rendered_guidance: &str) -> String {
-    let mut out = String::from("# Author Model Failure-Mode Watchpoints\n\n");
+fn render_author_model_watchpoint_body(author_model: Option<&str>, body: &str) -> String {
+    let mut out = String::new();
     match author_model.map(str::trim).filter(|slug| !slug.is_empty()) {
         Some(slug) => {
             out.push_str("Authoring model: `");
@@ -358,7 +364,7 @@ fn render_author_model_watchpoints(author_model: Option<&str>, rendered_guidance
     out.push_str(
         "Actively audit the diff and surrounding files for the known failure modes below.\n\n",
     );
-    out.push_str(rendered_guidance.trim());
+    out.push_str(body);
     out
 }
 

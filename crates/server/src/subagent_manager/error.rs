@@ -76,6 +76,9 @@ pub enum SubagentRuntimeError {
         status: SubagentStatus,
     },
     BlankMessage,
+    MissingSealedSystemPrefix {
+        subagent_id: SubagentId,
+    },
     ShuttingDown,
     Store(StoreError),
     BlockingTask {
@@ -159,6 +162,10 @@ impl fmt::Display for SubagentRuntimeError {
                 "Subagent #{id} is already in terminal state '{status}' and cannot accept messages or be resumed."
             ),
             Self::BlankMessage => formatter.write_str("Subagent message cannot be blank."),
+            Self::MissingSealedSystemPrefix { subagent_id } => write!(
+                formatter,
+                "Subagent #{subagent_id} ledger is missing its sealed system prompt block."
+            ),
             Self::ShuttingDown => {
                 formatter.write_str("Server is shutting down and cannot spawn subagents.")
             }
@@ -197,6 +204,7 @@ impl Error for SubagentRuntimeError {
             | Self::NotFound { .. }
             | Self::AlreadyTerminal { .. }
             | Self::BlankMessage
+            | Self::MissingSealedSystemPrefix { .. }
             | Self::ShuttingDown => None,
         }
     }

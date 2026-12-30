@@ -10,14 +10,18 @@ use beamshift_core::board_draft::{
     DraftDecision, DraftDecisionAction, DraftKind, DraftTarget, NewBoardDraft,
 };
 use beamshift_core::board_event::BoardEventActor;
+use beamshift_core::ledger::{
+    BlockPayload, InjectedItemKind, LedgerStore, Role, SkillInjectionPhase,
+};
 use beamshift_core::manager_catalog::{
     CatalogWriteGate, HarnessModelAliasRecord, ManagerCatalogStore,
 };
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpRole, McpSubject};
-use beamshift_core::subagent::MAX_SUBAGENT_DEPTH;
+use beamshift_core::subagent::{MAX_SUBAGENT_DEPTH, SubagentStore};
 use beamshift_core::task_snippet::NewTaskSnippet;
 use beamshift_core::terminal::TabId;
 use beamshift_skills::{all_review_lenses, review_protocol};
+use beamshift_store::SqliteStore;
 
 use super::super::{CodeReviewError, CodeReviewRequest, ReviewerSpawnOutcome, run_code_review};
 use super::fixture::{CodeReviewFixture, run_isolated_git};
@@ -172,6 +176,7 @@ fn seed_task_with_snippet_and_approved_draft(
 }
 
 fn assert_reviewer_session_invariants(
+    store: &SqliteStore,
     session: &super::fixture::CapturedReviewerSession,
 ) -> Result<(), Box<dyn Error>> {
     assert!(session.spec.tool_policy.disable_subagents);
@@ -205,10 +210,61 @@ fn assert_reviewer_session_invariants(
         .system_prompt_append
         .as_deref()
         .ok_or("missing system_prompt_append")?;
-    assert_eq!(sys_prompt.matches(review_protocol().trim()).count(), 1);
-    assert_eq!(sys_prompt.matches("# Review Protocol").count(), 1);
+    assert!(sys_prompt.contains("strict read-only mode"));
+    assert!(!sys_prompt.contains(review_protocol().trim()));
+    assert!(!sys_prompt.contains("# Review Protocol"));
     assert!(!sys_prompt.contains("# Beamshift Engineering Guidance"));
+    assert!(!sys_prompt.contains("Review Lens:"));
     assert!(!session.session_key.as_str().is_empty());
+
+    let McpSubject::Subagent(subagent_id) = session.principal.sub else {
+        return Err("expected subagent principal".into());
+    };
+    let run = store
+        .get_subagent(subagent_id)?
+        .ok_or("missing reviewer subagent run")?;
+    let blocks = store.list_blocks(run.ledger_conversation_id)?;
+    let Some(first_block) = blocks.first() else {
+        return Err("missing initial subagent ledger blocks".into());
+    };
+    assert!(!first_block.frontend_visible);
+    assert!(matches!(
+        &first_block.payload,
+        BlockPayload::SystemPrompt { content } if content == sys_prompt
+    ));
+    let injection_items = blocks
+        .iter()
+        .find_map(|block| match &block.payload {
+            BlockPayload::SkillInjection {
+                phase: SkillInjectionPhase::SubagentStart,
+                items,
+            } => {
+                assert!(block.frontend_visible);
+                Some(items)
+            }
+            _ => None,
+        })
+        .ok_or("expected visible SubagentStart SkillInjection block in reviewer ledger")?;
+    assert_eq!(
+        injection_items
+            .iter()
+            .filter(|item| item.kind == InjectedItemKind::ReviewProtocol)
+            .count(),
+        1
+    );
+    assert_eq!(
+        injection_items
+            .iter()
+            .filter(|item| item.kind == InjectedItemKind::ReviewLens)
+            .count(),
+        1
+    );
+    assert!(
+        injection_items
+            .iter()
+            .any(|item| item.kind == InjectedItemKind::ReviewProtocol
+                && item.content.trim() == review_protocol().trim())
+    );
     Ok(())
 }
 
@@ -230,12 +286,34 @@ async fn spawn_board_lens_and_capture_prompt(
     .await?;
     assert_eq!(result.reviewers.len(), 1);
     let sessions = fx.collect_started_sessions(ws, 1).await?;
-    let prompt = sessions[0]
+    assert_reviewer_session_invariants(&fx.store, &sessions[0])?;
+    let sys_prompt = sessions[0]
         .spec
         .system_prompt_append
-        .clone()
+        .as_deref()
         .ok_or("missing system_prompt_append")?;
-    Ok((result.board_task_key, prompt))
+    assert!(!sys_prompt.contains("Verbatim task A snippet quote."));
+    assert!(!sys_prompt.contains("Approved Secret Draft"));
+    let ReviewerSpawnOutcome::Spawned { subagent_id, .. } = result.reviewers[0].outcome else {
+        return Err("expected reviewer spawn to succeed".into());
+    };
+    let run = fx
+        .store
+        .get_subagent(subagent_id)?
+        .ok_or("missing reviewer subagent run")?;
+    let blocks = fx.store.list_blocks(run.ledger_conversation_id)?;
+    let user_prompt = blocks
+        .iter()
+        .find_map(|block| match &block.payload {
+            BlockPayload::Text {
+                role: Role::User,
+                content,
+                ..
+            } => Some(content.clone()),
+            _ => None,
+        })
+        .ok_or("missing user task prompt block in reviewer ledger")?;
+    Ok((result.board_task_key, user_prompt))
 }
 
 #[tokio::test]
@@ -380,7 +458,30 @@ async fn run_code_review_fans_out_parallel_reviewers_without_ui_copy_on_backend_
         .await?;
     assert_eq!(sessions.len(), result.reviewers.len());
     for session in &sessions {
-        assert_reviewer_session_invariants(session)?;
+        assert_reviewer_session_invariants(&fx.store, session)?;
+        let McpSubject::Subagent(subagent_id) = session.principal.sub else {
+            return Err("expected subagent principal".into());
+        };
+        let run = fx
+            .store
+            .get_subagent(subagent_id)?
+            .ok_or("missing reviewer subagent run")?;
+        let blocks = fx.store.list_blocks(run.ledger_conversation_id)?;
+        let has_opus_guidance = blocks.iter().any(|block| {
+            block.frontend_visible
+                && matches!(
+                    &block.payload,
+                    BlockPayload::SkillInjection {
+                        phase: SkillInjectionPhase::SubagentStart,
+                        items,
+                    } if items.iter().any(|item| {
+                        item.kind == InjectedItemKind::ModelGuidance
+                            && item.id == "claude-opus"
+                            && item.content.contains("claude-opus-5-6")
+                    })
+                )
+        });
+        assert!(has_opus_guidance);
     }
 
     drop(ws);

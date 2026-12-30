@@ -4,7 +4,7 @@ title = "Working With Outside Systems"
 description = "External limits proof, real law, third-party text as untrusted data, and proceeding without ToS stalls."
 delivery = "auto"
 tier = "coding_core"
-roles = ["coding", "implementer", "quick_mechanical"]
+roles = ["coding", "implementer", "quick_mechanical", "security"]
 +++
 
 - Never assume an external system limit. Handle limits when the external system actually rejects a request.

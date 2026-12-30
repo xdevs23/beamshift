@@ -62,6 +62,7 @@ pub(crate) const fn role_to_wire(role: ModelRole) -> ModelRoleWire {
         ModelRole::SessionOrchestrator => ModelRoleWire::SessionOrchestrator,
         ModelRole::Implementer => ModelRoleWire::Implementer,
         ModelRole::CodeReviewer => ModelRoleWire::CodeReviewer,
+        ModelRole::Security => ModelRoleWire::Security,
         ModelRole::Designer => ModelRoleWire::Designer,
         ModelRole::Copywriter => ModelRoleWire::Copywriter,
         ModelRole::QuickMechanical => ModelRoleWire::QuickMechanical,

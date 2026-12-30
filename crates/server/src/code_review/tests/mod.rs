@@ -5,3 +5,4 @@ mod fixture;
 mod git_safety_tests;
 mod orchestrator_tests;
 mod prompt_tests;
+mod security_routing_tests;

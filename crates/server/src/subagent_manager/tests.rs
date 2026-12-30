@@ -4007,6 +4007,7 @@ async fn predefined_subagent_roles_resolve_configured_model_role_chains()
         &[
             catalog_model_entry(&fx.harness, "pi-fast", "Pi Fast"),
             catalog_model_entry(&fx.harness, "pi-impl", "Pi Impl"),
+            catalog_model_entry(&fx.harness, "pi-security", "Pi Security"),
             catalog_model_entry(&fx.harness, "pi-design", "Pi Design"),
             catalog_model_entry(&fx.harness, "pi-copy", "Pi Copy"),
             catalog_model_entry(&fx.harness, "pi-quick", "Pi Quick"),
@@ -4027,6 +4028,12 @@ async fn predefined_subagent_roles_resolve_configured_model_role_chains()
             ModelRole::Implementer,
             "implementer",
             "pi-impl",
+            ReasoningEffort::High,
+        ),
+        (
+            ModelRole::Security,
+            "security",
+            "pi-security",
             ReasoningEffort::High,
         ),
         (
@@ -4076,6 +4083,148 @@ async fn predefined_subagent_roles_resolve_configured_model_role_chains()
         ReasoningEffort::Medium,
     )
     .await?;
+
+    drop(ws);
+    fx.finish().await
+}
+
+fn seed_security_routing_roles(fx: &SubagentFixture) -> Result<(), SubagentTestError> {
+    use beamshift_core::model_roles::{ModelRole, ModelRolesStore, RoleModelEntry};
+
+    assert!(fx.store.replace_harness_models_if_allowed(
+        &fx.harness,
+        CatalogWriteGate::Unconditional,
+        &[
+            catalog_model_entry(&fx.harness, "pi-fast", "Pi Fast"),
+            catalog_model_entry(&fx.harness, "pi-impl", "Pi Impl"),
+            catalog_model_entry(&fx.harness, "pi-reviewer", "Pi Reviewer"),
+            catalog_model_entry(&fx.harness, "pi-security", "Pi Security"),
+            catalog_model_entry(&fx.harness, "pi-explicit", "Pi Explicit"),
+        ],
+    )?);
+    let seeded_parent = fx.store.append_blocks(
+        fx.conv_id,
+        &[config_block(ConversationConfig {
+            harness: fx.harness.clone(),
+            model: String::from("pi-fast"),
+            reasoning_effort: ReasoningEffort::Medium,
+        })],
+    )?;
+    assert_eq!(seeded_parent.len(), 1);
+
+    for (role, model_id, reasoning_effort) in [
+        (ModelRole::Implementer, "pi-impl", ReasoningEffort::Medium),
+        (
+            ModelRole::CodeReviewer,
+            "pi-reviewer",
+            ReasoningEffort::Medium,
+        ),
+        (ModelRole::Security, "pi-security", ReasoningEffort::High),
+    ] {
+        fx.store.set_model_role_default(
+            role,
+            &[RoleModelEntry::Specific {
+                harness: fx.harness.clone(),
+                model_id: model_id.to_owned(),
+                reasoning_effort,
+            }],
+        )?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn security_scoped_subagents_route_to_security_role_and_preserve_read_only_and_overrides()
+-> Result<(), SubagentTestError> {
+    let fx = SubagentFixture::new("beamshift-subagent-security-routing").await?;
+    let pm = fx.provision_manager_principal(fx.conv_id).await?;
+    let mut ws = fx.connect_mock_peer(fx.conv_id).await?;
+    seed_security_routing_roles(&fx)?;
+
+    let cases = [
+        (
+            json!({
+                "role": "audit-oauth",
+                "skill_role": "security",
+                "prompt": "Harden OAuth state token checks"
+            }),
+            "pi-security",
+            ReasoningEffort::High,
+            false,
+            true,
+        ),
+        (
+            json!({
+                "role": "auth-fix",
+                "skill_role": "implementer",
+                "actions": ["security_and_privacy"],
+                "prompt": "Tighten session cookie flags"
+            }),
+            "pi-security",
+            ReasoningEffort::High,
+            false,
+            true,
+        ),
+        (
+            json!({
+                "role": "security-reviewer-r2",
+                "prompt": "Audit permission checks read-only"
+            }),
+            "pi-security",
+            ReasoningEffort::High,
+            true,
+            true,
+        ),
+        (
+            json!({
+                "role": "impl-security-settings-ui",
+                "skill_role": "implementer",
+                "prompt": "Update settings page spacing"
+            }),
+            "pi-impl",
+            ReasoningEffort::Medium,
+            false,
+            false,
+        ),
+        (
+            json!({
+                "role": "security",
+                "model": "pi-explicit",
+                "prompt": "Run audit on explicit model"
+            }),
+            "pi-explicit",
+            ReasoningEffort::Medium,
+            false,
+            true,
+        ),
+    ];
+
+    for (args, expected_model, expected_effort, expected_read_only, expects_security_skill) in cases
+    {
+        let spawned: SpawnOutput = fx.call_ok(&pm, BoardTool::SubagentSpawn, args).await?;
+        let stored = fx
+            .store
+            .get_subagent(SubagentId::new(spawned.subagent_id))?
+            .ok_or(SubagentTestError::Unexpected("missing stored security run"))?;
+        assert_eq!(stored.model, expected_model);
+        assert_eq!(stored.reasoning_effort, expected_effort);
+
+        let (_, _, spec) = recv_start_session_spec(&mut ws).await?;
+        assert_eq!(spec.model, expected_model);
+        assert_eq!(spec.tool_policy.read_only, expected_read_only);
+
+        let blocks = fx.store.list_blocks(stored.ledger_conversation_id)?;
+        let has_security_skill = blocks.iter().any(|block| {
+            matches!(
+                &block.payload,
+                BlockPayload::SkillInjection {
+                    phase: SkillInjectionPhase::SubagentStart,
+                    items,
+                } if items.iter().any(|item| item.id == "security-and-privacy")
+            )
+        });
+        assert_eq!(has_security_skill, expects_security_skill);
+    }
 
     drop(ws);
     fx.finish().await

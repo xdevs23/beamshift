@@ -374,6 +374,7 @@ pub(crate) fn validate_review_lens(
     validate_patterns(path, "signal_terms", &raw.signal_terms)?;
     validate_unique_strings(path, "path_patterns", &raw.path_patterns)?;
     validate_unique_strings(path, "signal_terms", &raw.signal_terms)?;
+    let actions = parse_unique_enum_list(path, "actions", &raw.actions, SkillAction::parse)?;
 
     let always = raw.always.unwrap_or(false);
     let require_touched_surface = raw.require_touched_surface.unwrap_or(false);
@@ -433,6 +434,7 @@ pub(crate) fn validate_review_lens(
             include_board_context: raw.include_board_context,
             include_agents_md: raw.include_agents_md,
         },
+        actions,
         extensions,
         path_patterns: raw.path_patterns,
         signal_terms: raw.signal_terms,

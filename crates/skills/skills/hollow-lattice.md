@@ -4,7 +4,7 @@ title = "Hollow Lattice Architecture"
 description = "Slot new modules and features cleanly into empty cells of a honeycomb lattice without editing core."
 delivery = "auto"
 tier = "coding_core"
-roles = ["coding", "implementer", "quick_mechanical"]
+roles = ["coding", "implementer", "quick_mechanical", "security"]
 +++
 
 Design systems as a hollow lattice: a stable honeycomb structure where new features, drivers, providers, or skills slot cleanly into empty cells without modifying the lattice itself.

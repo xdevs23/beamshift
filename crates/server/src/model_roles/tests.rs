@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use beamshift_contracts::{HarnessId, ReasoningEffortLevel, RoleModelEntryWire};
+use beamshift_contracts::{HarnessId, ModelRoleWire, ReasoningEffortLevel, RoleModelEntryWire};
 use beamshift_core::ledger::ReasoningEffort;
 use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_core::model_curation::{
@@ -200,11 +200,26 @@ fn wire_to_entry_and_dtos_validate_and_project_defaults() -> Result<(), Box<dyn 
     );
 
     let dtos = build_role_default_dtos(&[], &[]);
-    assert_eq!(dtos.len(), 7);
+    assert_eq!(dtos.len(), 8);
     assert!(dtos[0].entries.is_empty());
     assert!(!dtos[0].prefers_lowest_effort);
-    assert!(dtos[5].prefers_lowest_effort);
+    let security = dtos
+        .iter()
+        .find(|item| item.role == ModelRoleWire::Security)
+        .ok_or("missing security role dto")?;
+    assert_eq!(security.label, "Security");
+    assert_eq!(
+        security.description,
+        "Security audits, auth, crypto and safeguard-sensitive work"
+    );
+    assert!(security.allow_same_as_conversation);
+    assert!(!security.prefers_lowest_effort);
+    assert_eq!(
+        security.entries,
+        vec![RoleModelEntryWire::SameAsConversation]
+    );
     assert!(dtos[6].prefers_lowest_effort);
+    assert!(dtos[7].prefers_lowest_effort);
     Ok(())
 }
 
@@ -239,7 +254,7 @@ async fn execute_role_chain_falls_back_only_on_unrecoverable_and_handles_exhaust
 
     let mut attempted_unrecoverable = Vec::new();
     let fallback_ok = execute_role_chain(
-        ModelRole::CodeReviewer,
+        ModelRole::Security,
         &candidates,
         |target| {
             attempted_unrecoverable.push(target.model_id.clone());

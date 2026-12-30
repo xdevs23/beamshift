@@ -168,6 +168,12 @@ fn render_review_lenses(
         writeln!(out, "        }},").map_err(SkillsBuildError::Format)?;
         writeln!(
             out,
+            "        actions: {},",
+            render_enum_slice("crate::SkillAction", &doc.actions)
+        )
+        .map_err(SkillsBuildError::Format)?;
+        writeln!(
+            out,
             "        extensions: {},",
             render_str_slice(&doc.extensions)
         )

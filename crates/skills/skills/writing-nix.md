@@ -4,7 +4,7 @@ title = "Writing Nix"
 description = "Flake builds, declarative pkgs.formats generation, typed module options, and clean local evaluation."
 delivery = "auto"
 tier = "language"
-roles = ["coding", "implementer", "quick_mechanical", "reviewer"]
+roles = ["coding", "implementer", "quick_mechanical", "security", "reviewer"]
 extensions = [".nix"]
 +++
 

@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 
 use crate::review::select_review_lenses_from;
 use crate::{
-    BUILTIN_SKILLS, ReviewLensContext, ReviewLensEntry, ReviewLensSelectionRequest, SkillTier,
-    all_review_lenses, review_protocol, select_review_lenses,
+    BUILTIN_SKILLS, ReviewLensContext, ReviewLensEntry, ReviewLensSelectionRequest, SkillAction,
+    SkillTier, all_review_lenses, review_protocol, select_review_lenses,
 };
 
 const TEST_LENSES: &[ReviewLensEntry] = &[
@@ -20,6 +20,7 @@ const TEST_LENSES: &[ReviewLensEntry] = &[
             include_board_context: true,
             include_agents_md: true,
         },
+        actions: &[],
         extensions: &[],
         path_patterns: &[],
         signal_terms: &[],
@@ -36,6 +37,7 @@ const TEST_LENSES: &[ReviewLensEntry] = &[
             include_board_context: false,
             include_agents_md: false,
         },
+        actions: &[SkillAction::SecurityAndPrivacy],
         extensions: &[".rs"],
         path_patterns: &["*auth*"],
         signal_terms: &["oauth", "access control"],
@@ -52,6 +54,7 @@ const TEST_LENSES: &[ReviewLensEntry] = &[
             include_board_context: false,
             include_agents_md: false,
         },
+        actions: &[],
         extensions: &[".css", ".tsx"],
         path_patterns: &["web/"],
         signal_terms: &["microcopy", "tailwind"],
@@ -295,6 +298,20 @@ fn builtin_review_lens_selection_routes_backend_ui_security_and_explicit_request
         explicit.selected.len() + explicit.skipped.len(),
         all_review_lenses().len()
     );
+
+    let security_lens = all_review_lenses()
+        .iter()
+        .find(|lens| lens.id == "security-privacy");
+    assert_eq!(
+        security_lens.map(|lens| lens.actions),
+        Some([SkillAction::SecurityAndPrivacy].as_slice())
+    );
+    for lens in all_review_lenses()
+        .iter()
+        .filter(|lens| lens.id != "security-privacy")
+    {
+        assert!(!lens.actions.contains(&SkillAction::SecurityAndPrivacy));
+    }
 }
 
 #[test]

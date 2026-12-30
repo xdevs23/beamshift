@@ -4,7 +4,7 @@ title = "Writing Code"
 description = "Code cleanliness, strict file sizes, strict no-prose comments, continuous runtime-adaptive tunables, typed closed sets, and mergeable changes."
 delivery = "auto"
 tier = "coding_core"
-roles = ["coding", "implementer", "quick_mechanical"]
+roles = ["coding", "implementer", "quick_mechanical", "security"]
 +++
 
 Follow the language skill for every language you edit.

@@ -1747,6 +1747,54 @@ mod tests {
         Ok(())
     }
 
+    async fn assert_security_role_default_round_trip(
+        addr: SocketAddr,
+        manager_cookie: &str,
+        pi: &HarnessId,
+        initial: &ModelsSettingsResponse,
+    ) -> Result<(), Box<dyn Error>> {
+        let security_default = initial
+            .role_defaults
+            .iter()
+            .find(|item| item.role == ModelRoleWire::Security)
+            .ok_or("missing security role default")?;
+        assert_eq!(security_default.label, "Security");
+        assert!(security_default.allow_same_as_conversation);
+        assert!(!security_default.prefers_lowest_effort);
+        assert_eq!(
+            security_default.entries,
+            vec![RoleModelEntryWire::SameAsConversation]
+        );
+        let expected = vec![
+            RoleModelEntryWire::Specific {
+                harness: pi.clone(),
+                model_id: String::from("pi-deep"),
+                reasoning_effort: ReasoningEffortLevel::High,
+            },
+            RoleModelEntryWire::SameAsConversation,
+        ];
+        let resp = send_json_ok(
+            addr,
+            "PUT",
+            "/api/settings/models/roles/security",
+            manager_cookie,
+            &UpdateModelRoleDefaultRequest {
+                entries: expected.clone(),
+            },
+        )
+        .await?;
+        let saved: ModelsSettingsResponse = serde_json::from_str(&resp.body)?;
+        assert_eq!(
+            saved
+                .role_defaults
+                .iter()
+                .find(|item| item.role == ModelRoleWire::Security)
+                .map(|item| item.entries.as_slice()),
+            Some(expected.as_slice())
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn models_settings_api_persists_validates_and_preserves_hidden_role_defaults()
     -> Result<(), Box<dyn Error>> {
@@ -1766,14 +1814,12 @@ mod tests {
         .await?;
         assert_eq!(initial_resp.status, StatusCode::OK);
         let initial: ModelsSettingsResponse = serde_json::from_str(&initial_resp.body)?;
-        assert_eq!(initial.role_defaults.len(), 7);
+        assert_eq!(initial.role_defaults.len(), 8);
         assert!(!initial.role_defaults[0].allow_same_as_conversation);
+        let title_default = &initial.role_defaults[7];
+        assert_eq!(title_default.role, ModelRoleWire::TitleGeneration);
         assert_eq!(
-            initial.role_defaults[6].role,
-            ModelRoleWire::TitleGeneration
-        );
-        assert_eq!(
-            initial.role_defaults[6].entries,
+            title_default.entries,
             vec![RoleModelEntryWire::SameAsConversation]
         );
 
@@ -1784,6 +1830,8 @@ mod tests {
             &cc,
         )
         .await?;
+        assert_security_role_default_round_trip(server.addr, &manager_cookie, &pi, &initial)
+            .await?;
 
         let saved_resp = send_json_ok(
             server.addr,

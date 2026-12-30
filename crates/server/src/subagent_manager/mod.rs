@@ -39,7 +39,7 @@ use beamshift_core::subagent::{
     normalize_workspace_subdir, validate_result_submission,
 };
 use beamshift_harness::CanonicalModelSlug;
-use beamshift_skills::SkillRole;
+use beamshift_skills::{SkillAction, SkillRole};
 use beamshift_store::{
     SqliteStore, StoreError, SubagentStoreError, format_terminal_notification_summary,
 };
@@ -1148,12 +1148,14 @@ impl SubagentManager {
         let resolved_skill_role = request
             .skill_role
             .unwrap_or_else(|| SkillRole::from_subagent_role(&request.role));
+        let mut actions = request.actions;
+        actions.extend(SkillAction::inferred_from_subagent_role(&request.role));
         let effective_read_only = resolved_skill_role == SkillRole::Reviewer || request.read_only;
         let mut attenuation = request.attenuation;
         if effective_read_only {
             enforce_read_only_attenuation(principal, &mut attenuation);
         }
-        let target_model_role = skill_role_to_model_role(resolved_skill_role);
+        let target_model_role = resolve_subagent_model_role(resolved_skill_role, &actions);
         let model_plan = self
             .resolve_subagent_config(
                 caller.parent_conversation_id,
@@ -1201,7 +1203,7 @@ impl SubagentManager {
         Ok(ValidatedSpawnPlan {
             new_run,
             skill_role: resolved_skill_role,
-            actions: request.actions,
+            actions,
             parent_conversation_kind: caller.parent_conversation_kind,
             config: model_plan.config,
             fallback_candidates: model_plan.fallback_candidates,
@@ -3078,10 +3080,17 @@ enum ChildToParentDeliveryOutcome {
     Aborted,
 }
 
-const fn skill_role_to_model_role(role: SkillRole) -> Option<ModelRole> {
+fn resolve_subagent_model_role(
+    role: SkillRole,
+    actions: &BTreeSet<SkillAction>,
+) -> Option<ModelRole> {
+    if role == SkillRole::Security || actions.contains(&SkillAction::SecurityAndPrivacy) {
+        return Some(ModelRole::Security);
+    }
     match role {
         SkillRole::Implementer => Some(ModelRole::Implementer),
         SkillRole::Reviewer => Some(ModelRole::CodeReviewer),
+        SkillRole::Security => Some(ModelRole::Security),
         SkillRole::Designer => Some(ModelRole::Designer),
         SkillRole::Copywriter => Some(ModelRole::Copywriter),
         SkillRole::QuickMechanical => Some(ModelRole::QuickMechanical),

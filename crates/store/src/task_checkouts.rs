@@ -308,7 +308,7 @@ mod tests {
         }
 
         let store = SqliteStore::open(&tmp.path)?;
-        assert_eq!(store.status()?.schema_version, SchemaVersion::new(57));
+        assert_eq!(store.status()?.schema_version, SchemaVersion::new(58));
 
         let pid = ProjectId::new("proj-tc");
         let created_project = store.create_project(&NewProject {

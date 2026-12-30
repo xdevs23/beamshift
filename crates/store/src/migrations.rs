@@ -2505,4 +2505,53 @@ pub const MIGRATIONS: &[Migration] = &[
               AND project_id IN (SELECT id FROM projects WHERE source_kind = 'local');",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(58),
+        name: "add_security_model_role",
+        sql: "CREATE TABLE model_role_defaults_next (
+            role TEXT NOT NULL CHECK (role IN (
+                'session_orchestrator',
+                'implementer',
+                'code_reviewer',
+                'security',
+                'designer',
+                'copywriter',
+                'quick_mechanical',
+                'title_generation'
+            )),
+            sort_order INTEGER NOT NULL CHECK (sort_order >= 0),
+            entry_kind TEXT NOT NULL CHECK (entry_kind IN ('same_as_conversation', 'specific')),
+            harness TEXT CHECK (harness IS NULL OR length(trim(harness)) > 0),
+            model_id TEXT CHECK (model_id IS NULL OR length(trim(model_id)) > 0),
+            reasoning_effort TEXT CHECK (reasoning_effort IS NULL OR reasoning_effort IN ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'maximum')),
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (role, sort_order),
+            CHECK (
+                (entry_kind = 'same_as_conversation'
+                 AND role != 'session_orchestrator'
+                 AND harness IS NULL
+                 AND model_id IS NULL
+                 AND reasoning_effort IS NULL)
+                OR
+                (entry_kind = 'specific'
+                 AND harness IS NOT NULL
+                 AND model_id IS NOT NULL
+                 AND reasoning_effort IS NOT NULL)
+            )
+        ) STRICT;
+        INSERT INTO model_role_defaults_next (
+            role, sort_order, entry_kind, harness, model_id, reasoning_effort, updated_at
+        )
+        SELECT role, sort_order, entry_kind, harness, model_id, reasoning_effort, updated_at
+        FROM model_role_defaults;
+        DROP TABLE model_role_defaults;
+        ALTER TABLE model_role_defaults_next RENAME TO model_role_defaults;
+        CREATE UNIQUE INDEX idx_model_role_defaults_same_once
+            ON model_role_defaults(role)
+            WHERE entry_kind = 'same_as_conversation';
+        CREATE UNIQUE INDEX idx_model_role_defaults_specific_once
+            ON model_role_defaults(role, harness, model_id)
+            WHERE entry_kind = 'specific';",
+        disables_foreign_keys: false,
+    },
 ];

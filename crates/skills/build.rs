@@ -146,6 +146,8 @@ pub(crate) struct RawReviewLensFrontmatter {
     #[serde(default)]
     pub(crate) include_agents_md: bool,
     #[serde(default)]
+    pub(crate) actions: Vec<String>,
+    #[serde(default)]
     pub(crate) extensions: Vec<String>,
     #[serde(default)]
     pub(crate) path_patterns: Vec<String>,
@@ -188,6 +190,7 @@ pub(crate) struct ParsedReviewLensDoc {
     pub(crate) always: bool,
     pub(crate) require_touched_surface: bool,
     pub(crate) context: ParsedReviewLensContext,
+    pub(crate) actions: Vec<SkillAction>,
     pub(crate) extensions: Vec<String>,
     pub(crate) path_patterns: Vec<String>,
     pub(crate) signal_terms: Vec<String>,

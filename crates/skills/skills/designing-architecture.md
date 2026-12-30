@@ -4,7 +4,7 @@ title = "Designing Architecture"
 description = "Structure modules, layers, ownership, durable truth, adaptive limits, and clean scope."
 delivery = "auto"
 tier = "coding_core"
-roles = ["coding", "implementer", "quick_mechanical"]
+roles = ["coding", "implementer", "quick_mechanical", "security"]
 +++
 
 ## Separation and ownership

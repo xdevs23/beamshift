@@ -88,7 +88,7 @@ fn migration_v54_migrates_existing_title_generation_override_and_enforces_constr
     }
 
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(57));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(58));
 
     let harness_a = HarnessId::parse("harness-a")?;
     let migrated = store.get_model_role_default(ModelRole::TitleGeneration)?;
@@ -233,5 +233,85 @@ fn crud_round_trip_preserves_order_validates_and_emits_catalog_topic() -> Result
             RoleModelEntry::SameAsConversation,
         ])
     );
+    Ok(())
+}
+
+#[test]
+fn migration_v58_preserves_existing_roles_and_supports_security_role_constraints()
+-> Result<(), Box<dyn Error>> {
+    let dir = TempDirGuard::new("beamshift-migration-v58")?;
+    let db_path = dir.path.join("state.db");
+    {
+        let mut connection = Connection::open(&db_path)?;
+        configure_connection(&connection)?;
+        let pre_v58: Vec<_> = MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|migration| migration.version < SchemaVersion::new(58))
+            .collect();
+        apply_migrations(
+            &mut connection,
+            &pre_v58,
+            &crate::build_permission_registry()?,
+        )?;
+        let inserted = connection.execute(
+            "INSERT INTO model_role_defaults (role, sort_order, entry_kind, harness, model_id, reasoning_effort, updated_at)
+             VALUES ('code_reviewer', 0, 'specific', 'harness-a', 'review-model', 'high', 100);",
+            [],
+        )?;
+        assert_eq!(inserted, 1);
+    }
+
+    let store = SqliteStore::open(&dir.path)?;
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(58));
+
+    let harness_a = HarnessId::parse("harness-a")?;
+    let harness_b = HarnessId::parse("harness-b")?;
+    assert_eq!(
+        store.get_model_role_default(ModelRole::CodeReviewer)?,
+        Some(vec![RoleModelEntry::Specific {
+            harness: harness_a.clone(),
+            model_id: String::from("review-model"),
+            reasoning_effort: ReasoningEffort::High,
+        }])
+    );
+
+    let security_chain = vec![
+        RoleModelEntry::Specific {
+            harness: harness_a.clone(),
+            model_id: String::from("sec-primary"),
+            reasoning_effort: ReasoningEffort::High,
+        },
+        RoleModelEntry::Specific {
+            harness: harness_b.clone(),
+            model_id: String::from("sec-backup"),
+            reasoning_effort: ReasoningEffort::Medium,
+        },
+        RoleModelEntry::SameAsConversation,
+    ];
+    store.set_model_role_default(ModelRole::Security, &security_chain)?;
+    assert_eq!(
+        store.get_model_role_default(ModelRole::Security)?,
+        Some(security_chain)
+    );
+
+    let listed = store.list_model_role_defaults()?;
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].role, ModelRole::CodeReviewer);
+    assert_eq!(listed[1].role, ModelRole::Security);
+    drop(store);
+
+    let db = Connection::open(&db_path)?;
+    configure_connection(&db)?;
+    for invalid_sql in [
+        "INSERT INTO model_role_defaults VALUES ('security', 3, 'same_as_conversation', NULL, NULL, NULL, 200);",
+        "INSERT INTO model_role_defaults VALUES ('security', 3, 'specific', 'harness-a', 'sec-primary', 'low', 200);",
+        "INSERT INTO model_role_defaults VALUES ('security', 3, 'same_as_conversation', 'harness-a', 'm', 'high', 200);",
+    ] {
+        assert!(
+            db.execute(invalid_sql, []).is_err(),
+            "expected constraint failure for {invalid_sql}"
+        );
+    }
     Ok(())
 }

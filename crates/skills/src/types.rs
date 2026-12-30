@@ -56,10 +56,26 @@ impl FromStr for SkillRole {
     }
 }
 
+impl SkillAction {
+    #[must_use]
+    pub fn inferred_from_subagent_role(raw_role: &str) -> BTreeSet<Self> {
+        let normalized = raw_role.trim().to_ascii_lowercase();
+        let segments = split_role_segments(&normalized);
+        let effective_end = trim_trailing_revision_segments(&segments);
+        let effective = &segments[..effective_end];
+        let mut actions = BTreeSet::new();
+        if effective.first() == Some(&"security") || effective.last() == Some(&"security") {
+            actions.extend([Self::SecurityAndPrivacy]);
+        }
+        actions
+    }
+}
+
 impl SkillRole {
     pub const SUBAGENT_ROLES: &[Self] = &[
         Self::Implementer,
         Self::QuickMechanical,
+        Self::Security,
         Self::Designer,
         Self::Copywriter,
         Self::Reviewer,
@@ -69,10 +85,7 @@ impl SkillRole {
     #[must_use]
     pub fn from_subagent_role(raw_role: &str) -> Self {
         let normalized = raw_role.trim().to_ascii_lowercase();
-        let segments: Vec<&str> = normalized
-            .split(['-', '_', ' ', '/'])
-            .filter(|segment| !segment.is_empty())
-            .collect();
+        let segments = split_role_segments(&normalized);
 
         if let Some(&first) = segments.first()
             && matches!(first, "reviewer" | "auditor")
@@ -105,6 +118,13 @@ impl SkillRole {
     }
 }
 
+fn split_role_segments(normalized: &str) -> Vec<&str> {
+    normalized
+        .split(['-', '_', ' ', '/'])
+        .filter(|segment| !segment.is_empty())
+        .collect()
+}
+
 fn trim_trailing_revision_segments(segments: &[&str]) -> usize {
     let mut end = segments.len();
     while end > 1 && is_revision_suffix(segments[end - 1]) {
@@ -127,6 +147,7 @@ fn match_role_token(token: &str) -> Option<SkillRole> {
     match token {
         "implementer" | "coder" | "developer" | "fixer" => Some(SkillRole::Implementer),
         "reviewer" | "auditor" => Some(SkillRole::Reviewer),
+        "security" => Some(SkillRole::Security),
         "designer" => Some(SkillRole::Designer),
         "copywriter" => Some(SkillRole::Copywriter),
         _ => None,
@@ -264,6 +285,7 @@ pub struct ReviewLensEntry {
     pub always: bool,
     pub require_touched_surface: bool,
     pub context: ReviewLensContext,
+    pub actions: &'static [SkillAction],
     pub extensions: &'static [&'static str],
     pub path_patterns: &'static [&'static str],
     pub signal_terms: &'static [&'static str],

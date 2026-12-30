@@ -13,6 +13,7 @@ const fn subagent_role_summary(role: SkillRole) -> &'static str {
     match role {
         SkillRole::Implementer => "scoped coding",
         SkillRole::QuickMechanical => "small targeted edits",
+        SkillRole::Security => "security audits, auth, crypto and safeguard-sensitive work",
         SkillRole::Designer => "UI/visual drafts",
         SkillRole::Copywriter => "product/marketing copy",
         SkillRole::Reviewer => "strict read-only audit/review",

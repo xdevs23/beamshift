@@ -1046,7 +1046,7 @@ fn persistence_across_reopen_preserves_sequences_and_folded_state() -> Result<()
     }
 
     let reopened = SqliteStore::open(&dir.path)?;
-    assert_eq!(reopened.status()?.schema_version, SchemaVersion::new(57));
+    assert_eq!(reopened.status()?.schema_version, SchemaVersion::new(58));
     assert_eq!(
         reopened.fold_project(&proj_keep)?.to_project_board(),
         board_before
@@ -1426,7 +1426,7 @@ fn migration_v46_upgrades_from_v45_and_validates_inputs() -> Result<(), Box<dyn 
     }
 
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(57));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(58));
 
     let orphan = NewBoardEntry::new(
         ProjectId::new("does-not-exist"),
@@ -1872,7 +1872,7 @@ fn migration_v47_migrates_legacy_board_data_cursors_and_drops_legacy_tables()
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(57));
+    assert_eq!(status.schema_version, SchemaVersion::new(58));
     assert!(status.foreign_keys_enabled);
     assert_legacy_board_objects_dropped(&store)?;
 

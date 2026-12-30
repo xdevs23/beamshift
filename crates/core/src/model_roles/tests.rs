@@ -12,9 +12,9 @@ use super::{
 };
 
 #[test]
-fn model_role_parses_all_seven_built_in_roles_and_rejects_unknown()
+fn model_role_parses_all_eight_built_in_roles_and_rejects_unknown()
 -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(ModelRole::ALL.len(), 7);
+    assert_eq!(ModelRole::ALL.len(), 8);
     for role in ModelRole::ALL {
         assert_eq!(ModelRole::from_str(role.as_str())?, role);
         assert!(!role.display_name().is_empty());
@@ -25,6 +25,15 @@ fn model_role_parses_all_seven_built_in_roles_and_rejects_unknown()
             assert!(role.allows_same_as_conversation());
         }
     }
+    assert_eq!(ModelRole::from_str("security")?, ModelRole::Security);
+    assert_eq!(ModelRole::Security.as_str(), "security");
+    assert_eq!(ModelRole::Security.display_name(), "Security");
+    assert_eq!(
+        ModelRole::Security.description(),
+        "Security audits, auth, crypto and safeguard-sensitive work"
+    );
+    assert!(ModelRole::Security.allows_same_as_conversation());
+    assert!(!ModelRole::Security.prefers_lowest_effort());
     assert!(ModelRole::from_str("unknown_role").is_err());
     Ok(())
 }
@@ -106,7 +115,7 @@ fn validate_role_entries_enforces_non_empty_unique_slug_and_orchestrator_rules()
         ModelRole::TitleGeneration,
         &[
             RoleModelEntry::Specific {
-                harness: harness_b.clone(),
+                harness: harness_b,
                 model_id: String::from("  fast-model  "),
                 reasoning_effort: ReasoningEffort::Low,
             },
@@ -117,12 +126,41 @@ fn validate_role_entries_enforces_non_empty_unique_slug_and_orchestrator_rules()
     assert_eq!(
         valid[0],
         RoleModelEntry::Specific {
-            harness: harness_b,
+            harness: HarnessId::parse("harness-b")?,
             model_id: String::from("fast-model"),
             reasoning_effort: ReasoningEffort::Low,
         }
     );
     assert_eq!(valid[1], RoleModelEntry::SameAsConversation);
+    Ok(())
+}
+
+#[test]
+fn validate_role_entries_accepts_security_specific_and_same_as_conversation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let harness_b = HarnessId::parse("harness-b")?;
+    let security_valid = validate_role_entries(
+        ModelRole::Security,
+        &[
+            RoleModelEntry::Specific {
+                harness: harness_b.clone(),
+                model_id: String::from("  sec-model  "),
+                reasoning_effort: ReasoningEffort::High,
+            },
+            RoleModelEntry::SameAsConversation,
+        ],
+    )?;
+    assert_eq!(
+        security_valid,
+        vec![
+            RoleModelEntry::Specific {
+                harness: harness_b,
+                model_id: String::from("sec-model"),
+                reasoning_effort: ReasoningEffort::High,
+            },
+            RoleModelEntry::SameAsConversation,
+        ]
+    );
     Ok(())
 }
 
@@ -143,6 +181,12 @@ fn failure_classifier_marks_unrecoverable_errors_fallbackable() {
 
     for msg in [
         "Request blocked by cyber safeguard policy",
+        "Blocked by cybersecurity safeguards",
+        "Output blocked by content filtering policy",
+        "Request flagged by our safety system",
+        "This prompt violates our usage policies",
+        "Refused by safety filter: disallowed content",
+        "HTTP 400 Bad Request: content_policy_violation",
         "Refused due to usage policy violation",
         "Missing subscription for requested model",
         "Your plan does not include this model; upgrade your plan",

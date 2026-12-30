@@ -173,7 +173,7 @@ pub(super) fn schema_code_review() -> Value {
             },
             "model": {
                 "type": "string",
-                "description": "Optional canonical model slug override for spawned reviewers. Defaults to the Code Reviewer model role chain."
+                "description": "Optional canonical model slug override for spawned reviewers. Defaults to each lens's configured model role chain (Security for security-privacy, Code Reviewer otherwise)."
             },
             "reasoning_effort": {
                 "type": "string",

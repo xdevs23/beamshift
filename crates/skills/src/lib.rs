@@ -10,6 +10,8 @@ mod types;
 #[cfg(test)]
 mod review_tests;
 #[cfg(test)]
+mod role_tests;
+#[cfg(test)]
 mod tests;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_registry.rs"));

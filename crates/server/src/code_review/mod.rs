@@ -386,7 +386,7 @@ async fn spawn_reviewers_in_parallel(
             let req = SpawnSubagentRequest {
                 role: format!("code-review-{}", lens.entry.id),
                 skill_role: Some(SkillRole::Reviewer),
-                actions: BTreeSet::new(),
+                actions: lens.entry.actions.iter().copied().collect(),
                 prompt: built.user_prompt,
                 model: prompt_ctx.request.model.clone(),
                 reasoning_effort: prompt_ctx.request.reasoning_effort,

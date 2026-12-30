@@ -6,6 +6,7 @@ always = false
 include_language_skills = true
 include_board_context = false
 include_agents_md = false
+actions = ["security_and_privacy"]
 extensions = [".sql"]
 path_patterns = ["*auth*", "*access*", "*perm*", "*sec*", "*crypto*", "*token*", "*secret*", "*oauth*", "*policy*", "*api*", "*route*", "*http*", "*ws*", "*mcp*", "*store*", "*db*", "*sql*", "*migration*", "*vm*", "*sandbox*", "*mount*", "*git*", "*bridge*", "*agentd*", "*harness*", "flake.nix", "Cargo.toml", "*.sql", "guest/*"]
 signal_terms = ["auth", "authentication", "authorization", "permission", "permissions", "secret", "secrets", "token", "tokens", "crypto", "cryptography", "tls", "cors", "sandbox", "mount", "sql", "cookie", "session", "oauth", "privacy", "rbac", "shell", "exec"]

@@ -11,6 +11,7 @@ pub enum ModelRoleWire {
     SessionOrchestrator,
     Implementer,
     CodeReviewer,
+    Security,
     Designer,
     Copywriter,
     QuickMechanical,
@@ -26,6 +27,7 @@ impl ModelRoleWire {
             Self::SessionOrchestrator => "session_orchestrator",
             Self::Implementer => "implementer",
             Self::CodeReviewer => "code_reviewer",
+            Self::Security => "security",
             Self::Designer => "designer",
             Self::Copywriter => "copywriter",
             Self::QuickMechanical => "quick_mechanical",
@@ -106,6 +108,11 @@ mod tests {
             serde_json::from_str::<UpdateModelRoleDefaultRequest>(&req_encoded)?,
             request
         );
+
+        let security_role: ModelRoleWire = serde_json::from_str("\"security\"")?;
+        assert_eq!(security_role, ModelRoleWire::Security);
+        assert_eq!(security_role.as_str(), "security");
+        assert_eq!(serde_json::to_string(&security_role)?, "\"security\"");
 
         let unknown_role: ModelRoleWire = serde_json::from_str("\"future_role\"")?;
         assert_eq!(unknown_role, ModelRoleWire::Unknown);

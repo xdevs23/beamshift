@@ -4,7 +4,7 @@ title = "Commits & Logical Units"
 description = "Organize commits into clean logical units and write accurate commit messages adapting to repository rules."
 delivery = "auto"
 tier = "coding_core"
-roles = ["coding", "implementer", "quick_mechanical"]
+roles = ["coding", "implementer", "quick_mechanical", "security"]
 +++
 
 ## Logical units

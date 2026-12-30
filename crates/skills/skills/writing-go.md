@@ -4,7 +4,7 @@ title = "Writing Go"
 description = "Idiomatic Go interfaces, error wrapping, transaction closures, resource defers, and typed closed sets."
 delivery = "auto"
 tier = "language"
-roles = ["coding", "implementer", "quick_mechanical", "reviewer"]
+roles = ["coding", "implementer", "quick_mechanical", "security", "reviewer"]
 extensions = [".go"]
 +++
 

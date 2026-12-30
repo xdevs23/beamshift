@@ -4,7 +4,7 @@ title = "Verifying Work"
 description = "Verify changes on the real execution path with raw observed evidence and proportional checks."
 delivery = "auto"
 tier = "coding_core"
-roles = ["coding", "implementer", "quick_mechanical"]
+roles = ["coding", "implementer", "quick_mechanical", "security"]
 +++
 
 - Prove every change on the real execution path across the full chain. A compiling build alone is not proof that runtime behavior works.

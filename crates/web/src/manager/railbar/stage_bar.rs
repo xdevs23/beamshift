@@ -407,7 +407,7 @@ fn StageTitleHeader(
                                         active_task_link.get().map(|(tid, tkey)| {
                                             let on_open = ctx
                                                 .session_controls()
-                                                .map(|sc| sc.adhoc.get_value().on_open_board_task);
+                                                .map(|sc| sc.on_open_board_task);
                                             let label = format!("Open task {tkey} on Board");
                                             view! {
                                                 <button
@@ -520,7 +520,7 @@ fn StageTitleHeader(
                                     active_task_link.get().map(|(tid, tkey)| {
                                         let on_open = ctx
                                             .session_controls()
-                                            .map(|sc| sc.adhoc.get_value().on_open_board_task);
+                                            .map(|sc| sc.on_open_board_task);
                                         let label = format!("Open task {tkey} on Board");
                                         view! {
                                             <button

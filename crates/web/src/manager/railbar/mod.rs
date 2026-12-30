@@ -331,9 +331,7 @@ fn derive_railbar_view(ctx: RailbarCtx, state: RailbarState) -> RailbarDerivedVi
     let callbacks = build_railbar_callbacks(ctx, state, hidden_ids, active_conversation_id);
     let title_ctx = ctx.title();
 
-    let on_open_board_task = ctx
-        .session_controls()
-        .map(|sc| sc.adhoc.get_value().on_open_board_task);
+    let on_open_board_task = ctx.session_controls().map(|sc| sc.on_open_board_task);
     let list_actions = StoredValue::new(ChatListActions {
         on_select: callbacks.select,
         on_retry: ctx.actions().on_retry_load,
@@ -411,7 +409,6 @@ pub(super) fn RailbarDockAndDrawer(ctx: RailbarCtx, state: RailbarState) -> impl
     let search_input_ref = NodeRef::<Input>::new();
     let derived = derive_railbar_view(ctx, state);
     let (can_import_session, on_import_session) = derive_session_import_action(ctx, state);
-    let adhoc_launch = ctx.session_controls().map(|sc| sc.adhoc);
 
     let dock_cls = move || {
         let width_overflow = if state.collapsed.get() {
@@ -467,7 +464,6 @@ pub(super) fn RailbarDockAndDrawer(ctx: RailbarCtx, state: RailbarState) -> impl
                                 on_new_chat: derived.on_new_chat,
                                 can_import_session,
                                 on_import_session,
-                                adhoc_launch,
                                 on_collapse: Callback::new(move |()| state.set_collapsed(true)),
                             }
                             list=derived.desktop_list
@@ -506,7 +502,6 @@ pub(super) fn RailbarDockAndDrawer(ctx: RailbarCtx, state: RailbarState) -> impl
                 on_new_chat: derived.on_new_chat,
                 can_import_session,
                 on_import_session,
-                adhoc_launch,
                 on_close: Callback::new(move |()| state.close_mobile_drawer(true)),
             }
             list=derived.mobile_list

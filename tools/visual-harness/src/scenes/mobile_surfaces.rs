@@ -2001,6 +2001,7 @@ struct DrawerAuditPayload {
     inside_viewport: bool,
     clipped_x: bool,
     missing_items: Vec<String>,
+    forbidden_items: Vec<String>,
     drawer_rect: Option<serde_json::Value>,
 }
 
@@ -2011,13 +2012,13 @@ async fn run_sessions_mobile_drawer(ctx: &mut SceneRunContext<'_>) -> HarnessRes
 
     ctx.page
         .wait_for_condition(
-            "mobile chats drawer opened with adhoc controls and mutex notice",
+            "mobile chats drawer opened with New chat and Import",
             r#"(() => {
                 const drawer = document.querySelector('aside[aria-label="Chats"][aria-hidden="false"]');
                 if (!drawer) return false;
                 const r = drawer.getBoundingClientRect();
                 const text = drawer.textContent || '';
-                return r.left >= 0 && r.left <= 24 && r.width > 180 && text.includes('New chat') && text.includes('Branch checkout');
+                return r.left >= 0 && r.left <= 24 && r.width > 180 && text.includes('New chat') && text.includes('Import');
             })()"#,
             Duration::from_secs(10),
         )
@@ -2034,6 +2035,7 @@ async fn run_sessions_mobile_drawer(ctx: &mut SceneRunContext<'_>) -> HarnessRes
                         insideViewport: false,
                         clippedX: false,
                         missingItems: ['mobile chats drawer'],
+                        forbiddenItems: [],
                         drawerRect: null,
                     };
                 }
@@ -2044,15 +2046,18 @@ async fn run_sessions_mobile_drawer(ctx: &mut SceneRunContext<'_>) -> HarnessRes
                 const missingItems = [];
                 if (!text.includes('New chat')) missingItems.push('New chat');
                 if (!text.includes('Import')) missingItems.push('Import');
-                if (!text.includes('Branch checkout')) missingItems.push('Branch checkout');
-                if (!text.includes('Manual checkout')) missingItems.push('Manual checkout');
-                if (!text.includes('Manual checkout locked while managed sessions are active')) missingItems.push('mutex notice');
                 if (!text.includes('#266')) missingItems.push('#266 badge');
+                const forbiddenItems = [];
+                if (text.includes('Branch checkout')) forbiddenItems.push('Branch checkout');
+                if (text.includes('Manual checkout')) forbiddenItems.push('Manual checkout');
+                if (text.includes('Manual checkout locked while managed sessions are active')) forbiddenItems.push('mutex notice');
+                if (drawer.querySelector('.text-warn')) forbiddenItems.push('yellow mutex notice');
                 return {
                     open: true,
                     insideViewport,
                     clippedX: drawer.scrollWidth > drawer.clientWidth + 1,
                     missingItems,
+                    forbiddenItems,
                     drawerRect: { x: r.x, y: r.y, width: r.width, height: r.height, right: r.right, bottom: r.bottom },
                 };
             })()"#,
@@ -2064,12 +2069,13 @@ async fn run_sessions_mobile_drawer(ctx: &mut SceneRunContext<'_>) -> HarnessRes
 
     ctx.check(MeasurementRecord {
         predicate: String::from(
-            "sessions-mobile-drawer: mobile drawer fits inside viewport with New chat, Import, Branch checkout, Manual checkout, mutex notice, #266 badge, and zero clipping",
+            "sessions-mobile-drawer: mobile drawer fits inside viewport with New chat, Import, #266 badge, zero clipping, and without Branch checkout, Manual checkout, or mutex notice",
         ),
         passed: drawer.open
             && drawer.inside_viewport
             && !drawer.clipped_x
-            && drawer.missing_items.is_empty(),
+            && drawer.missing_items.is_empty()
+            && drawer.forbidden_items.is_empty(),
         actual: json!(drawer),
         diagnostic: false,
     });

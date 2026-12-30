@@ -7,7 +7,6 @@ use crate::icons::{IconArrowDown, IconClose, IconPlus};
 use crate::manager::railbar::chat_list::{ChatListProps, ChatListView};
 use crate::manager::railbar::dock::UndoToastBar;
 use crate::manager::railbar::{ChatsHeaderCount, focus_html_element};
-use crate::manager::session_controls::{SessionAdhocLaunchControls, SessionAdhocLaunchCtx};
 
 #[derive(Clone, Copy)]
 pub(super) struct MobileDrawerProps {
@@ -21,7 +20,6 @@ pub(super) struct MobileDrawerProps {
     pub(super) on_new_chat: Callback<()>,
     pub(super) can_import_session: Memo<bool>,
     pub(super) on_import_session: Option<Callback<()>>,
-    pub(super) adhoc_launch: Option<StoredValue<SessionAdhocLaunchCtx>>,
     pub(super) on_close: Callback<()>,
 }
 
@@ -111,9 +109,6 @@ pub(super) fn MobileChatDrawer(props: MobileDrawerProps, list: ChatListProps) ->
                         })}
                     </Show>
                 </div>
-                {props
-                    .adhoc_launch
-                    .map(|adhoc| view! { <SessionAdhocLaunchControls ctx=adhoc /> })}
             </div>
             <div class="relative flex-1 min-h-0 flex flex-col">
                 <ChatListView props=list />

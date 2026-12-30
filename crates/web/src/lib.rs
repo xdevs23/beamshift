@@ -871,35 +871,6 @@ fn App() -> impl IntoView {
         sidepane.open_item(&pid, url_state::BoardItem::Task(task_id));
     });
 
-    let on_start_manual_checkout = Callback::new(move |pid: String| {
-        let can_vm = access.can_project_vm_use(&pid);
-        let can_shell = access.can_project_shell_local(&pid);
-        let request = if can_vm {
-            SessionRequest::LaunchVm {
-                owner: sessions::SessionOwner::Project(pid),
-                entrypoint: None,
-                harness: None,
-                label: String::from("shell"),
-                worktree_id: None,
-                branch: None,
-                create_worktree: false,
-            }
-        } else if can_shell {
-            let label =
-                all_vms.with_untracked(|cat| project_display::host_shell_label(cat.as_ref()));
-            SessionRequest::HostShell {
-                project_id: pid,
-                label,
-                worktree_id: None,
-                branch: None,
-                create_worktree: false,
-            }
-        } else {
-            return;
-        };
-        open_session.run(request);
-    });
-
     let coding_session_props = CodingSessionViewProps {
         url_state,
         is_managed_git: is_git_backed_project,
@@ -907,12 +878,9 @@ fn App() -> impl IntoView {
         worktrees: active_worktrees,
         sessions_mode,
         terminal_count,
-        tabs_rev,
-        board_rev,
         on_worktrees_changed,
         on_select_sessions_mode,
         on_open_board_task,
-        on_start_manual_checkout,
     };
 
     let worktree_launcher = WorktreeLauncherCtx {

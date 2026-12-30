@@ -9,8 +9,8 @@ use beamshift_core::mcp_auth::McpSubject;
 use beamshift_core::project::ProjectId;
 use beamshift_skills::{
     ResolvedSkills, SkillResolutionRequest, SkillRole, WorkspacePathScan,
-    parse_nul_delimited_paths, parse_porcelain_v1_z_touched_paths, render_model_guidance_prompt,
-    resolve_guidance_for_models, resolve_skills, scan_directory_paths,
+    parse_nul_delimited_paths, parse_porcelain_v1_z_touched_paths, resolve_skills,
+    scan_directory_paths,
 };
 use beamshift_store::SqliteStore;
 use tracing::warn;
@@ -119,15 +119,6 @@ pub(crate) fn load_claimed_task_context(
         }
     }
     sections.join("\n\n")
-}
-
-pub(crate) fn append_model_guidance_section<'a, I>(base: String, models: I) -> String
-where
-    I: IntoIterator<Item = &'a str>,
-{
-    let guidance = resolve_guidance_for_models(models);
-    let rendered = render_model_guidance_prompt(&guidance);
-    append_markdown_block(base, &rendered)
 }
 
 fn scan_git_worktree_hardened(

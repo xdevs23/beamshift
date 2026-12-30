@@ -8,7 +8,7 @@ use crate::matchers::{
 };
 use crate::types::{
     ReviewLensEntry, ReviewLensSelection, ReviewLensSelectionRequest, SelectedReviewLens,
-    SkillEntry, SkippedReviewLens,
+    SkippedReviewLens,
 };
 use crate::{BUILTIN_REVIEW_LENSES, BUILTIN_REVIEW_PROTOCOL};
 
@@ -51,47 +51,6 @@ pub(crate) fn select_review_lenses_from(
         skipped,
         unknown_requested: Vec::new(),
     }
-}
-
-#[must_use]
-pub fn render_review_lens_prompt(
-    lens: &ReviewLensEntry,
-    language_skills: &[&SkillEntry],
-) -> String {
-    render_review_lens_prompt_with_protocol(BUILTIN_REVIEW_PROTOCOL, lens, language_skills)
-}
-
-#[must_use]
-pub(crate) fn render_review_lens_prompt_with_protocol(
-    protocol: &str,
-    lens: &ReviewLensEntry,
-    language_skills: &[&SkillEntry],
-) -> String {
-    let mut out = String::new();
-    out.push_str("# Review Protocol\n\n");
-    out.push_str(protocol);
-    out.push_str("\n\n# Review Lens: ");
-    out.push_str(lens.title);
-    out.push_str(" (");
-    out.push_str(lens.id);
-    out.push_str(")\n\n");
-    out.push_str(lens.body);
-    out.push('\n');
-
-    if lens.include_language_skills() && !language_skills.is_empty() {
-        out.push_str("\n# Active Language Rules\n");
-        for skill in language_skills {
-            out.push_str("\n## ");
-            out.push_str(skill.title);
-            out.push_str(" (");
-            out.push_str(skill.id);
-            out.push_str(")\n\n");
-            out.push_str(skill.body);
-            out.push('\n');
-        }
-    }
-
-    out
 }
 
 fn select_explicit_lenses(

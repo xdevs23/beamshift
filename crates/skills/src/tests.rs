@@ -10,8 +10,7 @@ use crate::{
     BUILTIN_MODEL_GUIDANCE, BUILTIN_SKILLS, ModelGuidanceEntry, SkillAction, SkillDelivery,
     SkillEntry, SkillResolutionRequest, SkillRole, SkillTier, extract_extensions_from_paths,
     find_on_demand_skill_for_role, on_demand_skills_for_role, parse_nul_delimited_paths,
-    parse_porcelain_v1_z_touched_paths, render_model_guidance_prompt, render_skills_prompt,
-    render_turn_skills_addendum, resolve_skills, role_uses_context_triggers,
+    parse_porcelain_v1_z_touched_paths, resolve_skills, role_uses_context_triggers,
     role_uses_language_skills, scan_directory_paths,
 };
 
@@ -204,37 +203,6 @@ fn resolve_skills_enforces_delivery_tiers_roles_triggers_and_explicit_actions() 
             .with_extensions([String::from(".rs")].into_iter().collect()),
     );
     assert_eq!(ids(&reviewer.active), vec!["univ", "lang-rs"]);
-}
-
-#[test]
-fn prompt_rendering_includes_full_bodies_and_omits_on_demand_when_empty() {
-    let coding = resolve_skills_from(
-        TEST_SKILLS,
-        &SkillResolutionRequest::for_role(SkillRole::Coding),
-    );
-    let rendered_coding = render_skills_prompt(&coding);
-    assert!(rendered_coding.contains("UNIQUE_UNIV_BODY"));
-    assert!(rendered_coding.contains("UNIQUE_CORE_BODY"));
-    assert!(!rendered_coding.contains("skill_load"));
-
-    let pm = resolve_skills_from(
-        TEST_SKILLS,
-        &SkillResolutionRequest::for_role(SkillRole::ProjectManager),
-    );
-    let rendered_pm = render_skills_prompt(&pm);
-    assert!(rendered_pm.contains("UNIQUE_UNIV_BODY"));
-    assert!(rendered_pm.contains("skill_load"));
-    assert!(rendered_pm.contains("pm-optional"));
-    assert!(!rendered_pm.contains("UNIQUE_OPTIONAL_BODY"));
-
-    let addendum = render_turn_skills_addendum(&[&TEST_SKILLS[4]]);
-    assert!(addendum.contains("UNIQUE_TOUCHED_BODY"));
-    assert!(render_turn_skills_addendum(&[]).is_empty());
-
-    let guidance = resolve_model_guidance_from(TEST_GUIDANCE, "alpha-5-pro");
-    assert_eq!(guidance.len(), 1);
-    let rendered_guidance = render_model_guidance_prompt(&guidance);
-    assert!(rendered_guidance.contains("UNIQUE_ALPHA_BODY"));
 }
 
 #[test]

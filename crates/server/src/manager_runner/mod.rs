@@ -3372,49 +3372,86 @@ impl ManagerRunner {
         if notified_subagent_ids.is_empty() {
             return None;
         }
-        let announced = announced_injection_keys(blocks);
         let models = self.load_subagent_models(notified_subagent_ids).await;
-        let unannounced_guidance: Vec<&beamshift_skills::ModelGuidanceEntry> =
-            beamshift_skills::resolve_guidance_for_models(
-                models
-                    .iter()
-                    .map(beamshift_harness::CanonicalModelSlug::as_str),
-            )
-            .into_iter()
-            .filter(|entry| {
-                !announced.contains(&(InjectedItemKind::ModelGuidance, entry.id.to_owned()))
-            })
-            .collect();
-        if unannounced_guidance.is_empty() {
+        let all_guidance = beamshift_skills::resolve_guidance_for_models(
+            models
+                .iter()
+                .map(beamshift_harness::CanonicalModelSlug::as_str),
+        );
+        if all_guidance.is_empty() {
+            return None;
+        }
+        let initial_announced = announced_injection_keys(blocks);
+        if all_guidance.iter().all(|entry| {
+            initial_announced.contains(&(InjectedItemKind::ModelGuidance, entry.id.to_owned()))
+        }) {
             return None;
         }
         let conv_id = conversation.id;
-        let guidance_block = NewBlock::visible(BlockPayload::SkillInjection {
-            phase: SkillInjectionPhase::ModelGuidance,
-            items: build_model_guidance_items(&unannounced_guidance),
-        });
         let refreshed_blocks = self
             .run_store_op(
                 conv_id,
                 "persist waiting-turn model guidance skill injection",
                 move |store| {
-                    let ids = store.append_blocks(conv_id, &[guidance_block])?;
-                    debug!(
-                        conversation_id = conv_id.as_i64(),
-                        blocks_appended = ids.len(),
-                        "persisted waiting-turn model guidance block"
-                    );
-                    store.list_blocks(conv_id)
+                    for _ in 0..crate::manager_conversation::MAX_CAS_ATTEMPTS {
+                        let Some(current_conv) = store.get_conversation(conv_id)? else {
+                            return Ok(None);
+                        };
+                        let current_blocks = store.list_blocks(conv_id)?;
+                        let announced = announced_injection_keys(&current_blocks);
+                        let unannounced: Vec<&beamshift_skills::ModelGuidanceEntry> = all_guidance
+                            .iter()
+                            .copied()
+                            .filter(|entry| {
+                                !announced.contains(&(
+                                    InjectedItemKind::ModelGuidance,
+                                    entry.id.to_owned(),
+                                ))
+                            })
+                            .collect();
+                        if unannounced.is_empty() {
+                            return Ok(Some((false, current_blocks)));
+                        }
+                        let guidance_block = NewBlock::visible(BlockPayload::SkillInjection {
+                            phase: SkillInjectionPhase::ModelGuidance,
+                            items: build_model_guidance_items(&unannounced),
+                        });
+                        let observed = crate::manager_conversation::observed_state(
+                            &current_conv,
+                            &current_blocks,
+                        );
+                        match store.append_blocks_if_unchanged(
+                            conv_id,
+                            observed,
+                            &[guidance_block],
+                        )? {
+                            CasOutcome::Appended(ids) => {
+                                debug!(
+                                    conversation_id = conv_id.as_i64(),
+                                    blocks_appended = ids.len(),
+                                    "persisted waiting-turn model guidance block"
+                                );
+                                let updated = store.list_blocks(conv_id)?;
+                                return Ok(Some((true, updated)));
+                            }
+                            CasOutcome::Stale { .. } => {}
+                        }
+                    }
+                    Ok(None)
                 },
             )
-            .await?;
-        let scope = conversation
-            .project_id
-            .clone()
-            .map_or(ChangeScope::Scratch, ChangeScope::Project);
-        self.bus
-            .push(ChangeSignal::scoped(ChangeTopic::Ledger, scope));
-        Some(refreshed_blocks)
+            .await
+            .flatten()?;
+        let (appended, updated_blocks) = refreshed_blocks;
+        if appended {
+            let scope = conversation
+                .project_id
+                .clone()
+                .map_or(ChangeScope::Scratch, ChangeScope::Project);
+            self.bus
+                .push(ChangeSignal::scoped(ChangeTopic::Ledger, scope));
+        }
+        Some(updated_blocks)
     }
 
     async fn commit_steered_waiting_work(

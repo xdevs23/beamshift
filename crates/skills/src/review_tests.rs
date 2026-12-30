@@ -2,10 +2,10 @@
 
 use std::collections::BTreeSet;
 
-use crate::review::{render_review_lens_prompt_with_protocol, select_review_lenses_from};
+use crate::review::select_review_lenses_from;
 use crate::{
-    BUILTIN_SKILLS, ReviewLensContext, ReviewLensEntry, ReviewLensSelectionRequest, SkillDelivery,
-    SkillEntry, SkillRole, SkillTier, all_review_lenses, review_protocol, select_review_lenses,
+    BUILTIN_SKILLS, ReviewLensContext, ReviewLensEntry, ReviewLensSelectionRequest, SkillTier,
+    all_review_lenses, review_protocol, select_review_lenses,
 };
 
 const TEST_LENSES: &[ReviewLensEntry] = &[
@@ -58,22 +58,6 @@ const TEST_LENSES: &[ReviewLensEntry] = &[
         body: "SURFACE_LENS_BODY",
     },
 ];
-
-const TEST_LANG_SKILL: SkillEntry = SkillEntry {
-    id: "lang-rs",
-    title: "Rust Rules",
-    description: "Rust language rules",
-    delivery: SkillDelivery::Auto,
-    tier: SkillTier::Language,
-    roles: &[SkillRole::Reviewer],
-    default_for_roles: &[],
-    actions: &[],
-    extensions: &[".rs"],
-    repo_path_patterns: &[],
-    touched_path_patterns: &[],
-    signal_terms: &[],
-    body: "LANG_RUST_BODY",
-};
 
 #[test]
 fn clean_tree_falls_back_to_repo_paths_and_normalizes_extensions() {
@@ -215,27 +199,6 @@ fn explicit_requested_lenses_preserve_registry_order_and_track_unknowns() {
         selection.unknown_requested,
         vec![String::from("bogus-a"), String::from("bogus-z")]
     );
-}
-
-#[test]
-fn render_review_lens_prompt_respects_include_language_skills_flag() {
-    let with_lang = render_review_lens_prompt_with_protocol(
-        "TEST_PROTOCOL_BODY",
-        &TEST_LENSES[1],
-        &[&TEST_LANG_SKILL],
-    );
-    assert!(with_lang.contains("TEST_PROTOCOL_BODY"));
-    assert!(with_lang.contains("CODE_LENS_BODY"));
-    assert!(with_lang.contains("LANG_RUST_BODY"));
-
-    let without_lang = render_review_lens_prompt_with_protocol(
-        "TEST_PROTOCOL_BODY",
-        &TEST_LENSES[2],
-        &[&TEST_LANG_SKILL],
-    );
-    assert!(without_lang.contains("TEST_PROTOCOL_BODY"));
-    assert!(without_lang.contains("SURFACE_LENS_BODY"));
-    assert!(!without_lang.contains("LANG_RUST_BODY"));
 }
 
 #[test]

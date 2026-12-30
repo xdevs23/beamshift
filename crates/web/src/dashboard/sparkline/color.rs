@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::theme::resolve_css_color;
+
 pub(super) fn resolve_css_var(element: &web_sys::Element, name: &str) -> String {
-    web_sys::window()
-        .and_then(|win| win.get_computed_style(element).ok().flatten())
-        .and_then(|style| style.get_property_value(name).ok())
-        .map(|val| val.trim().to_owned())
-        .filter(|val| !val.is_empty())
-        .unwrap_or_else(|| String::from("#888888"))
+    resolve_css_color(element, name).unwrap_or_else(|| String::from("#888888"))
 }
 
 pub(super) fn color_with_alpha(color: &str, alpha: f64) -> String {

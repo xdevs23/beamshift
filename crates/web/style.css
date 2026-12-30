@@ -408,10 +408,10 @@ body[data-dragging-project] * {
   :is(.bs-rim-card, .bs-rim-row)[data-type="chore"] { --card-tint: var(--type-chore); }
   :is(.bs-rim-card, .bs-rim-row)[data-type="research"] { --card-tint: var(--type-research); }
   .bs-rim-left[data-tone="neutral"] { --card-tint: var(--text-strong); }
-  :is(.bs-rim-card, .bs-rim-row):is([data-tone="neutral"], [data-type="todo"], [data-done="true"]) { --card-tint: transparent; }
+  :is(.bs-rim-card, .bs-rim-row):is([data-tone="neutral"], [data-type="todo"], [data-type="unknown"], [data-done="true"]) { --card-tint: transparent; }
 
   :is(.bs-rim-card, .bs-rim-left)::after,
-  :is(.bs-rim-card, .bs-rim-row, .bs-rim-left)::before {
+  :is(.bs-rim-card, .bs-rim-row, .bs-rim-left, .bs-rim-hover)::before {
     content: "";
     position: absolute;
     inset: 0;
@@ -431,6 +431,10 @@ body[data-dragging-project] * {
   }
   .bs-rim-card:is([data-tone="info"], [data-tone="running"])::after { opacity: 0.28; }
   .bs-rim-card[data-tone="failed"]::after { opacity: 0.34; }
+  .bs-rim-card:is([data-type="bug"], [data-type="feature"], [data-type="chore"], [data-type="research"])::after {
+    opacity: 0.32;
+    background: radial-gradient(130px 72px at 16% 0%, light-dark(color-mix(in oklch, var(--card-tint) 60%, transparent), color-mix(in oklch, var(--card-tint) 55%, transparent)) 0%, light-dark(color-mix(in oklch, var(--card-tint) 20%, transparent), color-mix(in oklch, var(--card-tint) 18%, transparent)) 52%, transparent 100%);
+  }
   .bs-rim-left::after {
     z-index: 2;
     opacity: 0.48;
@@ -438,18 +442,21 @@ body[data-dragging-project] * {
   }
   .bs-rim-left[data-tone="neutral"]::after { opacity: 0.28; }
 
-  :is(.bs-rim-card, .bs-rim-row, .bs-rim-left)::before {
+  :is(.bs-rim-card, .bs-rim-row, .bs-rim-left, .bs-rim-hover)::before {
     z-index: 3;
     opacity: 0;
     transition: opacity 180ms ease;
     background: radial-gradient(118px circle at var(--mx, 20%) var(--my, 0%), color-mix(in oklch, var(--card-tint) 92%, var(--rim-specular) 22%) 0%, color-mix(in oklch, var(--card-tint) 36%, transparent) 46%, transparent 78%);
   }
+  .bs-rim-hover::before {
+    background: radial-gradient(72px circle at var(--mx, 50%) var(--my, 0%), color-mix(in oklch, var(--card-tint) 82%, transparent) 0%, color-mix(in oklch, var(--card-tint) 28%, transparent) 48%, transparent 80%);
+  }
   .bs-rim-left::before {
     background: radial-gradient(148px circle at var(--mx, 0%) var(--my, 50%), color-mix(in oklch, var(--card-tint, var(--text-strong)) 94%, var(--rim-specular) 22%) 0%, color-mix(in oklch, var(--card-tint, var(--text-strong)) 42%, transparent) 48%, transparent 82%);
   }
-  :is(.bs-rim-card, .bs-rim-row, .bs-rim-left):hover::before { opacity: 1; }
-  :is(.bs-rim-card, .bs-rim-row):is(:not([data-tone]):not([data-type]), [data-tone="neutral"], [data-type="todo"], [data-done="true"])::before,
-  .bs-rim-card[data-done="true"]::after { display: none; }
+  :is(.bs-rim-card, .bs-rim-row, .bs-rim-left, .bs-rim-hover):hover::before { opacity: 1; }
+  :is(.bs-rim-card, .bs-rim-row):is(:not([data-tone]):not([data-type]), [data-tone="neutral"], [data-type="todo"], [data-type="unknown"], [data-done="true"])::before,
+  .bs-rim-card:is([data-type="todo"], [data-type="unknown"], [data-done="true"])::after { display: none; }
 
   .bs-shimmer-live {
     background: linear-gradient(95deg, var(--text-muted) 0%, var(--text-muted) 39%, var(--text-strong) 50%, var(--text-muted) 61%, var(--text-muted) 100%);
@@ -477,8 +484,8 @@ body[data-dragging-project] * {
     .css-spinner { animation: spinner-cutout-sweep var(--spinner-duration, 0.85s) linear infinite; }
   }
   @media (prefers-reduced-motion: reduce) {
-    :is(.bs-rim-card, .bs-rim-row, .bs-rim-left),
-    :is(.bs-rim-card, .bs-rim-row, .bs-rim-left)::before,
+    :is(.bs-rim-card, .bs-rim-row, .bs-rim-left, .bs-rim-hover),
+    :is(.bs-rim-card, .bs-rim-row, .bs-rim-left, .bs-rim-hover)::before,
     .bs-rim-card::after { transition: none !important; }
     .bs-shimmer-live { animation: none; background: none; color: var(--text-muted); }
   }

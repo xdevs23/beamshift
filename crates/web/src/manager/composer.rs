@@ -10,6 +10,10 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{EventTarget, FocusEvent, HtmlElement, HtmlTextAreaElement, KeyboardEvent, Node};
 
+use super::composer_scroll::{
+    apply_textarea_value_preserving_scroll, install_textarea_sync, is_textarea_focused,
+    resize_textarea_preserving_scroll,
+};
 use super::new_chat::ComposerFocusTransition;
 use super::{cancel_animation_frame, schedule_animation_frame};
 use crate::chat_role::ChatSurfaceRole;
@@ -509,13 +513,6 @@ pub fn ManagerComposer(
     let readiness = derive_composer_readiness(&sig, active_model, updating_worktree);
     let submit_disabled = derive_submit_disabled(&sig, readiness);
     let show_queue_steer = derive_show_queue_steer(&sig, readiness);
-    install_textarea_sync(
-        textarea_ref,
-        sig.draft_text,
-        actions.dictation,
-        show_queue_steer,
-        mirror_sync_tick,
-    );
     let focus_guard = ComposerFocusGuard::new(shell_ref, actions.composer_blur);
     let slash_menu = setup_slash_menu(&sig, actions, readiness, textarea_ref);
     let consent = use_context::<HarnessConsentCtx>();
@@ -657,6 +654,7 @@ fn ComposerInputRow(
                 textarea_ref=textarea_ref
                 draft_text=sig.draft_text
                 draft_sync=sig.draft_sync
+                show_queue_steer=show_queue_steer
                 mirror_sync_tick=mirror_sync_tick
                 command_error=sig.command_error
                 dom_ids=slash_menu.dom_ids
@@ -751,6 +749,7 @@ fn ComposerTextarea(
     textarea_ref: NodeRef<Textarea>,
     draft_text: RwSignal<String>,
     draft_sync: DraftSyncController,
+    show_queue_steer: Memo<bool>,
     mirror_sync_tick: RwSignal<u64>,
     command_error: RwSignal<Option<String>>,
     dom_ids: SlashMenuDomIds,
@@ -766,6 +765,13 @@ fn ComposerTextarea(
     let mirror_active = Memo::new(move |_| {
         should_render_body_mirror(is_composing.get(), &synced_body.get(), &draft_text.get())
     });
+    install_textarea_sync(
+        textarea_ref,
+        draft_text,
+        dictation,
+        show_queue_steer,
+        mirror_sync_tick,
+    );
 
     view! {
         <div class="relative w-full flex-1 flex flex-col min-w-0">
@@ -793,7 +799,6 @@ fn ComposerTextarea(
                     )
                 }
                 disabled=move || deleting_active.get()
-                prop:value=move || draft_text.get()
                 on:compositionstart=move |_| draft_sync.set_composing(true)
                 on:compositionend=move |_| {
                     draft_sync.set_composing(false);
@@ -815,7 +820,7 @@ fn ComposerTextarea(
                         draft_sync.flush_now();
                     }
                     if let Some(el) = textarea_ref.try_get_untracked().flatten() {
-                        resize_textarea(&el);
+                        resize_textarea_preserving_scroll(&el);
                     }
                     sync_insert_offset_from_textarea(&textarea_ref, dictation, true);
                     mirror_sync_tick.update(|tick| *tick = tick.wrapping_add(1));
@@ -842,36 +847,6 @@ fn ComposerTextarea(
             />
         </div>
     }
-}
-
-fn install_textarea_sync(
-    textarea_ref: NodeRef<Textarea>,
-    draft_text: RwSignal<String>,
-    dictation: ManagerDictation,
-    show_queue_steer: Memo<bool>,
-    mirror_sync_tick: RwSignal<u64>,
-) {
-    let frame_slot = StoredValue::new_local(Option::<AnimationFrameRequestHandle>::None);
-    let sync_height = Effect::new(move |_| {
-        draft_text.track();
-        dictation.pending_caret.track();
-        show_queue_steer.track();
-        if textarea_ref.get().is_none() {
-            return;
-        }
-        schedule_animation_frame(frame_slot, "composer textarea", move || {
-            if let Some(el) = textarea_ref.try_get_untracked().flatten() {
-                sync_textarea_layout(&el, dictation);
-                if !mirror_sync_tick.is_disposed() {
-                    mirror_sync_tick.update(|tick| *tick = tick.wrapping_add(1));
-                }
-            }
-        });
-    });
-    on_cleanup(move || {
-        sync_height.stop();
-        cancel_animation_frame(frame_slot);
-    });
 }
 
 fn highlighted_slash_command(slash: SlashMenuState) -> Option<SlashCommandDescriptor> {
@@ -1056,15 +1031,8 @@ pub(super) fn insert_newline_in_textarea(el: &HtmlTextAreaElement) -> (String, u
         .unwrap_or(start_utf16);
     let (next, next_caret_utf16) =
         insert_newline_at_utf16_selection(&current, start_utf16, end_utf16);
-    el.set_value(&next);
-    let pos = u32::try_from(next_caret_utf16).unwrap_or(u32::MAX);
-    if let Err(err) = el.set_selection_range(pos, pos) {
-        web_sys::console::warn_2(&"textarea newline caret update failed".into(), &err);
-    }
-    resize_textarea(el);
-    if next_caret_utf16 >= next.encode_utf16().count() {
-        el.set_scroll_top(el.scroll_height());
-    }
+    let scroll_to_end = next_caret_utf16 >= next.encode_utf16().count();
+    apply_textarea_value_preserving_scroll(el, &next, next_caret_utf16, scroll_to_end);
     (next, next_caret_utf16)
 }
 
@@ -1367,37 +1335,6 @@ fn DictationLiveBanner(
     }
 }
 
-fn sync_textarea_layout(el: &HtmlTextAreaElement, dictation: ManagerDictation) {
-    resize_textarea(el);
-    if el.value().is_empty() {
-        el.set_scroll_top(0);
-    }
-    if let Some(insert_offset) = dictation.take_pending_caret() {
-        sync_dictation_caret(el, insert_offset);
-    }
-}
-
-fn sync_dictation_caret(el: &HtmlTextAreaElement, insert_offset: usize) {
-    let value_utf16_len = el.value().encode_utf16().count();
-    let target = insert_offset.min(value_utf16_len);
-    if is_textarea_focused(el) {
-        set_textarea_caret(el, target);
-    }
-    if insert_offset >= value_utf16_len {
-        el.set_scroll_top(el.scroll_height());
-    }
-}
-
-fn is_textarea_focused(el: &HtmlTextAreaElement) -> bool {
-    web_sys::window()
-        .and_then(|window| window.document())
-        .and_then(|document| document.active_element())
-        .is_some_and(|active| {
-            let target: &web_sys::Element = el.as_ref();
-            active.is_same_node(Some(target))
-        })
-}
-
 fn read_textarea_caret(el: &HtmlTextAreaElement) -> Option<usize> {
     el.selection_end()
         .ok()
@@ -1413,23 +1350,6 @@ fn focused_textarea_caret(textarea_ref: &NodeRef<Textarea>) -> Option<usize> {
     read_textarea_caret(&el)
 }
 
-fn is_textarea_caret_collapsed(el: &HtmlTextAreaElement) -> bool {
-    match (el.selection_start(), el.selection_end()) {
-        (Ok(start), Ok(end)) => start == end,
-        _ => false,
-    }
-}
-
-fn set_textarea_caret(el: &HtmlTextAreaElement, utf16_offset: usize) {
-    if !is_textarea_caret_collapsed(el) {
-        return;
-    }
-    let pos = u32::try_from(utf16_offset).unwrap_or(u32::MAX);
-    if let Err(err) = el.set_selection_range(pos, pos) {
-        web_sys::console::warn_2(&"textarea caret update failed".into(), &err);
-    }
-}
-
 fn sync_insert_offset_from_textarea(
     textarea_ref: &NodeRef<Textarea>,
     dictation: ManagerDictation,
@@ -1443,18 +1363,6 @@ fn sync_insert_offset_from_textarea(
         && (text_changed || dictation.insert_offset.get_untracked() != Some(pos))
     {
         dictation.update_insert_offset(pos);
-    }
-}
-
-fn resize_textarea(el: &HtmlTextAreaElement) {
-    let html_el: &HtmlElement = el.as_ref();
-    let style = html_el.style();
-    if let Err(err) = style.set_property("height", "auto") {
-        web_sys::console::warn_2(&"textarea height reset failed".into(), &err);
-    }
-    let scroll_height = el.scroll_height().clamp(46, 150);
-    if let Err(err) = style.set_property("height", &format!("{scroll_height}px")) {
-        web_sys::console::warn_2(&"textarea height update failed".into(), &err);
     }
 }
 

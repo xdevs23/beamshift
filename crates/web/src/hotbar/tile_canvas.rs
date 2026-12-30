@@ -9,7 +9,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{CanvasRenderingContext2d, CssStyleDeclaration, HtmlCanvasElement};
 
 use crate::float_convert::float_to_u32;
-use crate::theme::ThemeMode;
+use crate::theme::{ThemeMode, resolve_css_color};
 use crate::tiles::TileColor;
 
 const CANVAS_SIZE_PX: f64 = 32.0;
@@ -112,18 +112,22 @@ struct TileThemeTokens {
     digit_font: String,
 }
 
-fn resolve_tile_tokens(project_id: &str, emphasized: bool) -> Option<TileThemeTokens> {
+fn resolve_tile_tokens(
+    canvas: &HtmlCanvasElement,
+    project_id: &str,
+    emphasized: bool,
+) -> Option<TileThemeTokens> {
     let style = resolve_root_style()?;
+    let element: &web_sys::Element = canvas.as_ref();
     let tile_var = TileColor::for_project(project_id).css_var();
-    let tile_color = read_css_var(&style, tile_var)?;
-    let on_tile_color =
-        read_css_var(&style, "--on-tile").or_else(|| read_css_var(&style, "--base-994"))?;
+    let tile_color = resolve_css_color(element, tile_var)?;
+    let on_tile_color = resolve_css_color(element, "--on-tile")?;
     let digit_var = if emphasized {
         "--text-strong"
     } else {
         "--text"
     };
-    let digit_color = read_css_var(&style, digit_var)?;
+    let digit_color = resolve_css_color(element, digit_var)?;
     let font_sans = read_css_var(&style, "--font-sans")?;
     let font_mono = read_css_var(&style, "--font-mono")?;
     Some(TileThemeTokens {
@@ -142,7 +146,7 @@ fn draw_cutout_tile(
     digit: &str,
     emphasized: bool,
 ) -> Result<(), JsValue> {
-    let Some(tokens) = resolve_tile_tokens(project_id, emphasized) else {
+    let Some(tokens) = resolve_tile_tokens(canvas, project_id, emphasized) else {
         return Ok(());
     };
     let dpr = web_sys::window()

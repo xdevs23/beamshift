@@ -5,6 +5,7 @@ mod attachments;
 mod boot_status;
 mod chain_summary;
 mod composer;
+mod composer_scroll;
 mod dictate;
 mod exploration;
 mod live_tail;

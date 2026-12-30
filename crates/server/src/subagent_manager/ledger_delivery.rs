@@ -5,8 +5,8 @@
 mod tests;
 
 use beamshift_core::ledger::{
-    Block, BlockId, BlockPayload, CasOutcome, ConversationId, InjectedContextItem,
-    InjectedItemKind, LedgerStore, NewBlock, Role, SkillInjectionPhase,
+    Block, BlockId, BlockPayload, CasOutcome, ConversationId, InjectedContextItem, LedgerStore,
+    NewBlock, Role, SkillInjectionPhase,
 };
 use beamshift_core::subagent::{SubagentId, SubagentStatus};
 use beamshift_store::{SqliteStore, StoreError};
@@ -14,7 +14,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::ledger_projection::{
-    announced_injection_keys, build_model_guidance_items, project_skill_injection_block,
+    announced_injection_keys, build_model_guidance_items, filter_unannounced_model_guidance,
+    project_skill_injection_block,
 };
 use crate::manager_conversation::observed_state;
 
@@ -82,13 +83,8 @@ pub(super) fn persist_child_notification_to_parent_ledger(
         };
         let blocks = store.list_blocks(input.parent_ledger_conv_id)?;
         let announced = announced_injection_keys(&blocks);
-        let unannounced: Vec<_> = resolved_guidance
-            .iter()
-            .copied()
-            .filter(|entry| {
-                !announced.contains(&(InjectedItemKind::ModelGuidance, entry.id.to_owned()))
-            })
-            .collect();
+        let unannounced =
+            filter_unannounced_model_guidance(resolved_guidance.iter().copied(), &announced);
         let guidance_items = build_model_guidance_items(&unannounced);
 
         let mut batch = Vec::with_capacity(2);
@@ -326,15 +322,13 @@ fn combine_prompt_parts(
     user_messages: &[String],
 ) -> String {
     let mut parts = Vec::new();
-    if !start_reinjection_items.is_empty() {
-        let projected = project_skill_injection_block(
+    if !start_reinjection_items.is_empty()
+        && let Some(projected) = project_skill_injection_block(
             SkillInjectionPhase::SubagentStart,
             start_reinjection_items,
-        );
-        let trimmed = projected.trim();
-        if !trimmed.is_empty() {
-            parts.push(trimmed.to_owned());
-        }
+        )
+    {
+        parts.push(projected);
     }
     let projected_undelivered = project_subagent_steering_blocks(undelivered_blocks);
     let trimmed_undelivered = projected_undelivered.trim();

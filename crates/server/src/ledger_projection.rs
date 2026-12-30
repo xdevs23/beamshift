@@ -73,7 +73,6 @@ fn is_model_progress_payload(payload: &BlockPayload) -> bool {
             | BlockPayload::ToolCall { .. }
             | BlockPayload::ToolResult { .. }
             | BlockPayload::ToolError { .. }
-            | BlockPayload::SubagentNotification { .. }
     ) || matches!(
         payload,
         BlockPayload::Status { kind } if !matches!(kind, StatusKind::Interrupted { .. })

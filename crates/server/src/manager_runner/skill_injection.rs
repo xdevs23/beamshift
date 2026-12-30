@@ -387,7 +387,9 @@ impl ManagerRunner {
                                 let updated = store.list_blocks(conv_id)?;
                                 return Ok(WaitingGuidanceCasResult::Committed(updated));
                             }
-                            CasOutcome::Stale { .. } => {}
+                            CasOutcome::Stale { .. } => {
+                                std::thread::yield_now();
+                            }
                         }
                     }
                 },

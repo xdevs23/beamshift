@@ -11,8 +11,8 @@ use beamshift_contracts::{
     ManagerConversationResponse, ManagerConversationSettingsDto, ManagerHistoryWindowDto,
     ManagerOwningVmDto, ManagerOwningVmState, ManagerRole, ManagerTailDeltaDto, ManagerToolKind,
     ManagerToolPresentationDto, MilestoneLane, MilestoneRecord, ModelEntrySourceWire,
-    ModelsSettingsHarnessDto, ModelsSettingsResponse, ProjectBranchesResponse,
-    ProjectSessionMutexDto, ProjectSessionMutexModeWire, ProjectWorktreeRecord,
+    ModelsSettingsHarnessDto, ModelsSettingsResponse, ProjectSessionMutexDto,
+    ProjectSessionMutexModeWire, ProjectWorktreeRecord,
     ReasoningEffortLevel, ScratchSummary, StatusBuckets, SubTaskRecord, TaskCheckoutDto,
     TaskClaimDto, TaskRecord, TaskStatusWire, TaskTrackWire, TaskTypeWire,
 };
@@ -972,17 +972,7 @@ fn push_project_and_session_fixtures(
     cc: &HarnessId,
 ) -> HarnessResult<()> {
     let board = rich_board_snapshot();
-    let mutex = active_session_mutex();
     let worktrees = fixture_worktrees();
-    let branches = ProjectBranchesResponse {
-        git_backed: true,
-        default_branch: Some(String::from("main")),
-        branches: vec![
-            String::from("main"),
-            String::from(WORKTREE_TASK_266_BRANCH),
-            String::from("task/267-checkout-resume"),
-        ],
-    };
     let (resp_301, resp_302) = build_sessions_responses(agy, cc)?;
 
     fixtures.push(ResponseFixture::get_json(
@@ -991,15 +981,6 @@ fn push_project_and_session_fixtures(
         FixturePolicy::Repeat,
         &board,
     )?);
-    fixtures.push(
-        ResponseFixture::get_json(
-            "project.sessions_mutex",
-            format!("/api/projects/{PROJECT_ID}/sessions/mutex"),
-            FixturePolicy::Repeat,
-            &mutex,
-        )?
-        .with_optional(),
-    );
     fixtures.push(ResponseFixture::get_json(
         "project.worktrees",
         format!("/api/projects/{PROJECT_ID}/worktrees"),
@@ -1007,15 +988,6 @@ fn push_project_and_session_fixtures(
         &worktrees,
     )?);
     push_git_status_fixtures(fixtures)?;
-    fixtures.push(
-        ResponseFixture::get_json(
-            "project.branches",
-            format!("/api/projects/{PROJECT_ID}/branches"),
-            FixturePolicy::Repeat,
-            &branches,
-        )?
-        .with_optional(),
-    );
     fixtures.push(
         ResponseFixture::get_json(
             "sessions.conv_301",
@@ -1733,6 +1705,7 @@ struct ComposerToolbarAuditPayload {
     stop_button_width: Option<f64>,
     queue_button_width: Option<f64>,
     steer_button_width: Option<f64>,
+    min_button_width_px: Option<f64>,
     min_button_height_px: Option<f64>,
     footer_top_spread_px: Option<f64>,
     textarea_overflow_px: Option<f64>,
@@ -1756,6 +1729,7 @@ async fn eval_composer_toolbar_audit(
                         stopButtonWidth: null,
                         queueButtonWidth: null,
                         steerButtonWidth: null,
+                        minButtonWidthPx: null,
                         minButtonHeightPx: null,
                         footerTopSpreadPx: null,
                         textareaOverflowPx: null,
@@ -1798,6 +1772,9 @@ async fn eval_composer_toolbar_audit(
                 const footerTopSpreadPx = footerBtns.length === 3
                     ? Math.max(...footerBtns.map(b => b.top)) - Math.min(...footerBtns.map(b => b.top))
                     : null;
+                const minButtonWidthPx = btns.length > 0
+                    ? Math.min(...btns.map(b => b.width))
+                    : null;
                 const minButtonHeightPx = btns.length > 0
                     ? Math.min(...btns.map(b => b.height))
                     : null;
@@ -1823,6 +1800,7 @@ async fn eval_composer_toolbar_audit(
                     stopButtonWidth: stopBtn ? stopBtn.width : null,
                     queueButtonWidth: queueBtn ? queueBtn.width : null,
                     steerButtonWidth: steerBtn ? steerBtn.width : null,
+                    minButtonWidthPx,
                     minButtonHeightPx,
                     footerTopSpreadPx,
                     textareaOverflowPx,
@@ -1841,7 +1819,8 @@ async fn check_running_composer_toolbar(ctx: &mut SceneRunContext<'_>) -> Harnes
     let composer = eval_composer_toolbar_audit(ctx).await?;
     let model_readable = composer.model_button_width.is_some_and(|w| w >= 80.0);
     let footer_single_row = composer.footer_top_spread_px.is_some_and(|s| s <= 4.0);
-    let touch_targets_ok = composer.min_button_height_px.is_some_and(|h| h >= 43.5);
+    let touch_targets_ok = composer.min_button_width_px.is_some_and(|w| w >= 43.5)
+        && composer.min_button_height_px.is_some_and(|h| h >= 43.5);
     ctx.check(MeasurementRecord {
         predicate: String::from(
             "sessions-running-chain: empty running composer hides Queue/Steer, keeps footer on one row with >=44px touch targets, zero overlaps, and model selector >= 80px",
@@ -1911,7 +1890,8 @@ async fn check_running_composer_typed_stack(ctx: &mut SceneRunContext<'_>) -> Ha
     let model_readable = composer.model_button_width.is_some_and(|w| w >= 80.0);
     let footer_single_row = composer.footer_top_spread_px.is_some_and(|s| s <= 4.0);
     let textarea_unclipped = composer.textarea_overflow_px.is_some_and(|o| o <= 2.0);
-    let touch_targets_ok = composer.min_button_height_px.is_some_and(|h| h >= 43.5);
+    let touch_targets_ok = composer.min_button_width_px.is_some_and(|w| w >= 43.5)
+        && composer.min_button_height_px.is_some_and(|h| h >= 43.5);
     ctx.check(MeasurementRecord {
         predicate: String::from(
             "sessions-running-composer-typed: typing reveals Queue/Steer side-by-side bottom-aligned beside unclipped textarea with Stop isolated on single-row footer, >=44px touch targets, and zero overlaps",

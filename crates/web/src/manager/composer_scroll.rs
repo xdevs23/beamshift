@@ -5,10 +5,16 @@ use leptos::leptos_dom::helpers::AnimationFrameRequestHandle;
 use leptos::prelude::*;
 use web_sys::{HtmlElement, HtmlTextAreaElement};
 
-use super::composer::ComposerSubmitLayout;
 use super::dictate::ManagerDictation;
 use super::{cancel_animation_frame, schedule_animation_frame};
 use crate::scroll_restore::max_scroll_top;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ComposerSubmitLayout {
+    IdleSend,
+    RunningStopOnly,
+    RunningQueueAndSteer,
+}
 
 const SCROLL_ROUNDING_PX: i32 = 1;
 

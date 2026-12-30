@@ -11,8 +11,8 @@ use wasm_bindgen::JsCast;
 use web_sys::{EventTarget, FocusEvent, HtmlElement, HtmlTextAreaElement, KeyboardEvent, Node};
 
 use super::composer_scroll::{
-    apply_textarea_value_preserving_scroll, install_textarea_sync, is_textarea_focused,
-    resize_textarea_preserving_scroll,
+    ComposerSubmitLayout, apply_textarea_value_preserving_scroll, install_textarea_sync,
+    is_textarea_focused, resize_textarea_preserving_scroll,
 };
 use super::new_chat::ComposerFocusTransition;
 use super::{cancel_animation_frame, schedule_animation_frame};
@@ -1040,13 +1040,6 @@ pub(super) fn insert_newline_in_textarea(el: &HtmlTextAreaElement) -> (String, u
     (next, next_caret_utf16)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ComposerSubmitLayout {
-    IdleSend,
-    RunningStopOnly,
-    RunningQueueAndSteer,
-}
-
 const fn composer_submit_layout(turn_running: bool, has_payload: bool) -> ComposerSubmitLayout {
     if !turn_running {
         ComposerSubmitLayout::IdleSend
@@ -1512,7 +1505,7 @@ fn ComposerLeftBar(
                 disabled=move || sig.deleting_active.get()
                 aria-label="Attach files"
                 title="Attach files"
-                class="group w-8 h-8 max-md:w-9 max-md:h-11 [@media(pointer:coarse)]:min-h-11 md:[@media(pointer:coarse)]:min-w-11 inline-flex items-center justify-center flex-none cursor-pointer disabled:opacity-45 disabled:cursor-default focus-visible:outline-none"
+                class="group w-8 h-8 max-md:w-11 max-md:h-11 [@media(pointer:coarse)]:min-w-11 [@media(pointer:coarse)]:min-h-11 inline-flex items-center justify-center flex-none cursor-pointer disabled:opacity-45 disabled:cursor-default focus-visible:outline-none"
                 on:mousedown=move |event| event.prevent_default()
                 on:click=move |_| {
                     if sig.deleting_active.get_untracked() {
@@ -1595,10 +1588,10 @@ fn DictateButton(
             }
             class=move || match dictation.phase.get() {
                 DictatePhase::Preparing | DictatePhase::Listening | DictatePhase::Finishing => {
-                    "group h-8 max-md:w-9 max-md:h-11 [@media(pointer:coarse)]:min-h-11 md:[@media(pointer:coarse)]:min-w-11 inline-flex items-center justify-center flex-none cursor-pointer disabled:opacity-45 disabled:cursor-default focus-visible:outline-none"
+                    "group h-8 max-md:w-11 max-md:h-11 [@media(pointer:coarse)]:min-w-11 [@media(pointer:coarse)]:min-h-11 inline-flex items-center justify-center flex-none cursor-pointer disabled:opacity-45 disabled:cursor-default focus-visible:outline-none"
                 }
                 DictatePhase::PausedForRestart | DictatePhase::ResumePrompt | DictatePhase::Idle => {
-                    "group w-8 h-8 max-md:w-9 max-md:h-11 [@media(pointer:coarse)]:min-h-11 md:[@media(pointer:coarse)]:min-w-11 inline-flex items-center justify-center flex-none cursor-pointer disabled:opacity-45 disabled:cursor-default focus-visible:outline-none"
+                    "group w-8 h-8 max-md:w-11 max-md:h-11 [@media(pointer:coarse)]:min-w-11 [@media(pointer:coarse)]:min-h-11 inline-flex items-center justify-center flex-none cursor-pointer disabled:opacity-45 disabled:cursor-default focus-visible:outline-none"
                 }
             }
             on:mousedown=move |event| event.prevent_default()
@@ -1904,6 +1897,22 @@ fn send_action_label(readiness: ComposerReadiness) -> &'static str {
     }
 }
 
+fn mobile_queue_action_label(readiness: ComposerReadiness) -> &'static str {
+    if readiness.updating_worktree.get() {
+        "Updating worktree…"
+    } else {
+        readiness.send_block.get().unwrap_or("Queue message")
+    }
+}
+
+fn mobile_steer_action_label(readiness: ComposerReadiness) -> &'static str {
+    if readiness.updating_worktree.get() {
+        "Updating worktree…"
+    } else {
+        readiness.send_block.get().unwrap_or("Steer active turn")
+    }
+}
+
 fn queue_action_label(readiness: ComposerReadiness) -> &'static str {
     if readiness.updating_worktree.get() {
         "Updating worktree…"
@@ -1952,7 +1961,6 @@ fn MobileInputActions(
     let sig = signals.get_value();
     let sending = sig.sending;
     let sending_mode = sig.sending_mode;
-    let shortcut_label = steer_shortcut_label();
 
     view! {
         <Show when=move || submit_layout.get() != ComposerSubmitLayout::RunningStopOnly>
@@ -1963,7 +1971,7 @@ fn MobileInputActions(
                         disabled=move || submit_disabled.get()
                         aria-label=move || send_action_label(readiness)
                         title=move || send_action_label(readiness)
-                        class="group w-9 h-11 inline-flex items-center justify-center flex-none cursor-pointer disabled:cursor-default focus-visible:outline-none"
+                        class="group w-11 h-11 inline-flex items-center justify-center flex-none cursor-pointer disabled:cursor-default focus-visible:outline-none"
                         on:mousedown=move |event| event.prevent_default()
                         on:click=move |_| on_send.run(MessageDeliveryMode::Queue)
                     >
@@ -1985,9 +1993,9 @@ fn MobileInputActions(
                     <button
                         type="button"
                         disabled=move || submit_disabled.get()
-                        aria-label=move || queue_action_label(readiness)
-                        title=move || queue_action_label(readiness)
-                        class="group w-9 h-11 inline-flex items-center justify-center flex-none cursor-pointer disabled:cursor-default focus-visible:outline-none"
+                        aria-label=move || mobile_queue_action_label(readiness)
+                        title=move || mobile_queue_action_label(readiness)
+                        class="group w-11 h-11 inline-flex items-center justify-center flex-none cursor-pointer disabled:cursor-default focus-visible:outline-none"
                         on:mousedown=move |event| event.prevent_default()
                         on:click=move |_| on_send.run(MessageDeliveryMode::Queue)
                     >
@@ -2003,9 +2011,9 @@ fn MobileInputActions(
                     <button
                         type="button"
                         disabled=move || submit_disabled.get()
-                        aria-label=move || steer_action_label(readiness, shortcut_label)
-                        title=move || steer_action_label(readiness, shortcut_label)
-                        class="group w-9 h-11 inline-flex items-center justify-center flex-none cursor-pointer disabled:cursor-default focus-visible:outline-none"
+                        aria-label=move || mobile_steer_action_label(readiness)
+                        title=move || mobile_steer_action_label(readiness)
+                        class="group w-11 h-11 inline-flex items-center justify-center flex-none cursor-pointer disabled:cursor-default focus-visible:outline-none"
                         on:mousedown=move |event| event.prevent_default()
                         on:click=move |_| on_send.run(MessageDeliveryMode::Steer)
                     >
@@ -2116,7 +2124,7 @@ fn ComposerRightBar(
                     disabled=move || stopping.get() || deleting_active.get()
                     aria-label=stop_label
                     title=stop_label
-                    class="group w-8 h-8 max-md:w-9 max-md:h-11 [@media(pointer:coarse)]:min-h-11 md:[@media(pointer:coarse)]:min-w-11 inline-flex items-center justify-center flex-none cursor-pointer disabled:opacity-50 disabled:cursor-default focus-visible:outline-none"
+                    class="group w-8 h-8 max-md:w-11 max-md:h-11 [@media(pointer:coarse)]:min-w-11 [@media(pointer:coarse)]:min-h-11 inline-flex items-center justify-center flex-none cursor-pointer disabled:opacity-50 disabled:cursor-default focus-visible:outline-none"
                     on:click=move |_| on_stop.run(())
                 >
                     <span class="w-8 h-8 rounded-[8px] grid place-items-center bg-active text-text-strong shadow-[inset_0_0_0_1px_var(--border-strong)] group-[:enabled:hover]:bg-danger-bg group-[:enabled:hover]:text-danger-text group-[:enabled:hover]:shadow-[inset_0_0_0_1px_var(--danger-ring)] group-focus-visible:outline-2 group-focus-visible:outline-focus group-focus-visible:outline-offset-2 transition-colors">

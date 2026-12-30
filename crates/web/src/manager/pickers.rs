@@ -281,10 +281,10 @@ pub struct PinnedSameOption {
     pub on_select: Callback<()>,
 }
 
-const DEFAULT_MODEL_PICKER_PLACEMENT: &str = "absolute bottom-[calc(100%+8px)] left-0 max-sm:left-0 max-sm:right-0 max-sm:w-full w-[min(444px,calc(100vw-32px))] max-h-[380px] max-md:max-h-[356px] z-[60]";
+const DEFAULT_MODEL_PICKER_PLACEMENT: &str = "absolute bottom-[calc(100%+8px)] left-0 max-md:left-0 max-md:right-0 max-md:w-full w-[min(444px,calc(100vw-32px))] max-h-[380px] max-md:max-h-[356px] z-[60]";
 const MODEL_PICKER_SURFACE: &str = "flex flex-row overflow-hidden rounded-[16px] bg-glass-sheet backdrop-blur-2xl shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--card-border),0_22px_54px_-18px_var(--shade)] motion-safe:animate-rise";
 
-const DEFAULT_EFFORT_PICKER_PLACEMENT: &str = "absolute bottom-[calc(100%+8px)] left-0 max-md:left-auto max-md:right-0 max-sm:left-0 max-sm:right-0 max-sm:w-full w-[min(296px,calc(100vw-32px))] z-[60]";
+const DEFAULT_EFFORT_PICKER_PLACEMENT: &str = "absolute bottom-[calc(100%+8px)] left-0 max-md:left-0 max-md:right-0 max-md:w-full w-[min(296px,calc(100vw-32px))] z-[60]";
 const EFFORT_PICKER_SURFACE: &str = "flex flex-col overflow-hidden rounded-[14px] bg-glass-sheet backdrop-blur-2xl shadow-[inset_0_1px_0_0_var(--card-specular),inset_0_0_0_1px_var(--card-border),0_22px_54px_-18px_var(--shade)] outline-none motion-safe:animate-rise";
 
 #[derive(Clone, Copy)]

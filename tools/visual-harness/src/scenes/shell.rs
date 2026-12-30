@@ -532,7 +532,6 @@ pub fn base_shell_fixtures(
 pub fn project_stage_fixtures(project_id: &str) -> HarnessResult<Vec<ResponseFixture>> {
     let board = empty_board(project_id);
     let git = clean_git_status();
-    let mutex = beamshift_contracts::ProjectSessionMutexDto::default();
     Ok(vec![
         ResponseFixture::get_json(
             "project.board",
@@ -545,13 +544,6 @@ pub fn project_stage_fixtures(project_id: &str) -> HarnessResult<Vec<ResponseFix
             format!("/api/projects/{project_id}/git/status"),
             FixturePolicy::Repeat,
             &git,
-        )?
-        .with_optional(),
-        ResponseFixture::get_json(
-            "project.sessions_mutex",
-            format!("/api/projects/{project_id}/sessions/mutex"),
-            FixturePolicy::Repeat,
-            &mutex,
         )?
         .with_optional(),
         ResponseFixture::get_json(

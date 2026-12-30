@@ -20,6 +20,7 @@ mod railbar;
 mod rich_copy;
 mod schedules;
 mod session_controls;
+mod skill_injection;
 mod slash_commands;
 mod spine;
 mod spine_chains;

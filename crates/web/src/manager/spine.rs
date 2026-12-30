@@ -29,6 +29,7 @@ use crate::manager::chain_summary::CollapsibleTool;
 use crate::manager::exploration::{
     ActivityChainRow, ExplorationFileScope, StandaloneToolRow, ToolChainRow,
 };
+use crate::manager::skill_injection::SkillInjectionSpineRow;
 use crate::manager::spine_chains::{
     ApprovalOutcome, QuietStep, RawTraceEntry, SpineNode, ThinkingChainRow, ThinkingSpineRow,
     ThinkingStep, group_trace_entries,
@@ -614,9 +615,10 @@ fn spine_node_has_active_indicator(node: &SpineNode) -> bool {
             QuietStep::Thinking(step) => step.streaming,
             QuietStep::Tool(tool) => tool.is_running(),
         }),
-        SpineNode::Approval { .. } | SpineNode::Stopped { .. } | SpineNode::TurnError { .. } => {
-            false
-        }
+        SpineNode::Approval { .. }
+        | SpineNode::Stopped { .. }
+        | SpineNode::TurnError { .. }
+        | SpineNode::SkillInjection { .. } => false,
     }
 }
 
@@ -2052,6 +2054,20 @@ fn SpineRun(
                             />
                         }
                         .into_any(),
+                        SpineNode::SkillInjection {
+                            block_id,
+                            phase,
+                            items,
+                        } => view! {
+                            <SkillInjectionSpineRow
+                                block_id=block_id
+                                phase=phase
+                                items=items
+                                has_next=has_next
+                                expanded=expanded
+                            />
+                        }
+                        .into_any(),
                     }
                 })
                 .collect_view()}
@@ -2569,6 +2585,43 @@ impl TurnBuilder {
         });
     }
 
+    fn push_tool_call(
+        &mut self,
+        block_idx: usize,
+        block: &ManagerBlockDto,
+        index: &BlockOutcomeIndex,
+        liveness: &TurnLivenessWindow,
+    ) {
+        let ManagerBlockPayloadDto::ToolCall {
+            call_id,
+            name,
+            input,
+            presentation,
+            ..
+        } = &block.payload
+        else {
+            return;
+        };
+        self.ensure_key(format!("a-{}", block.id));
+        self.seen_calls.extend(std::iter::once(call_id.clone()));
+        let outcome = index.results_by_block.get(&block.id);
+        let allow_running = liveness.allows_running_tool(block_idx);
+        let tool = build_tool_execution(
+            block.id,
+            call_id,
+            name,
+            input,
+            presentation,
+            outcome,
+            allow_running,
+        );
+        self.trace.push(RawTraceEntry::Tool {
+            tool,
+            started_at_ms: block.created_at,
+            ended_at_ms: outcome.map(|res| res.completed_at_ms),
+        });
+    }
+
     fn push_assistant_block(
         &mut self,
         block_idx: usize,
@@ -2601,31 +2654,8 @@ impl TurnBuilder {
                     measured_duration_ms: None,
                 }));
             }
-            ManagerBlockPayloadDto::ToolCall {
-                call_id,
-                name,
-                input,
-                presentation,
-                ..
-            } => {
-                self.ensure_key(format!("a-{}", block.id));
-                self.seen_calls.extend(std::iter::once(call_id.clone()));
-                let outcome = index.results_by_block.get(&block.id);
-                let allow_running = liveness.allows_running_tool(block_idx);
-                let tool = build_tool_execution(
-                    block.id,
-                    call_id,
-                    name,
-                    input,
-                    presentation,
-                    outcome,
-                    allow_running,
-                );
-                self.trace.push(RawTraceEntry::Tool {
-                    tool,
-                    started_at_ms: block.created_at,
-                    ended_at_ms: outcome.map(|res| res.completed_at_ms),
-                });
+            ManagerBlockPayloadDto::ToolCall { .. } => {
+                self.push_tool_call(block_idx, block, index, liveness);
             }
             ManagerBlockPayloadDto::ApprovalRequest { target, reason, .. } => {
                 self.ensure_key(format!("a-{}", block.id));
@@ -2655,6 +2685,14 @@ impl TurnBuilder {
             ManagerBlockPayloadDto::CommandOutput { content, is_error } => {
                 self.push_command_output(block.id, content, *is_error);
             }
+            ManagerBlockPayloadDto::SkillInjection { phase, items } => {
+                self.ensure_key(format!("a-{}", block.id));
+                self.trace.push(RawTraceEntry::SkillInjection {
+                    block_id: block.id,
+                    phase: *phase,
+                    items: items.clone(),
+                });
+            }
             ManagerBlockPayloadDto::Text { .. }
             | ManagerBlockPayloadDto::Attachment { .. }
             | ManagerBlockPayloadDto::ToolResult { .. }
@@ -2669,7 +2707,6 @@ impl TurnBuilder {
             | ManagerBlockPayloadDto::SubagentNotification { .. }
             | ManagerBlockPayloadDto::SlashCommand { .. }
             | ManagerBlockPayloadDto::SystemPrompt { .. }
-            | ManagerBlockPayloadDto::SkillInjection { .. }
             | ManagerBlockPayloadDto::Unknown => {}
         }
     }
@@ -5358,5 +5395,214 @@ mod tests {
             ]),
             None
         );
+    }
+
+    #[test]
+    fn skill_injection_blocks_stay_chronological_without_splitting_turns_and_hide_system_prompt()
+    -> Result<(), &'static str> {
+        use beamshift_contracts::{
+            ManagerInjectedContextItemDto, ManagerInjectedItemKind, ManagerSkillInjectionPhase,
+        };
+
+        let skill_item = ManagerInjectedContextItemDto {
+            id: String::from("writing-rust"),
+            title: String::from("Writing Rust"),
+            kind: ManagerInjectedItemKind::Skill,
+            content: String::from("Prefer iterators."),
+        };
+        let guidance_item = ManagerInjectedContextItemDto {
+            id: String::from("gemini-neon"),
+            title: String::from("gemini-neon"),
+            kind: ManagerInjectedItemKind::ModelGuidance,
+            content: String::from("Keep edits focused."),
+        };
+
+        let blocks = vec![
+            ManagerBlockDto {
+                id: 1,
+                created_at: 1,
+                payload: ManagerBlockPayloadDto::SystemPrompt {
+                    content: String::from("Base manager instructions"),
+                },
+            },
+            ManagerBlockDto {
+                id: 2,
+                created_at: 2,
+                payload: ManagerBlockPayloadDto::SkillInjection {
+                    phase: ManagerSkillInjectionPhase::SessionStart,
+                    items: vec![skill_item.clone()],
+                },
+            },
+            ManagerBlockDto {
+                id: 3,
+                created_at: 3,
+                payload: ManagerBlockPayloadDto::Text {
+                    role: ManagerRole::User,
+                    content: String::from("Implement feature"),
+                    queued_from: None,
+                },
+            },
+            ManagerBlockDto {
+                id: 4,
+                created_at: 4,
+                payload: ManagerBlockPayloadDto::SkillInjection {
+                    phase: ManagerSkillInjectionPhase::TurnAddendum,
+                    items: vec![guidance_item.clone()],
+                },
+            },
+            ManagerBlockDto {
+                id: 5,
+                created_at: 5,
+                payload: ManagerBlockPayloadDto::Thinking {
+                    content: String::from("Planning changes"),
+                },
+            },
+            ManagerBlockDto {
+                id: 6,
+                created_at: 6,
+                payload: ManagerBlockPayloadDto::Text {
+                    role: ManagerRole::Assistant,
+                    content: String::from("Done."),
+                    queued_from: None,
+                },
+            },
+        ];
+
+        let turns = build_turns_with_running(&blocks, &[], false);
+        let [
+            TurnItem::Assistant {
+                segments: session_segments,
+                ..
+            },
+            TurnItem::User {
+                block_id: 3,
+                content: user_content,
+                ..
+            },
+            TurnItem::Assistant {
+                segments: reply_segments,
+                ..
+            },
+        ] = turns.as_slice()
+        else {
+            return Err("expected session injection, user turn, and single assistant reply turn");
+        };
+        assert_eq!(user_content, "Implement feature");
+        let [AssistantSegment::Spine(session_nodes)] = session_segments.as_slice() else {
+            return Err("expected session-start spine segment");
+        };
+        assert!(matches!(
+            session_nodes.as_slice(),
+            [SpineNode::SkillInjection {
+                block_id: 2,
+                phase: ManagerSkillInjectionPhase::SessionStart,
+                items,
+            }] if items == &[skill_item]
+        ));
+
+        let [
+            AssistantSegment::Spine(reply_nodes),
+            AssistantSegment::Prose {
+                content: reply_text,
+                streaming: false,
+            },
+        ] = reply_segments.as_slice()
+        else {
+            return Err("expected single spine followed by prose in assistant turn");
+        };
+        assert_eq!(reply_text, "Done.");
+        assert!(matches!(
+            reply_nodes.as_slice(),
+            [
+                SpineNode::SkillInjection {
+                    block_id: 4,
+                    phase: ManagerSkillInjectionPhase::TurnAddendum,
+                    items,
+                },
+                SpineNode::Thinking(step),
+            ] if items == &[guidance_item] && step.content == "Planning changes"
+        ));
+
+        let subagent_blocks = vec![
+            ManagerBlockDto {
+                id: 10,
+                created_at: 10,
+                payload: ManagerBlockPayloadDto::SystemPrompt {
+                    content: String::from("Subagent base prompt"),
+                },
+            },
+            ManagerBlockDto {
+                id: 11,
+                created_at: 11,
+                payload: ManagerBlockPayloadDto::SkillInjection {
+                    phase: ManagerSkillInjectionPhase::SubagentStart,
+                    items: vec![ManagerInjectedContextItemDto {
+                        id: String::from("review-protocol"),
+                        title: String::from("Review Protocol"),
+                        kind: ManagerInjectedItemKind::ReviewProtocol,
+                        content: String::from("Verify on real code."),
+                    }],
+                },
+            },
+            ManagerBlockDto {
+                id: 12,
+                created_at: 12,
+                payload: ManagerBlockPayloadDto::ToolCall {
+                    call_id: String::from("c-sub"),
+                    name: String::from("read_file"),
+                    input: String::from(r#"{"Path":"src/lib.rs"}"#),
+                    interactive: false,
+                    presentation: presentation(ManagerToolKind::FileRead, "lib.rs", "lib.rs"),
+                },
+            },
+            ManagerBlockDto {
+                id: 13,
+                created_at: 13,
+                payload: ManagerBlockPayloadDto::ToolResult {
+                    call_id: String::from("c-sub"),
+                    source_block_id: 12,
+                    content: String::from("fn main() {}"),
+                    render_version: 1,
+                    task_id: None,
+                    draft_path: None,
+                    status_label: None,
+                    description: None,
+                    quotes: Vec::new(),
+                },
+            },
+            ManagerBlockDto {
+                id: 14,
+                created_at: 14,
+                payload: ManagerBlockPayloadDto::Text {
+                    role: ManagerRole::Assistant,
+                    content: String::from("Reviewed."),
+                    queued_from: None,
+                },
+            },
+        ];
+        let subagent_turns = build_turns_with_running(&subagent_blocks, &[], false);
+        let [TurnItem::Assistant { segments, .. }] = subagent_turns.as_slice() else {
+            return Err("expected single assistant turn for subagent transcript");
+        };
+        let [
+            AssistantSegment::Spine(sub_nodes),
+            AssistantSegment::Prose { content, .. },
+        ] = segments.as_slice()
+        else {
+            return Err("expected spine then prose in subagent transcript");
+        };
+        assert_eq!(content, "Reviewed.");
+        assert!(matches!(
+            sub_nodes.as_slice(),
+            [
+                SpineNode::SkillInjection {
+                    block_id: 11,
+                    phase: ManagerSkillInjectionPhase::SubagentStart,
+                    ..
+                },
+                SpineNode::Tool(_),
+            ]
+        ));
+        Ok(())
     }
 }

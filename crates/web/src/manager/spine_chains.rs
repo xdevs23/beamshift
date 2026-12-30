@@ -2,7 +2,10 @@
 
 use std::collections::HashSet;
 
-use beamshift_contracts::{ManagerApprovalDecisionKind, ManagerToolKind, first_non_empty_line};
+use beamshift_contracts::{
+    ManagerApprovalDecisionKind, ManagerInjectedContextItemDto, ManagerSkillInjectionPhase,
+    ManagerToolKind, first_non_empty_line,
+};
 use leptos::prelude::*;
 
 use crate::icons::{IconBrain, IconChevronRight};
@@ -67,6 +70,11 @@ pub(super) enum RawTraceEntry {
         block_id: i64,
         message: String,
     },
+    SkillInjection {
+        block_id: i64,
+        phase: ManagerSkillInjectionPhase,
+        items: Vec<ManagerInjectedContextItemDto>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +106,11 @@ pub(super) enum SpineNode {
     TurnError {
         block_id: i64,
         message: String,
+    },
+    SkillInjection {
+        block_id: i64,
+        phase: ManagerSkillInjectionPhase,
+        items: Vec<ManagerInjectedContextItemDto>,
     },
 }
 
@@ -275,6 +288,18 @@ pub(super) fn group_trace_entries(entries: Vec<RawTraceEntry>) -> Vec<SpineNode>
             RawTraceEntry::TurnError { block_id, message } => {
                 flush_quiet_run(&mut quiet, &mut nodes);
                 nodes.push(SpineNode::TurnError { block_id, message });
+            }
+            RawTraceEntry::SkillInjection {
+                block_id,
+                phase,
+                items,
+            } => {
+                flush_quiet_run(&mut quiet, &mut nodes);
+                nodes.push(SpineNode::SkillInjection {
+                    block_id,
+                    phase,
+                    items,
+                });
             }
         }
     }

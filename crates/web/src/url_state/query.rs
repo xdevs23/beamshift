@@ -736,6 +736,7 @@ fn encode_expand_key(key: &ExpandKey) -> String {
         ExpandKey::Tool(tool) => format!("T:{}", encode_tool_stable_id(tool)),
         ExpandKey::SchemaBatch(tool) => format!("S:{}", encode_tool_stable_id(tool)),
         ExpandKey::MilestoneRaw(tool) => format!("M:{}", encode_tool_stable_id(tool)),
+        ExpandKey::SkillInjection(block_id) => format!("I:{block_id}"),
     }
 }
 
@@ -754,6 +755,9 @@ fn parse_expand_key(raw: &str) -> Option<ExpandKey> {
     }
     if let Some(rest) = raw.strip_prefix("M:") {
         return parse_tool_stable_id(rest).map(ExpandKey::MilestoneRaw);
+    }
+    if let Some(rest) = raw.strip_prefix("I:") {
+        return rest.parse::<i64>().ok().map(ExpandKey::SkillInjection);
     }
     None
 }

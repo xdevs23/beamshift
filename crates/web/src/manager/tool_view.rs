@@ -50,6 +50,7 @@ pub enum ExpandKey {
     Tool(ToolStableId),
     SchemaBatch(ToolStableId),
     MilestoneRaw(ToolStableId),
+    SkillInjection(i64),
 }
 
 pub fn toggle_expand_set(set: &mut HashSet<ExpandKey>, key: &ExpandKey) {

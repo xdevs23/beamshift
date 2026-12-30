@@ -7,8 +7,9 @@ use std::str::FromStr;
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::ledger::{
     ApprovalDecisionKind, Block, BlockId, BlockKind, BlockPayload, ConversationId,
-    ConversationKind, ConversationSummary, GateOutcome, ReasoningEffort, RenderVersion, Role,
-    StoredConversationConfig, TitleSource,
+    ConversationKind, ConversationSummary, GateOutcome, InjectedContextItem, InjectedItemKind,
+    ReasoningEffort, RenderVersion, Role, SkillInjectionPhase, StoredConversationConfig,
+    TitleSource,
 };
 use beamshift_core::project::ProjectId;
 use beamshift_core::schedule::ScheduleId;
@@ -48,6 +49,8 @@ const fn reader_for_kind(kind: BlockKind) -> ContentReader {
         BlockKind::Title => read_titles,
         BlockKind::SlashCommand => read_slash_commands,
         BlockKind::CommandOutput => read_command_outputs,
+        BlockKind::SystemPrompt => read_system_prompts,
+        BlockKind::SkillInjection => read_skill_injections,
     }
 }
 
@@ -108,7 +111,7 @@ const SUMMARY_BASE_SQL: &str = "SELECT
                  FROM conversation_blocks AS cb
                  JOIN blocks AS b ON b.id = cb.block_id
                  WHERE cb.conversation_id = conv.id
-                   AND b.block_type <> ?3),
+                   AND b.block_type NOT IN (?3, ?4, ?5)),
                 conv.created_at
             )
         ) AS last_activity_at,
@@ -131,7 +134,7 @@ const SCRATCH_SUMMARY_BASE_SQL: &str = "SELECT
                  FROM conversation_blocks AS cb
                  JOIN blocks AS b ON b.id = cb.block_id
                  WHERE cb.conversation_id = conv.id
-                   AND b.block_type <> ?2),
+                   AND b.block_type NOT IN (?2, ?3, ?4)),
                 conv.created_at
             )
         ) AS last_activity_at,
@@ -273,12 +276,20 @@ pub fn read_conversation_summaries(
 ) -> Result<Vec<ConversationSummary>, StoreError> {
     let kind_spelling = kind.spelling();
     let title_kind = BlockKind::Title.spelling();
+    let system_prompt_kind = BlockKind::SystemPrompt.spelling();
+    let skill_injection_kind = BlockKind::SkillInjection.spelling();
 
     let rows = query_rows(
         connection,
         "list conversation summaries",
         SUMMARY_BASE_SQL,
-        params![project_id.as_str(), kind_spelling, title_kind],
+        params![
+            project_id.as_str(),
+            kind_spelling,
+            title_kind,
+            system_prompt_kind,
+            skill_injection_kind
+        ],
         |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -297,12 +308,19 @@ pub fn read_scratch_conversation_summaries(
 ) -> Result<Vec<(ConversationSummary, ScratchSession)>, StoreError> {
     let kind_spelling = ConversationKind::Scratch.spelling();
     let title_kind = BlockKind::Title.spelling();
+    let system_prompt_kind = BlockKind::SystemPrompt.spelling();
+    let skill_injection_kind = BlockKind::SkillInjection.spelling();
 
     let raw_rows = query_rows(
         connection,
         "list scratch conversation summaries",
         SCRATCH_SUMMARY_BASE_SQL,
-        params![kind_spelling, title_kind],
+        params![
+            kind_spelling,
+            title_kind,
+            system_prompt_kind,
+            skill_injection_kind
+        ],
         |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -1342,4 +1360,87 @@ fn read_command_outputs(
             ))
         },
     )
+}
+
+fn read_system_prompts(
+    connection: &Connection,
+    conversation_id: ConversationId,
+    min_block_id: i64,
+    max_block_id: i64,
+) -> Result<Vec<StoredContent>, StoreError> {
+    query_rows(
+        connection,
+        "read system prompt blocks",
+        "SELECT c.block_id, c.content
+         FROM block_system_prompt AS c
+         JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
+         WHERE cb.conversation_id = ?1 AND cb.block_id >= ?2 AND cb.block_id <= ?3;",
+        params![conversation_id.as_i64(), min_block_id, max_block_id],
+        |row| {
+            Ok((
+                row.get(0)?,
+                BlockPayload::SystemPrompt {
+                    content: row.get(1)?,
+                },
+            ))
+        },
+    )
+}
+
+fn read_skill_injections(
+    connection: &Connection,
+    conversation_id: ConversationId,
+    min_block_id: i64,
+    max_block_id: i64,
+) -> Result<Vec<StoredContent>, StoreError> {
+    let item_rows = query_rows(
+        connection,
+        "read skill injection items",
+        "SELECT c.block_id, c.item_id, c.title, c.kind, c.content
+         FROM block_skill_injection_items AS c
+         JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
+         WHERE cb.conversation_id = ?1 AND cb.block_id >= ?2 AND cb.block_id <= ?3
+         ORDER BY c.block_id ASC, c.item_order ASC;",
+        params![conversation_id.as_i64(), min_block_id, max_block_id],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        },
+    )?;
+    let mut items_by_block: HashMap<i64, Vec<InjectedContextItem>> = HashMap::new();
+    for (block_id, id, title, raw_kind, content) in item_rows {
+        let kind = InjectedItemKind::parse_stored(&raw_kind)?;
+        items_by_block
+            .entry(block_id)
+            .or_default()
+            .push(InjectedContextItem {
+                id,
+                title,
+                kind,
+                content,
+            });
+    }
+
+    query_rows(
+        connection,
+        "read skill injection blocks",
+        "SELECT c.block_id, c.phase
+         FROM block_skill_injection AS c
+         JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
+         WHERE cb.conversation_id = ?1 AND cb.block_id >= ?2 AND cb.block_id <= ?3;",
+        params![conversation_id.as_i64(), min_block_id, max_block_id],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+    )?
+    .into_iter()
+    .map(|(id, raw_phase)| {
+        let phase = SkillInjectionPhase::parse_stored(&raw_phase)?;
+        let items = items_by_block.remove(&id).unwrap_or_default();
+        Ok((id, BlockPayload::SkillInjection { phase, items }))
+    })
+    .collect()
 }

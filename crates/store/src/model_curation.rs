@@ -581,7 +581,7 @@ mod tests {
         }
 
         let store = SqliteStore::open(&dir.path)?;
-        assert_eq!(store.status()?.schema_version, SchemaVersion::new(55));
+        assert_eq!(store.status()?.schema_version, SchemaVersion::new(56));
         let config = store.get_model_curation_config()?;
         assert!(!config.enforce_allowlist);
         assert!(config.entries.is_empty());

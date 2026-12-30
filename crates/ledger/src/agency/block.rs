@@ -74,7 +74,9 @@ impl Agency for Block {
                 kind: StatusKind::Compacted { .. } | StatusKind::ScratchFolderRecreated { .. },
             }
             | BlockPayload::ConversationConfig { .. }
-            | BlockPayload::Title { .. } => None,
+            | BlockPayload::Title { .. }
+            | BlockPayload::SystemPrompt { .. }
+            | BlockPayload::SkillInjection { .. } => None,
         }
     }
 
@@ -96,6 +98,8 @@ impl Agency for Block {
                 }
                 | BlockPayload::ConversationConfig { .. }
                 | BlockPayload::Title { .. }
+                | BlockPayload::SystemPrompt { .. }
+                | BlockPayload::SkillInjection { .. }
         )
     }
 
@@ -1193,5 +1197,162 @@ mod tests {
             QueuedState::Deliverable(records)
                 if records.len() == 1 && records[0].block_id == BlockId::new(3)
         ));
+    }
+
+    #[test]
+    fn system_prompt_and_skill_injection_are_frontier_transparent_and_preserve_model_turns() {
+        use beamshift_core::ledger::{InjectedContextItem, InjectedItemKind, SkillInjectionPhase};
+        use beamshift_core::subagent::{SubagentId, SubagentStatus};
+
+        use crate::agency::CursorStep;
+
+        let system_prompt = Block {
+            id: BlockId::new(1),
+            created_at: 1,
+            frontend_visible: false,
+            payload: BlockPayload::SystemPrompt {
+                content: String::from("You are the session manager."),
+            },
+        };
+        let user = make_block(
+            2,
+            BlockPayload::Text {
+                role: Role::User,
+                content: String::from("implement feature"),
+                queued_from: None,
+            },
+        );
+        let skill_injection = make_block(
+            3,
+            BlockPayload::SkillInjection {
+                phase: SkillInjectionPhase::SessionStart,
+                items: vec![InjectedContextItem {
+                    id: String::from("writing-rust"),
+                    title: String::from("Writing Rust"),
+                    kind: InjectedItemKind::Skill,
+                    content: String::from("Prefer iterators."),
+                }],
+            },
+        );
+        let user_blocks = vec![system_prompt.clone(), user, skill_injection.clone()];
+        let user_conv = make_conversation(3);
+
+        for block in [&system_prompt, &skill_injection] {
+            assert!(block.frontier_transparent());
+            assert_eq!(block.awaiting(&user_blocks), None);
+            assert_eq!(block.step(&user_blocks), CursorStep::Done);
+            assert_eq!(block.redispatch_target(&user_blocks), None);
+            assert_eq!(block.fulfilled_block_id(), None);
+            assert_eq!(block.resolves_queued_record(), None);
+        }
+
+        let user_plan = ratchet::evaluate(&user_conv, &user_blocks);
+        assert_eq!(
+            user_plan.position,
+            CursorPosition::AtTail {
+                frontier: Some(Awaiting::Model),
+            }
+        );
+        assert!(user_plan.fires_model_turn());
+        assert!(!send_admissible(&user_conv, &user_blocks));
+
+        let subagent_blocks = vec![
+            system_prompt,
+            make_block(
+                2,
+                BlockPayload::SubagentNotification {
+                    subagent_id: Some(SubagentId::new(11)),
+                    role: String::from("reviewer"),
+                    status: SubagentStatus::Completed,
+                    summary: String::from("No blockers."),
+                    notified_at: 1_765_830_000_000,
+                },
+            ),
+            make_block(
+                3,
+                BlockPayload::SkillInjection {
+                    phase: SkillInjectionPhase::TurnAddendum,
+                    items: vec![InjectedContextItem {
+                        id: String::from("verifying-work"),
+                        title: String::from("Verifying Work"),
+                        kind: InjectedItemKind::Skill,
+                        content: String::from("Run real checks."),
+                    }],
+                },
+            ),
+        ];
+        let subagent_conv = make_conversation(3);
+        let subagent_plan = ratchet::evaluate(&subagent_conv, &subagent_blocks);
+        assert_eq!(
+            subagent_plan.position,
+            CursorPosition::AtTail {
+                frontier: Some(Awaiting::Model),
+            }
+        );
+        assert!(subagent_plan.fires_model_turn());
+        assert!(!send_admissible(&subagent_conv, &subagent_blocks));
+    }
+
+    #[test]
+    fn system_prompt_and_skill_injection_never_resume_unresumed_interrupt() {
+        use beamshift_core::ledger::{InjectedContextItem, InjectedItemKind, SkillInjectionPhase};
+
+        let stopped_blocks = vec![
+            Block {
+                id: BlockId::new(1),
+                created_at: 1,
+                frontend_visible: false,
+                payload: BlockPayload::SystemPrompt {
+                    content: String::from("You are the session manager."),
+                },
+            },
+            make_block(
+                2,
+                BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("start"),
+                    queued_from: None,
+                },
+            ),
+            make_block(
+                3,
+                BlockPayload::Status {
+                    kind: StatusKind::Interrupted { detail: None },
+                },
+            ),
+            make_block(
+                4,
+                BlockPayload::SystemPrompt {
+                    content: String::from("late ignored system prompt"),
+                },
+            ),
+            make_block(
+                5,
+                BlockPayload::SkillInjection {
+                    phase: SkillInjectionPhase::ModelGuidance,
+                    items: vec![InjectedContextItem {
+                        id: String::from("gemini-neon"),
+                        title: String::from("gemini-neon"),
+                        kind: InjectedItemKind::ModelGuidance,
+                        content: String::from("Be concise."),
+                    }],
+                },
+            ),
+        ];
+        let stopped_conv = make_conversation(5);
+        assert_eq!(
+            unresumed_interrupt(&stopped_conv, &stopped_blocks),
+            Some(BlockId::new(3))
+        );
+        assert!(queued_state(&stopped_conv, &stopped_blocks).is_parked_by_stop());
+        let stopped_plan = ratchet::evaluate(&stopped_conv, &stopped_blocks);
+        assert_eq!(
+            stopped_plan.position,
+            CursorPosition::AtTail {
+                frontier: Some(Awaiting::User),
+            }
+        );
+        assert!(!stopped_plan.fires_model_turn());
+        assert!(!send_admissible(&stopped_conv, &stopped_blocks));
     }
 }

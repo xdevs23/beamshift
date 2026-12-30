@@ -2471,4 +2471,26 @@ pub const MIGRATIONS: &[Migration] = &[
         ) STRICT;",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(56),
+        name: "create_system_prompt_and_skill_injection_blocks",
+        sql: "CREATE TABLE block_system_prompt (
+            block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+            content TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE block_skill_injection (
+            block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+            phase TEXT NOT NULL CHECK (phase IN ('session_start', 'turn_addendum', 'model_guidance', 'subagent_start'))
+        ) STRICT;
+        CREATE TABLE block_skill_injection_items (
+            block_id INTEGER NOT NULL REFERENCES block_skill_injection(block_id) ON DELETE CASCADE,
+            item_order INTEGER NOT NULL CHECK (item_order >= 0),
+            item_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK (kind IN ('skill', 'model_guidance', 'review_protocol', 'review_lens')),
+            content TEXT NOT NULL,
+            PRIMARY KEY (block_id, item_order)
+        ) STRICT;",
+        disables_foreign_keys: false,
+    },
 ];

@@ -5,6 +5,7 @@ pub mod access_links;
 pub mod build_info;
 pub mod component_rollout;
 pub mod control;
+pub mod ledger_projection;
 pub mod private_files;
 pub mod server_urls;
 pub mod tls;

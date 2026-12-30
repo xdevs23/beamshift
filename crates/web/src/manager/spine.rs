@@ -2668,6 +2668,8 @@ impl TurnBuilder {
             | ManagerBlockPayloadDto::BoardNotification { .. }
             | ManagerBlockPayloadDto::SubagentNotification { .. }
             | ManagerBlockPayloadDto::SlashCommand { .. }
+            | ManagerBlockPayloadDto::SystemPrompt { .. }
+            | ManagerBlockPayloadDto::SkillInjection { .. }
             | ManagerBlockPayloadDto::Unknown => {}
         }
     }

@@ -46,6 +46,8 @@ pub const fn classify_block_turn_role(payload: &ManagerBlockPayloadDto) -> Block
         | ManagerBlockPayloadDto::TurnError { .. }
         | ManagerBlockPayloadDto::TurnRetry { .. }
         | ManagerBlockPayloadDto::CommandOutput { .. }
+        | ManagerBlockPayloadDto::SystemPrompt { .. }
+        | ManagerBlockPayloadDto::SkillInjection { .. }
         | ManagerBlockPayloadDto::Unknown => BlockTurnRole::AssistantContinuation,
     }
 }
@@ -445,6 +447,13 @@ mod tests {
             ManagerBlockPayloadDto::CommandOutput {
                 content: String::from("out"),
                 is_error: false,
+            },
+            ManagerBlockPayloadDto::SystemPrompt {
+                content: String::from("base"),
+            },
+            ManagerBlockPayloadDto::SkillInjection {
+                phase: crate::manager::ManagerSkillInjectionPhase::SessionStart,
+                items: Vec::new(),
             },
             ManagerBlockPayloadDto::Unknown,
         ];

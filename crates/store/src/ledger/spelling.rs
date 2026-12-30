@@ -3,7 +3,8 @@
 use beamshift_core::HarnessId;
 use beamshift_core::ledger::{
     ApprovalDecisionKind, BlockKind, CompactionCause, ConversationKind, GateOutcome,
-    ReasoningEffort, Role, StandingMode, StatusKind, TitleSource,
+    InjectedItemKind, ReasoningEffort, Role, SkillInjectionPhase, StandingMode, StatusKind,
+    TitleSource,
 };
 
 use crate::ledger::LedgerError;
@@ -50,6 +51,8 @@ impl StoredSpelling for BlockKind {
         Self::Title,
         Self::SlashCommand,
         Self::CommandOutput,
+        Self::SystemPrompt,
+        Self::SkillInjection,
     ];
 
     fn spelling(self) -> &'static str {
@@ -75,6 +78,8 @@ impl StoredSpelling for BlockKind {
             Self::Title => "title",
             Self::SlashCommand => "slash_command",
             Self::CommandOutput => "command_output",
+            Self::SystemPrompt => "system_prompt",
+            Self::SkillInjection => "skill_injection",
         }
     }
 }
@@ -242,6 +247,24 @@ impl StoredSpelling for ConversationKind {
 
 impl StoredSpelling for TitleSource {
     const COLUMN: &'static str = "block_title.source";
+    const ALL: &'static [Self] = Self::ALL;
+
+    fn spelling(self) -> &'static str {
+        self.as_str()
+    }
+}
+
+impl StoredSpelling for SkillInjectionPhase {
+    const COLUMN: &'static str = "block_skill_injection.phase";
+    const ALL: &'static [Self] = Self::ALL;
+
+    fn spelling(self) -> &'static str {
+        self.as_str()
+    }
+}
+
+impl StoredSpelling for InjectedItemKind {
+    const COLUMN: &'static str = "block_skill_injection_items.kind";
     const ALL: &'static [Self] = Self::ALL;
 
     fn spelling(self) -> &'static str {

@@ -125,6 +125,7 @@ impl SchedulesApiError {
             | LedgerError::InvalidSizeBytes { .. }
             | LedgerError::SizeBytesOverflow { .. }
             | LedgerError::AttachmentPositionOverflow { .. }
+            | LedgerError::SkillInjectionItemOrderOverflow { .. }
             | LedgerError::MissingBlockContent { .. }
             | LedgerError::ForwardBatchReference { .. }
             | LedgerError::ReferenceOutsideConversation { .. }

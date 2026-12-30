@@ -63,6 +63,36 @@ pub enum ManagerApprovalDecisionKind {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagerSkillInjectionPhase {
+    SessionStart,
+    TurnAddendum,
+    ModelGuidance,
+    SubagentStart,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagerInjectedItemKind {
+    Skill,
+    ModelGuidance,
+    ReviewProtocol,
+    ReviewLens,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ManagerInjectedContextItemDto {
+    pub id: String,
+    pub title: String,
+    pub kind: ManagerInjectedItemKind,
+    pub content: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ManagerStreamKind {
@@ -560,6 +590,13 @@ pub enum ManagerBlockPayloadDto {
     CommandOutput {
         content: String,
         is_error: bool,
+    },
+    SystemPrompt {
+        content: String,
+    },
+    SkillInjection {
+        phase: ManagerSkillInjectionPhase,
+        items: Vec<ManagerInjectedContextItemDto>,
     },
     #[serde(other)]
     Unknown,
@@ -1170,8 +1207,9 @@ mod tests {
     use super::{
         CUSTOM_MODEL_DEFAULT_EFFORT, CUSTOM_MODEL_FALLBACK_EFFORTS, MAX_CONVERSATION_TITLE_CHARS,
         MAX_CUSTOM_MODEL_SLUG_LEN, ManagerBlockPayloadDto, ManagerConversationDto,
-        ManagerConversationResponse, ManagerOwningVmDto, ManagerOwningVmState,
-        ManagerRecoveryTargetKind, ManagerTurnRecoveryDto, MessageDeliveryMode,
+        ManagerConversationResponse, ManagerInjectedContextItemDto, ManagerInjectedItemKind,
+        ManagerOwningVmDto, ManagerOwningVmState, ManagerRecoveryTargetKind,
+        ManagerSkillInjectionPhase, ManagerTurnRecoveryDto, MessageDeliveryMode,
         ReasoningEffortLevel, RecoverManagerTurnMode, RecoverManagerTurnRequest,
         RecoverManagerTurnResponse, RegenerateManagerTitleResponse,
         RenameManagerConversationRequest, RenameManagerConversationResponse,
@@ -1572,5 +1610,62 @@ mod tests {
             "Spawning researcher"
         );
         assert_eq!(super::progressive_tool_label("cargo test"), "cargo test");
+    }
+
+    #[test]
+    fn system_prompt_and_skill_injection_dtos_round_trip_and_handle_unknown_variants()
+    -> Result<(), serde_json::Error> {
+        let sys_block = ManagerBlockPayloadDto::SystemPrompt {
+            content: String::from("You are the session manager."),
+        };
+        let encoded_sys = serde_json::to_string(&sys_block)?;
+        assert!(encoded_sys.contains(r#""type":"system_prompt""#));
+        let decoded_sys: ManagerBlockPayloadDto = serde_json::from_str(&encoded_sys)?;
+        assert_eq!(decoded_sys, sys_block);
+
+        let inj_block = ManagerBlockPayloadDto::SkillInjection {
+            phase: ManagerSkillInjectionPhase::SubagentStart,
+            items: vec![
+                ManagerInjectedContextItemDto {
+                    id: String::from("review-protocol"),
+                    title: String::from("Review Protocol"),
+                    kind: ManagerInjectedItemKind::ReviewProtocol,
+                    content: String::from("Verify claims on real code."),
+                },
+                ManagerInjectedContextItemDto {
+                    id: String::from("architecture-correctness"),
+                    title: String::from("Architecture & Correctness"),
+                    kind: ManagerInjectedItemKind::ReviewLens,
+                    content: String::from("Check layer boundaries."),
+                },
+                ManagerInjectedContextItemDto {
+                    id: String::from("writing-rust"),
+                    title: String::from("Writing Rust"),
+                    kind: ManagerInjectedItemKind::Skill,
+                    content: String::from("Prefer iterators."),
+                },
+                ManagerInjectedContextItemDto {
+                    id: String::from("gemini-neon"),
+                    title: String::from("gemini-neon"),
+                    kind: ManagerInjectedItemKind::ModelGuidance,
+                    content: String::from("Keep edits concise."),
+                },
+            ],
+        };
+        let encoded_inj = serde_json::to_string(&inj_block)?;
+        assert!(encoded_inj.contains(r#""type":"skill_injection""#));
+        assert!(encoded_inj.contains(r#""phase":"subagent_start""#));
+        assert!(encoded_inj.contains(r#""kind":"review_protocol""#));
+        assert!(encoded_inj.contains(r#""kind":"review_lens""#));
+        assert!(encoded_inj.contains(r#""kind":"skill""#));
+        assert!(encoded_inj.contains(r#""kind":"model_guidance""#));
+        let decoded_inj: ManagerBlockPayloadDto = serde_json::from_str(&encoded_inj)?;
+        assert_eq!(decoded_inj, inj_block);
+
+        let unknown_phase: ManagerSkillInjectionPhase = serde_json::from_str(r#""future_phase""#)?;
+        assert_eq!(unknown_phase, ManagerSkillInjectionPhase::Unknown);
+        let unknown_kind: ManagerInjectedItemKind = serde_json::from_str(r#""future_kind""#)?;
+        assert_eq!(unknown_kind, ManagerInjectedItemKind::Unknown);
+        Ok(())
     }
 }

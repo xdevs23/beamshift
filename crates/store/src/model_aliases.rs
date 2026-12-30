@@ -166,7 +166,7 @@ mod tests {
     -> Result<(), Box<dyn Error>> {
         let dir = TempDirGuard::new("beamshift-model-aliases")?;
         let store = SqliteStore::open(&dir.path)?;
-        assert_eq!(store.status()?.schema_version, SchemaVersion::new(55));
+        assert_eq!(store.status()?.schema_version, SchemaVersion::new(56));
 
         let harness_a = HarnessId::parse("harness-a")?;
         let blocked = store.upsert_harness_model_aliases_if_allowed(

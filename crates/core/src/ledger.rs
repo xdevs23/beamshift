@@ -7,10 +7,11 @@ mod streaming;
 
 pub use block::{
     ApprovalDecisionKind, Awaiting, Block, BlockId, BlockKind, BlockPage, BlockPayload, BlockRef,
-    CompactionCause, GateOutcome, HandoffFoldTarget, IncrementalBlocksPage,
-    MAX_CONVERSATION_TITLE_CHARS, ModelSwitchSeed, NewBlock, ReasoningEffort, RenderVersion, Role,
-    StatusKind, StoredConfigBlock, StoredConversationConfig, StreamableBlockKind, TitleRejection,
-    TitleSource, normalize_auto_conversation_title, normalize_manual_conversation_title,
+    CompactionCause, GateOutcome, HandoffFoldTarget, IncrementalBlocksPage, InjectedContextItem,
+    InjectedItemKind, MAX_CONVERSATION_TITLE_CHARS, ModelSwitchSeed, NewBlock, ReasoningEffort,
+    RenderVersion, Role, SkillInjectionPhase, StatusKind, StoredConfigBlock,
+    StoredConversationConfig, StreamableBlockKind, TitleRejection, TitleSource,
+    normalize_auto_conversation_title, normalize_manual_conversation_title,
 };
 pub use conversation::{
     BoardNotificationAppendOutcome, BoardNotificationCursorUpdate, CasOutcome, Conversation,

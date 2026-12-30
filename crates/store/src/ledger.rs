@@ -3,6 +3,8 @@
 mod block_insert;
 mod block_page;
 mod block_read;
+#[cfg(test)]
+mod context_blocks_tests;
 mod error;
 mod rows;
 mod spelling;

@@ -27,6 +27,9 @@ pub enum LedgerError {
     AttachmentPositionOverflow {
         raw: usize,
     },
+    SkillInjectionItemOrderOverflow {
+        raw: usize,
+    },
     MissingBlockContent {
         block_id: i64,
     },
@@ -89,6 +92,12 @@ impl fmt::Display for LedgerError {
                 write!(
                     formatter,
                     "attachment position {raw} exceeds sqlite i64 range"
+                )
+            }
+            Self::SkillInjectionItemOrderOverflow { raw } => {
+                write!(
+                    formatter,
+                    "skill injection item order {raw} exceeds sqlite i64 range"
                 )
             }
             Self::MissingBlockContent { block_id } => {

@@ -193,6 +193,80 @@ impl fmt::Display for TitleSource {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SkillInjectionPhase {
+    SessionStart,
+    TurnAddendum,
+    ModelGuidance,
+    SubagentStart,
+}
+
+impl SkillInjectionPhase {
+    pub const ALL: &'static [Self] = &[
+        Self::SessionStart,
+        Self::TurnAddendum,
+        Self::ModelGuidance,
+        Self::SubagentStart,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SessionStart => "session_start",
+            Self::TurnAddendum => "turn_addendum",
+            Self::ModelGuidance => "model_guidance",
+            Self::SubagentStart => "subagent_start",
+        }
+    }
+}
+
+impl fmt::Display for SkillInjectionPhase {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum InjectedItemKind {
+    Skill,
+    ModelGuidance,
+    ReviewProtocol,
+    ReviewLens,
+}
+
+impl InjectedItemKind {
+    pub const ALL: &'static [Self] = &[
+        Self::Skill,
+        Self::ModelGuidance,
+        Self::ReviewProtocol,
+        Self::ReviewLens,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Skill => "skill",
+            Self::ModelGuidance => "model_guidance",
+            Self::ReviewProtocol => "review_protocol",
+            Self::ReviewLens => "review_lens",
+        }
+    }
+}
+
+impl fmt::Display for InjectedItemKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct InjectedContextItem {
+    pub id: String,
+    pub title: String,
+    pub kind: InjectedItemKind,
+    pub content: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlockKind {
     Text,
@@ -216,6 +290,8 @@ pub enum BlockKind {
     Title,
     SlashCommand,
     CommandOutput,
+    SystemPrompt,
+    SkillInjection,
 }
 
 impl BlockKind {
@@ -267,7 +343,9 @@ impl StreamableBlockKind {
             | BlockKind::SubagentNotification
             | BlockKind::Title
             | BlockKind::SlashCommand
-            | BlockKind::CommandOutput => None,
+            | BlockKind::CommandOutput
+            | BlockKind::SystemPrompt
+            | BlockKind::SkillInjection => None,
         }
     }
 }
@@ -376,6 +454,13 @@ pub enum BlockPayload<R = BlockId> {
         content: String,
         is_error: bool,
     },
+    SystemPrompt {
+        content: String,
+    },
+    SkillInjection {
+        phase: SkillInjectionPhase,
+        items: Vec<InjectedContextItem>,
+    },
 }
 
 impl<R> BlockPayload<R> {
@@ -403,6 +488,8 @@ impl<R> BlockPayload<R> {
             Self::Title { .. } => BlockKind::Title,
             Self::SlashCommand { .. } => BlockKind::SlashCommand,
             Self::CommandOutput { .. } => BlockKind::CommandOutput,
+            Self::SystemPrompt { .. } => BlockKind::SystemPrompt,
+            Self::SkillInjection { .. } => BlockKind::SkillInjection,
         }
     }
 
@@ -626,6 +713,10 @@ fn map_aux_payload<R, T, E>(
         BlockPayload::CommandOutput { content, is_error } => {
             BlockPayload::CommandOutput { content, is_error }
         }
+        BlockPayload::SystemPrompt { content } => BlockPayload::SystemPrompt { content },
+        BlockPayload::SkillInjection { phase, items } => {
+            BlockPayload::SkillInjection { phase, items }
+        }
         other => other.try_map_refs(resolve)?,
     })
 }
@@ -664,12 +755,73 @@ impl NewBlock {
 
 #[cfg(test)]
 mod tests {
-    use super::TitleSource;
+    use super::{
+        BlockId, BlockKind, BlockPayload, BlockRef, InjectedContextItem, InjectedItemKind,
+        SkillInjectionPhase, StreamableBlockKind, TitleSource,
+    };
 
     #[test]
     fn title_source_formats_closed_set() {
         for source in TitleSource::ALL {
             assert_eq!(source.to_string(), source.as_str());
         }
+    }
+
+    #[test]
+    fn skill_injection_enums_format_closed_sets() {
+        for phase in SkillInjectionPhase::ALL {
+            assert_eq!(phase.to_string(), phase.as_str());
+        }
+        for kind in InjectedItemKind::ALL {
+            assert_eq!(kind.to_string(), kind.as_str());
+        }
+    }
+
+    #[test]
+    fn system_prompt_and_skill_injection_are_non_streamable_non_trigger_and_ref_free() {
+        assert_eq!(
+            StreamableBlockKind::from_block_kind(BlockKind::SystemPrompt),
+            None
+        );
+        assert_eq!(
+            StreamableBlockKind::from_block_kind(BlockKind::SkillInjection),
+            None
+        );
+
+        let sys: BlockPayload<BlockRef> = BlockPayload::SystemPrompt {
+            content: String::from("base role prompt"),
+        };
+        assert_eq!(sys.kind(), BlockKind::SystemPrompt);
+        assert!(!sys.is_turn_trigger());
+        assert_eq!(sys.referenced_block_id(), None);
+        let mapped_sys: Result<BlockPayload<BlockId>, ()> = sys.try_map_refs(|_| Err(()));
+        assert_eq!(
+            mapped_sys,
+            Ok(BlockPayload::SystemPrompt {
+                content: String::from("base role prompt"),
+            })
+        );
+
+        let items = vec![InjectedContextItem {
+            id: String::from("writing-rust"),
+            title: String::from("Writing Rust"),
+            kind: InjectedItemKind::Skill,
+            content: String::from("Use idiomatic Rust."),
+        }];
+        let inj: BlockPayload<BlockRef> = BlockPayload::SkillInjection {
+            phase: SkillInjectionPhase::SessionStart,
+            items: items.clone(),
+        };
+        assert_eq!(inj.kind(), BlockKind::SkillInjection);
+        assert!(!inj.is_turn_trigger());
+        assert_eq!(inj.referenced_block_id(), None);
+        let mapped_inj: Result<BlockPayload<BlockId>, ()> = inj.try_map_refs(|_| Err(()));
+        assert_eq!(
+            mapped_inj,
+            Ok(BlockPayload::SkillInjection {
+                phase: SkillInjectionPhase::SessionStart,
+                items,
+            })
+        );
     }
 }

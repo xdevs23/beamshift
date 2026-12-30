@@ -1453,103 +1453,98 @@ pub(crate) fn format_subagent_notification(
 }
 
 fn format_prior_transcript(blocks: &[Block]) -> String {
-    let mut parts = Vec::new();
-    for block in blocks {
-        if !block.frontend_visible {
-            continue;
-        }
-        match &block.payload {
-            BlockPayload::Text {
-                role: Role::User,
-                content,
-                ..
-            } if !content.trim().is_empty() => {
-                parts.push(format!("User:\n{}", content.trim()));
-            }
-            BlockPayload::Attachment {
-                role: Role::User,
-                attachment,
-                ..
-            } => {
-                parts.push(format!(
-                    "User:\n[Attached file: {} ({}, {} bytes) at {}/{}]",
-                    attachment.display_name,
-                    attachment.media_type,
-                    attachment.size_bytes,
-                    WORKSPACE_ATTACHMENTS_DIR,
-                    attachment.storage_name
-                ));
-            }
-            BlockPayload::Text {
-                role: Role::Assistant,
-                content,
-                ..
-            } if !content.trim().is_empty() => {
-                parts.push(format!("Assistant:\n{}", content.trim()));
-            }
-            BlockPayload::ScheduledWake {
-                schedule_id,
-                label,
-                prompt,
-                fired_at,
-            } => {
-                parts.push(format_scheduled_wake(
-                    *schedule_id,
-                    label.as_deref(),
-                    prompt,
-                    *fired_at,
-                ));
-            }
-            BlockPayload::BoardNotification {
-                from_cursor,
-                to_cursor,
-                event_count,
-                markdown,
-                delivered_at,
-            } => {
-                parts.push(format_board_notification(
-                    *from_cursor,
-                    *to_cursor,
-                    *event_count,
-                    markdown,
-                    *delivered_at,
-                ));
-            }
-            BlockPayload::SubagentNotification {
-                subagent_id,
-                role,
-                status,
-                summary,
-                notified_at,
-            } => {
-                parts.push(format_subagent_notification(
-                    *subagent_id,
-                    role,
-                    *status,
-                    summary,
-                    *notified_at,
-                ));
-            }
-            BlockPayload::SlashCommand { name, args, .. } => {
-                let trimmed_args = args.trim();
-                if trimmed_args.is_empty() {
-                    parts.push(format!("[User ran slash command: /{name}]"));
-                } else {
-                    parts.push(format!("[User ran slash command: /{name} {trimmed_args}]"));
-                }
-            }
-            BlockPayload::CommandOutput { content, is_error } if !content.trim().is_empty() => {
-                let label = if *is_error {
-                    "[Command error]"
-                } else {
-                    "[Command output]"
-                };
-                parts.push(format!("{label}\n{}", content.trim()));
-            }
-            _ => {}
-        }
-    }
+    let parts: Vec<String> = blocks
+        .iter()
+        .filter(|block| block.frontend_visible)
+        .filter_map(format_prior_transcript_block)
+        .collect();
     parts.join("\n\n")
+}
+
+fn format_prior_transcript_block(block: &Block) -> Option<String> {
+    match &block.payload {
+        BlockPayload::Text {
+            role: Role::User,
+            content,
+            ..
+        } if !content.trim().is_empty() => Some(format!("User:\n{}", content.trim())),
+        BlockPayload::Attachment {
+            role: Role::User,
+            attachment,
+            ..
+        } => Some(format!(
+            "User:\n[Attached file: {} ({}, {} bytes) at {}/{}]",
+            attachment.display_name,
+            attachment.media_type,
+            attachment.size_bytes,
+            WORKSPACE_ATTACHMENTS_DIR,
+            attachment.storage_name
+        )),
+        BlockPayload::Text {
+            role: Role::Assistant,
+            content,
+            ..
+        } if !content.trim().is_empty() => Some(format!("Assistant:\n{}", content.trim())),
+        BlockPayload::ScheduledWake {
+            schedule_id,
+            label,
+            prompt,
+            fired_at,
+        } => Some(format_scheduled_wake(
+            *schedule_id,
+            label.as_deref(),
+            prompt,
+            *fired_at,
+        )),
+        BlockPayload::BoardNotification {
+            from_cursor,
+            to_cursor,
+            event_count,
+            markdown,
+            delivered_at,
+        } => Some(format_board_notification(
+            *from_cursor,
+            *to_cursor,
+            *event_count,
+            markdown,
+            *delivered_at,
+        )),
+        BlockPayload::SubagentNotification {
+            subagent_id,
+            role,
+            status,
+            summary,
+            notified_at,
+        } => Some(format_subagent_notification(
+            *subagent_id,
+            role,
+            *status,
+            summary,
+            *notified_at,
+        )),
+        BlockPayload::SlashCommand { name, args, .. } => {
+            let trimmed_args = args.trim();
+            if trimmed_args.is_empty() {
+                Some(format!("[User ran slash command: /{name}]"))
+            } else {
+                Some(format!("[User ran slash command: /{name} {trimmed_args}]"))
+            }
+        }
+        BlockPayload::CommandOutput { content, is_error } if !content.trim().is_empty() => {
+            let label = if *is_error {
+                "[Command error]"
+            } else {
+                "[Command output]"
+            };
+            Some(format!("{label}\n{}", content.trim()))
+        }
+        BlockPayload::SkillInjection { phase, items } => {
+            let rendered = crate::ledger_projection::project_skill_injection_block(*phase, items);
+            let trimmed = rendered.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

@@ -408,6 +408,14 @@ fn ledger_table_scope_sql(table: &str) -> Option<&'static str> {
              WHERE a.rowid = ?1
              LIMIT 1;"
         }
+        "block_skill_injection_items" => {
+            "SELECT c.project_id, c.conversation_kind
+             FROM block_skill_injection_items AS i
+             JOIN conversation_blocks AS cb ON cb.block_id = i.block_id
+             JOIN conversations AS c ON c.id = cb.conversation_id
+             WHERE i.rowid = ?1
+             LIMIT 1;"
+        }
         "blocks" => {
             "SELECT c.project_id, c.conversation_kind
              FROM conversation_blocks AS cb

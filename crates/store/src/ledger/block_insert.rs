@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_core::attachment::StoredAttachment;
-use beamshift_core::ledger::{BlockId, BlockPayload, BlockRef, ConversationId, NewBlock};
+use beamshift_core::ledger::{
+    BlockId, BlockPayload, BlockRef, ConversationId, InjectedContextItem, NewBlock,
+    SkillInjectionPhase,
+};
 use beamshift_core::schedule::ScheduleId;
 use beamshift_core::subagent::SubagentId;
 use rusqlite::{Connection, ErrorCode, ToSql, params};
@@ -158,6 +161,13 @@ const INSERT_SLASH_COMMAND: &str = "INSERT INTO block_slash_command
 const INSERT_COMMAND_OUTPUT: &str = "INSERT INTO block_command_output
     (block_id, content, is_error)
     VALUES (?1, ?2, ?3);";
+const INSERT_SYSTEM_PROMPT: &str = "INSERT INTO block_system_prompt (block_id, content)
+    VALUES (?1, ?2);";
+const INSERT_SKILL_INJECTION: &str = "INSERT INTO block_skill_injection (block_id, phase)
+    VALUES (?1, ?2);";
+const INSERT_SKILL_INJECTION_ITEM: &str = "INSERT INTO block_skill_injection_items
+    (block_id, item_order, item_id, title, kind, content)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6);";
 
 fn insert_content(
     conn: &Connection,
@@ -194,6 +204,12 @@ fn insert_content(
             INSERT_TURN_RETRY,
             &[&id, &for_error_block_id.as_i64()],
         ),
+        BlockPayload::SystemPrompt { content } => {
+            insert_row(conn, INSERT_SYSTEM_PROMPT, &[&id, content])
+        }
+        BlockPayload::SkillInjection { phase, items } => {
+            insert_skill_injection(conn, id, *phase, items)
+        }
         BlockPayload::ConversationConfig { .. }
         | BlockPayload::ScheduledWake { .. }
         | BlockPayload::BoardNotification { .. }
@@ -301,20 +317,7 @@ fn insert_metadata(
         BlockPayload::CommandOutput { content, is_error } => {
             insert_row(conn, INSERT_COMMAND_OUTPUT, &[&id, content, is_error])
         }
-        BlockPayload::Text { .. }
-        | BlockPayload::Attachment { .. }
-        | BlockPayload::Thinking { .. }
-        | BlockPayload::ToolCall { .. }
-        | BlockPayload::ToolResult { .. }
-        | BlockPayload::ToolError { .. }
-        | BlockPayload::GateResponse { .. }
-        | BlockPayload::ApprovalRequest { .. }
-        | BlockPayload::ApprovalDecision { .. }
-        | BlockPayload::QueuedUserMessage { .. }
-        | BlockPayload::QueuedRemoved { .. }
-        | BlockPayload::Status { .. }
-        | BlockPayload::TurnError { .. }
-        | BlockPayload::TurnRetry { .. } => Ok(0),
+        _ => Ok(0),
     }
 }
 
@@ -396,6 +399,39 @@ fn insert_queued_user(
                 operation: "insert queued attachment",
                 expected: 1,
                 actual: att_inserted,
+            });
+        }
+    }
+    Ok(inserted)
+}
+
+fn insert_skill_injection(
+    conn: &Connection,
+    id: i64,
+    phase: SkillInjectionPhase,
+    items: &[InjectedContextItem],
+) -> Result<usize, StoreError> {
+    let inserted = insert_row(conn, INSERT_SKILL_INJECTION, &[&id, &phase.spelling()])?;
+    for (item_order, item) in items.iter().enumerate() {
+        let order = i64::try_from(item_order)
+            .map_err(|_| LedgerError::SkillInjectionItemOrderOverflow { raw: item_order })?;
+        let item_inserted = insert_row(
+            conn,
+            INSERT_SKILL_INJECTION_ITEM,
+            &[
+                &id,
+                &order,
+                &item.id,
+                &item.title,
+                &item.kind.spelling(),
+                &item.content,
+            ],
+        )?;
+        if item_inserted != 1 {
+            return Err(StoreError::UnexpectedRowCount {
+                operation: "insert skill injection item",
+                expected: 1,
+                actual: item_inserted,
             });
         }
     }

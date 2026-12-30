@@ -8,15 +8,16 @@ use std::collections::HashMap;
 use beamshift_contracts::{
     AttachmentBlockDto, HarnessId, ImportedSessionOriginDto, ManagerApprovalDecisionKind,
     ManagerBlockDto, ManagerBlockPayloadDto, ManagerCompactionReason, ManagerConversationDto,
-    ManagerConversationSettingsDto, ManagerQueuedMessageDto, ManagerRole, ManagerStatusKind,
+    ManagerConversationSettingsDto, ManagerInjectedContextItemDto, ManagerInjectedItemKind,
+    ManagerQueuedMessageDto, ManagerRole, ManagerSkillInjectionPhase, ManagerStatusKind,
     ManagerStreamKind, ManagerStreamingTailDto, ManagerSubagentStatus, ScratchSummary,
     is_safe_inline_image,
 };
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::ledger::{
     ApprovalDecisionKind, Block, BlockId, BlockPayload, CompactionCause, Conversation,
-    ConversationId, ConversationSummary, ModelSwitchSeed, Role, StatusKind,
-    StoredConversationConfig, StreamingKind, StreamingTail,
+    ConversationId, ConversationSummary, InjectedContextItem, InjectedItemKind, ModelSwitchSeed,
+    Role, SkillInjectionPhase, StatusKind, StoredConversationConfig, StreamingKind, StreamingTail,
 };
 use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_core::project::ProjectId;
@@ -457,13 +458,9 @@ fn payload_to_dto(
             user_reason,
             system_reason,
             auto,
-        } => ManagerBlockPayloadDto::ApprovalDecision {
-            for_block_id: for_block_id.as_i64(),
-            decision: approval_decision_to_dto(decision),
-            user_reason,
-            system_reason,
-            auto,
-        },
+        } => {
+            approval_decision_block_to_dto(for_block_id, decision, user_reason, system_reason, auto)
+        }
         BlockPayload::Status { kind } => status_to_dto(kind),
         BlockPayload::TurnError { message } => ManagerBlockPayloadDto::TurnError { message },
         BlockPayload::TurnRetry { for_error_block_id } => ManagerBlockPayloadDto::TurnRetry {
@@ -484,6 +481,8 @@ fn payload_to_dto(
         BlockPayload::CommandOutput { content, is_error } => {
             ManagerBlockPayloadDto::CommandOutput { content, is_error }
         }
+        BlockPayload::SystemPrompt { content } => ManagerBlockPayloadDto::SystemPrompt { content },
+        BlockPayload::SkillInjection { phase, items } => skill_injection_to_dto(phase, items),
         BlockPayload::GateResponse { .. }
         | BlockPayload::QueuedUserMessage { .. }
         | BlockPayload::QueuedRemoved { .. }
@@ -548,7 +547,65 @@ fn autonomous_trigger_to_dto(payload: BlockPayload) -> Option<ManagerBlockPayloa
         | BlockPayload::ConversationConfig { .. }
         | BlockPayload::Title { .. }
         | BlockPayload::SlashCommand { .. }
-        | BlockPayload::CommandOutput { .. } => None,
+        | BlockPayload::CommandOutput { .. }
+        | BlockPayload::SystemPrompt { .. }
+        | BlockPayload::SkillInjection { .. } => None,
+    }
+}
+
+fn approval_decision_block_to_dto(
+    for_block_id: BlockId,
+    decision: ApprovalDecisionKind,
+    user_reason: Option<String>,
+    system_reason: Option<String>,
+    auto: bool,
+) -> ManagerBlockPayloadDto {
+    ManagerBlockPayloadDto::ApprovalDecision {
+        for_block_id: for_block_id.as_i64(),
+        decision: approval_decision_to_dto(decision),
+        user_reason,
+        system_reason,
+        auto,
+    }
+}
+
+fn skill_injection_to_dto(
+    phase: SkillInjectionPhase,
+    items: Vec<InjectedContextItem>,
+) -> ManagerBlockPayloadDto {
+    ManagerBlockPayloadDto::SkillInjection {
+        phase: skill_injection_phase_to_dto(phase),
+        items: items
+            .into_iter()
+            .map(injected_context_item_to_dto)
+            .collect(),
+    }
+}
+
+const fn skill_injection_phase_to_dto(phase: SkillInjectionPhase) -> ManagerSkillInjectionPhase {
+    match phase {
+        SkillInjectionPhase::SessionStart => ManagerSkillInjectionPhase::SessionStart,
+        SkillInjectionPhase::TurnAddendum => ManagerSkillInjectionPhase::TurnAddendum,
+        SkillInjectionPhase::ModelGuidance => ManagerSkillInjectionPhase::ModelGuidance,
+        SkillInjectionPhase::SubagentStart => ManagerSkillInjectionPhase::SubagentStart,
+    }
+}
+
+const fn injected_item_kind_to_dto(kind: InjectedItemKind) -> ManagerInjectedItemKind {
+    match kind {
+        InjectedItemKind::Skill => ManagerInjectedItemKind::Skill,
+        InjectedItemKind::ModelGuidance => ManagerInjectedItemKind::ModelGuidance,
+        InjectedItemKind::ReviewProtocol => ManagerInjectedItemKind::ReviewProtocol,
+        InjectedItemKind::ReviewLens => ManagerInjectedItemKind::ReviewLens,
+    }
+}
+
+fn injected_context_item_to_dto(item: InjectedContextItem) -> ManagerInjectedContextItemDto {
+    ManagerInjectedContextItemDto {
+        id: item.id,
+        title: item.title,
+        kind: injected_item_kind_to_dto(item.kind),
+        content: item.content,
     }
 }
 

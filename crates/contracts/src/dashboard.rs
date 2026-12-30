@@ -146,6 +146,17 @@ pub struct VmGuestProcess {
     pub resident_bytes: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversationKindWire {
+    Manager,
+    Coding,
+    Subagent,
+    Scratch,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VmObservabilityRecord {
     pub id: String,
@@ -159,6 +170,14 @@ pub struct VmObservabilityRecord {
     pub tab_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_kind: Option<ConversationKindWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_conversation_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_conversation_kind: Option<ConversationKindWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_id: Option<i64>,
     pub uptime_seconds: Option<u64>,
     pub health: VmHealthStatusWire,
     pub health_summary: String,
@@ -184,4 +203,30 @@ pub struct DashboardSnapshot {
     pub vitals: HostVitalsSnapshot,
     pub attention: WorkspaceAttentionSummary,
     pub vms: Vec<VmObservabilityRecord>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConversationKindWire;
+
+    #[test]
+    fn conversation_kind_wire_round_trips_and_decodes_unknown() -> Result<(), serde_json::Error> {
+        for (variant, expected) in [
+            (ConversationKindWire::Manager, r#""manager""#),
+            (ConversationKindWire::Coding, r#""coding""#),
+            (ConversationKindWire::Subagent, r#""subagent""#),
+            (ConversationKindWire::Scratch, r#""scratch""#),
+        ] {
+            assert_eq!(serde_json::to_string(&variant)?, expected);
+            assert_eq!(
+                serde_json::from_str::<ConversationKindWire>(expected)?,
+                variant
+            );
+        }
+        assert_eq!(
+            serde_json::from_str::<ConversationKindWire>(r#""future_role""#)?,
+            ConversationKindWire::Unknown
+        );
+        Ok(())
+    }
 }

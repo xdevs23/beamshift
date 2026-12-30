@@ -4,21 +4,24 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
 
 use beamshift_confined_fs::{ConfinedRoot, resolve_existing_path};
 use beamshift_contracts::{
-    SubsystemStateWire, VmGuestProcess, VmHealthStatusWire, VmObservabilityRecord,
-    VmSubsystemCheck, VmSubsystemKindWire,
+    ConversationKindWire, SubsystemStateWire, VmGuestProcess, VmHealthStatusWire,
+    VmObservabilityRecord, VmSubsystemCheck, VmSubsystemKindWire,
 };
+use beamshift_core::ledger::{ConversationId, ConversationKind};
 use beamshift_core::project::Project;
+use beamshift_core::subagent::SubagentId;
 use beamshift_core::terminal::{TabMeta, TabOwner};
 use beamshift_core::worktree::ProjectWorktree;
 use beamshift_guest_wire::VmTelemetryReport;
 use beamshift_host_memory::{KIB_BYTES, parse_proc_kib_field};
 use beamshift_isolated_vm::isolated_vm_registry_dir;
+use beamshift_store::VmConversationMetadata;
 use nix::fcntl::OFlag;
 use nix::unistd::{SysconfVar, sysconf};
 use tracing::{debug, warn};
@@ -333,6 +336,91 @@ pub fn sample_vm_telemetry(
         .collect()
 }
 
+pub fn collect_vm_conversation_ids(
+    records: &[RunningVmRecord],
+    vm_conversations: &HashMap<String, i64>,
+    workspaces_root: &Path,
+) -> Vec<ConversationId> {
+    let canonical_root = resolve_existing_path(workspaces_root).ok();
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+    for record in records {
+        if let Some(&raw_id) = vm_conversations.get(&record.id) {
+            let conv_id = ConversationId::new(raw_id);
+            if seen.insert(conv_id) {
+                ids.push(conv_id);
+            }
+            continue;
+        }
+        if let Some(project_path) = record.project_path.as_deref() {
+            let canonical_path = resolve_existing_path(Path::new(project_path)).ok();
+            if let Some(conv_id) = parse_workspace_conversation_id(
+                project_path,
+                canonical_path.as_deref(),
+                workspaces_root,
+                canonical_root.as_deref(),
+            ) && seen.insert(conv_id)
+            {
+                ids.push(conv_id);
+            }
+        }
+    }
+    ids
+}
+
+fn parse_workspace_conversation_id(
+    actual_path: &str,
+    canonical_actual: Option<&Path>,
+    workspaces_root: &Path,
+    canonical_workspaces_root: Option<&Path>,
+) -> Option<ConversationId> {
+    let trimmed = actual_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw_path = Path::new(trimmed);
+    let candidate = extract_direct_child_name(raw_path, workspaces_root)
+        .or_else(|| {
+            canonical_workspaces_root
+                .and_then(|canon_root| extract_direct_child_name(raw_path, canon_root))
+        })
+        .or_else(|| {
+            canonical_actual.and_then(|canon_path| {
+                canonical_workspaces_root
+                    .and_then(|canon_root| extract_direct_child_name(canon_path, canon_root))
+                    .or_else(|| extract_direct_child_name(canon_path, workspaces_root))
+            })
+        })?;
+    parse_conversation_dir_id(candidate)
+}
+
+fn extract_direct_child_name<'a>(path: &'a Path, parent: &Path) -> Option<&'a str> {
+    let rel = path.strip_prefix(parent).ok()?;
+    let mut components = rel.components();
+    let Component::Normal(name) = components.next()? else {
+        return None;
+    };
+    if components.next().is_some() {
+        return None;
+    }
+    name.to_str()
+}
+
+fn parse_conversation_dir_id(name: &str) -> Option<ConversationId> {
+    let raw = name.strip_prefix("conv-")?;
+    let id: i64 = raw.parse().ok()?;
+    (id > 0 && format!("conv-{id}") == name).then(|| ConversationId::new(id))
+}
+
+const fn conversation_kind_to_wire(kind: ConversationKind) -> ConversationKindWire {
+    match kind {
+        ConversationKind::Manager => ConversationKindWire::Manager,
+        ConversationKind::Coding => ConversationKindWire::Coding,
+        ConversationKind::Subagent => ConversationKindWire::Subagent,
+        ConversationKind::Scratch => ConversationKindWire::Scratch,
+    }
+}
+
 pub struct VmAssembleInputs<'a> {
     pub records: Vec<RunningVmRecord>,
     pub host_data: Vec<RawVmHostData>,
@@ -341,6 +429,8 @@ pub struct VmAssembleInputs<'a> {
     pub worktrees: &'a [ProjectWorktree],
     pub tabs: &'a [TabMeta],
     pub vm_conversations: &'a HashMap<String, i64>,
+    pub conversation_metadata: &'a HashMap<ConversationId, VmConversationMetadata>,
+    pub workspaces_root: &'a Path,
     pub mcp_auth: &'a McpTokenBroker,
 }
 
@@ -367,6 +457,7 @@ pub fn assemble_vm_records(
         .iter()
         .map(|project| (project.id.as_str(), project))
         .collect();
+    let canonical_workspaces_root = resolve_existing_path(inputs.workspaces_root).ok();
 
     let ctx = VmAssembleContext {
         projects: inputs.projects,
@@ -374,6 +465,9 @@ pub fn assemble_vm_records(
         project_by_id: &project_by_id,
         tabs: inputs.tabs,
         vm_conversations: inputs.vm_conversations,
+        conversation_metadata: inputs.conversation_metadata,
+        workspaces_root: inputs.workspaces_root,
+        canonical_workspaces_root: canonical_workspaces_root.as_deref(),
         mcp_auth: inputs.mcp_auth,
     };
 
@@ -394,7 +488,73 @@ struct VmAssembleContext<'a> {
     project_by_id: &'a HashMap<&'a str, &'a Project>,
     tabs: &'a [TabMeta],
     vm_conversations: &'a HashMap<String, i64>,
+    conversation_metadata: &'a HashMap<ConversationId, VmConversationMetadata>,
+    workspaces_root: &'a Path,
+    canonical_workspaces_root: Option<&'a Path>,
     mcp_auth: &'a McpTokenBroker,
+}
+
+struct WorkspaceIdentity {
+    project_id: Option<String>,
+    project_name: Option<String>,
+    branch: Option<String>,
+    scratch_name: Option<String>,
+}
+
+impl WorkspaceIdentity {
+    const fn empty() -> Self {
+        Self {
+            project_id: None,
+            project_name: None,
+            branch: None,
+            scratch_name: None,
+        }
+    }
+
+    const fn scratch(name: Option<String>) -> Self {
+        Self {
+            project_id: None,
+            project_name: None,
+            branch: None,
+            scratch_name: name,
+        }
+    }
+
+    const fn project(
+        project_id: String,
+        project_name: Option<String>,
+        branch: Option<String>,
+    ) -> Self {
+        Self {
+            project_id: Some(project_id),
+            project_name,
+            branch,
+            scratch_name: None,
+        }
+    }
+}
+
+fn resolve_vm_conversation<'a>(
+    record: &RunningVmRecord,
+    canonical_actual: Option<&Path>,
+    ctx: &'a VmAssembleContext<'a>,
+) -> (Option<i64>, Option<&'a VmConversationMetadata>) {
+    if let Some(&raw_id) = ctx.vm_conversations.get(&record.id) {
+        let conv_id = ConversationId::new(raw_id);
+        return (Some(raw_id), ctx.conversation_metadata.get(&conv_id));
+    }
+    if let Some(actual_path) = record.project_path.as_deref()
+        && let Some(conv_id) = parse_workspace_conversation_id(
+            actual_path,
+            canonical_actual,
+            ctx.workspaces_root,
+            ctx.canonical_workspaces_root,
+        )
+        && let Some(meta) = ctx.conversation_metadata.get(&conv_id)
+    {
+        return (Some(conv_id.as_i64()), Some(meta));
+    }
+    (None, None)
 }
 
 fn build_vm_record(
@@ -415,13 +575,15 @@ fn build_vm_record(
         .iter()
         .find(|tab| tab.vm_id.as_deref() == Some(record.id.as_str()));
 
-    let (project_id, project_name, branch, scratch_name) = resolve_workspace_identity(
+    let (conversation_id, conversation_meta) =
+        resolve_vm_conversation(&record, raw_host.canonical_project_path.as_deref(), ctx);
+
+    let identity = resolve_workspace_identity(
         &record,
         raw_host.canonical_project_path.as_deref(),
         matching_tab,
-        ctx.projects,
-        ctx.worktrees,
-        ctx.project_by_id,
+        conversation_meta,
+        ctx,
     );
 
     let entrypoint = record
@@ -435,25 +597,39 @@ fn build_vm_record(
     let uptime_seconds = record.uptime_secs.or(raw_host.proc_info.uptime_seconds);
     let has_mcp = ctx.mcp_auth.has_vm_session(&record.id);
 
-    let subsystems =
-        build_subsystem_checks(&record, &raw_host, &probe, has_mcp, scratch_name.is_some());
+    let subsystems = build_subsystem_checks(
+        &record,
+        &raw_host,
+        &probe,
+        has_mcp,
+        identity.scratch_name.is_some(),
+    );
 
     let (health, health_summary) = classify_health(&record, &raw_host, &probe, &subsystems);
     let guest = GuestMemoryFields::from_probe(probe);
 
-    let conversation_id = ctx.vm_conversations.get(&record.id).copied();
+    let conversation_kind = conversation_meta.map(|meta| conversation_kind_to_wire(meta.kind));
+    let parent_conversation_id =
+        conversation_meta.and_then(|meta| meta.owner_conversation_id.map(ConversationId::as_i64));
+    let parent_conversation_kind = conversation_meta
+        .and_then(|meta| meta.owner_conversation_kind.map(conversation_kind_to_wire));
+    let subagent_id = conversation_meta.and_then(|meta| meta.subagent_id.map(SubagentId::as_i64));
 
     VmObservabilityRecord {
         id: record.id,
         pid: record.pid,
-        project_id,
-        project_name,
-        branch,
-        scratch_name,
+        project_id: identity.project_id,
+        project_name: identity.project_name,
+        branch: identity.branch,
+        scratch_name: identity.scratch_name,
         entrypoint,
         launcher_version,
         tab_id: matching_tab.map(|tab| tab.id.as_str().to_owned()),
         conversation_id,
+        conversation_kind,
+        parent_conversation_id,
+        parent_conversation_kind,
+        subagent_id,
         uptime_seconds,
         health,
         health_summary,
@@ -478,65 +654,107 @@ fn resolve_workspace_identity(
     record: &RunningVmRecord,
     canonical_actual: Option<&Path>,
     matching_tab: Option<&TabMeta>,
-    projects: &[Project],
-    worktrees: &[ProjectWorktree],
-    project_by_id: &HashMap<&str, &Project>,
-) -> (
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-) {
+    conversation_meta: Option<&VmConversationMetadata>,
+    ctx: &VmAssembleContext<'_>,
+) -> WorkspaceIdentity {
     if let Some(scratch) = &record.scratch {
-        return (None, None, None, Some(scratch.name.clone()));
+        return WorkspaceIdentity::scratch(Some(scratch.name.clone()));
     }
-    if let Some(actual_path) = record.project_path.as_deref() {
-        if let Some(worktree) = worktrees
-            .iter()
-            .find(|wt| fs_browse::paths_match(actual_path, canonical_actual, &wt.path))
-        {
-            let project_name = project_by_id
-                .get(worktree.project_id.as_str())
-                .map(|project| project.name.clone());
-            return (
-                Some(worktree.project_id.as_str().to_owned()),
-                project_name,
-                worktree.branch.clone(),
-                None,
-            );
-        }
-        if let Some(project) = projects
-            .iter()
-            .find(|proj| fs_browse::paths_match(actual_path, canonical_actual, &proj.root_path))
-        {
-            return (
-                Some(project.id.as_str().to_owned()),
+    if let Some(actual_path) = record.project_path.as_deref()
+        && let Some(identity) = resolve_path_identity(actual_path, canonical_actual, ctx)
+    {
+        return identity;
+    }
+    if let Some(tab) = matching_tab
+        && let Some(identity) = resolve_tab_identity(tab, ctx)
+    {
+        return identity;
+    }
+    if let Some(meta) = conversation_meta
+        && let Some(identity) = resolve_conversation_identity(meta, ctx)
+    {
+        return identity;
+    }
+    WorkspaceIdentity::empty()
+}
+
+fn resolve_path_identity(
+    actual_path: &str,
+    canonical_actual: Option<&Path>,
+    ctx: &VmAssembleContext<'_>,
+) -> Option<WorkspaceIdentity> {
+    if let Some(worktree) = ctx
+        .worktrees
+        .iter()
+        .find(|wt| fs_browse::paths_match(actual_path, canonical_actual, &wt.path))
+    {
+        let project_name = ctx
+            .project_by_id
+            .get(worktree.project_id.as_str())
+            .map(|project| project.name.clone());
+        return Some(WorkspaceIdentity::project(
+            worktree.project_id.as_str().to_owned(),
+            project_name,
+            worktree.branch.clone(),
+        ));
+    }
+    ctx.projects
+        .iter()
+        .find(|proj| fs_browse::paths_match(actual_path, canonical_actual, &proj.root_path))
+        .map(|project| {
+            WorkspaceIdentity::project(
+                project.id.as_str().to_owned(),
                 Some(project.name.clone()),
                 None,
+            )
+        })
+}
+
+fn resolve_tab_identity(tab: &TabMeta, ctx: &VmAssembleContext<'_>) -> Option<WorkspaceIdentity> {
+    match &tab.owner {
+        TabOwner::Project(project_id) => {
+            let project_name = ctx
+                .project_by_id
+                .get(project_id.as_str())
+                .map(|project| project.name.clone());
+            Some(WorkspaceIdentity::project(
+                project_id.as_str().to_owned(),
+                project_name,
                 None,
-            );
+            ))
         }
+        TabOwner::Scratch(scratch) => Some(WorkspaceIdentity::scratch(Some(scratch.name.clone()))),
+        TabOwner::HostLogin { .. } => None,
     }
-    if let Some(tab) = matching_tab {
-        match &tab.owner {
-            TabOwner::Project(project_id) => {
-                let project_name = project_by_id
-                    .get(project_id.as_str())
-                    .map(|project| project.name.clone());
-                return (
-                    Some(project_id.as_str().to_owned()),
-                    project_name,
-                    None,
-                    None,
-                );
-            }
-            TabOwner::Scratch(scratch) => {
-                return (None, None, None, Some(scratch.name.clone()));
-            }
-            TabOwner::HostLogin { .. } => {}
-        }
+}
+
+fn resolve_conversation_identity(
+    meta: &VmConversationMetadata,
+    ctx: &VmAssembleContext<'_>,
+) -> Option<WorkspaceIdentity> {
+    if meta.kind == ConversationKind::Scratch {
+        return Some(WorkspaceIdentity::scratch(meta.scratch_name.clone()));
     }
-    (None, None, None, None)
+    let project_id = meta.project_id.as_ref()?;
+    let project_name = ctx
+        .project_by_id
+        .get(project_id.as_str())
+        .map(|project| project.name.clone());
+    let branch = meta
+        .worktree_id
+        .as_ref()
+        .or(meta.owner_worktree_id.as_ref())
+        .and_then(|wt_id| {
+            ctx.worktrees
+                .iter()
+                .find(|wt| wt.id == *wt_id)
+                .and_then(|wt| wt.branch.clone())
+        });
+    Some(WorkspaceIdentity::project(
+        project_id.as_str().to_owned(),
+        project_name,
+        branch,
+    ))
 }
 
 fn build_subsystem_checks(
@@ -1126,3 +1344,7 @@ fn short_prefix(value: &str, max_chars: usize) -> &str {
         None => value,
     }
 }
+
+#[cfg(test)]
+#[path = "vm_obs_tests.rs"]
+mod tests;

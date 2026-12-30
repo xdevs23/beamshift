@@ -16,6 +16,8 @@ use beamshift_contracts::VitalsSourceWire;
 use leptos::{ev, html, prelude::*};
 use web_sys::{Element, KeyboardEvent};
 
+use crate::chat_role::ChatSurfaceRole;
+use crate::client_state::ProjectUiState;
 use crate::host_commands::HostCommandsCtx;
 use crate::icons::{IconAlertCircle, IconPause, IconPlay, IconRefreshCw};
 use crate::scroll_restore::{ScrollRestoreAxis, setup_scroll_restore};
@@ -24,7 +26,8 @@ use crate::sessions::{SessionOwner, SessionRequest};
 use crate::styles::{BTN, DOT_LIVE, DOT_OFF, DOT_WARN, STAGE_CARD, STAGE_ICON_BOX};
 use crate::theme::ThemeMode;
 use crate::url_state::{
-    Stage, normalize_expanded_vm_ids, sync_hash_set_with_url, sync_signal_with_url,
+    ChatRouteTarget, Stage, UrlState, normalize_expanded_vm_ids, sync_hash_set_with_url,
+    sync_signal_with_url,
 };
 
 use attention::WorkspaceAttentionStrip;
@@ -337,30 +340,25 @@ fn build_dashboard_nav(
     });
 
     let jump_vm = Callback::new(move |action: VmJumpAction| match action {
-        VmJumpAction::OpenProjectTab { project_id, tab_id } => {
-            deps.session_deps.set_url_state.update(|current| {
-                current.close_sheet();
-                current.open_project_terminal(project_id, Some(tab_id));
-            });
-        }
-        VmJumpAction::OpenScratchTab { tab_id } => {
-            deps.session_deps.set_url_state.update(|current| {
-                current.close_sheet();
-                current.open_scratch_terminal(tab_id);
-            });
-        }
-        VmJumpAction::OpenScratchChat { conversation_id } => {
-            deps.session_deps.set_url_state.update(|current| {
-                current.close_sheet();
-                current.open_scratch_chat_target(crate::url_state::ChatRouteTarget::Selected(
-                    conversation_id,
-                ));
-            });
-        }
         VmJumpAction::AttachProjectVm { project_id, vm_id } => {
             deps.on_open_session.run(SessionRequest::AttachVm {
                 owner: SessionOwner::Project(project_id),
                 vm_id,
+            });
+        }
+        navigation_action => {
+            if let VmJumpAction::OpenManagerChat {
+                ref project_id,
+                conversation_id,
+                ..
+            } = navigation_action
+            {
+                ProjectUiState::update(project_id, |state| {
+                    state.set_chat_conversation_id(ChatSurfaceRole::Manager, Some(conversation_id));
+                });
+            }
+            deps.session_deps.set_url_state.update(|current| {
+                apply_vm_jump_url_state(current, &navigation_action);
             });
         }
     });
@@ -369,6 +367,49 @@ fn build_dashboard_nav(
         open_board,
         open_sessions,
         jump_vm,
+    }
+}
+
+fn apply_vm_jump_url_state(current: &mut UrlState, action: &VmJumpAction) {
+    match action {
+        VmJumpAction::OpenProjectTab { project_id, tab_id } => {
+            current.close_sheet();
+            current.open_project_terminal(project_id.clone(), Some(tab_id.clone()));
+        }
+        VmJumpAction::OpenScratchTab { tab_id } => {
+            current.close_sheet();
+            current.open_scratch_terminal(tab_id.clone());
+        }
+        VmJumpAction::OpenManagerChat {
+            project_id,
+            conversation_id,
+            subagent_id,
+        } => {
+            current.close_sheet();
+            current.open_project_manager_chat(
+                project_id.clone(),
+                ChatRouteTarget::Selected(*conversation_id),
+            );
+            if let Some(sub_id) = *subagent_id {
+                current.overlays.set_subagent_id(Some(sub_id));
+            }
+        }
+        VmJumpAction::OpenCodingChat {
+            project_id,
+            conversation_id,
+            subagent_id,
+        } => {
+            current.close_sheet();
+            current.open_project_headless_chat(project_id.clone(), Some(*conversation_id));
+            if let Some(sub_id) = *subagent_id {
+                current.overlays.set_subagent_id(Some(sub_id));
+            }
+        }
+        VmJumpAction::OpenScratchChat { conversation_id } => {
+            current.close_sheet();
+            current.open_scratch_chat_target(ChatRouteTarget::Selected(*conversation_id));
+        }
+        VmJumpAction::AttachProjectVm { .. } => {}
     }
 }
 
@@ -594,5 +635,65 @@ fn DashboardContent(
             on_vm_stopped=on_vm_stopped
             show_toast=show_toast
         />
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{VmJumpAction, apply_vm_jump_url_state};
+    use crate::url_state::{ChatRouteTarget, Stage, UrlState};
+
+    #[test]
+    fn apply_vm_jump_url_state_routes_manager_coding_and_subagent_chats() {
+        let mut pm_state = UrlState::parse_path("/");
+        apply_vm_jump_url_state(
+            &mut pm_state,
+            &VmJumpAction::OpenManagerChat {
+                project_id: String::from("alpha"),
+                conversation_id: 42,
+                subagent_id: None,
+            },
+        );
+        assert_eq!(pm_state.project_id(), Some("alpha"));
+        assert_eq!(pm_state.stage(), Stage::Manager);
+        assert_eq!(
+            pm_state.manager_chat_target(),
+            Some(ChatRouteTarget::Selected(42))
+        );
+        assert_eq!(pm_state.overlays.subagent_id, None);
+
+        let mut sub_pm_state = UrlState::parse_path("/");
+        apply_vm_jump_url_state(
+            &mut sub_pm_state,
+            &VmJumpAction::OpenManagerChat {
+                project_id: String::from("alpha"),
+                conversation_id: 42,
+                subagent_id: Some(7),
+            },
+        );
+        assert_eq!(sub_pm_state.project_id(), Some("alpha"));
+        assert_eq!(sub_pm_state.stage(), Stage::Manager);
+        assert_eq!(
+            sub_pm_state.manager_chat_target(),
+            Some(ChatRouteTarget::Selected(42))
+        );
+        assert_eq!(sub_pm_state.overlays.subagent_id, Some(7));
+
+        let mut coding_state = UrlState::parse_path("/");
+        apply_vm_jump_url_state(
+            &mut coding_state,
+            &VmJumpAction::OpenCodingChat {
+                project_id: String::from("alpha"),
+                conversation_id: 55,
+                subagent_id: Some(9),
+            },
+        );
+        assert_eq!(coding_state.project_id(), Some("alpha"));
+        assert_eq!(coding_state.stage(), Stage::Sessions);
+        assert_eq!(
+            coding_state.sessions_chat_target(),
+            Some(ChatRouteTarget::Selected(55))
+        );
+        assert_eq!(coding_state.overlays.subagent_id, Some(9));
     }
 }

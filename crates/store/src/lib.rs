@@ -61,7 +61,7 @@ pub use board_ledger::BoardLedgerStoreError;
 pub use board_link_error::BoardLinkError;
 pub use board_transition_error::BoardTransitionError;
 pub use change_feed::{RowAction, TableChange};
-pub use dashboard::DashboardStoreData;
+pub use dashboard::{DashboardStoreData, VmConversationMetadata};
 pub use error::{
     CatalogStoreError, ForeignKeyViolation, ManagedGitStoreError, NamespaceConflictError,
     StoreError, StoredValueError, TaskWriteRefusal,

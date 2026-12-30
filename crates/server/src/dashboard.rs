@@ -5,6 +5,7 @@ mod vm_obs;
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -18,8 +19,9 @@ use beamshift_contracts::{
     DashboardSnapshot, VmHealthStatusWire, VmObservabilityRecord, WorkspaceAttentionSummary,
 };
 use beamshift_core::access::Permission;
+use beamshift_core::ledger::ConversationId;
 use beamshift_core::terminal::{TabKind, TabMeta, TabState};
-use beamshift_store::DashboardStoreData;
+use beamshift_store::{DashboardStoreData, VmConversationMetadata};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::watch;
 use tokio::time::{MissedTickBehavior, interval};
@@ -40,8 +42,8 @@ use vitals::{
 };
 pub use vitals::{HostMemorySample, read_host_memory_sample};
 use vm_obs::{
-    RawVmHostData, VmAssembleInputs, VmCpuTracker, assemble_vm_records, read_raw_vm_host_data,
-    sample_vm_telemetry,
+    RawVmHostData, VmAssembleInputs, VmCpuTracker, assemble_vm_records,
+    collect_vm_conversation_ids, read_raw_vm_host_data, sample_vm_telemetry,
 };
 
 const DASHBOARD_TICK_INTERVAL: Duration = Duration::from_secs(1);
@@ -272,6 +274,8 @@ struct RawDashboardInputs {
     vm_host_data: Vec<RawVmHostData>,
     vm_probes: Vec<TelemetryProbeOutcome>,
     vm_conversations: HashMap<String, i64>,
+    conversation_metadata: HashMap<ConversationId, VmConversationMetadata>,
+    workspaces_root: PathBuf,
     vitals: BaseHostVitals,
 }
 
@@ -321,8 +325,22 @@ async fn collect_raw_dashboard_inputs(
     vitals: BaseHostVitals,
     tasks: &TaskTracker,
 ) -> Result<RawDashboardInputs, StatusCode> {
+    let vm_conversations: HashMap<String, i64> = context
+        .manager_vms
+        .live_vm_snapshots()
+        .await
+        .into_iter()
+        .filter_map(|(conv_id, snapshot)| {
+            snapshot
+                .vm_id
+                .map(|vm_id| (vm_id.into_inner(), conv_id.as_i64()))
+        })
+        .collect();
+    let workspaces_root = context.manager_vms.workspaces_root();
     let store = Arc::clone(&context.store);
-    let (store_data, vm_records) = tasks
+    let vm_conversations_for_store = vm_conversations.clone();
+    let workspaces_root_for_store = workspaces_root.clone();
+    let (store_data, vm_records, conversation_metadata) = tasks
         .spawn_blocking(move || {
             let store_data = store.load_dashboard_data()?;
             let project_roots = ProjectRoots::from_root_paths(
@@ -332,7 +350,13 @@ async fn collect_raw_dashboard_inputs(
                     .map(|project| project.root_path.as_str()),
             );
             let vm_records = vms::discover_running_vm_records(&project_roots);
-            Ok::<_, beamshift_store::StoreError>((store_data, vm_records))
+            let conv_ids = collect_vm_conversation_ids(
+                &vm_records,
+                &vm_conversations_for_store,
+                &workspaces_root_for_store,
+            );
+            let conversation_metadata = store.load_vm_conversation_metadata(&conv_ids)?;
+            Ok::<_, beamshift_store::StoreError>((store_data, vm_records, conversation_metadata))
         })
         .await
         .map_err(|err| {
@@ -345,17 +369,6 @@ async fn collect_raw_dashboard_inputs(
         })?;
 
     let vm_probes = sample_vm_telemetry(&vm_records, context);
-    let vm_conversations: HashMap<String, i64> = context
-        .manager_vms
-        .live_vm_snapshots()
-        .await
-        .into_iter()
-        .filter_map(|(conv_id, snapshot)| {
-            snapshot
-                .vm_id
-                .map(|vm_id| (vm_id.into_inner(), conv_id.as_i64()))
-        })
-        .collect();
     let records_for_host = vm_records.clone();
     let (tabs_result, vm_host_result) = tokio::join!(context.daemon.list_tabs(None), async {
         if records_for_host.is_empty() {
@@ -386,6 +399,8 @@ async fn collect_raw_dashboard_inputs(
         vm_host_data,
         vm_probes,
         vm_conversations,
+        conversation_metadata,
+        workspaces_root,
         vitals,
     })
 }
@@ -404,6 +419,8 @@ fn assemble_snapshot(
             worktrees: &inputs.store_data.worktrees,
             tabs: &inputs.tabs,
             vm_conversations: &inputs.vm_conversations,
+            conversation_metadata: &inputs.conversation_metadata,
+            workspaces_root: &inputs.workspaces_root,
             mcp_auth: &context.mcp_auth,
         },
         vm_cpu,

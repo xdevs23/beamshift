@@ -526,6 +526,11 @@ impl ResolvedAccess {
     }
 
     #[must_use]
+    pub fn can_project_manager_write(&self, project_id: &str) -> bool {
+        self.can_project(&["project", "manager"], "write", project_id)
+    }
+
+    #[must_use]
     pub fn can_project_files_read(&self, project_id: &str) -> bool {
         self.can_project(&["project", "files"], "read", project_id)
     }
@@ -999,6 +1004,12 @@ impl AccessCtx {
     #[must_use]
     pub fn can_project_manager_read(self, project_id: &str) -> bool {
         self.with_resolved(|access| access.can_project_manager_read(project_id))
+            .unwrap_or(false)
+    }
+
+    #[must_use]
+    pub fn can_project_manager_write(self, project_id: &str) -> bool {
+        self.with_resolved(|access| access.can_project_manager_write(project_id))
             .unwrap_or(false)
     }
 

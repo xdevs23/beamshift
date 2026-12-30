@@ -45,9 +45,9 @@ pub use components::{
     effective_web_assets_hash, normalize_component_hash,
 };
 pub use dashboard::{
-    DashboardSnapshot, HostCpuVitals, HostDiskVitals, HostMemoryVitals, HostNetworkVitals,
-    HostSystemPill, HostVitalsSnapshot, SubsystemStateWire, VitalsHistoryPoint, VitalsSourceWire,
-    VmGuestProcess, VmHealthStatusWire, VmObservabilityRecord, VmSubsystemCheck,
+    ConversationKindWire, DashboardSnapshot, HostCpuVitals, HostDiskVitals, HostMemoryVitals,
+    HostNetworkVitals, HostSystemPill, HostVitalsSnapshot, SubsystemStateWire, VitalsHistoryPoint,
+    VitalsSourceWire, VmGuestProcess, VmHealthStatusWire, VmObservabilityRecord, VmSubsystemCheck,
     VmSubsystemKindWire, WorkspaceAttentionSummary,
 };
 pub use dictation::{DictationInsert, byte_index_to_utf16_offset, utf16_offset_to_byte_index};

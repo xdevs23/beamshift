@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 
-use beamshift_contracts::{SubsystemStateWire, VmHealthStatusWire, VmObservabilityRecord};
+use beamshift_contracts::{
+    ConversationKindWire, SubsystemStateWire, VmHealthStatusWire, VmObservabilityRecord,
+};
 use leptos::html;
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -68,14 +70,90 @@ impl Error for VmStopError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum VmJumpAction {
-    OpenProjectTab { project_id: String, tab_id: String },
-    OpenScratchTab { tab_id: String },
-    OpenScratchChat { conversation_id: i64 },
-    AttachProjectVm { project_id: String, vm_id: String },
+    OpenProjectTab {
+        project_id: String,
+        tab_id: String,
+    },
+    OpenScratchTab {
+        tab_id: String,
+    },
+    OpenManagerChat {
+        project_id: String,
+        conversation_id: i64,
+        subagent_id: Option<i64>,
+    },
+    OpenCodingChat {
+        project_id: String,
+        conversation_id: i64,
+        subagent_id: Option<i64>,
+    },
+    OpenScratchChat {
+        conversation_id: i64,
+    },
+    AttachProjectVm {
+        project_id: String,
+        vm_id: String,
+    },
+}
+
+impl VmJumpAction {
+    #[must_use]
+    pub(super) const fn is_chat(&self) -> bool {
+        matches!(
+            self,
+            Self::OpenManagerChat { .. }
+                | Self::OpenCodingChat { .. }
+                | Self::OpenScratchChat { .. }
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum VmDisplayTile<'a> {
+    Scratch,
+    Project { id: &'a str, name: &'a str },
+    Unassigned,
+}
+
+#[must_use]
+pub(super) fn vm_display_tile(vm: &VmObservabilityRecord) -> VmDisplayTile<'_> {
+    if vm.scratch_name.is_some() {
+        VmDisplayTile::Scratch
+    } else if let (Some(id), Some(name)) = (vm.project_id.as_deref(), vm.project_name.as_deref()) {
+        VmDisplayTile::Project { id, name }
+    } else {
+        VmDisplayTile::Unassigned
+    }
+}
+
+#[must_use]
+pub(super) fn vm_display_title(vm: &VmObservabilityRecord) -> &str {
+    vm.project_name
+        .as_deref()
+        .or(vm.scratch_name.as_deref())
+        .unwrap_or("Unassigned VM")
+}
+
+#[must_use]
+pub(super) const fn vm_role_badge(vm: &VmObservabilityRecord) -> Option<&'static str> {
+    match vm.conversation_kind {
+        Some(ConversationKindWire::Manager) => Some("PM"),
+        Some(ConversationKindWire::Coding) => Some("coding"),
+        Some(ConversationKindWire::Subagent) => Some("subagent"),
+        Some(ConversationKindWire::Scratch) => Some("scratch"),
+        Some(ConversationKindWire::Unknown) | None => {
+            if vm.scratch_name.is_some() {
+                Some("scratch")
+            } else {
+                None
+            }
+        }
+    }
 }
 
 pub(super) trait VmStopAccess {
     fn can_stop_project_vm(&self, project_id: &str) -> bool;
+    fn can_write_project_manager(&self, project_id: &str) -> bool;
     fn can_stop_scratch_vm(&self) -> bool;
     fn can_stop_unassigned_vm(&self) -> bool;
 }
@@ -83,6 +161,10 @@ pub(super) trait VmStopAccess {
 impl VmStopAccess for AccessCtx {
     fn can_stop_project_vm(&self, project_id: &str) -> bool {
         self.can_project_vm_stop(project_id)
+    }
+
+    fn can_write_project_manager(&self, project_id: &str) -> bool {
+        self.can_project_manager_write(project_id)
     }
 
     fn can_stop_scratch_vm(&self) -> bool {
@@ -99,6 +181,10 @@ impl VmStopAccess for ResolvedAccess {
         self.can_project_vm_stop(project_id)
     }
 
+    fn can_write_project_manager(&self, project_id: &str) -> bool {
+        self.can_project_manager_write(project_id)
+    }
+
     fn can_stop_scratch_vm(&self) -> bool {
         self.can_host_scratch_use()
     }
@@ -112,6 +198,18 @@ pub(super) fn can_stop_vm_record_with_access<A: VmStopAccess>(
     access: &A,
     vm: &VmObservabilityRecord,
 ) -> bool {
+    if let Some(kind) = vm.conversation_kind {
+        return match (kind, vm.project_id.as_deref()) {
+            (ConversationKindWire::Manager, Some(pid)) => {
+                access.can_write_project_manager(pid) || access.can_stop_project_vm(pid)
+            }
+            (ConversationKindWire::Coding | ConversationKindWire::Subagent, Some(pid)) => {
+                access.can_stop_project_vm(pid)
+            }
+            (ConversationKindWire::Scratch, None) => access.can_stop_scratch_vm(),
+            _ => false,
+        };
+    }
     if let Some(pid) = vm.project_id.as_deref() {
         access.can_stop_project_vm(pid)
     } else if vm.scratch_name.is_some() {
@@ -147,10 +245,63 @@ pub(super) fn resolve_jump_action(
             ));
         }
     }
-    if record.scratch_name.is_some()
-        && let Some(conversation_id) = record.conversation_id
-    {
-        return Some(("Open", VmJumpAction::OpenScratchChat { conversation_id }));
+    if let Some(kind) = record.conversation_kind {
+        return match kind {
+            ConversationKindWire::Manager => Some((
+                "Open",
+                VmJumpAction::OpenManagerChat {
+                    project_id: record.project_id.clone()?,
+                    conversation_id: record.conversation_id?,
+                    subagent_id: None,
+                },
+            )),
+            ConversationKindWire::Coding => Some((
+                "Open",
+                VmJumpAction::OpenCodingChat {
+                    project_id: record.project_id.clone()?,
+                    conversation_id: record.conversation_id?,
+                    subagent_id: None,
+                },
+            )),
+            ConversationKindWire::Scratch => Some((
+                "Open",
+                VmJumpAction::OpenScratchChat {
+                    conversation_id: record.conversation_id?,
+                },
+            )),
+            ConversationKindWire::Subagent => {
+                let project_id = record.project_id.clone()?;
+                let parent_conversation_id = record.parent_conversation_id?;
+                match record.parent_conversation_kind? {
+                    ConversationKindWire::Manager => Some((
+                        "Open",
+                        VmJumpAction::OpenManagerChat {
+                            project_id,
+                            conversation_id: parent_conversation_id,
+                            subagent_id: record.subagent_id,
+                        },
+                    )),
+                    ConversationKindWire::Coding => Some((
+                        "Open",
+                        VmJumpAction::OpenCodingChat {
+                            project_id,
+                            conversation_id: parent_conversation_id,
+                            subagent_id: record.subagent_id,
+                        },
+                    )),
+                    ConversationKindWire::Subagent
+                    | ConversationKindWire::Scratch
+                    | ConversationKindWire::Unknown => None,
+                }
+            }
+            ConversationKindWire::Unknown => None,
+        };
+    }
+    if let Some(conversation_id) = record.conversation_id {
+        if record.scratch_name.is_some() {
+            return Some(("Open", VmJumpAction::OpenScratchChat { conversation_id }));
+        }
+        return None;
     }
     record.project_id.as_ref().map(|project_id| {
         (
@@ -567,12 +718,14 @@ fn VmIdentColumn(
                 let Some(vm) = record.get() else {
                     return ().into_any();
                 };
-                let tile = if vm.scratch_name.is_some() {
-                    view! { <ScratchTile size=TileSize::Regular /> }.into_any()
-                } else if let (Some(pid), Some(name)) = (&vm.project_id, &vm.project_name) {
-                    view! { {project_tile(pid, name, TileSize::Regular)} }.into_any()
-                } else {
-                    view! {
+                let tile = match vm_display_tile(&vm) {
+                    VmDisplayTile::Scratch => {
+                        view! { <ScratchTile size=TileSize::Regular /> }.into_any()
+                    }
+                    VmDisplayTile::Project { id, name } => {
+                        view! { {project_tile(id, name, TileSize::Regular)} }.into_any()
+                    }
+                    VmDisplayTile::Unassigned => view! {
                         <span
                             class="w-[26px] h-[26px] flex-none rounded-[7px] grid place-items-center bg-hover text-text-muted shadow-[inset_0_0_0_1px_var(--border)]"
                             aria-hidden="true"
@@ -580,14 +733,11 @@ fn VmIdentColumn(
                             <IconServer class="!w-3.5 !h-3.5" />
                         </span>
                     }
-                    .into_any()
+                    .into_any(),
                 };
 
-                let title = vm
-                    .project_name
-                    .clone()
-                    .or_else(|| vm.scratch_name.clone())
-                    .unwrap_or_else(|| String::from("Unassigned VM"));
+                let title = vm_display_title(&vm).to_owned();
+                let role_badge = vm_role_badge(&vm);
 
                 view! {
                     <>
@@ -597,15 +747,15 @@ fn VmIdentColumn(
                                 <span class="text-[13.5px] font-semibold text-text-strong truncate max-w-full">
                                     {title}
                                 </span>
+                                {role_badge.map(|role| view! {
+                                    <span class="h-[19px] px-1.5 rounded-[5px] bg-active shadow-[inset_0_0_0_1px_var(--border)] font-mono text-[11px] font-medium text-text inline-flex items-center">
+                                        {role}
+                                    </span>
+                                })}
                                 {vm.branch.map(|branch| view! {
                                     <span class="h-[19px] px-1.5 rounded-[5px] bg-active shadow-[inset_0_0_0_1px_var(--border)] font-mono text-[11px] font-medium text-text inline-flex items-center gap-1 max-w-full truncate">
                                         <IconGitBranch class="!w-3 !h-3 flex-none" />
                                         <span class="truncate">{branch}</span>
-                                    </span>
-                                })}
-                                {vm.scratch_name.is_some().then(|| view! {
-                                    <span class="h-[19px] px-1.5 rounded-[5px] bg-active shadow-[inset_0_0_0_1px_var(--border)] font-mono text-[11px] font-medium text-text inline-flex items-center">
-                                        "scratch"
                                     </span>
                                 })}
                                 {vm.entrypoint.map(|ep| view! {
@@ -892,7 +1042,7 @@ fn VmActionsColumn(
                         <button
                             type="button"
                             disabled=true
-                            class=format!("{BTN_DANGER} !min-h-8 max-md:!min-h-[38px] !px-2.5 !text-[12.5px]")
+                            class=format!("{BTN_DANGER} !min-h-8 max-md:!min-h-11 !px-2.5 !text-[12.5px]")
                         >
                             "Stopping…"
                         </button>
@@ -905,14 +1055,14 @@ fn VmActionsColumn(
                         <>
                             <button
                                 type="button"
-                                class="inline-flex items-center justify-center gap-1.5 min-h-8 max-md:min-h-[38px] px-2.5 rounded-[9px] font-semibold text-[12.5px] whitespace-nowrap bg-danger text-on-danger hover:opacity-90 transition-opacity cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                                class="inline-flex items-center justify-center gap-1.5 min-h-8 max-md:min-h-11 px-2.5 rounded-[9px] font-semibold text-[12.5px] whitespace-nowrap bg-danger text-on-danger hover:opacity-90 transition-opacity cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
                                 on:click=move |_| on_stop.run((stop_vm_id.clone(), project_id.clone()))
                             >
                                 "Confirm stop"
                             </button>
                             <button
                                 type="button"
-                                class=format!("{BTN} !min-h-8 max-md:!min-h-[38px] !px-2.5 !text-[12.5px]")
+                                class=format!("{BTN} !min-h-8 max-md:!min-h-11 !px-2.5 !text-[12.5px]")
                                 on:click=move |_| armed_stop.set(None)
                             >
                                 "Cancel"
@@ -926,9 +1076,9 @@ fn VmActionsColumn(
                     .then(|| resolve_jump_action(&vm))
                     .flatten();
                 let stop_cls = if is_unresponsive {
-                    "inline-flex items-center justify-center gap-1.5 min-h-8 max-md:min-h-[38px] px-2.5 rounded-[9px] font-semibold text-[12.5px] whitespace-nowrap bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger)] hover:opacity-90 transition-opacity cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                    "inline-flex items-center justify-center gap-1.5 min-h-8 max-md:min-h-11 px-2.5 rounded-[9px] font-semibold text-[12.5px] whitespace-nowrap bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger)] hover:opacity-90 transition-opacity cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
                 } else {
-                    "inline-flex items-center justify-center gap-1.5 min-h-8 max-md:min-h-[38px] px-2.5 rounded-[9px] font-medium text-[12.5px] whitespace-nowrap bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)] hover:opacity-90 transition-opacity cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                    "inline-flex items-center justify-center gap-1.5 min-h-8 max-md:min-h-11 px-2.5 rounded-[9px] font-medium text-[12.5px] whitespace-nowrap bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)] hover:opacity-90 transition-opacity cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
                 };
 
                 view! {
@@ -937,7 +1087,7 @@ fn VmActionsColumn(
                             view! {
                                 <button
                                     type="button"
-                                    class=format!("{BTN} !min-h-8 max-md:!min-h-[38px] !px-2.5 !text-[12.5px]")
+                                    class=format!("{BTN} !min-h-8 max-md:!min-h-11 !px-2.5 !text-[12.5px]")
                                     on:click=move |_| on_jump.run(action.clone())
                                 >
                                     {label}
@@ -970,10 +1120,14 @@ mod tests {
     use std::collections::BTreeMap;
 
     use beamshift_contracts::{
-        EffectivePermissionsDto, MeResponse, VmHealthStatusWire, VmObservabilityRecord,
+        ConversationKindWire, EffectivePermissionsDto, MeResponse, VmHealthStatusWire,
+        VmObservabilityRecord,
     };
 
-    use super::can_stop_vm_record_with_access;
+    use super::{
+        VmDisplayTile, VmJumpAction, can_stop_vm_record_with_access, resolve_jump_action,
+        vm_display_tile, vm_display_title, vm_role_badge,
+    };
     use crate::access::ResolvedAccess;
 
     fn sample_vm(project_id: Option<&str>, scratch_name: Option<&str>) -> VmObservabilityRecord {
@@ -985,6 +1139,10 @@ mod tests {
             scratch_name: scratch_name.map(str::to_owned),
             tab_id: None,
             conversation_id: None,
+            conversation_kind: None,
+            parent_conversation_id: None,
+            parent_conversation_kind: None,
+            subagent_id: None,
             entrypoint: None,
             launcher_version: None,
             pid: Some(42),
@@ -1062,15 +1220,193 @@ mod tests {
     }
 
     #[test]
-    fn resolve_jump_action_opens_scratch_headless_chat_when_conversation_present() {
+    fn can_stop_vm_record_matches_backend_oracle_for_managed_conversations() {
+        let mut pm_vm = sample_vm(Some("alpha"), None);
+        pm_vm.conversation_id = Some(10);
+        pm_vm.conversation_kind = Some(ConversationKindWire::Manager);
+
+        let mut coding_vm = sample_vm(Some("alpha"), None);
+        coding_vm.conversation_id = Some(11);
+        coding_vm.conversation_kind = Some(ConversationKindWire::Coding);
+
+        let mut subagent_vm = sample_vm(Some("alpha"), None);
+        subagent_vm.conversation_id = Some(12);
+        subagent_vm.conversation_kind = Some(ConversationKindWire::Subagent);
+
+        let mut scratch_conv_vm = sample_vm(None, Some("scratch-2026"));
+        scratch_conv_vm.conversation_id = Some(13);
+        scratch_conv_vm.conversation_kind = Some(ConversationKindWire::Scratch);
+
+        let manager_write = resolved_with(
+            Vec::new(),
+            BTreeMap::from([(String::from("alpha"), vec![16])]),
+        );
+        assert!(can_stop_vm_record_with_access(&manager_write, &pm_vm));
+        assert!(!can_stop_vm_record_with_access(&manager_write, &coding_vm));
+        assert!(!can_stop_vm_record_with_access(
+            &manager_write,
+            &subagent_vm
+        ));
+
+        let project_vm_stop = resolved_with(
+            Vec::new(),
+            BTreeMap::from([(String::from("alpha"), vec![13])]),
+        );
+        assert!(can_stop_vm_record_with_access(&project_vm_stop, &pm_vm));
+        assert!(can_stop_vm_record_with_access(&project_vm_stop, &coding_vm));
+        assert!(can_stop_vm_record_with_access(
+            &project_vm_stop,
+            &subagent_vm
+        ));
+
+        let manager_read_only = resolved_with(
+            Vec::new(),
+            BTreeMap::from([(String::from("alpha"), vec![15])]),
+        );
+        assert!(!can_stop_vm_record_with_access(&manager_read_only, &pm_vm));
+
+        let host_vms_only = resolved_with(vec![31], BTreeMap::new());
+        assert!(!can_stop_vm_record_with_access(&host_vms_only, &pm_vm));
+        assert!(!can_stop_vm_record_with_access(
+            &host_vms_only,
+            &scratch_conv_vm
+        ));
+
+        let scratch_only = resolved_with(vec![24], BTreeMap::new());
+        assert!(can_stop_vm_record_with_access(
+            &scratch_only,
+            &scratch_conv_vm
+        ));
+    }
+
+    #[test]
+    fn vm_display_identity_shows_project_tile_title_and_role_badges() {
+        let mut pm_vm = sample_vm(Some("alpha"), None);
+        pm_vm.project_name = Some(String::from("Alpha App"));
+        pm_vm.conversation_id = Some(42);
+        pm_vm.conversation_kind = Some(ConversationKindWire::Manager);
+        assert_eq!(
+            vm_display_tile(&pm_vm),
+            VmDisplayTile::Project {
+                id: "alpha",
+                name: "Alpha App",
+            }
+        );
+        assert_eq!(vm_display_title(&pm_vm), "Alpha App");
+        assert_eq!(vm_role_badge(&pm_vm), Some("PM"));
+
+        let mut coding_vm = sample_vm(Some("alpha"), None);
+        coding_vm.conversation_kind = Some(ConversationKindWire::Coding);
+        assert_eq!(vm_role_badge(&coding_vm), Some("coding"));
+
+        let mut subagent_vm = sample_vm(Some("alpha"), None);
+        subagent_vm.conversation_kind = Some(ConversationKindWire::Subagent);
+        assert_eq!(vm_role_badge(&subagent_vm), Some("subagent"));
+
+        let mut scratch_vm = sample_vm(None, Some("swift-fox"));
+        scratch_vm.conversation_kind = Some(ConversationKindWire::Scratch);
+        assert_eq!(vm_display_tile(&scratch_vm), VmDisplayTile::Scratch);
+        assert_eq!(vm_display_title(&scratch_vm), "swift-fox");
+        assert_eq!(vm_role_badge(&scratch_vm), Some("scratch"));
+
+        let unassigned = sample_vm(None, None);
+        assert_eq!(vm_display_tile(&unassigned), VmDisplayTile::Unassigned);
+        assert_eq!(vm_display_title(&unassigned), "Unassigned VM");
+        assert_eq!(vm_role_badge(&unassigned), None);
+    }
+
+    #[test]
+    fn resolve_jump_action_opens_managed_conversations_and_never_attaches() {
+        let mut pm_vm = sample_vm(Some("alpha"), None);
+        pm_vm.conversation_id = Some(42);
+        pm_vm.conversation_kind = Some(ConversationKindWire::Manager);
+        assert_eq!(
+            resolve_jump_action(&pm_vm),
+            Some((
+                "Open",
+                VmJumpAction::OpenManagerChat {
+                    project_id: String::from("alpha"),
+                    conversation_id: 42,
+                    subagent_id: None,
+                }
+            ))
+        );
+
+        let mut coding_vm = sample_vm(Some("alpha"), None);
+        coding_vm.conversation_id = Some(55);
+        coding_vm.conversation_kind = Some(ConversationKindWire::Coding);
+        assert_eq!(
+            resolve_jump_action(&coding_vm),
+            Some((
+                "Open",
+                VmJumpAction::OpenCodingChat {
+                    project_id: String::from("alpha"),
+                    conversation_id: 55,
+                    subagent_id: None,
+                }
+            ))
+        );
+
+        let mut sub_pm_vm = sample_vm(Some("alpha"), None);
+        sub_pm_vm.conversation_id = Some(88);
+        sub_pm_vm.conversation_kind = Some(ConversationKindWire::Subagent);
+        sub_pm_vm.parent_conversation_id = Some(42);
+        sub_pm_vm.parent_conversation_kind = Some(ConversationKindWire::Manager);
+        sub_pm_vm.subagent_id = Some(7);
+        assert_eq!(
+            resolve_jump_action(&sub_pm_vm),
+            Some((
+                "Open",
+                VmJumpAction::OpenManagerChat {
+                    project_id: String::from("alpha"),
+                    conversation_id: 42,
+                    subagent_id: Some(7),
+                }
+            ))
+        );
+
+        let mut sub_coding_vm = sample_vm(Some("alpha"), None);
+        sub_coding_vm.conversation_id = Some(89);
+        sub_coding_vm.conversation_kind = Some(ConversationKindWire::Subagent);
+        sub_coding_vm.parent_conversation_id = Some(55);
+        sub_coding_vm.parent_conversation_kind = Some(ConversationKindWire::Coding);
+        sub_coding_vm.subagent_id = Some(8);
+        assert_eq!(
+            resolve_jump_action(&sub_coding_vm),
+            Some((
+                "Open",
+                VmJumpAction::OpenCodingChat {
+                    project_id: String::from("alpha"),
+                    conversation_id: 55,
+                    subagent_id: Some(8),
+                }
+            ))
+        );
+
+        let mut managed_without_kind = sample_vm(Some("alpha"), None);
+        managed_without_kind.conversation_id = Some(99);
+        assert_eq!(resolve_jump_action(&managed_without_kind), None);
+
         let mut scratch_vm = sample_vm(None, Some("scratch-2026"));
         scratch_vm.conversation_id = Some(77);
         assert_eq!(
-            super::resolve_jump_action(&scratch_vm),
+            resolve_jump_action(&scratch_vm),
             Some((
                 "Open",
-                super::VmJumpAction::OpenScratchChat {
+                VmJumpAction::OpenScratchChat {
                     conversation_id: 77
+                }
+            ))
+        );
+
+        let unmanaged_project_vm = sample_vm(Some("alpha"), None);
+        assert_eq!(
+            resolve_jump_action(&unmanaged_project_vm),
+            Some((
+                "Attach",
+                VmJumpAction::AttachProjectVm {
+                    project_id: String::from("alpha"),
+                    vm_id: String::from("vm-1"),
                 }
             ))
         );

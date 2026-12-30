@@ -15,7 +15,8 @@ use super::vms::{VmJumpAction, can_stop_vm_record, resolve_jump_action};
 use crate::access::AccessCtx;
 use crate::clipboard::write_text_to_clipboard;
 use crate::icons::{
-    IconAlertCircle, IconCheck, IconCircleX, IconCopy, IconSquareDashed, IconStop, IconTerminal,
+    IconAlertCircle, IconCheck, IconCircleX, IconCopy, IconMessageSquare, IconSquareDashed,
+    IconStop, IconTerminal,
 };
 use crate::styles::{BTN, BTN_DANGER};
 
@@ -474,7 +475,7 @@ fn DrawerFooter(
                                 <>
                                     <button
                                         type="button"
-                                        class=format!("{BTN} !min-h-8 max-md:!min-h-[38px] !px-2.5 !text-[12.5px]")
+                                        class=format!("{BTN} !min-h-8 max-md:!min-h-11 !px-2.5 !text-[12.5px]")
                                         on:click=move |_| copy_diagnostics()
                                     >
                                         {move || if copied.get() {
@@ -500,7 +501,7 @@ fn DrawerFooter(
                                             <button
                                                 type="button"
                                                 disabled=true
-                                                class=format!("{BTN_DANGER} !min-h-8 max-md:!min-h-[38px] !px-2.5 !text-[12.5px]")
+                                                class=format!("{BTN_DANGER} !min-h-8 max-md:!min-h-11 !px-2.5 !text-[12.5px]")
                                             >
                                                 "Stopping…"
                                             </button>
@@ -513,14 +514,14 @@ fn DrawerFooter(
                                             <>
                                                 <button
                                                     type="button"
-                                                    class="inline-flex items-center justify-center gap-1.5 min-h-8 max-md:min-h-[38px] px-2.5 rounded-[9px] font-semibold text-[12.5px] whitespace-nowrap bg-danger text-on-danger hover:opacity-90 transition-opacity cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                                                    class="inline-flex items-center justify-center gap-1.5 min-h-8 max-md:min-h-11 px-2.5 rounded-[9px] font-semibold text-[12.5px] whitespace-nowrap bg-danger text-on-danger hover:opacity-90 transition-opacity cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
                                                     on:click=move |_| on_stop.run((stop_vm_id.clone(), project_id.clone()))
                                                 >
                                                     "Confirm stop"
                                                 </button>
                                                 <button
                                                     type="button"
-                                                    class=format!("{BTN} !min-h-8 max-md:!min-h-[38px] !px-2.5 !text-[12.5px]")
+                                                    class=format!("{BTN} !min-h-8 max-md:!min-h-11 !px-2.5 !text-[12.5px]")
                                                     on:click=move |_| armed_stop.set(None)
                                                 >
                                                     "Cancel"
@@ -532,7 +533,7 @@ fn DrawerFooter(
                                         view! {
                                             <button
                                                 type="button"
-                                                class="inline-flex items-center justify-center gap-1.5 min-h-8 max-md:min-h-[38px] px-2.5 rounded-[9px] font-semibold text-[12.5px] whitespace-nowrap bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger)] hover:opacity-90 transition-opacity cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                                                class="inline-flex items-center justify-center gap-1.5 min-h-8 max-md:min-h-11 px-2.5 rounded-[9px] font-semibold text-[12.5px] whitespace-nowrap bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger)] hover:opacity-90 transition-opacity cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
                                                 on:click=move |event| {
                                                     event.stop_propagation();
                                                     armed_stop.set(Some(arm_vm_id.clone()));
@@ -549,13 +550,18 @@ fn DrawerFooter(
                             .into_any()
                         } else {
                             jump.map(|(label, action)| {
+                                let icon = if action.is_chat() {
+                                    view! { <IconMessageSquare class="!w-3.5 !h-3.5" /> }.into_any()
+                                } else {
+                                    view! { <IconTerminal class="!w-3.5 !h-3.5" /> }.into_any()
+                                };
                                 view! {
                                     <button
                                         type="button"
-                                        class=format!("{BTN} !min-h-8 max-md:!min-h-[38px] !px-2.5 !text-[12.5px]")
+                                        class=format!("{BTN} !min-h-8 max-md:!min-h-11 !px-2.5 !text-[12.5px]")
                                         on:click=move |_| on_jump.run(action.clone())
                                     >
-                                        <IconTerminal class="!w-3.5 !h-3.5" />
+                                        {icon}
                                         <span>{label}</span>
                                     </button>
                                 }

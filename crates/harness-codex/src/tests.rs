@@ -2446,8 +2446,7 @@ fn read_only_thread_config_includes_beamshift_mcp_and_excludes_foreign_servers()
     );
     let enabled_tools = read_only_encoded["mcp_servers"]["beamshift"]["enabled_tools"]
         .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
+        .map_or(&[][..], Vec::as_slice);
     assert_eq!(
         enabled_tools.len(),
         beamshift_harness::READ_ONLY_BEAMSHIFT_MCP_TOOLS.len()

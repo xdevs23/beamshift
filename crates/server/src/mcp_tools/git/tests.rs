@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::PathBuf;
 
 use beamshift_core::ledger::ConversationId;
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpRole, McpSubject};
@@ -71,9 +72,7 @@ async fn git_tools_require_git_read_permission_and_fail_closed() -> Result<(), B
     Ok(())
 }
 
-#[tokio::test]
-async fn git_tools_inspect_status_diff_log_show_and_bound_output() -> Result<(), Box<dyn Error>> {
-    let fx = GitMcpFixture::new("beamshift-git-mcp-ops").await?;
+fn seed_two_commit_repo_with_dirty_changes(fx: &GitMcpFixture) -> Result<PathBuf, Box<dyn Error>> {
     fs::create_dir_all(fx.workspace.join("src"))?;
     run_isolated_git(&fx.workspace, &["init"])?;
     fs::write(fx.workspace.join("src/lib.rs"), "pub fn v() -> u32 { 1 }\n")?;
@@ -110,6 +109,13 @@ async fn git_tools_inspect_status_diff_log_show_and_bound_output() -> Result<(),
             hook.to_str().ok_or("utf8 hook")?,
         ],
     )?;
+    Ok(marker)
+}
+
+#[tokio::test]
+async fn git_tools_inspect_status_diff_log_show_and_bound_output() -> Result<(), Box<dyn Error>> {
+    let fx = GitMcpFixture::new("beamshift-git-mcp-ops").await?;
+    let marker = seed_two_commit_repo_with_dirty_changes(&fx)?;
 
     let reviewer = fx.make_subagent_principal("", None)?;
     let status: GitStatusRes = fx

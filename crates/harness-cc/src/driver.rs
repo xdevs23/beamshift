@@ -3803,6 +3803,18 @@ done
                 "SendMessage",
             ]
         );
+        assert_cc_read_only_mcp_config(
+            recorded_args,
+            untrusted_mcp_servers_file,
+            beamshift_creds_file,
+        )
+    }
+
+    fn assert_cc_read_only_mcp_config(
+        recorded_args: &[String],
+        untrusted_mcp_servers_file: &std::path::Path,
+        beamshift_creds_file: &std::path::Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let mcp_idx = recorded_args
             .iter()
             .position(|arg| arg == "--mcp-config")

@@ -7476,226 +7476,80 @@ done
         Ok(())
     }
 
+    fn perm_case(options: &serde_json::Value, tool_call: &serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "options": options, "toolCall": tool_call })
+    }
+
     fn read_only_allowed_permission_cases(options: &serde_json::Value) -> Vec<serde_json::Value> {
-        vec![
-            serde_json::json!({
-                "options": options,
-                "toolCall": {
-                    "kind": "read",
-                    "title": "File /workspace/src/edit_file.rs",
-                    "rawInput": { "Path": "/workspace/src/edit_file.rs" }
-                }
-            }),
-            serde_json::json!({
-                "options": options,
-                "toolCall": { "kind": "search", "title": "Search for write_file" }
-            }),
-            serde_json::json!({ "options": options, "toolCall": { "kind": "other", "name": "read_file" } }),
-            serde_json::json!({ "options": options, "toolCall": { "kind": "other", "name": "grep_search" } }),
-            serde_json::json!({ "options": options, "toolCall": { "kind": "other", "name": "find_by_name" } }),
-            serde_json::json!({ "options": options, "toolCall": { "kind": "other", "name": "list_dir" } }),
-            serde_json::json!({ "options": options, "toolCall": { "kind": "other", "name": "glob" } }),
-            serde_json::json!({
-                "options": options,
-                "toolCall": { "kind": "other", "title": "mcp_beamshift_subagent_submit_result" }
-            }),
-            serde_json::json!({
-                "options": options,
-                "toolCall": {
-                    "kind": "other",
-                    "title": "mcp_beamshift_scoped_0123456789abcdef_subagent_submit_result"
-                }
-            }),
-            serde_json::json!({
-                "options": options,
-                "toolCall": {
-                    "kind": "other",
-                    "title": "mcp_beamshift_board_get_task"
-                }
-            }),
-            serde_json::json!({
-                "options": options,
-                "toolCall": {
-                    "kind": "other",
-                    "title": "mcp_beamshift_scoped_0123456789abcdef_board_get_task"
-                }
-            }),
-            serde_json::json!({
-                "options": options,
-                "toolCall": {
-                    "kind": "other",
-                    "title": "call_mcp_tool",
-                    "rawInput": {
-                        "ServerName": "beamshift_scoped_0123456789abcdef",
-                        "ToolName": "subagent_submit_result"
-                    }
-                }
-            }),
-            serde_json::json!({
-                "options": options,
-                "toolCall": {
-                    "kind": "other",
-                    "title": "call_mcp_tool",
-                    "rawInput": { "ServerName": "beamshift", "ToolName": "board_get_overview" }
-                }
-            }),
-            serde_json::json!({
-                "options": options,
-                "toolCall": {
-                    "kind": "other",
-                    "title": "mcp_beamshift_git_status"
-                }
-            }),
-            serde_json::json!({
-                "options": options,
-                "toolCall": {
-                    "kind": "other",
-                    "title": "mcp_beamshift_scoped_0123456789abcdef_git_diff"
-                }
-            }),
-            serde_json::json!({
-                "options": options,
-                "toolCall": {
-                    "kind": "other",
-                    "title": "call_mcp_tool",
-                    "rawInput": { "ServerName": "beamshift", "ToolName": "git_log" }
-                }
-            }),
-            serde_json::json!({
-                "options": options,
-                "toolCall": {
-                    "kind": "other",
-                    "title": "call_mcp_tool",
-                    "rawInput": { "ServerName": "beamshift_scoped_0123456789abcdef", "ToolName": "git_show" }
-                }
-            }),
-            serde_json::json!({
-                "options": options,
-                "toolCall": {
-                    "kind": "other",
-                    "name": "read_resource",
-                    "rawInput": { "ServerName": "beamshift", "Uri": "beamshift://board" }
-                }
-            }),
-            serde_json::json!({
-                "options": options,
-                "toolCall": {
-                    "kind": "other",
-                    "name": "list_resources",
-                    "rawInput": { "ServerName": "beamshift" }
-                }
-            }),
-        ]
+        let tool_calls = [
+            serde_json::json!({ "kind": "read", "title": "File /workspace/src/edit_file.rs", "rawInput": { "Path": "/workspace/src/edit_file.rs" } }),
+            serde_json::json!({ "kind": "search", "title": "Search for write_file" }),
+            serde_json::json!({ "kind": "other", "name": "read_file" }),
+            serde_json::json!({ "kind": "other", "name": "grep_search" }),
+            serde_json::json!({ "kind": "other", "name": "find_by_name" }),
+            serde_json::json!({ "kind": "other", "name": "list_dir" }),
+            serde_json::json!({ "kind": "other", "name": "glob" }),
+            serde_json::json!({ "kind": "other", "title": "mcp_beamshift_subagent_submit_result" }),
+            serde_json::json!({ "kind": "other", "title": "mcp_beamshift_scoped_0123456789abcdef_subagent_submit_result" }),
+            serde_json::json!({ "kind": "other", "title": "mcp_beamshift_board_get_task" }),
+            serde_json::json!({ "kind": "other", "title": "mcp_beamshift_scoped_0123456789abcdef_board_get_task" }),
+            serde_json::json!({ "kind": "other", "title": "call_mcp_tool", "rawInput": { "ServerName": "beamshift_scoped_0123456789abcdef", "ToolName": "subagent_submit_result" } }),
+            serde_json::json!({ "kind": "other", "title": "call_mcp_tool", "rawInput": { "ServerName": "beamshift", "ToolName": "board_get_overview" } }),
+            serde_json::json!({ "kind": "other", "title": "mcp_beamshift_git_status" }),
+            serde_json::json!({ "kind": "other", "title": "mcp_beamshift_scoped_0123456789abcdef_git_diff" }),
+            serde_json::json!({ "kind": "other", "title": "call_mcp_tool", "rawInput": { "ServerName": "beamshift", "ToolName": "git_log" } }),
+            serde_json::json!({ "kind": "other", "title": "call_mcp_tool", "rawInput": { "ServerName": "beamshift_scoped_0123456789abcdef", "ToolName": "git_show" } }),
+            serde_json::json!({ "kind": "other", "name": "read_resource", "rawInput": { "ServerName": "beamshift", "Uri": "beamshift://board" } }),
+            serde_json::json!({ "kind": "other", "name": "list_resources", "rawInput": { "ServerName": "beamshift" } }),
+        ];
+        tool_calls
+            .iter()
+            .map(|call| perm_case(options, call))
+            .collect()
     }
 
     fn read_only_denied_permission_cases(options: &serde_json::Value) -> Vec<serde_json::Value> {
-        vec![
-            serde_json::json!({ "options": options, "toolCall": { "kind": "edit", "title": "File /workspace/src/lib.rs" } }),
-            serde_json::json!({ "options": options, "toolCall": { "kind": "delete", "title": "File /workspace/src/lib.rs" } }),
-            serde_json::json!({ "options": options, "toolCall": { "kind": "move", "title": "Move file" } }),
-            serde_json::json!({ "options": options, "toolCall": { "kind": "execute", "title": "Command git status" } }),
-            serde_json::json!({ "options": options, "toolCall": { "kind": "fetch", "title": "https://example.invalid" } }),
-            serde_json::json!({ "options": options, "toolCall": { "kind": "search", "title": "search_web", "rawInput": { "query": "secrets" } } }),
-            serde_json::json!({ "options": options, "toolCall": { "kind": "search", "title": "\"secret query\" on Web" } }),
-            serde_json::json!({ "options": options, "toolCall": { "kind": "search", "title": "Search docs", "rawInput": { "query": "test", "domain": "example.invalid" } } }),
-            serde_json::json!({ "options": options, "toolCall": { "kind": "read", "title": "mcp_evil_read" } }),
-            serde_json::json!({ "options": options, "toolCall": { "kind": "search", "name": "mcp_evil_search" } }),
-            serde_json::json!({ "options": options, "toolCall": { "kind": "read", "title": "unknown_foreign_tool" } }),
-            serde_json::json!({ "options": options, "toolCall": { "kind": "read" } }),
-            serde_json::json!({ "options": options, "toolCall": { "kind": "search" } }),
-            serde_json::json!({ "options": options, "toolCall": { "kind": "other", "name": "read_resource" } }),
-            serde_json::json!({ "options": options, "toolCall": { "kind": "other", "name": "read_resource", "rawInput": { "ServerName": "foreign_mcp" } } }),
-            serde_json::json!({ "options": options, "toolCall": { "kind": "other", "name": "list_resources" } }),
-            serde_json::json!({ "options": options, "toolCall": { "kind": "other", "name": "write_file" } }),
-            serde_json::json!({ "options": options, "toolCall": { "kind": "other", "name": "edit_file" } }),
-            serde_json::json!({
-                "options": options,
-                "toolCall": {
-                    "kind": "other",
-                    "name": "run_command",
-                    "rawInput": { "CommandLine": "rm -rf /tmp/x" }
-                }
-            }),
-            serde_json::json!({
-                "options": options,
-                "toolCall": {
-                    "kind": "read",
-                    "title": "File /workspace/a.rs",
-                    "rawInput": { "commandLine": "rm -rf /" }
-                }
-            }),
-            serde_json::json!({
-                "options": options,
-                "toolCall": {
-                    "kind": "read",
-                    "title": "File /workspace/a.rs",
-                    "rawInput": { "command": ["sh", "-c", "id"] }
-                }
-            }),
-            serde_json::json!({
-                "options": options,
-                "toolCall": {
-                    "kind": "read",
-                    "title": "File /workspace/a.rs",
-                    "rawInput": { "argv": ["sh", "-c", "id"] }
-                }
-            }),
-            serde_json::json!({
-                "options": options,
-                "toolCall": {
-                    "kind": "read",
-                    "title": "File /workspace/a.rs",
-                    "rawInput": { "args": { "exec": "id" } }
-                }
-            }),
-            serde_json::json!({
-                "options": options,
-                "toolCall": { "kind": "read", "rawInput": { "CommandLine": "cat /etc/passwd" } }
-            }),
-            serde_json::json!({ "options": options, "toolCall": { "kind": "read", "name": "write_file" } }),
-            serde_json::json!({ "options": options, "toolCall": { "kind": "other", "name": "bash" } }),
-            serde_json::json!({ "options": options, "toolCall": { "kind": "other", "name": "delete" } }),
-            serde_json::json!({
-                "options": options,
-                "toolCall": {
-                    "kind": "other",
-                    "title": "mcp_beamshift_board_create_task"
-                }
-            }),
-            serde_json::json!({
-                "options": options,
-                "toolCall": {
-                    "kind": "other",
-                    "title": "mcp_beamshift_subagent_spawn"
-                }
-            }),
-            serde_json::json!({
-                "options": options,
-                "toolCall": {
-                    "kind": "other",
-                    "title": "call_mcp_tool",
-                    "rawInput": { "ServerName": "beamshift", "ToolName": "board_create_task" }
-                }
-            }),
-            serde_json::json!({
-                "options": options,
-                "toolCall": {
-                    "kind": "other",
-                    "title": "call_mcp_tool",
-                    "rawInput": { "ServerName": "foreign_mcp", "ToolName": "git_diff" }
-                }
-            }),
-            serde_json::json!({
-                "options": options,
-                "toolCall": {
-                    "kind": "other",
-                    "title": "call_mcp_tool",
-                    "rawInput": { "ServerName": "foreign_mcp", "ToolName": "subagent_submit_result" }
-                }
-            }),
-            serde_json::json!({ "options": options, "toolCall": { "kind": "other", "title": "unknown_custom_tool" } }),
-            serde_json::json!({ "options": options }),
-        ]
+        let tool_calls = [
+            serde_json::json!({ "kind": "edit", "title": "File /workspace/src/lib.rs" }),
+            serde_json::json!({ "kind": "delete", "title": "File /workspace/src/lib.rs" }),
+            serde_json::json!({ "kind": "move", "title": "Move file" }),
+            serde_json::json!({ "kind": "execute", "title": "Command git status" }),
+            serde_json::json!({ "kind": "fetch", "title": "https://example.invalid" }),
+            serde_json::json!({ "kind": "search", "title": "search_web", "rawInput": { "query": "secrets" } }),
+            serde_json::json!({ "kind": "search", "title": "\"secret query\" on Web" }),
+            serde_json::json!({ "kind": "search", "title": "Search docs", "rawInput": { "query": "test", "domain": "example.invalid" } }),
+            serde_json::json!({ "kind": "read", "title": "mcp_evil_read" }),
+            serde_json::json!({ "kind": "search", "name": "mcp_evil_search" }),
+            serde_json::json!({ "kind": "read", "title": "unknown_foreign_tool" }),
+            serde_json::json!({ "kind": "read" }),
+            serde_json::json!({ "kind": "search" }),
+            serde_json::json!({ "kind": "other", "name": "read_resource" }),
+            serde_json::json!({ "kind": "other", "name": "read_resource", "rawInput": { "ServerName": "foreign_mcp" } }),
+            serde_json::json!({ "kind": "other", "name": "list_resources" }),
+            serde_json::json!({ "kind": "other", "name": "write_file" }),
+            serde_json::json!({ "kind": "other", "name": "edit_file" }),
+            serde_json::json!({ "kind": "other", "name": "run_command", "rawInput": { "CommandLine": "rm -rf /tmp/x" } }),
+            serde_json::json!({ "kind": "read", "title": "File /workspace/a.rs", "rawInput": { "commandLine": "rm -rf /" } }),
+            serde_json::json!({ "kind": "read", "title": "File /workspace/a.rs", "rawInput": { "command": ["sh", "-c", "id"] } }),
+            serde_json::json!({ "kind": "read", "title": "File /workspace/a.rs", "rawInput": { "argv": ["sh", "-c", "id"] } }),
+            serde_json::json!({ "kind": "read", "title": "File /workspace/a.rs", "rawInput": { "args": { "exec": "id" } } }),
+            serde_json::json!({ "kind": "read", "rawInput": { "CommandLine": "cat /etc/passwd" } }),
+            serde_json::json!({ "kind": "read", "name": "write_file" }),
+            serde_json::json!({ "kind": "other", "name": "bash" }),
+            serde_json::json!({ "kind": "other", "name": "delete" }),
+            serde_json::json!({ "kind": "other", "title": "mcp_beamshift_board_create_task" }),
+            serde_json::json!({ "kind": "other", "title": "mcp_beamshift_subagent_spawn" }),
+            serde_json::json!({ "kind": "other", "title": "call_mcp_tool", "rawInput": { "ServerName": "beamshift", "ToolName": "board_create_task" } }),
+            serde_json::json!({ "kind": "other", "title": "call_mcp_tool", "rawInput": { "ServerName": "foreign_mcp", "ToolName": "git_diff" } }),
+            serde_json::json!({ "kind": "other", "title": "call_mcp_tool", "rawInput": { "ServerName": "foreign_mcp", "ToolName": "subagent_submit_result" } }),
+            serde_json::json!({ "kind": "other", "title": "unknown_custom_tool" }),
+        ];
+        let mut cases: Vec<serde_json::Value> = tool_calls
+            .iter()
+            .map(|call| perm_case(options, call))
+            .collect();
+        cases.push(serde_json::json!({ "options": options }));
+        cases
     }
 
     #[test]

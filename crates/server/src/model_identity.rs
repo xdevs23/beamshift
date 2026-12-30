@@ -41,7 +41,11 @@ impl ModelAliasIndex {
     ) {
         let normalized_alias = normalize_wire_model_id(wire_alias.as_ref());
         let trimmed_resolved = resolved_model_id.as_ref().trim();
-        if normalized_alias.is_empty() || trimmed_resolved.is_empty() {
+        if normalized_alias.is_empty()
+            || trimmed_resolved.is_empty()
+            || beamshift_contracts::is_placeholder_model_id(&normalized_alias)
+            || beamshift_contracts::is_placeholder_model_id(trimmed_resolved)
+        {
             return;
         }
         if normalized_alias == normalize_wire_model_id(trimmed_resolved) {
@@ -462,6 +466,15 @@ mod tests {
         assert_eq!(
             graph.resolve("gemini-4-neon").map(|e| e.id.as_str()),
             Some("~google/gemini-neon-latest")
+        );
+
+        let mut synthetic_aliases = ModelAliasIndex::default();
+        synthetic_aliases.insert(cc.clone(), "opus", "<synthetic>");
+        assert_eq!(
+            synthetic_aliases
+                .resolve_canonical_slug(&harnesses, &cc, "opus")
+                .as_str(),
+            "opus"
         );
         Ok(())
     }

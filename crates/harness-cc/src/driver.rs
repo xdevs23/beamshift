@@ -809,7 +809,11 @@ fn spawn_claude_live(
 ) -> Result<ChildProcess, DriverError> {
     let mut command = Command::new(program);
     let restricted = spec.tool_policy.read_only || spec.tool_policy.disable_tools;
-    let setting_sources = if restricted { "" } else { "project,local" };
+    let setting_sources = if restricted {
+        "user"
+    } else {
+        "user,project,local"
+    };
     let mut args = vec![
         "-p".to_owned(),
         "--input-format".to_owned(),
@@ -827,6 +831,8 @@ fn spawn_claude_live(
         setting_sources.to_owned(),
     ];
     if restricted {
+        args.push("--settings".to_owned());
+        args.push(r#"{"disableAllHooks":true}"#.to_owned());
         args.push("--disable-slash-commands".to_owned());
     }
     if !spec.model.is_empty() {
@@ -1814,6 +1820,14 @@ impl ClaudeSessionActor {
         if turn.saw_stream_events {
             return;
         }
+        if message
+            .model
+            .as_deref()
+            .and_then(non_empty_trimmed)
+            .is_some_and(beamshift_contracts::is_placeholder_model_id)
+        {
+            return;
+        }
         for (idx, block) in message.content.into_blocks().into_iter().enumerate() {
             if block.kind == "text"
                 && let Some(text) = block.text
@@ -1894,6 +1908,9 @@ impl ClaudeSessionActor {
         let Some(resolved) = resolved_model.and_then(non_empty_trimmed) else {
             return;
         };
+        if beamshift_contracts::is_placeholder_model_id(resolved) {
+            return;
+        }
         let requested = normalize_wire_model_id(&self.spec.model);
         if requested.is_empty() || requested == normalize_wire_model_id(resolved) {
             return;
@@ -2990,7 +3007,7 @@ done
             recorded_args
                 .get(setting_sources_idx + 1)
                 .map(String::as_str),
-            Some("project,local")
+            Some("user,project,local")
         );
         assert!(
             !recorded_args
@@ -3696,7 +3713,15 @@ done
             recorded_args
                 .get(setting_sources_idx + 1)
                 .map(String::as_str),
-            Some("")
+            Some("user")
+        );
+        let settings_idx = recorded_args
+            .iter()
+            .position(|arg| arg == "--settings")
+            .ok_or("missing --settings")?;
+        assert_eq!(
+            recorded_args.get(settings_idx + 1).map(String::as_str),
+            Some(r#"{"disableAllHooks":true}"#)
         );
         assert!(
             recorded_args
@@ -3773,21 +3798,7 @@ done
         use beamshift_contracts::ReasoningEffortLevel;
         use beamshift_harness::SessionStartSpec;
 
-        struct TempDirGuard(std::path::PathBuf);
-
-        impl Drop for TempDirGuard {
-            fn drop(&mut self) {
-                if let Err(err) = fs::remove_dir_all(&self.0)
-                    && err.kind() != std::io::ErrorKind::NotFound
-                {
-                    eprintln!("cleanup failed for {}: {err}", self.0.display());
-                }
-            }
-        }
-
-        let dir =
-            TempDirGuard(std::env::temp_dir().join(format!("beamshift-cc-ro-{}", Uuid::new_v4())));
-        fs::create_dir_all(&dir.0)?;
+        let dir = TempDirGuard::new("beamshift-cc-ro")?;
         let args_log = dir.0.join("args.log");
         let env_log = dir.0.join("env.log");
         let subagent_creds = dir.0.join("subagent-ro.json");
@@ -3853,6 +3864,124 @@ done
 
         assert_cc_read_only_args(&recorded_args, &mcp_servers_file, &subagent_creds)?;
         assert_eq!(recorded_env.as_str(), subagent_creds.to_string_lossy());
+        Ok(())
+    }
+
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Result<Self, std::io::Error> {
+            let path = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+            fs::create_dir_all(&path)?;
+            Ok(Self(path))
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            if let Err(err) = fs::remove_dir_all(&self.0)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("cleanup failed for {}: {err}", self.0.display());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_synthetic_auth_error_skips_alias_and_text_events_for_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::{Arc, Mutex};
+
+        use beamshift_contracts::{ReasoningEffortLevel, SlashCommandDescriptor};
+        use beamshift_harness::{
+            DriverTurnEvent, HarnessModelAlias, SessionStartSpec, TurnRequest,
+        };
+
+        struct RecordingSink {
+            tx: mpsc::UnboundedSender<DriverTurnEvent>,
+            aliases: Arc<Mutex<Vec<HarnessModelAlias>>>,
+        }
+
+        impl TurnEventSink for RecordingSink {
+            fn emit(&self, event: DriverTurnEvent) {
+                drop(self.tx.send(event));
+            }
+
+            fn update_commands(&self, _commands: Vec<SlashCommandDescriptor>) {}
+
+            fn record_model_aliases(&self, aliases: Vec<HarnessModelAlias>) {
+                if let Ok(mut guard) = self.aliases.lock() {
+                    guard.extend(aliases);
+                }
+            }
+        }
+
+        let dir = TempDirGuard::new("beamshift-cc-synthetic")?;
+        let script = dir.0.join("fake-claude-synthetic");
+        write_executable_test_script(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      printf '%s\n' '{"type":"system","subtype":"init","session_id":"cc-syn-1","model":"<synthetic>"}'
+      printf '%s\n' '{"type":"control_response","session_id":"cc-syn-1","response":{"subtype":"success","request_id":"init-1","response":{"models":[],"commands":[]}}}'
+      ;;
+    *'"type":"user"'*)
+      printf '%s\n' '{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"Failed to authenticate: OAuth session expired and could not be refreshed"}]}}'
+      printf '%s\n' '{"type":"result","subtype":"error","is_error":true,"result":"Failed to authenticate: OAuth session expired and could not be refreshed"}'
+      ;;
+  esac
+done
+"#,
+        )?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let observed_aliases = Arc::new(Mutex::new(Vec::new()));
+        let sink: Arc<dyn TurnEventSink> = Arc::new(RecordingSink {
+            tx,
+            aliases: Arc::clone(&observed_aliases),
+        });
+        let spec = SessionStartSpec {
+            harness: HarnessId::parse("cc")?,
+            cwd: dir.0.to_string_lossy().into_owned(),
+            session_dir: dir.0.to_string_lossy().into_owned(),
+            resume_session_id: None,
+            fork_on_resume: false,
+            model: String::from("opus"),
+            reasoning_effort: ReasoningEffortLevel::High,
+            system_prompt_append: None,
+            mcp_config_path: None,
+            beamshift_mcp_config_path: None,
+            tool_policy: beamshift_harness::SessionToolPolicy::default(),
+        };
+        let started =
+            super::start_claude_session(spec, script.into_os_string(), sink, true).await?;
+        started
+            .handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("t-syn-1"),
+                prompt: String::from("review"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+
+        let received = rx.recv().await.ok_or("expected TurnFailed event")?;
+        assert_eq!(received.turn_id, "t-syn-1");
+        assert!(matches!(
+            received.event,
+            HarnessTurnEvent::TurnFailed { ref message } if message.contains("OAuth session expired")
+        ));
+        assert!(rx.try_recv().is_err());
+        started.handle.close().await?;
+
+        let aliases = observed_aliases
+            .lock()
+            .map_err(|_| "alias mutex poisoned")?
+            .clone();
+        assert!(aliases.is_empty());
         Ok(())
     }
 }

@@ -426,6 +426,12 @@ pub fn normalize_custom_model_slug(raw: &str) -> Option<&str> {
 }
 
 #[must_use]
+pub fn is_placeholder_model_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.starts_with('<') && trimmed.ends_with('>')
+}
+
+#[must_use]
 pub fn first_non_empty_line(raw: &str) -> Option<&str> {
     raw.lines().map(str::trim).find(|line| !line.is_empty())
 }

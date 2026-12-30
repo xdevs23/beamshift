@@ -63,28 +63,46 @@ class DiscoveredMounts:
     pi_has_mcp_override: bool = False
 
 
-CODEX_STRIPPED_KEYS = frozenset(
-    {
-        "mcp_servers",
-        "instructions",
-        "developer_instructions",
-        "model_instructions_file",
-        "notify",
-        "compact_prompt",
-        "experimental_compact_prompt_file",
-    }
-)
+@dataclass(frozen=True)
+class SanitizedClaudeSettings:
+    env: dict[str, str]
 
-PI_SETTINGS_STRIPPED_KEYS = frozenset(
-    {
-        "packages",
-        "extensions",
-        "skills",
-        "prompts",
-        "themes",
-    }
-)
+    def to_json(self) -> str:
+        return json.dumps({"env": self.env}, indent=2, ensure_ascii=False) + "\n"
 
+
+CODEX_STRIPPED_KEYS = frozenset({
+    "mcp_servers", "instructions", "developer_instructions", "model_instructions_file",
+    "notify", "compact_prompt", "experimental_compact_prompt_file",
+})
+PI_SETTINGS_STRIPPED_KEYS = frozenset({"packages", "extensions", "skills", "prompts", "themes"})
+CLAUDE_ALLOWED_ENV_KEYS = frozenset({
+    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_FOUNDRY_BASE_URL",
+    "ANTHROPIC_FOUNDRY_RESOURCE", "ANTHROPIC_VERTEX_PROJECT_ID", "ANTHROPIC_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_SKIP_BEDROCK_AUTH", "CLAUDE_CODE_SKIP_VERTEX_AUTH",
+    "CLAUDE_CODE_SKIP_FOUNDRY_AUTH", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+    "AWS_REGION", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK", "AWS_PROFILE", "CLOUD_ML_REGION",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+})
+GEMINI_HIDDEN_RELS = (
+    "config/rules", "config/skills", "config/agents", "config/workflows",
+    "config/global_workflows", "config/workflows.json", "config/hooks.json",
+    "config/sidecars", "config/mcp_config.json", "config/plugins/*", "GEMINI.md", "AGENTS.md",
+)
+CLAUDE_HIDDEN_RELS = (
+    "CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "rules", "skills",
+    "plugins", "agents", "commands", "hooks",
+)
+PI_HIDDEN_RELS = (
+    "AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD",
+    "SYSTEM.md", "APPEND_SYSTEM.md", "skills", "prompts", "themes",
+    "extensions/*", "npm", "git",
+)
 FORBIDDEN_FIELD_CHARS = frozenset(
     {"\t", "\n", "\r", "|", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"}
 )
@@ -177,6 +195,14 @@ def emit_toml_table(table: dict[str, object], prefix: tuple[str, ...], lines: li
             lines.append("")
 
 
+def write_private_text(out_path: Path, content: str) -> str:
+    fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(content)
+    return str(out_path)
+
+
 def write_sanitized_codex_config(host_path: str, data_dir: Path) -> str | None:
     src = Path(host_path)
     if not src.is_file():
@@ -199,35 +225,54 @@ def write_sanitized_codex_config(host_path: str, data_dir: Path) -> str | None:
             f"headless-isolation-filter: hiding codex config {host_path} after sanitization error: {err}\n"
         )
         return None
-    out_path = data_dir / "codex-config.toml"
-    out_path.write_text(rendered, encoding="utf-8")
-    os.chmod(out_path, 0o600)
-    return str(out_path)
+    return write_private_text(data_dir / "codex-config.toml", rendered)
 
 
-def write_sanitized_pi_settings(pi_agent_dir: str, data_dir: Path) -> str | None:
-    src = Path(pi_agent_dir) / "settings.json"
+def read_json_object(src: Path, label: str) -> dict[str, object] | None:
     if not src.is_file():
         return None
     try:
         parsed = json.loads(src.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as err:
         sys.stderr.write(
-            f"headless-isolation-filter: hiding unreadable or invalid pi settings {src}: {err}\n"
+            f"headless-isolation-filter: hiding unreadable or invalid {label} {src}: {err}\n"
         )
         return None
     if not isinstance(parsed, dict):
-        sys.stderr.write(
-            f"headless-isolation-filter: hiding non-object pi settings {src}\n"
-        )
+        sys.stderr.write(f"headless-isolation-filter: hiding non-object {label} {src}\n")
         return None
-    filtered = {
-        key: value for key, value in parsed.items() if key not in PI_SETTINGS_STRIPPED_KEYS
+    return parsed
+
+
+def write_sanitized_pi_settings(pi_agent_dir: str, data_dir: Path) -> str | None:
+    parsed = read_json_object(Path(pi_agent_dir) / "settings.json", "pi settings")
+    if parsed is None:
+        return None
+    filtered = {key: value for key, value in parsed.items() if key not in PI_SETTINGS_STRIPPED_KEYS}
+    return write_private_text(
+        data_dir / "pi-settings.json",
+        json.dumps(filtered, indent=2, ensure_ascii=False) + "\n",
+    )
+
+
+def write_sanitized_claude_settings(
+    claude_dir: str, filename: str, out_name: str, data_dir: Path
+) -> str | None:
+    parsed = read_json_object(Path(claude_dir) / filename, f"claude {filename}")
+    if parsed is None:
+        return None
+    raw_env = parsed.get("env")
+    if not isinstance(raw_env, dict):
+        return None
+    allowed_env = {
+        key: value
+        for key, value in raw_env.items()
+        if isinstance(key, str) and key in CLAUDE_ALLOWED_ENV_KEYS and isinstance(value, str)
     }
-    out_path = data_dir / "pi-settings.json"
-    out_path.write_text(json.dumps(filtered, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.chmod(out_path, 0o600)
-    return str(out_path)
+    if not allowed_env:
+        return None
+    sanitized = SanitizedClaudeSettings(env=allowed_env)
+    return write_private_text(data_dir / out_name, sanitized.to_json())
 
 
 class RuleTable:
@@ -356,99 +401,60 @@ def verify_expected_mounts(
         )
 
 
+def set_sanitized_or_hidden(rules: RuleTable, path: str, sanitized: str | None) -> None:
+    if sanitized is not None:
+        rules.set(RuleMode.RO, path, sanitized)
+    else:
+        rules.set(RuleMode.HIDDEN, path)
+
+
 def apply_headless_isolation(rules: RuleTable, mounts: DiscoveredMounts, data_dir: Path) -> None:
     if mounts.gemini_dir:
         g = mounts.gemini_dir
-        for rel in (
-            "config/rules",
-            "config/skills",
-            "config/agents",
-            "config/workflows",
-            "config/global_workflows",
-            "config/workflows.json",
-            "config/hooks.json",
-            "config/sidecars",
-            "config/mcp_config.json",
-            "config/plugins/*",
-            "GEMINI.md",
-            "AGENTS.md",
-        ):
+        for rel in GEMINI_HIDDEN_RELS:
             rules.set(RuleMode.HIDDEN, f"{g}/{rel}")
         if mounts.gemini_state_dir:
             rules.set(RuleMode.HIDDEN, f"{mounts.gemini_state_dir}/hooks.json")
 
+    sanitized_claude_settings = (
+        write_sanitized_claude_settings(mounts.claude_dir, "settings.json", "claude-settings.json", data_dir)
+        if mounts.claude_dir else None
+    )
+    sanitized_claude_local = (
+        write_sanitized_claude_settings(mounts.claude_dir, "settings.local.json", "claude-settings-local.json", data_dir)
+        if mounts.claude_dir else None
+    )
     for ns in mounts.claude_namespaces:
-        for rel in (
-            "CLAUDE.md",
-            "CLAUDE.local.md",
-            "AGENTS.md",
-            "rules",
-            "skills",
-            "plugins",
-            "agents",
-            "commands",
-            "hooks",
-            "settings.json",
-            "settings.local.json",
-        ):
+        for rel in CLAUDE_HIDDEN_RELS:
             rules.set(RuleMode.HIDDEN, f"{ns}/{rel}")
+        set_sanitized_or_hidden(rules, f"{ns}/settings.json", sanitized_claude_settings)
+        set_sanitized_or_hidden(rules, f"{ns}/settings.local.json", sanitized_claude_local)
     for project_path in mounts.claude_project_paths:
         rules.set(RuleMode.HIDDEN, f"{project_path}/memory")
 
     if mounts.codex_state_dir:
         c = mounts.codex_state_dir
-        rules.set(RuleMode.HIDDEN, f"{c}/skills")
-        rules.set(RuleMode.HIDDEN, f"{c}/AGENTS.md")
-        rules.set(RuleMode.HIDDEN, f"{c}/AGENTS.override.md")
-        if mounts.codex_host_config_toml:
-            sanitized = write_sanitized_codex_config(mounts.codex_host_config_toml, data_dir)
-            if sanitized is not None:
-                rules.set(RuleMode.RO, f"{c}/config.toml", sanitized)
-            else:
-                rules.set(RuleMode.HIDDEN, f"{c}/config.toml")
-        else:
-            rules.set(RuleMode.HIDDEN, f"{c}/config.toml")
+        for rel in ("skills", "AGENTS.md", "AGENTS.override.md"):
+            rules.set(RuleMode.HIDDEN, f"{c}/{rel}")
+        sanitized_codex = write_sanitized_codex_config(mounts.codex_host_config_toml, data_dir) if mounts.codex_host_config_toml else None
+        set_sanitized_or_hidden(rules, f"{c}/config.toml", sanitized_codex)
 
     if mounts.pi_agent_dir:
         p = mounts.pi_agent_dir
-        for rel in (
-            "AGENTS.override.md",
-            "AGENTS.md",
-            "AGENTS.MD",
-            "CLAUDE.md",
-            "CLAUDE.MD",
-            "SYSTEM.md",
-            "APPEND_SYSTEM.md",
-            "skills",
-            "prompts",
-            "themes",
-            "extensions/*",
-            "npm",
-            "git",
-        ):
+        for rel in PI_HIDDEN_RELS:
             rules.set(RuleMode.HIDDEN, f"{p}/{rel}")
         if not mounts.pi_has_mcp_override:
             rules.set(RuleMode.HIDDEN, f"{p}/mcp.json")
-        sanitized_pi = write_sanitized_pi_settings(p, data_dir)
-        if sanitized_pi is not None:
-            rules.set(RuleMode.RO, f"{p}/settings.json", sanitized_pi)
-        else:
-            rules.set(RuleMode.HIDDEN, f"{p}/settings.json")
+        set_sanitized_or_hidden(rules, f"{p}/settings.json", write_sanitized_pi_settings(p, data_dir))
 
 
 def filter_stream(
     raw_input: str, data_dir: Path, expected_harnesses: set[ExpectedHarness]
 ) -> list[str]:
-    lines = raw_input.split("\n")
-    non_rule_records, rules, mounts = parse_and_discover(lines)
+    non_rule_records, rules, mounts = parse_and_discover(raw_input.split("\n"))
     verify_expected_mounts(mounts, expected_harnesses)
     apply_headless_isolation(rules, mounts, data_dir)
-    emitted: list[str] = []
-    for rec in non_rule_records:
-        emitted.append("\t".join(rec.fields))
-    for rec in rules.records():
-        emitted.append("\t".join(rec.fields))
-    return emitted
+    return ["\t".join(rec.fields) for rec in (*non_rule_records, *rules.records())]
 
 
 def parse_expected_harnesses(raw: str) -> set[ExpectedHarness]:

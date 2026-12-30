@@ -93,8 +93,9 @@ pub use manager::{
     StopManagerSubagentResponse, TitleRejection, TransferManagerConversationRequest,
     TransferManagerConversationResponse, UpdateManagerSettingsRequest,
     UpdateSessionWorktreeRequest, UpdateSessionWorktreeResponse, first_non_empty_line,
-    is_valid_custom_model_slug, normalize_auto_conversation_title, normalize_custom_model_slug,
-    normalize_manual_conversation_title, normalize_slash_command_name, progressive_tool_label,
+    is_placeholder_model_id, is_valid_custom_model_slug, normalize_auto_conversation_title,
+    normalize_custom_model_slug, normalize_manual_conversation_title, normalize_slash_command_name,
+    progressive_tool_label,
 };
 pub use model_roles::{
     ModelRoleDefaultDto, ModelRoleWire, RoleModelEntryWire, UpdateModelRoleDefaultRequest,

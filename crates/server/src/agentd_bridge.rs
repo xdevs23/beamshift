@@ -2432,15 +2432,11 @@ fn normalize_alias_records(
 ) -> Vec<HarnessModelAliasRecord> {
     let mut by_alias: BTreeMap<String, String> = BTreeMap::new();
     for entry in raw_aliases {
-        let wire_alias = entry.wire_alias.trim().to_ascii_lowercase();
-        let resolved_model_id = entry.resolved_model_id.trim();
-        if wire_alias.is_empty()
-            || resolved_model_id.is_empty()
-            || wire_alias == resolved_model_id.to_ascii_lowercase()
-        {
-            continue;
-        }
-        drop(by_alias.insert(wire_alias, resolved_model_id.to_owned()));
+        beamshift_harness::record_model_alias(
+            &mut by_alias,
+            &entry.wire_alias,
+            &entry.resolved_model_id,
+        );
     }
     by_alias
         .into_iter()

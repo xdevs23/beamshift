@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use beamshift_core::HarnessId;
 use beamshift_core::manager_catalog::HarnessModelAliasRecord;
+use beamshift_core::{HarnessId, is_placeholder_model_id};
 use rusqlite::{Transaction, params};
 
 use crate::StoreError;
@@ -41,6 +41,9 @@ pub(crate) fn query_harness_model_aliases(
                 source,
             })?;
         let harness: HarnessId = raw_harness.parse().map_err(StoredValueError::HarnessId)?;
+        if is_placeholder_model_id(&wire_alias) || is_placeholder_model_id(&resolved_model_id) {
+            continue;
+        }
         aliases.push(HarnessModelAliasRecord {
             harness,
             wire_alias,
@@ -88,7 +91,10 @@ pub(crate) fn upsert_harness_model_aliases_tx(
             }
             .into());
         }
-        if wire_alias == resolved_model_id.to_ascii_lowercase() {
+        if wire_alias == resolved_model_id.to_ascii_lowercase()
+            || is_placeholder_model_id(&wire_alias)
+            || is_placeholder_model_id(resolved_model_id)
+        {
             continue;
         }
         let affected = upsert
@@ -204,11 +210,18 @@ mod tests {
         let updated = store.upsert_harness_model_aliases_if_allowed(
             &harness_a,
             CatalogWriteGate::RequireStoredConsent,
-            &[HarnessModelAliasRecord {
-                harness: harness_a.clone(),
-                wire_alias: String::from("default"),
-                resolved_model_id: String::from("model-v2"),
-            }],
+            &[
+                HarnessModelAliasRecord {
+                    harness: harness_a.clone(),
+                    wire_alias: String::from("default"),
+                    resolved_model_id: String::from("model-v2"),
+                },
+                HarnessModelAliasRecord {
+                    harness: harness_a.clone(),
+                    wire_alias: String::from("runtime-legacy"),
+                    resolved_model_id: String::from("<synthetic>"),
+                },
+            ],
         )?;
         assert!(updated);
 

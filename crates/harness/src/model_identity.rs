@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use beamshift_contracts::ReasoningEffortLevel;
+use beamshift_contracts::{ReasoningEffortLevel, is_placeholder_model_id};
 use serde::{Deserialize, Serialize};
 
 use crate::effort::parse_effort_token;
@@ -59,7 +59,11 @@ pub fn record_model_alias(
 ) {
     let normalized_alias = normalize_wire_model_id(wire_alias);
     let trimmed_resolved = resolved_model_id.trim();
-    if normalized_alias.is_empty() || trimmed_resolved.is_empty() {
+    if normalized_alias.is_empty()
+        || trimmed_resolved.is_empty()
+        || is_placeholder_model_id(&normalized_alias)
+        || is_placeholder_model_id(trimmed_resolved)
+    {
         return;
     }
     if normalized_alias == normalize_wire_model_id(trimmed_resolved) {
@@ -174,7 +178,7 @@ pub fn strip_claude_date_suffix(id: &str) -> &str {
 mod tests {
     use std::collections::BTreeMap;
 
-    use beamshift_contracts::ReasoningEffortLevel;
+    use beamshift_contracts::{ReasoningEffortLevel, is_placeholder_model_id};
 
     use super::{
         HarnessModelAlias, finalize_model_aliases, normalize_claude_slug_version,
@@ -192,6 +196,10 @@ mod tests {
         record_model_alias(&mut map, "same-id", "SAME-ID");
         record_model_alias(&mut map, "   ", "model-v2");
         record_model_alias(&mut map, "blank-target", "   ");
+        record_model_alias(&mut map, "alias-a", "<synthetic>");
+        record_model_alias(&mut map, "<synthetic>", "model-v2");
+        assert!(is_placeholder_model_id("<synthetic>"));
+        assert!(!is_placeholder_model_id("model-v2"));
 
         let aliases = finalize_model_aliases(map);
         assert_eq!(

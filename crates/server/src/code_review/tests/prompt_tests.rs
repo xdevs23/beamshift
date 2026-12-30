@@ -118,7 +118,8 @@ fn prompt_framing_marks_author_summary_untrusted_and_renders_single_protocol()
     );
 
     let projected =
-        project_skill_injection_block(SkillInjectionPhase::SubagentStart, &built.injected_items);
+        project_skill_injection_block(SkillInjectionPhase::SubagentStart, &built.injected_items)
+            .ok_or("expected projected skill injection")?;
     assert_eq!(projected.matches(review_protocol().trim()).count(), 1);
     assert!(projected.contains(&format!("Review Lens: {}", board_lens.title)));
     assert!(projected.contains("synthetic-model-1"));

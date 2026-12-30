@@ -2,39 +2,32 @@
 
 use std::error::Error;
 use std::fmt;
-use std::path::Path;
 use std::sync::Arc;
 
 use beamshift_contracts::{HarnessId, ReasoningEffortLevel, normalize_custom_model_slug};
 use beamshift_core::ledger::{
-    Block, BlockPayload, CasOutcome, Conversation, ConversationId, ConversationKind, LedgerStore,
-    NewBlock, ObservedState,
+    Block, CasOutcome, Conversation, ConversationId, ConversationKind, LedgerStore, NewBlock,
+    ObservedState,
 };
 use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_core::model_curation::ModelCurationConfig;
 use beamshift_core::model_roles::{ModelRole, ModelRolesStore};
-use beamshift_core::project::{ProjectId, ProjectSourceKind, ProjectStore};
-use beamshift_core::worktree::{WorktreeId, WorktreeStore};
+use beamshift_core::project::{ProjectId, ProjectStore};
+use beamshift_core::worktree::WorktreeId;
 use beamshift_ledger::agency::{send_admissible, unresumed_interrupt};
 use beamshift_store::{LedgerError, SqliteStore, StoreError};
 use tokio::sync::Mutex;
 use tokio::task::{self, JoinError};
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
 
 use crate::harness_policy::HarnessPolicy;
-use crate::manager_attachments::WORKSPACE_ATTACHMENTS_DIR;
 use crate::manager_catalog::{
     CatalogSelectionContext, CatalogSelectionError, ConversationConfig, config_block,
     filter_allowed_models, load_catalog_curation_data, resolve_config, validate_existing_config,
     validate_selection,
 };
 use crate::manager_records::stored_config_to_conversation_config;
-use crate::manager_runner::{
-    coding_system_prompt, manager_system_prompt, resolve_project_dir, resolve_project_git_dir,
-    resolve_vm_launch_mode, scratch_system_prompt,
-};
-use crate::manager_vm::{VmLaunchMode, workspace_dir_for};
+use crate::manager_runner::static_system_prompt_block_for_kind;
 use crate::model_identity::ModelAliasIndex;
 use crate::model_roles::{RoleResolutionContext, resolve_role_chain};
 
@@ -427,72 +420,6 @@ pub(crate) fn resolve_initial_scratch_config(
     Ok(initial_config)
 }
 
-pub(crate) fn build_manager_system_prompt_block(
-    store: &SqliteStore,
-    project_id: &ProjectId,
-) -> Result<NewBlock, ConversationServiceError> {
-    let project = store
-        .get_project(project_id)
-        .map_err(ConversationServiceError::Store)?
-        .ok_or(ConversationServiceError::ProjectNotFound)?;
-    let primary_worktree = match project.source_kind {
-        ProjectSourceKind::ManagedGit => store
-            .get_primary_worktree(&project.id)
-            .map_err(ConversationServiceError::Store)?,
-        ProjectSourceKind::Local => None,
-    };
-    let has_git_repo = resolve_project_git_dir(&project).is_some();
-    let has_project_dir = resolve_project_dir(&project, primary_worktree.as_ref()).is_some();
-    let content = manager_system_prompt(has_git_repo, has_project_dir);
-    Ok(NewBlock::hidden(BlockPayload::SystemPrompt { content }))
-}
-
-pub(crate) fn build_coding_system_prompt_block(
-    store: &SqliteStore,
-    project_id: &ProjectId,
-    conv_id: ConversationId,
-    worktree_id: Option<&WorktreeId>,
-    workspace_dir: &Path,
-) -> Result<Option<NewBlock>, ConversationServiceError> {
-    let project = store
-        .get_project(project_id)
-        .map_err(ConversationServiceError::Store)?
-        .ok_or(ConversationServiceError::ProjectNotFound)?;
-    let project_dir = match resolve_vm_launch_mode(
-        store,
-        Some(&project),
-        conv_id,
-        ConversationKind::Coding,
-        worktree_id,
-    ) {
-        Ok(VmLaunchMode::Coding { project_dir, .. }) => project_dir.path().to_path_buf(),
-        Ok(_) | Err(_) => return Ok(None),
-    };
-    let Some(project_dir_str) = project_dir.to_str() else {
-        return Ok(None);
-    };
-    let attachments_dir = workspace_dir.join(WORKSPACE_ATTACHMENTS_DIR);
-    let Some(attachments_str) = attachments_dir.to_str() else {
-        return Ok(None);
-    };
-    let content = coding_system_prompt(project_dir_str, attachments_str);
-    Ok(Some(NewBlock::hidden(BlockPayload::SystemPrompt {
-        content,
-    })))
-}
-
-fn build_scratch_system_prompt_block(
-    store: &SqliteStore,
-    conv_id: ConversationId,
-    scratch_dir: &str,
-) -> Option<NewBlock> {
-    let data_dir = store.path().parent()?;
-    let attachments_dir = workspace_dir_for(data_dir, conv_id).join(WORKSPACE_ATTACHMENTS_DIR);
-    let attachments_str = attachments_dir.to_str()?;
-    let content = scratch_system_prompt(scratch_dir, attachments_str);
-    Some(NewBlock::hidden(BlockPayload::SystemPrompt { content }))
-}
-
 pub(crate) fn commit_create_scratch_conversation(
     store: &SqliteStore,
     harnesses: &HarnessPolicy,
@@ -503,20 +430,10 @@ pub(crate) fn commit_create_scratch_conversation(
     let loaded = load_allowed_catalog_models(store, harnesses)?;
     let catalog = loaded.as_ref(harnesses);
     let cfg_block = resolve_initial_scratch_config(store, &catalog, selection).map(config_block)?;
+    let sys_block = static_system_prompt_block_for_kind(ConversationKind::Scratch);
     let (conversation, _) = store
-        .create_scratch_conversation(scratch_name, scratch_dir, &[cfg_block])
+        .create_scratch_conversation(scratch_name, scratch_dir, &[cfg_block, sys_block])
         .map_err(ConversationServiceError::Store)?;
-    if let Some(sys_block) = build_scratch_system_prompt_block(store, conversation.id, scratch_dir)
-    {
-        let ids = store
-            .append_blocks(conversation.id, &[sys_block])
-            .map_err(ConversationServiceError::Store)?;
-        debug!(
-            conversation_id = conversation.id.as_i64(),
-            appended = ids.len(),
-            "persisted initial scratch system prompt block"
-        );
-    }
     Ok(conversation)
 }
 
@@ -601,50 +518,7 @@ pub(crate) fn commit_create_conversation_for_kind(
     let cfg_block =
         resolve_project_conversation_config_for_kind(store, harnesses, project_id, kind, selection)
             .map(config_block)?;
-    if kind == ConversationKind::Coding {
-        let (mut conversation, _) = store
-            .create_conversation_with_settled_blocks_for_kind(
-                project_id,
-                kind,
-                worktree_id,
-                &[cfg_block],
-            )
-            .map_err(ConversationServiceError::Store)?;
-        if let Some(data_dir) = store.path().parent() {
-            let workspace_dir = workspace_dir_for(data_dir, conversation.id);
-            if let Some(sys_block) = build_coding_system_prompt_block(
-                store,
-                project_id,
-                conversation.id,
-                worktree_id,
-                &workspace_dir,
-            )? {
-                let ids = store
-                    .append_blocks(conversation.id, &[sys_block])
-                    .map_err(ConversationServiceError::Store)?;
-                if let Some(&sys_id) = ids.last() {
-                    let advance = store
-                        .advance_cursor(conversation.id, sys_id)
-                        .map_err(ConversationServiceError::Store)?;
-                    debug!(
-                        conversation_id = conversation.id.as_i64(),
-                        sys_block_id = sys_id.as_i64(),
-                        ?advance,
-                        "persisted initial coding system prompt block"
-                    );
-                }
-                if let Some(refreshed) = store
-                    .get_conversation(conversation.id)
-                    .map_err(ConversationServiceError::Store)?
-                {
-                    conversation = refreshed;
-                }
-            }
-        }
-        return Ok(conversation);
-    }
-
-    let sys_block = build_manager_system_prompt_block(store, project_id)?;
+    let sys_block = static_system_prompt_block_for_kind(kind);
     let (conversation, _) = store
         .create_conversation_with_settled_blocks_for_kind(
             project_id,
@@ -677,7 +551,7 @@ pub(crate) async fn create_conversation_with_initial_wake(
     let conversation = task::spawn_blocking(move || {
         let cfg_block =
             prepare_project_conversation_config(&store, &harnesses, &project_id, &selection)?;
-        let sys_block = build_manager_system_prompt_block(&store, &project_id)?;
+        let sys_block = static_system_prompt_block_for_kind(ConversationKind::Manager);
         let (conversation, _) = store
             .create_conversation_with_blocks(&project_id, &[cfg_block, sys_block, wake_block])
             .map_err(ConversationServiceError::Store)?;
@@ -748,8 +622,6 @@ mod tests {
     };
     use crate::harness_policy::test_support::test_harness_policy;
     use crate::ledger_projection::SealedSystemPrefix;
-    use crate::manager_attachments::WORKSPACE_ATTACHMENTS_DIR;
-    use crate::manager_vm::workspace_dir_for;
 
     struct TempDirGuard {
         path: PathBuf,
@@ -811,6 +683,7 @@ mod tests {
         conv_id: beamshift_core::ledger::ConversationId,
         expected_cursor: Option<i64>,
         required_substrings: &[&str],
+        forbidden_substrings: &[&str],
     ) -> Result<(), Box<dyn std::error::Error>> {
         let blocks = store.list_blocks(conv_id)?;
         assert_eq!(blocks.len(), 2);
@@ -826,6 +699,9 @@ mod tests {
         for needle in required_substrings {
             assert!(prefix.as_str().contains(needle));
         }
+        for forbidden in forbidden_substrings {
+            assert!(!prefix.as_str().contains(forbidden));
+        }
         assert!(!prefix.as_str().contains("# Beamshift Engineering Guidance"));
         assert!(!prefix.as_str().contains("writing-rust"));
         Ok(())
@@ -838,6 +714,7 @@ mod tests {
         let store = SqliteStore::open(&dir.path)?;
         let harnesses = test_harness_policy()?;
         let (project_id, repo_root) = seed_conversation_test_project(&dir, &store)?;
+        let repo_root_str = repo_root.to_string_lossy().into_owned();
         let empty_sel = SelectionOverride {
             harness: None,
             model: None,
@@ -857,6 +734,7 @@ mod tests {
             manager_conv.id,
             Some(manager_conv.last_processed_block_id),
             &["Project Manager"],
+            &["/repo.git", "/workspace/project", &repo_root_str],
         )?;
 
         let coding_conv = commit_create_conversation_for_kind(
@@ -867,34 +745,30 @@ mod tests {
             None,
             &empty_sel,
         )?;
-        let coding_att =
-            workspace_dir_for(&dir.path, coding_conv.id).join(WORKSPACE_ATTACHMENTS_DIR);
         assert_sealed_static_prefix(
             &store,
             coding_conv.id,
             Some(coding_conv.last_processed_block_id),
-            &[&repo_root.to_string_lossy(), &coding_att.to_string_lossy()],
+            &["subagent_spawn"],
+            &[&repo_root_str, "attachments"],
         )?;
 
         let scratch_dir = dir.path.join("scratch-1");
         fs::create_dir_all(&scratch_dir)?;
+        let scratch_dir_str = scratch_dir.to_string_lossy().into_owned();
         let scratch_conv = commit_create_scratch_conversation(
             &store,
             &harnesses,
             "scratch-1",
-            &scratch_dir.to_string_lossy(),
+            &scratch_dir_str,
             &empty_sel,
         )?;
-        let scratch_att =
-            workspace_dir_for(&dir.path, scratch_conv.id).join(WORKSPACE_ATTACHMENTS_DIR);
         assert_sealed_static_prefix(
             &store,
             scratch_conv.id,
             None,
-            &[
-                &scratch_dir.to_string_lossy(),
-                &scratch_att.to_string_lossy(),
-            ],
+            &["ephemeral scratch session"],
+            &[&scratch_dir_str, "attachments"],
         )?;
         Ok(())
     }

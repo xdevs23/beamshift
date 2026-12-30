@@ -103,10 +103,8 @@ pub(super) fn project_subagent_initial_turn_prompt(blocks: &[Block]) -> String {
     for block in blocks {
         match &block.payload {
             BlockPayload::SkillInjection { phase, items } => {
-                let projected = project_skill_injection_block(*phase, items);
-                let trimmed = projected.trim();
-                if !trimmed.is_empty() {
-                    parts.push(trimmed.to_owned());
+                if let Some(projected) = project_skill_injection_block(*phase, items) {
+                    parts.push(projected);
                 }
             }
             BlockPayload::Text {
@@ -146,10 +144,8 @@ pub(super) fn project_subagent_steering_blocks(blocks: &[Block]) -> String {
                 ));
             }
             BlockPayload::SkillInjection { phase, items } => {
-                let projected = project_skill_injection_block(*phase, items);
-                let trimmed = projected.trim();
-                if !trimmed.is_empty() {
-                    parts.push(trimmed.to_owned());
+                if let Some(projected) = project_skill_injection_block(*phase, items) {
+                    parts.push(projected);
                 }
             }
             BlockPayload::Text {

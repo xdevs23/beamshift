@@ -97,6 +97,7 @@ use crate::manager_records::{
 };
 use crate::manager_runner::{
     ActiveSteerState, ManagerRunner, PreverifiedTurnAuth, SteerActiveTurnError, SteerAttemptMode,
+    static_system_prompt_block_for_kind,
 };
 use crate::manager_vm::{CatalogRefreshError, ConversationDirScope, ManagerVmPool};
 use crate::routes::ServerContext;
@@ -2416,48 +2417,13 @@ fn commit_send_command(
                 args: input.args.to_owned(),
                 harness: initial_config.harness.as_str().to_owned(),
             });
-            let (conversation, ids) = if input.kind == ConversationKind::Coding {
-                let conversation = store
-                    .create_conversation_for_kind(project_id, input.kind, None)
-                    .map_err(|err| ManagerApiError::from_store(&err))?;
-                let mut batch = vec![config_block(initial_config)];
-                if let Some(data_dir) = store.path().parent() {
-                    let workspace_dir =
-                        crate::manager_vm::workspace_dir_for(data_dir, conversation.id);
-                    match manager_conversation::build_coding_system_prompt_block(
-                        store,
-                        project_id,
-                        conversation.id,
-                        None,
-                        &workspace_dir,
-                    ) {
-                        Ok(Some(sys_block)) => batch.push(sys_block),
-                        Ok(None) => {}
-                        Err(err) => {
-                            cleanup_empty_conversation(store, input.kind, conversation.id);
-                            return Err(ManagerApiError::from_service(err));
-                        }
-                    }
-                }
-                batch.push(cmd_block);
-                let ids = match store.append_blocks(conversation.id, &batch) {
-                    Ok(ids) => ids,
-                    Err(err) => {
-                        cleanup_empty_conversation(store, input.kind, conversation.id);
-                        return Err(ManagerApiError::from_store(&err));
-                    }
-                };
-                (conversation, ids)
-            } else {
-                let sys_block =
-                    manager_conversation::build_manager_system_prompt_block(store, project_id)
-                        .map_err(ManagerApiError::from_service)?;
-                let batch = [config_block(initial_config), sys_block, cmd_block];
-                store
-                    .create_conversation_with_blocks_for_kind(project_id, input.kind, None, &batch)
-                    .map_err(|err| ManagerApiError::from_store(&err))?
-            };
-            let command_block_id = ids.last().copied().ok_or(ManagerApiError::Storage)?;
+            let (conversation, command_block_id) = create_new_conversation_with_trigger(
+                store,
+                project_id,
+                input.kind,
+                config_block(initial_config),
+                cmd_block,
+            )?;
             Ok(SendSlashCommandResponse {
                 conversation: conversation_to_dto(conversation),
                 command_block_id: command_block_id.as_i64(),
@@ -2836,86 +2802,23 @@ fn commit_send_message(
     }
 }
 
-fn build_initial_system_prompt_for_send(
-    store: &SqliteStore,
-    project_id: &ProjectId,
-    conv_id: ConversationId,
-    kind: ConversationKind,
-    workspace_dir: &std::path::Path,
-) -> Result<Option<NewBlock>, ManagerApiError> {
-    if kind == ConversationKind::Coding {
-        manager_conversation::build_coding_system_prompt_block(
-            store,
-            project_id,
-            conv_id,
-            None,
-            workspace_dir,
-        )
-        .map_err(ManagerApiError::from_service)
-    } else {
-        manager_conversation::build_manager_system_prompt_block(store, project_id)
-            .map(Some)
-            .map_err(ManagerApiError::from_service)
-    }
-}
-
-fn commit_new_conversation_without_attachments(
+fn create_new_conversation_with_trigger(
     store: &SqliteStore,
     project_id: &ProjectId,
     kind: ConversationKind,
-    workspace_dir_for: impl Fn(ConversationId) -> PathBuf,
     cfg_block: NewBlock,
-    trimmed: &str,
-) -> Result<SendManagerMessageResponse, ManagerApiError> {
-    let user_block = NewBlock::visible(BlockPayload::Text {
-        role: Role::User,
-        content: trimmed.to_owned(),
-        queued_from: None,
-    });
-    let (conversation, ids) = if kind == ConversationKind::Coding {
-        let conversation = store
-            .create_conversation_for_kind(project_id, kind, None)
-            .map_err(|err| ManagerApiError::from_store(&err))?;
-        let workspace_dir = workspace_dir_for(conversation.id);
-        let mut batch = vec![cfg_block];
-        match build_initial_system_prompt_for_send(
-            store,
-            project_id,
-            conversation.id,
-            kind,
-            &workspace_dir,
-        ) {
-            Ok(Some(sys_block)) => batch.push(sys_block),
-            Ok(None) => {}
-            Err(err) => {
-                cleanup_empty_conversation(store, kind, conversation.id);
-                return Err(err);
-            }
-        }
-        batch.push(user_block);
-        let ids = match store.append_blocks(conversation.id, &batch) {
-            Ok(ids) => ids,
-            Err(err) => {
-                cleanup_empty_conversation(store, kind, conversation.id);
-                return Err(ManagerApiError::from_store(&err));
-            }
-        };
-        (conversation, ids)
-    } else {
-        let sys_block = manager_conversation::build_manager_system_prompt_block(store, project_id)
-            .map_err(ManagerApiError::from_service)?;
-        let batch = [cfg_block, sys_block, user_block];
-        store
-            .create_conversation_with_blocks_for_kind(project_id, kind, None, &batch)
-            .map_err(|err| ManagerApiError::from_store(&err))?
-    };
-    let block_id = ids.last().copied().ok_or(ManagerApiError::Storage)?;
-    Ok(SendManagerMessageResponse {
-        conversation_id: conversation.id.as_i64(),
-        block_id: block_id.as_i64(),
-        queued: false,
-        cleared_draft_revision: None,
-    })
+    trigger_block: NewBlock,
+) -> Result<(Conversation, BlockId), ManagerApiError> {
+    let batch = [
+        cfg_block,
+        static_system_prompt_block_for_kind(kind),
+        trigger_block,
+    ];
+    let (conversation, ids) = store
+        .create_conversation_with_blocks_for_kind(project_id, kind, None, &batch)
+        .map_err(|err| ManagerApiError::from_store(&err))?;
+    let trigger_block_id = ids.last().copied().ok_or(ManagerApiError::Storage)?;
+    Ok((conversation, trigger_block_id))
 }
 
 fn commit_new_conversation_send(
@@ -2932,14 +2835,20 @@ fn commit_new_conversation_send(
     let cfg_block =
         resolve_initial_config_block(store, catalog, project_id, input.kind, input.selection)?;
     if claimed.is_empty() {
-        return commit_new_conversation_without_attachments(
-            store,
-            project_id,
-            input.kind,
-            workspace_dir_for,
-            cfg_block,
-            trimmed,
-        );
+        let user_block = NewBlock::visible(BlockPayload::Text {
+            role: Role::User,
+            content: trimmed.to_owned(),
+            queued_from: None,
+        });
+        let (conversation, block_id) = create_new_conversation_with_trigger(
+            store, project_id, input.kind, cfg_block, user_block,
+        )?;
+        return Ok(SendManagerMessageResponse {
+            conversation_id: conversation.id.as_i64(),
+            block_id: block_id.as_i64(),
+            queued: false,
+            cleared_draft_revision: None,
+        });
     }
 
     let conversation = store
@@ -2953,24 +2862,7 @@ fn commit_new_conversation_send(
             return Err(ManagerApiError::from_attachment_materialize(&err));
         }
     };
-    let sys_block = match build_initial_system_prompt_for_send(
-        store,
-        project_id,
-        conversation.id,
-        input.kind,
-        &workspace_dir,
-    ) {
-        Ok(block) => block,
-        Err(err) => {
-            materialized.rollback();
-            cleanup_empty_conversation(store, input.kind, conversation.id);
-            return Err(err);
-        }
-    };
-    let mut batch = vec![cfg_block];
-    if let Some(sys_block) = sys_block {
-        batch.push(sys_block);
-    }
+    let mut batch = vec![cfg_block, static_system_prompt_block_for_kind(input.kind)];
     batch.extend(build_user_turn_blocks(trimmed, &materialized.attachments()));
     match store.append_blocks(conversation.id, &batch) {
         Ok(ids) => {
@@ -3731,6 +3623,7 @@ async fn execute_scratch_fork_tx(
                 let continuation = build_fork_continuation(
                     &catalog,
                     parent.id,
+                    parent.kind,
                     &parent_blocks,
                     parent_session.as_ref().map(|item| &item.harness),
                     fork_plan,
@@ -3988,6 +3881,7 @@ fn persist_fork_continuation_sync(
     let continuation = build_fork_continuation(
         &catalog,
         parent.id,
+        parent.kind,
         &parent_blocks,
         parent_session.as_ref().map(|session| &session.harness),
         args.fork_plan,
@@ -4712,6 +4606,7 @@ fn validate_fork_target(
 fn build_fork_continuation(
     catalog: &AllowedCatalog<'_>,
     parent_id: ConversationId,
+    kind: ConversationKind,
     parent_blocks: &[Block],
     parent_session_harness: Option<&HarnessId>,
     plan: ParsedForkPlan,
@@ -4758,6 +4653,9 @@ fn build_fork_continuation(
                     .map_err(ManagerApiError::from_service)?;
             }
         }
+    }
+    if cutoff.is_none() {
+        blocks.push(static_system_prompt_block_for_kind(kind));
     }
 
     Ok(match plan {
@@ -5341,6 +5239,7 @@ mod harness_consent_tests {
         let new_thread = build_fork_continuation(
             &catalog,
             ConversationId::new(1),
+            beamshift_core::ledger::ConversationKind::Manager,
             &[],
             Some(&cc),
             ParsedForkPlan::NewThread {
@@ -5350,10 +5249,43 @@ mod harness_consent_tests {
             &selection,
         );
         assert!(new_thread.is_ok());
+        if let Ok(beamshift_core::ledger::ForkContinuation::NewThread { blocks, .. }) = new_thread {
+            assert_eq!(blocks.len(), 2);
+            assert!(!blocks[0].frontend_visible);
+            assert!(matches!(
+                blocks[0].payload,
+                beamshift_core::ledger::BlockPayload::SystemPrompt { .. }
+            ));
+        }
+
+        let scratch_empty_fork = build_fork_continuation(
+            &catalog,
+            ConversationId::new(1),
+            beamshift_core::ledger::ConversationKind::Scratch,
+            &[],
+            None,
+            ParsedForkPlan::NewThread {
+                up_to_block_id: None,
+                content: None,
+            },
+            &selection,
+        );
+        assert!(matches!(
+            scratch_empty_fork,
+            Ok(beamshift_core::ledger::ForkContinuation::NewThread { ref blocks, .. })
+                if blocks.len() == 1
+                    && !blocks[0].frontend_visible
+                    && matches!(
+                        blocks[0].payload,
+                        beamshift_core::ledger::BlockPayload::SystemPrompt { ref content }
+                            if content.contains("ephemeral scratch session")
+                    )
+        ));
 
         let edit_fork = build_fork_continuation(
             &catalog,
             ConversationId::new(1),
+            beamshift_core::ledger::ConversationKind::Manager,
             &[],
             Some(&cc),
             ParsedForkPlan::Edit {
@@ -5501,6 +5433,7 @@ mod harness_consent_tests {
         let invalid = build_fork_continuation(
             &catalog,
             parent.id,
+            beamshift_core::ledger::ConversationKind::Manager,
             &parent_blocks,
             None,
             ParsedForkPlan::Edit {
@@ -5518,6 +5451,7 @@ mod harness_consent_tests {
         let continuation = build_fork_continuation(
             &catalog,
             parent.id,
+            beamshift_core::ledger::ConversationKind::Manager,
             &parent_blocks,
             None,
             ParsedForkPlan::Edit {

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
 use std::path::{Component, Path, PathBuf};
 
@@ -8,8 +8,8 @@ use beamshift_agent_protocol::TurnAttachment;
 use beamshift_contracts::{HarnessId, ReasoningEffortLevel, RecoverManagerTurnMode};
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::ledger::{
-    Awaiting, Block, BlockId, BlockPayload, ConversationId, ConversationKind, LedgerStore, Role,
-    StatusKind,
+    Awaiting, Block, BlockId, BlockPayload, ConversationId, ConversationKind, InjectedContextItem,
+    InjectedItemKind, LedgerStore, NewBlock, Role, StatusKind,
 };
 use beamshift_core::project::{Project, ProjectSourceKind};
 use beamshift_core::schedule::{DEFAULT_VM_TIMEZONE, MIN_RECURRING_INTERVAL_SECS, ScheduleId};
@@ -29,7 +29,7 @@ use crate::manager_catalog::{
     validate_existing_config,
 };
 use crate::manager_records::{active_conversation_config, latest_conversation_config_for_harness};
-use crate::manager_vm::{MANAGER_PROJECT_MOUNT_PATH, ProjectMountDir, VmLaunchMode};
+use crate::manager_vm::{ProjectMountDir, VmLaunchMode};
 use crate::mcp_tools::BoardTool;
 use crate::worktrees_api::select_default_session_worktree;
 
@@ -118,6 +118,7 @@ pub(super) struct TrailingUserPrompt {
     focus: TrailingTriggerFocus,
     has_subagent_notification: bool,
     notified_subagent_ids: Vec<SubagentId>,
+    injected_item_keys: BTreeSet<(InjectedItemKind, String)>,
     had_partial_assistant_output: bool,
     completed_attempt_tools: Vec<String>,
 }
@@ -273,7 +274,7 @@ fn resolve_default_harness_config(
     }
 }
 
-pub(crate) fn resolve_project_git_dir(project: &Project) -> Option<PathBuf> {
+fn resolve_project_git_dir(project: &Project) -> Option<PathBuf> {
     if let Some(managed) = project.managed_git_dir()
         && managed.is_dir()
     {
@@ -282,7 +283,7 @@ pub(crate) fn resolve_project_git_dir(project: &Project) -> Option<PathBuf> {
     crate::git_repos::resolve_project_git_repo(project)
 }
 
-pub(crate) fn resolve_project_dir(
+fn resolve_project_dir(
     project: &Project,
     primary_worktree: Option<&ProjectWorktree>,
 ) -> Option<ProjectMountDir> {
@@ -485,57 +486,46 @@ fn predefined_subagent_role_list() -> String {
     )
 }
 
-pub(crate) fn coding_system_prompt(project_dir: &str, attachments_dir: &str) -> String {
+pub(crate) fn coding_system_prompt() -> String {
     let subagent_tools = subagent_tool_list();
     let predefined_roles = predefined_subagent_role_list();
     let reviewer_role = beamshift_skills::SkillRole::Reviewer.as_str();
     let code_review_tool = BoardTool::CodeReview.as_str();
     format!(
-        "Your read-write project working directory is `{project_dir}`. User-uploaded attachments for this session are stored in `{attachments_dir}`. To delegate work to subagents, use the Beamshift subagent MCP tools ({subagent_tools}) rather than native harness subagents or workflows; predefined roles ({predefined_roles}) inject matching guidance, route through configured model role defaults when `model` is omitted, and enforce strict read-only access for `{reviewer_role}`. For parallel multi-lens read-only code reviews over a diff, use the `{code_review_tool}` MCP tool. After spawning subagents or starting a review, end your turn instead of polling and Beamshift will wake this conversation automatically when subagent results arrive."
+        "To delegate work to subagents, use the Beamshift subagent MCP tools ({subagent_tools}) rather than native harness subagents or workflows; predefined roles ({predefined_roles}) inject matching guidance, route through configured model role defaults when `model` is omitted, and enforce strict read-only access for `{reviewer_role}`. For parallel multi-lens read-only code reviews over a diff, use the `{code_review_tool}` MCP tool. After spawning subagents or starting a review, end your turn instead of polling and Beamshift will wake this conversation automatically when subagent results arrive."
     )
 }
 
-pub(crate) fn scratch_system_prompt(scratch_dir: &str, attachments_dir: &str) -> String {
-    format!(
-        "You are running inside an ephemeral scratch session without an attached project or board. Your temporary read-write working directory is `{scratch_dir}`; its contents are discarded when this VM stops. User-uploaded attachments for this session are stored in `{attachments_dir}`."
+pub(crate) fn scratch_system_prompt() -> String {
+    String::from(
+        "You are running inside an ephemeral scratch session without an attached project or board. Your temporary read-write working directory contents are discarded when this VM stops.",
     )
 }
 
-pub(crate) fn manager_system_prompt(has_git_repo: bool, has_project_dir: bool) -> String {
+pub(crate) fn manager_system_prompt() -> String {
     let subagent_tools = subagent_tool_list();
     let predefined_roles = predefined_subagent_role_list();
     let reviewer_role = beamshift_skills::SkillRole::Reviewer.as_str();
     let code_review_tool = BoardTool::CodeReview.as_str();
-    let mut prompt = format!(
+    format!(
         "You are the Project Manager for this project. Use the Beamshift project board MCP tools to inspect and manage milestones, tasks, comments, requests, and drafts. Classify tasks and subtasks with `task_type` (`bug`, `feature`, `todo`, `chore`, `research`; defaults to `todo`) when creating or refining work. You may mark subtasks done after review and shelve top-level `ready` or `in_progress` tasks back to `recorded` (which pauses their subtasks), but you cannot move tasks out of `recorded` (e.g., `recorded` -> `ready`), shelve `in_review` or `done` tasks, set subtasks directly to `recorded`, or mark top-level tasks `done`: promoting `recorded` tasks to `ready` and confirming top-level tasks `done` remain user-only. Your working directory is scoped exclusively to this single conversation and is not visible to other Project Manager chats or coding agents. Persist anything meant to be shared across chats, with coding agents, or with the user on the board: attach visual design drafts with `board_attach_draft`, and put specs, architecture notes, and implementation details in task descriptions or comments instead of attached drafts. Never reference a local workspace file path alone. Use `board_list_drafts` and `board_get_draft` to discover and read existing board drafts. When creating or refining tasks from user feedback, attach exact verbatim user quotes with `board_add_snippet` (and remove outdated or mistaken quotes with `board_delete_snippet`). When board notifications are enabled for this conversation, project board updates (comments, task changes, requests, and drafts) arrive automatically; you can also call board_get_changes with after_cursor to poll incremental changes. You can also schedule future wakes for this conversation with schedule_create, schedule_list, schedule_update, and schedule_cancel (cron expressions default to {DEFAULT_VM_TIMEZONE} matching the VM, recurring intervals require at least {MIN_RECURRING_INTERVAL_SECS} seconds, and due schedules wake this conversation automatically). To delegate parallel research, analysis, or drafting work, use the Beamshift subagent MCP tools ({subagent_tools}) rather than built-in CLI subagents (predefined roles: {predefined_roles}, with strict read-only access for `{reviewer_role}`; omit `model` to route through configured role defaults, or call `{code_review_tool}` for parallel read-only multi-lens code reviews); after spawning subagents, end your turn instead of polling and Beamshift will wake this conversation automatically when subagent results arrive. Do not run host commands.",
-    );
-    match (has_git_repo, has_project_dir) {
-        (true, true) => {
-            prompt.push_str(
-                " A read-only checkout of the project's primary default-branch worktree is mounted at ",
-            );
-            prompt.push_str(MANAGER_PROJECT_MOUNT_PATH);
-            prompt.push_str(
-                "; browse and read source files directly there. A read-only Git repository is mounted at /repo.git; run read-only git commands against /repo.git rather than ",
-            );
-            prompt.push_str(MANAGER_PROJECT_MOUNT_PATH);
-            prompt.push_str(" because ");
-            prompt.push_str(MANAGER_PROJECT_MOUNT_PATH);
-            prompt.push_str("/.git references a host path that is unavailable inside the VM.");
-        }
-        (false, true) => {
-            prompt.push_str(" A read-only view of the project's local working tree is mounted at ");
-            prompt.push_str(MANAGER_PROJECT_MOUNT_PATH);
-            prompt.push_str("; inspect source files there read-only.");
-        }
-        (true, false) => {
-            prompt.push_str(
-                " A read-only Git mirror of the project repository is mounted at /repo.git; inspect code or history with read-only git commands against it.",
-            );
-        }
-        (false, false) => {}
+    )
+}
+
+#[must_use]
+pub(crate) fn static_system_prompt_for_kind(kind: ConversationKind) -> String {
+    match kind {
+        ConversationKind::Coding => coding_system_prompt(),
+        ConversationKind::Scratch => scratch_system_prompt(),
+        ConversationKind::Manager | ConversationKind::Subagent => manager_system_prompt(),
     }
-    prompt
+}
+
+#[must_use]
+pub(crate) fn static_system_prompt_block_for_kind(kind: ConversationKind) -> NewBlock {
+    NewBlock::hidden(BlockPayload::SystemPrompt {
+        content: static_system_prompt_for_kind(kind),
+    })
 }
 
 pub(super) fn first_trailing_user_block_id(blocks: &[Block]) -> Option<BlockId> {
@@ -651,6 +641,7 @@ pub(super) fn extract_trailing_user_prompt(blocks: &[Block]) -> Option<TrailingU
         focus: trailing.focus,
         has_subagent_notification: trailing.has_subagent_notification,
         notified_subagent_ids: trailing.notified_subagent_ids,
+        injected_item_keys: trailing.injected_item_keys,
         had_partial_assistant_output: trailing.had_partial_assistant_output,
         completed_attempt_tools: trailing.completed_attempt_tools,
     })
@@ -796,7 +787,10 @@ pub(super) fn build_turn_prompt(
     match seed {
         SessionSeed::ContinueNative => trailing.latest_prompt.clone(),
         SessionSeed::PriorTranscript => {
-            let transcript = format_prior_transcript(&blocks[..trailing.split_idx]);
+            let transcript = format_prior_transcript(
+                &blocks[..trailing.split_idx],
+                &trailing.injected_item_keys,
+            );
             let tools_note = format_completed_attempt_tools_note(&trailing.completed_attempt_tools);
             let mut sections = Vec::new();
             if !transcript.is_empty() {
@@ -850,6 +844,7 @@ struct TrailingTriggerSegments {
     focus: TrailingTriggerFocus,
     has_subagent_notification: bool,
     notified_subagent_ids: Vec<SubagentId>,
+    injected_item_keys: BTreeSet<(InjectedItemKind, String)>,
     had_partial_assistant_output: bool,
     completed_attempt_tools: Vec<String>,
 }
@@ -898,6 +893,7 @@ enum TrailingTriggerItem {
     SkillInjection {
         index: usize,
         formatted: String,
+        item_keys: Vec<(InjectedItemKind, String)>,
     },
 }
 
@@ -996,12 +992,16 @@ fn extract_trigger_item(index: usize, payload: &BlockPayload) -> Option<Trailing
             ),
         }),
         BlockPayload::SkillInjection { phase, items } => {
-            let rendered = crate::ledger_projection::project_skill_injection_block(*phase, items);
-            let trimmed = rendered.trim();
-            (!trimmed.is_empty()).then(|| TrailingTriggerItem::SkillInjection {
-                index,
-                formatted: trimmed.to_owned(),
-            })
+            crate::ledger_projection::project_skill_injection_block(*phase, items).map(
+                |formatted| TrailingTriggerItem::SkillInjection {
+                    index,
+                    formatted,
+                    item_keys: items
+                        .iter()
+                        .map(|item| (item.kind, item.id.clone()))
+                        .collect(),
+                },
+            )
         }
         _ => None,
     }
@@ -1263,6 +1263,7 @@ struct TrailingSegmentsAccumulator {
     focus: Option<TrailingTriggerFocus>,
     has_subagent_notification: bool,
     notified_subagent_ids: Vec<SubagentId>,
+    injected_item_keys: BTreeSet<(InjectedItemKind, String)>,
 }
 
 impl TrailingSegmentsAccumulator {
@@ -1311,7 +1312,12 @@ impl TrailingSegmentsAccumulator {
                 self.has_subagent_notification = true;
                 self.record_focus(TrailingTriggerFocus::SubagentNotification);
             }
-            TrailingTriggerItem::SkillInjection { formatted, .. } => {
+            TrailingTriggerItem::SkillInjection {
+                formatted,
+                item_keys,
+                ..
+            } => {
+                self.injected_item_keys.extend(item_keys);
                 self.push_formatted(is_post_failure, formatted);
             }
         }
@@ -1359,6 +1365,7 @@ fn trailing_trigger_segments(blocks: &[Block]) -> Option<TrailingTriggerSegments
         focus: acc.focus.unwrap_or(TrailingTriggerFocus::ScheduledWake),
         has_subagent_notification: acc.has_subagent_notification,
         notified_subagent_ids: acc.notified_subagent_ids,
+        injected_item_keys: acc.injected_item_keys,
         had_partial_assistant_output,
         completed_attempt_tools,
     })
@@ -1499,14 +1506,49 @@ pub(crate) fn format_subagent_notification(
     lines.join("\n")
 }
 
-fn format_prior_transcript(blocks: &[Block]) -> String {
-    let parts: Vec<String> = blocks
-        .iter()
-        .filter(|block| {
-            block.frontend_visible || matches!(block.payload, BlockPayload::SkillInjection { .. })
-        })
-        .filter_map(format_prior_transcript_block)
-        .collect();
+fn format_prior_transcript(
+    blocks: &[Block],
+    excluded_items: &BTreeSet<(InjectedItemKind, String)>,
+) -> String {
+    let mut latest_skill_positions: HashMap<(InjectedItemKind, &str), (usize, usize)> =
+        HashMap::new();
+    for (block_idx, block) in blocks.iter().enumerate() {
+        if let BlockPayload::SkillInjection { items, .. } = &block.payload {
+            for (item_idx, item) in items.iter().enumerate() {
+                *latest_skill_positions
+                    .entry((item.kind, item.id.as_str()))
+                    .or_insert((block_idx, item_idx)) = (block_idx, item_idx);
+            }
+        }
+    }
+
+    let mut parts = Vec::new();
+    for (block_idx, block) in blocks.iter().enumerate() {
+        if let BlockPayload::SkillInjection { phase, items } = &block.payload {
+            let kept: Vec<InjectedContextItem> = items
+                .iter()
+                .enumerate()
+                .filter(|(item_idx, item)| {
+                    !excluded_items.contains(&(item.kind, item.id.clone()))
+                        && latest_skill_positions.get(&(item.kind, item.id.as_str()))
+                            == Some(&(block_idx, *item_idx))
+                })
+                .map(|(_, item)| item.clone())
+                .collect();
+            if let Some(rendered) =
+                crate::ledger_projection::project_skill_injection_block(*phase, &kept)
+            {
+                parts.push(rendered);
+            }
+            continue;
+        }
+        if !block.frontend_visible {
+            continue;
+        }
+        if let Some(formatted) = format_prior_transcript_block(block) {
+            parts.push(formatted);
+        }
+    }
     parts.join("\n\n")
 }
 
@@ -1586,11 +1628,6 @@ fn format_prior_transcript_block(block: &Block) -> Option<String> {
                 "[Command output]"
             };
             Some(format!("{label}\n{}", content.trim()))
-        }
-        BlockPayload::SkillInjection { phase, items } => {
-            let rendered = crate::ledger_projection::project_skill_injection_block(*phase, items);
-            let trimmed = rendered.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
         }
         _ => None,
     }
@@ -1725,60 +1762,34 @@ mod tests {
     }
 
     #[test]
-    fn manager_system_prompt_matches_mount_flags_without_host_paths() {
-        let none = manager_system_prompt(false, false);
-        assert!(!none.contains("/project"));
-        assert!(!none.contains("/repo.git"));
-        assert!(!none.contains("/home/"));
-        assert!(!none.contains("/tmp/"));
+    fn manager_system_prompt_is_static_and_excludes_dynamic_mount_paths() {
+        let prompt = manager_system_prompt();
+        assert!(!prompt.contains("/project"));
+        assert!(!prompt.contains("/repo.git"));
+        assert!(!prompt.contains("/home/"));
+        assert!(!prompt.contains("/tmp/"));
         assert!(
-            none.contains("shelve top-level `ready` or `in_progress` tasks back to `recorded`")
+            prompt.contains("shelve top-level `ready` or `in_progress` tasks back to `recorded`")
         );
-        assert!(none.contains("out of `recorded`"));
-        assert!(none.contains("shelve `in_review` or `done` tasks"));
-        assert!(none.contains("set subtasks directly to `recorded`"));
-        assert!(none.contains("promoting `recorded` tasks to `ready` and confirming top-level tasks `done` remain user-only"));
-        assert!(none.contains("scoped exclusively to this single conversation"));
-        assert!(none.contains("not visible to other Project Manager chats or coding agents"));
-        assert!(none.contains("board_attach_draft"));
-        assert!(none.contains("board_list_drafts"));
-        assert!(none.contains("board_get_draft"));
-        assert!(none.contains("board_add_snippet"));
-        assert!(none.contains("board_delete_snippet"));
-        assert!(none.contains("local workspace file path"));
-        assert!(none.contains("subagent_list_models"));
-        assert!(none.contains("subagent_spawn"));
-        assert!(none.contains("subagent_send_message"));
-        assert!(none.contains("subagent_stop"));
-        assert!(none.contains("subagent_list"));
-        assert!(none.contains("subagent_get_result"));
-        assert!(none.contains("Do not run host commands"));
-
-        let git_only = manager_system_prompt(true, false);
-        assert!(!git_only.contains("/project"));
-        assert!(git_only.contains("/repo.git"));
-        assert!(!git_only.contains("primary default-branch worktree"));
-        assert!(!git_only.contains("/home/"));
-        assert!(!git_only.contains("/tmp/"));
-
-        let project_only = manager_system_prompt(false, true);
-        assert!(project_only.contains("/project"));
-        assert!(project_only.contains("local working tree"));
-        assert!(!project_only.contains("/repo.git"));
-        assert!(!project_only.contains("/home/"));
-        assert!(!project_only.contains("/tmp/"));
-
-        let both = manager_system_prompt(true, true);
-        assert!(both.contains("/project"));
-        assert!(
-            both.contains("read-only checkout of the project's primary default-branch worktree")
-        );
-        assert!(both.contains("/repo.git"));
-        assert!(both.contains("run read-only git commands against /repo.git"));
-        assert!(both.contains("/project/.git"));
-        assert!(!both.contains("local working tree"));
-        assert!(!both.contains("/home/"));
-        assert!(!both.contains("/tmp/"));
+        assert!(prompt.contains("out of `recorded`"));
+        assert!(prompt.contains("shelve `in_review` or `done` tasks"));
+        assert!(prompt.contains("set subtasks directly to `recorded`"));
+        assert!(prompt.contains("promoting `recorded` tasks to `ready` and confirming top-level tasks `done` remain user-only"));
+        assert!(prompt.contains("scoped exclusively to this single conversation"));
+        assert!(prompt.contains("not visible to other Project Manager chats or coding agents"));
+        assert!(prompt.contains("board_attach_draft"));
+        assert!(prompt.contains("board_list_drafts"));
+        assert!(prompt.contains("board_get_draft"));
+        assert!(prompt.contains("board_add_snippet"));
+        assert!(prompt.contains("board_delete_snippet"));
+        assert!(prompt.contains("local workspace file path"));
+        assert!(prompt.contains("subagent_list_models"));
+        assert!(prompt.contains("subagent_spawn"));
+        assert!(prompt.contains("subagent_send_message"));
+        assert!(prompt.contains("subagent_stop"));
+        assert!(prompt.contains("subagent_list"));
+        assert!(prompt.contains("subagent_get_result"));
+        assert!(prompt.contains("Do not run host commands"));
     }
 
     #[test]
@@ -2191,6 +2202,7 @@ mod tests {
             focus: TrailingTriggerFocus::UserMessage,
             has_subagent_notification: false,
             notified_subagent_ids: Vec::new(),
+            injected_item_keys: std::collections::BTreeSet::new(),
             had_partial_assistant_output: false,
             completed_attempt_tools: Vec::new(),
         };
@@ -3260,10 +3272,10 @@ mod tests {
             Err(ManagerRunnerError::CodingProjectDirMissing { .. })
         ));
 
-        let prompt =
-            coding_system_prompt("/work/repo", "/data/manager-workspaces/conv-3/attachments");
-        assert!(prompt.contains("/work/repo"));
-        assert!(prompt.contains("/data/manager-workspaces/conv-3/attachments"));
+        let prompt = coding_system_prompt();
+        assert!(prompt.contains("subagent_spawn"));
+        assert!(!prompt.contains("/work/repo"));
+        assert!(!prompt.contains("attachments"));
 
         if let Err(err) = fs::remove_dir_all(&root) {
             tracing::warn!(path = %PathBuf::from(&root).display(), %err, "cleanup failed");
@@ -3500,30 +3512,33 @@ mod tests {
             payload,
         };
 
-        let transcript = super::format_prior_transcript(&[
-            make_block(
-                1,
-                BlockPayload::SlashCommand {
-                    name: String::from("status"),
-                    args: String::new(),
-                    harness: String::from("pi"),
-                },
-            ),
-            make_block(
-                2,
-                BlockPayload::CommandOutput {
-                    content: String::new(),
-                    is_error: false,
-                },
-            ),
-            make_block(
-                3,
-                BlockPayload::CommandOutput {
-                    content: String::from("  Context: 22%  "),
-                    is_error: false,
-                },
-            ),
-        ]);
+        let transcript = super::format_prior_transcript(
+            &[
+                make_block(
+                    1,
+                    BlockPayload::SlashCommand {
+                        name: String::from("status"),
+                        args: String::new(),
+                        harness: String::from("pi"),
+                    },
+                ),
+                make_block(
+                    2,
+                    BlockPayload::CommandOutput {
+                        content: String::new(),
+                        is_error: false,
+                    },
+                ),
+                make_block(
+                    3,
+                    BlockPayload::CommandOutput {
+                        content: String::from("  Context: 22%  "),
+                        is_error: false,
+                    },
+                ),
+            ],
+            &std::collections::BTreeSet::new(),
+        );
         assert!(transcript.contains("[User ran slash command: /status]"));
         assert!(transcript.contains("[Command output]\nContext: 22%"));
         assert_eq!(transcript.matches("[Command output]").count(), 1);
@@ -3950,7 +3965,7 @@ mod tests {
                 .contains("EXACT HISTORICAL SKILL TEXT")
         );
 
-        let prior = format_prior_transcript(&after_user[..3]);
+        let prior = format_prior_transcript(&after_user[..3], &std::collections::BTreeSet::new());
         assert!(prior.find("Turn 1") < prior.find("EXACT HISTORICAL SKILL TEXT"));
         assert!(prior.find("EXACT HISTORICAL SKILL TEXT") < prior.find("Finished turn 1"));
 
@@ -4020,6 +4035,84 @@ mod tests {
         assert!(fresh_retry_prompt.contains("Start work"));
         assert!(fresh_retry_prompt.contains("INITIAL BODY"));
         assert!(fresh_retry_prompt.contains("POST RETRY BODY"));
+        Ok(())
+    }
+
+    #[test]
+    fn prior_transcript_deduplicates_skill_injections_across_compactions_and_trailing_prompt()
+    -> Result<(), PromptTestError> {
+        use beamshift_core::ledger::{
+            BlockPayload, CompactionCause, InjectedContextItem, InjectedItemKind, Role,
+            SkillInjectionPhase, StatusKind,
+        };
+
+        use super::{SessionSeed, build_turn_prompt, extract_trailing_user_prompt};
+
+        let make_multi = |id: i64, phase: SkillInjectionPhase, items: Vec<(&str, &str)>| {
+            make_visible_block(
+                id,
+                BlockPayload::SkillInjection {
+                    phase,
+                    items: items
+                        .into_iter()
+                        .map(|(item_id, body)| InjectedContextItem {
+                            id: item_id.to_owned(),
+                            title: item_id.to_owned(),
+                            kind: InjectedItemKind::Skill,
+                            content: body.to_owned(),
+                        })
+                        .collect(),
+                },
+            )
+        };
+
+        let blocks = vec![
+            make_text_block(1, Role::User, "Turn 1"),
+            make_multi(
+                2,
+                SkillInjectionPhase::SessionStart,
+                vec![
+                    ("workspace-environment", "ENV_OLD_WT1"),
+                    ("writing-rust", "RUST_OLD_BODY"),
+                    ("verifying-work", "VERIFY_KEEP_ONCE"),
+                ],
+            ),
+            make_text_block(3, Role::Assistant, "Done 1"),
+            make_visible_block(
+                4,
+                BlockPayload::Status {
+                    kind: StatusKind::Compacted {
+                        cause: CompactionCause::Automatic,
+                    },
+                },
+            ),
+            make_text_block(5, Role::User, "Turn 2"),
+            make_multi(
+                6,
+                SkillInjectionPhase::SessionStart,
+                vec![
+                    ("workspace-environment", "ENV_MID_WT2"),
+                    ("writing-rust", "RUST_LATEST_BODY"),
+                ],
+            ),
+            make_text_block(7, Role::Assistant, "Done 2"),
+            make_text_block(8, Role::User, "Turn 3"),
+            make_multi(
+                9,
+                SkillInjectionPhase::TurnAddendum,
+                vec![("workspace-environment", "ENV_CURRENT_WT3")],
+            ),
+        ];
+
+        let trailing =
+            extract_trailing_user_prompt(&blocks).ok_or(PromptTestError::MissingTrailingPrompt)?;
+        let rebuilt = build_turn_prompt(&blocks, &trailing, &SessionSeed::PriorTranscript);
+        assert!(!rebuilt.contains("ENV_OLD_WT1"));
+        assert!(!rebuilt.contains("ENV_MID_WT2"));
+        assert_eq!(rebuilt.matches("ENV_CURRENT_WT3").count(), 1);
+        assert!(!rebuilt.contains("RUST_OLD_BODY"));
+        assert_eq!(rebuilt.matches("RUST_LATEST_BODY").count(), 1);
+        assert_eq!(rebuilt.matches("VERIFY_KEEP_ONCE").count(), 1);
         Ok(())
     }
 }

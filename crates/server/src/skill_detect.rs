@@ -20,7 +20,7 @@ use crate::git_hardening::{
     MAX_REPO_STDOUT_BYTES, MAX_STDERR_BYTES, OFFLINE_GIT_TIMEOUT, run_hardened_git_command,
 };
 
-pub(crate) fn append_markdown_block(mut base: String, addition: &str) -> String {
+fn append_markdown_block(mut base: String, addition: &str) -> String {
     let trimmed = addition.trim();
     if trimmed.is_empty() {
         return base;
@@ -34,21 +34,21 @@ pub(crate) fn append_markdown_block(mut base: String, addition: &str) -> String 
     }
 }
 
-pub(crate) fn combine_context_text(task_ctx: &str, turn_text: &str) -> String {
+fn combine_context_text(task_ctx: &str, turn_text: &str) -> String {
     append_markdown_block(task_ctx.trim().to_owned(), turn_text)
 }
 
 pub(crate) fn resolve_coding_skills_sync(
     project_dir: &Path,
-    store: Option<&SqliteStore>,
+    store: &SqliteStore,
     project_id: Option<&ProjectId>,
-    conv_id: Option<ConversationId>,
+    conv_id: ConversationId,
     turn_text: &str,
 ) -> ResolvedSkills<'static> {
     let scan = scan_workspace_paths_hardened(project_dir);
-    let task_ctx = match (store, project_id, conv_id) {
-        (Some(store), Some(pid), Some(cid)) => load_claimed_task_context(store, pid, cid),
-        _ => String::new(),
+    let task_ctx = match project_id {
+        Some(pid) => load_claimed_task_context(store, pid, conv_id),
+        None => String::new(),
     };
     let context_text = combine_context_text(&task_ctx, turn_text);
     resolve_skills(

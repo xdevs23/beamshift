@@ -42,6 +42,7 @@ use crate::api::ApiError;
 use crate::auth::AuthenticatedSession;
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_catalog::wire_to_effort;
+use crate::manager_runner::static_system_prompt_block_for_kind;
 use crate::manager_vm::ConversationDirScope;
 use crate::routes::ServerContext;
 
@@ -342,6 +343,7 @@ fn persist_imported_session_tx(
         .as_deref()
         .and_then(|raw| normalize_auto_conversation_title(raw).ok());
     let initial_blocks = build_initial_import_blocks(
+        ConversationKind::Coding,
         &req.harness,
         model_and_effort,
         title.as_deref(),
@@ -968,6 +970,7 @@ fn emitted_history_awaits_model(blocks: &[NewBlock]) -> bool {
 }
 
 fn build_initial_import_blocks(
+    kind: ConversationKind,
     harness: &HarnessId,
     model_and_effort: Option<(String, ReasoningEffort)>,
     title: Option<&str>,
@@ -975,9 +978,9 @@ fn build_initial_import_blocks(
     turns: &[TerminalSessionPreviewTurn],
 ) -> Vec<NewBlock> {
     let estimated = if import_blocks.is_empty() {
-        turns.len() + 3
+        turns.len() + 4
     } else {
-        import_blocks.len() + 3
+        import_blocks.len() + 4
     };
     let mut blocks = Vec::with_capacity(estimated);
     if let Some((model, effort)) = model_and_effort {
@@ -994,6 +997,7 @@ fn build_initial_import_blocks(
             source_block_id: None,
         }));
     }
+    blocks.push(static_system_prompt_block_for_kind(kind));
 
     if import_blocks.is_empty() {
         for turn in turns {
@@ -2006,6 +2010,73 @@ mod tests {
             None,
         );
         assert!(matches!(blocked, Err(ref err) if err.error_code() == "model_not_allowed"));
+        Ok(())
+    }
+
+    #[test]
+    fn initial_import_blocks_include_sealed_coding_system_prompt_before_history()
+    -> Result<(), ApiTestError> {
+        use beamshift_core::ledger::{Block, ConversationKind};
+        use beamshift_harness::{TerminalSessionPreviewRole, TerminalSessionPreviewTurn};
+
+        let pi = HarnessId::parse("pi")?;
+        let turns = vec![TerminalSessionPreviewTurn {
+            role: TerminalSessionPreviewRole::User,
+            text: String::from("Continue work"),
+            timestamp_ms: None,
+        }];
+        let new_blocks = super::build_initial_import_blocks(
+            ConversationKind::Coding,
+            &pi,
+            Some((String::from("pi-default"), ReasoningEffort::Medium)),
+            Some("Imported chat"),
+            &[],
+            &turns,
+        );
+        assert!(matches!(
+            new_blocks.first().map(|block| &block.payload),
+            Some(BlockPayload::ConversationConfig { .. })
+        ));
+        assert!(matches!(
+            new_blocks.get(1).map(|block| &block.payload),
+            Some(BlockPayload::Title { .. })
+        ));
+        assert!(matches!(
+            new_blocks.get(2),
+            Some(block)
+                if !block.frontend_visible
+                    && matches!(
+                        &block.payload,
+                        BlockPayload::SystemPrompt { content }
+                            if content.contains("subagent_spawn")
+                    )
+        ));
+        assert!(matches!(
+            new_blocks.get(3).map(|block| &block.payload),
+            Some(BlockPayload::Text {
+                role: Role::User,
+                ..
+            })
+        ));
+        let materialized: Vec<Block> = new_blocks
+            .into_iter()
+            .enumerate()
+            .map(|(idx, block)| {
+                let payload = block.payload.try_map_refs(|_| Err(())).ok().unwrap_or(
+                    BlockPayload::TurnError {
+                        message: String::new(),
+                    },
+                );
+                Block {
+                    id: beamshift_core::ledger::BlockId::new(i64::try_from(idx + 1).unwrap_or(1)),
+                    created_at: 0,
+                    frontend_visible: block.frontend_visible,
+                    payload,
+                }
+            })
+            .collect();
+        let sealed = crate::ledger_projection::SealedSystemPrefix::from_ledger(&materialized);
+        assert!(sealed.is_some_and(|prefix| prefix.as_str().contains("subagent_spawn")));
         Ok(())
     }
 }

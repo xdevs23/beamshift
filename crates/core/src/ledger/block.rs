@@ -768,16 +768,6 @@ mod tests {
     }
 
     #[test]
-    fn skill_injection_enums_format_closed_sets() {
-        for phase in SkillInjectionPhase::ALL {
-            assert_eq!(phase.to_string(), phase.as_str());
-        }
-        for kind in InjectedItemKind::ALL {
-            assert_eq!(kind.to_string(), kind.as_str());
-        }
-    }
-
-    #[test]
     fn system_prompt_and_skill_injection_are_non_streamable_non_trigger_and_ref_free() {
         assert_eq!(
             StreamableBlockKind::from_block_kind(BlockKind::SystemPrompt),

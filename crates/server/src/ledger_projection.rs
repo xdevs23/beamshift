@@ -3,7 +3,8 @@
 use std::collections::BTreeSet;
 
 use beamshift_core::ledger::{
-    Block, BlockPayload, InjectedContextItem, InjectedItemKind, SkillInjectionPhase, StatusKind,
+    Block, BlockPayload, InjectedContextItem, InjectedItemKind, Role, SkillInjectionPhase,
+    StatusKind,
 };
 use beamshift_skills::{ModelGuidanceEntry, SkillEntry};
 
@@ -38,18 +39,13 @@ impl SealedSystemPrefix {
     }
 
     #[must_use]
-    pub fn into_string(self) -> String {
-        self.0
-    }
-
-    #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
 #[must_use]
-pub fn announced_injection_keys(blocks: &[Block]) -> BTreeSet<(InjectedItemKind, String)> {
+pub fn blocks_since_last_compaction(blocks: &[Block]) -> &[Block] {
     let start_idx = blocks
         .iter()
         .rposition(|block| {
@@ -61,29 +57,155 @@ pub fn announced_injection_keys(blocks: &[Block]) -> BTreeSet<(InjectedItemKind,
             )
         })
         .map_or(0, |idx| idx + 1);
+    &blocks[start_idx..]
+}
 
-    let mut announced = BTreeSet::new();
-    for block in &blocks[start_idx..] {
-        if let BlockPayload::SkillInjection { items, .. } = &block.payload {
-            announced.extend(items.iter().map(|item| (item.kind, item.id.clone())));
+fn is_model_progress_payload(payload: &BlockPayload) -> bool {
+    matches!(
+        payload,
+        BlockPayload::Text {
+            role: Role::Assistant,
+            ..
+        } | BlockPayload::Attachment {
+            role: Role::Assistant,
+            ..
+        } | BlockPayload::Thinking { .. }
+            | BlockPayload::ToolCall { .. }
+            | BlockPayload::ToolResult { .. }
+            | BlockPayload::ToolError { .. }
+            | BlockPayload::SubagentNotification { .. }
+    ) || matches!(
+        payload,
+        BlockPayload::Status { kind } if !matches!(kind, StatusKind::Interrupted { .. })
+    )
+}
+
+fn is_new_turn_trigger_payload(payload: &BlockPayload) -> bool {
+    matches!(
+        payload,
+        BlockPayload::Text {
+            role: Role::User,
+            ..
+        } | BlockPayload::Attachment {
+            role: Role::User,
+            ..
+        } | BlockPayload::ScheduledWake { .. }
+            | BlockPayload::BoardNotification { .. }
+            | BlockPayload::SubagentNotification { .. }
+            | BlockPayload::SlashCommand { .. }
+    )
+}
+
+fn effective_announced_items(blocks: &[Block]) -> Vec<&InjectedContextItem> {
+    let mut committed: Vec<&InjectedContextItem> = Vec::new();
+    let mut pending: Vec<&InjectedContextItem> = Vec::new();
+    let mut failed_attempt_open = false;
+
+    for block in blocks_since_last_compaction(blocks) {
+        if failed_attempt_open {
+            match &block.payload {
+                BlockPayload::TurnRetry { .. } => {
+                    failed_attempt_open = false;
+                }
+                payload if is_new_turn_trigger_payload(payload) => {
+                    pending.clear();
+                    failed_attempt_open = false;
+                }
+                BlockPayload::SkillInjection { items, .. } => {
+                    pending.clear();
+                    failed_attempt_open = false;
+                    pending.extend(items.iter());
+                }
+                payload if is_model_progress_payload(payload) => {
+                    committed.append(&mut pending);
+                    failed_attempt_open = false;
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        match &block.payload {
+            BlockPayload::SkillInjection { items, .. } => {
+                pending.extend(items.iter());
+            }
+            BlockPayload::TurnError { .. }
+            | BlockPayload::Status {
+                kind: StatusKind::Interrupted { .. },
+            } => {
+                if !pending.is_empty() {
+                    failed_attempt_open = true;
+                }
+            }
+            payload if is_model_progress_payload(payload) => {
+                committed.append(&mut pending);
+            }
+            _ => {}
         }
     }
-    announced
+
+    if !failed_attempt_open {
+        committed.append(&mut pending);
+    }
+    committed
+}
+
+#[must_use]
+pub fn announced_injection_keys(blocks: &[Block]) -> BTreeSet<(InjectedItemKind, String)> {
+    effective_announced_items(blocks)
+        .into_iter()
+        .map(|item| (item.kind, item.id.clone()))
+        .collect()
+}
+
+#[must_use]
+pub fn latest_announced_item_content<'a>(
+    blocks: &'a [Block],
+    kind: InjectedItemKind,
+    id: &str,
+) -> Option<&'a str> {
+    effective_announced_items(blocks)
+        .into_iter()
+        .rev()
+        .find(|item| item.kind == kind && item.id == id)
+        .map(|item| item.content.as_str())
+}
+
+#[must_use]
+pub fn filter_unannounced_skills<'a>(
+    skills: impl IntoIterator<Item = &'a SkillEntry>,
+    announced: &BTreeSet<(InjectedItemKind, String)>,
+) -> Vec<&'a SkillEntry> {
+    skills
+        .into_iter()
+        .filter(|skill| !announced.contains(&(InjectedItemKind::Skill, skill.id.to_owned())))
+        .collect()
+}
+
+#[must_use]
+pub fn filter_unannounced_model_guidance<'a>(
+    entries: impl IntoIterator<Item = &'a ModelGuidanceEntry>,
+    announced: &BTreeSet<(InjectedItemKind, String)>,
+) -> Vec<&'a ModelGuidanceEntry> {
+    entries
+        .into_iter()
+        .filter(|entry| {
+            !announced.contains(&(InjectedItemKind::ModelGuidance, entry.id.to_owned()))
+        })
+        .collect()
 }
 
 #[must_use]
 pub fn project_skill_injection_block(
     phase: SkillInjectionPhase,
     items: &[InjectedContextItem],
-) -> String {
+) -> Option<String> {
     if items.is_empty() {
-        return String::new();
+        return None;
     }
 
     let mut out = String::from(match phase {
-        SkillInjectionPhase::SessionStart => {
-            "# Beamshift Engineering Guidance\n\nFollow these active built-in Beamshift rules for this session.\n"
-        }
+        SkillInjectionPhase::SessionStart => "# Beamshift Engineering Guidance\n",
         SkillInjectionPhase::TurnAddendum => "# Additional Active Beamshift Guidance\n",
         SkillInjectionPhase::ModelGuidance => "# Model Guidance\n",
         SkillInjectionPhase::SubagentStart => "# Subagent Context & Guidance\n",
@@ -92,7 +214,8 @@ pub fn project_skill_injection_block(
     for item in items {
         append_injected_item_section(&mut out, item);
     }
-    out
+    let trimmed = out.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 fn append_injected_item_section(out: &mut String, item: &InjectedContextItem) {

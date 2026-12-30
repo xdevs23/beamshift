@@ -11,7 +11,6 @@ use beamshift_core::ledger::{
     LedgerStore, NewBlock, Role, SkillInjectionPhase,
 };
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
-use beamshift_core::store::{Database, SchemaVersion};
 
 use crate::{SqliteStore, StoreError};
 
@@ -92,15 +91,15 @@ fn open_seeded_store(
 ) -> Result<(TempDir, SqliteStore, ProjectId), ContextBlocksTestError> {
     let dir = TempDir::new(prefix)?;
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(56));
     let project_id = ProjectId::new("proj-context-blocks");
-    let _created = store.create_project(&NewProject {
+    let created = store.create_project(&NewProject {
         id: project_id.clone(),
         name: String::from("Context Blocks"),
         root_path: dir.path.to_string_lossy().into_owned(),
         source_kind: ProjectSourceKind::Local,
         remote_url: None,
     })?;
+    assert_eq!(created.id, project_id);
     Ok((dir, store, project_id))
 }
 

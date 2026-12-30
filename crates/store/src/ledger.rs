@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod block_insert;
+mod block_insert_payloads;
 mod block_page;
 mod block_read;
 #[cfg(test)]

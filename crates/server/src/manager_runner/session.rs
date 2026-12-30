@@ -17,13 +17,12 @@ use uuid::Uuid;
 
 use crate::agentd_bridge::{AgentdBridgeError, StartedAgentdSession};
 use crate::ledger_projection::SealedSystemPrefix;
-use crate::manager_attachments::WORKSPACE_ATTACHMENTS_DIR;
 use crate::manager_vm::ManagerVmLease;
 
 use super::error::ManagerRunnerError;
 use super::prompt::{
-    ResolvedTurnConfig, SessionSeed, coding_system_prompt, first_trailing_user_block_id,
-    manager_system_prompt, resolve_prior_harness_config, scratch_system_prompt,
+    ResolvedTurnConfig, SessionSeed, first_trailing_user_block_id, resolve_prior_harness_config,
+    static_system_prompt_for_kind,
 };
 use super::{
     ManagerRunner, StartedPeerSession, TurnContext, TurnId, compacting_history_status,
@@ -158,57 +157,30 @@ fn resolve_peer_session_paths(
         .to_str()
         .ok_or(ManagerRunnerError::InvalidPathEncoding { kind: "session" })?
         .to_owned();
-    let (cwd, legacy_base) = match kind {
-        ConversationKind::Coding => {
-            let project_dir = lease
-                .mounted_project_dir
-                .as_deref()
-                .ok_or(ManagerRunnerError::CodingWorktreeMissing)?;
-            let cwd = project_dir
-                .to_str()
-                .ok_or(ManagerRunnerError::InvalidPathEncoding { kind: "project" })?
-                .to_owned();
-            let attachments_dir = lease.workspace_dir.join(WORKSPACE_ATTACHMENTS_DIR);
-            let attachments_str =
-                attachments_dir
-                    .to_str()
-                    .ok_or(ManagerRunnerError::InvalidPathEncoding {
-                        kind: "attachments",
-                    })?;
-            let base = coding_system_prompt(&cwd, attachments_str);
-            (cwd, base)
-        }
-        ConversationKind::Scratch => {
-            let scratch_dir = lease
-                .mounted_project_dir
-                .as_deref()
-                .ok_or(ManagerRunnerError::ScratchSessionMissing)?;
-            let cwd = scratch_dir
-                .to_str()
-                .ok_or(ManagerRunnerError::InvalidPathEncoding { kind: "scratch" })?
-                .to_owned();
-            let attachments_dir = lease.workspace_dir.join(WORKSPACE_ATTACHMENTS_DIR);
-            let attachments_str =
-                attachments_dir
-                    .to_str()
-                    .ok_or(ManagerRunnerError::InvalidPathEncoding {
-                        kind: "attachments",
-                    })?;
-            let base = scratch_system_prompt(&cwd, attachments_str);
-            (cwd, base)
-        }
-        ConversationKind::Manager | ConversationKind::Subagent => {
-            let cwd = lease
-                .workspace_dir
-                .to_str()
-                .ok_or(ManagerRunnerError::InvalidPathEncoding { kind: "workspace" })?
-                .to_owned();
-            let base = manager_system_prompt(lease.has_git_dir(), lease.has_project_dir());
-            (cwd, base)
-        }
+    let cwd = match kind {
+        ConversationKind::Coding => lease
+            .mounted_project_dir
+            .as_deref()
+            .ok_or(ManagerRunnerError::CodingWorktreeMissing)?
+            .to_str()
+            .ok_or(ManagerRunnerError::InvalidPathEncoding { kind: "project" })?
+            .to_owned(),
+        ConversationKind::Scratch => lease
+            .mounted_project_dir
+            .as_deref()
+            .ok_or(ManagerRunnerError::ScratchSessionMissing)?
+            .to_str()
+            .ok_or(ManagerRunnerError::InvalidPathEncoding { kind: "scratch" })?
+            .to_owned(),
+        ConversationKind::Manager | ConversationKind::Subagent => lease
+            .workspace_dir
+            .to_str()
+            .ok_or(ManagerRunnerError::InvalidPathEncoding { kind: "workspace" })?
+            .to_owned(),
     };
-    let system_prefix = SealedSystemPrefix::from_ledger(blocks)
-        .unwrap_or_else(|| SealedSystemPrefix::legacy_static_base(legacy_base));
+    let system_prefix = SealedSystemPrefix::from_ledger(blocks).unwrap_or_else(|| {
+        SealedSystemPrefix::legacy_static_base(static_system_prompt_for_kind(kind))
+    });
     Ok(ResolvedSessionPaths {
         session_dir,
         cwd,
@@ -324,30 +296,19 @@ impl ManagerRunner {
                 .await?
         };
         self.forget_peer_session(launch.peer_id);
-        let mut prepared = self.start_fresh_peer_session(launch, config, seed).await?;
-        if matches!(prepared.seed, SessionSeed::HandoffSummary(_)) {
-            match self
+        let compacted_history = if matches!(seed, SessionSeed::HandoffSummary(_)) {
+            let recorded = self
                 .record_context_compacted(launch.conv_id, CompactionCause::Handoff { from_harness })
-                .await
-            {
-                Ok(true) => {
-                    prepared.compacted_history = true;
-                }
-                Ok(false) => {
-                    warn!(
-                        conversation_id = launch.conv_id.as_i64(),
-                        "appending handoff context compaction block returned no block ids"
-                    );
-                }
-                Err(err) => {
-                    warn!(
-                        conversation_id = launch.conv_id.as_i64(),
-                        error = &err as &dyn Error,
-                        "failed to append handoff context compaction block"
-                    );
-                }
+                .await?;
+            if !recorded {
+                return Err(ManagerRunnerError::CompactionRecordEmpty);
             }
-        }
+            true
+        } else {
+            false
+        };
+        let mut prepared = self.start_fresh_peer_session(launch, config, seed).await?;
+        prepared.compacted_history = compacted_history;
         Ok(prepared)
     }
 
@@ -1528,6 +1489,206 @@ mod tests {
         ));
         assert_eq!(fixture.store.list_blocks(fallback_conv.id)?.len(), 5);
 
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handoff_compaction_persists_before_starting_new_harness()
+    -> Result<(), SessionTestError> {
+        let fixture = SessionCompactionFixture::new("beamshift-handoff-order").await?;
+        let (conv, project_root) = seed_handoff_conversation(&fixture, "proj-handoff-order")?;
+        let ctx = build_handoff_context(&fixture, &conv)?;
+        let (peer_id, mut ws_stream) =
+            connect_session_test_peer(&fixture, conv.id, Vec::new()).await?;
+
+        let store_for_peer = Arc::clone(&fixture.store);
+        let conv_id = conv.id;
+        let peer_task = tokio::spawn(async move {
+            let mut saw_compacted_before_second_start = false;
+            let mut session_seq = 0_u32;
+            while let Some(frame) = ws_stream.next().await {
+                let ClientMessage::Text(text) = frame? else {
+                    continue;
+                };
+                let command: HostToAgentd = serde_json::from_str(text.as_str())?;
+                let reply = match command {
+                    HostToAgentd::StartSession {
+                        request_id,
+                        session_key,
+                        spec,
+                    } => {
+                        session_seq += 1;
+                        if session_seq == 2 {
+                            let current_blocks = store_for_peer.list_blocks(conv_id)?;
+                            saw_compacted_before_second_start = matches!(
+                                current_blocks.last().map(|block| &block.payload),
+                                Some(BlockPayload::Status {
+                                    kind: StatusKind::Compacted {
+                                        cause: CompactionCause::Handoff { .. }
+                                    }
+                                })
+                            );
+                        }
+                        AgentdToHost::SessionReady {
+                            request_id,
+                            session_key,
+                            session_id: format!("sess-{session_seq}"),
+                            harness: spec.harness,
+                            commands: Vec::new(),
+                        }
+                    }
+                    HostToAgentd::CompactSession {
+                        request_id,
+                        session_key,
+                        ..
+                    } => AgentdToHost::CompactResult {
+                        request_id,
+                        session_key,
+                        summary: String::from("Ordered handoff summary."),
+                    },
+                    _ => return Err(SessionTestError::Protocol("unexpected command")),
+                };
+                ws_stream
+                    .send(ClientMessage::Text(serde_json::to_string(&reply)?.into()))
+                    .await?;
+                if session_seq == 2 {
+                    break;
+                }
+            }
+            Ok::<bool, SessionTestError>(saw_compacted_before_second_start)
+        });
+
+        let config = ResolvedTurnConfig {
+            harness: HarnessId::parse("pi")?,
+            model: String::from("beta-model"),
+            effort: ReasoningEffortLevel::Medium,
+        };
+        let lease = ManagerVmLease {
+            peer_id,
+            vm_id: None,
+            workspace_dir: project_root,
+            session_dir: fixture.temp_dir.path.join("session-order"),
+            mounted_git_dir: None,
+            mounted_project_dir: None,
+            scratch_dir_recreated: false,
+        };
+        let cancel = CancellationToken::new();
+        let prepared = fixture
+            .runner
+            .ensure_peer_session(
+                &ctx,
+                &TurnId::new(String::from("turn-handoff-order")),
+                &config,
+                &lease,
+                PeerSessionOptions::default(),
+                &cancel,
+            )
+            .await?;
+        assert!(peer_task.await??);
+        assert!(prepared.compacted_history);
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handoff_compaction_failure_propagates_without_starting_new_harness()
+    -> Result<(), SessionTestError> {
+        let fixture = SessionCompactionFixture::new("beamshift-handoff-fail").await?;
+        let (fail_conv, fail_root) = seed_handoff_conversation(&fixture, "proj-handoff-fail")?;
+        let fail_ctx = build_handoff_context(&fixture, &fail_conv)?;
+        let (fail_peer_id, mut fail_ws) =
+            connect_session_test_peer(&fixture, fail_conv.id, Vec::new()).await?;
+        let fail_store = Arc::clone(&fixture.store);
+        let project_id = ProjectId::new("proj-handoff-fail");
+        let conversation_id = fail_conv.id;
+        let peer_stop = CancellationToken::new();
+        let peer_stop_clone = peer_stop.clone();
+        let fail_task = tokio::spawn(async move {
+            let mut started_second_session = false;
+            let mut session_seq = 0_u32;
+            loop {
+                let maybe_frame = tokio::select! {
+                    () = peer_stop_clone.cancelled() => break,
+                    frame = fail_ws.next() => frame,
+                };
+                let Some(frame) = maybe_frame else {
+                    break;
+                };
+                let ClientMessage::Text(text) = frame? else {
+                    continue;
+                };
+                let command: HostToAgentd = serde_json::from_str(text.as_str())?;
+                let reply = match command {
+                    HostToAgentd::StartSession {
+                        request_id,
+                        session_key,
+                        spec,
+                    } => {
+                        session_seq += 1;
+                        if session_seq == 2 {
+                            started_second_session = true;
+                        }
+                        AgentdToHost::SessionReady {
+                            request_id,
+                            session_key,
+                            session_id: format!("fail-sess-{session_seq}"),
+                            harness: spec.harness,
+                            commands: Vec::new(),
+                        }
+                    }
+                    HostToAgentd::CompactSession {
+                        request_id,
+                        session_key,
+                        ..
+                    } => {
+                        assert!(fail_store.delete_conversation(&project_id, conversation_id)?);
+                        AgentdToHost::CompactResult {
+                            request_id,
+                            session_key,
+                            summary: String::from("Summary for deleted conv."),
+                        }
+                    }
+                    _ => return Err(SessionTestError::Protocol("unexpected command")),
+                };
+                fail_ws
+                    .send(ClientMessage::Text(serde_json::to_string(&reply)?.into()))
+                    .await?;
+            }
+            Ok::<bool, SessionTestError>(started_second_session)
+        });
+        let config = ResolvedTurnConfig {
+            harness: HarnessId::parse("pi")?,
+            model: String::from("beta-model"),
+            effort: ReasoningEffortLevel::Medium,
+        };
+        let fail_lease = ManagerVmLease {
+            peer_id: fail_peer_id,
+            vm_id: None,
+            workspace_dir: fail_root,
+            session_dir: fixture.temp_dir.path.join("session-fail"),
+            mounted_git_dir: None,
+            mounted_project_dir: None,
+            scratch_dir_recreated: false,
+        };
+        let cancel = CancellationToken::new();
+        let fail_result = fixture
+            .runner
+            .ensure_peer_session(
+                &fail_ctx,
+                &TurnId::new(String::from("turn-handoff-fail")),
+                &config,
+                &fail_lease,
+                PeerSessionOptions::default(),
+                &cancel,
+            )
+            .await;
+        assert!(matches!(
+            fail_result,
+            Err(ManagerRunnerError::AppendBlocks { .. })
+        ));
+        peer_stop.cancel();
+        assert!(!fail_task.await??);
         fixture.finish().await;
         Ok(())
     }

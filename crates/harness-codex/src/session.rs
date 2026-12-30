@@ -24,7 +24,7 @@ use crate::pending_op::{PendingOperation, TurnSteerTracker};
 use crate::protocol::{
     APPROVAL_POLICY_NEVER, CODEX_COMPACT_PREFIX, CodexUserInput, IncomingMessage,
     JsonRpcRequestOut, ModelReroutedNotification, REASONING_SUMMARY_AUTO, REVIEW_COMMAND_NAME,
-    RpcErrorPayload, RpcRequestId, SANDBOX_MODE_DANGER_FULL_ACCESS,
+    RpcErrorPayload, RpcRequestId, SANDBOX_MODE_DANGER_FULL_ACCESS, SANDBOX_MODE_READ_ONLY,
     SANDBOX_POLICY_DANGER_FULL_ACCESS, SANDBOX_POLICY_READ_ONLY, SandboxPolicyOut,
     SkillsListParams, ThreadCompactStartParams, ThreadForkParams, TurnInterruptParams,
     TurnStartParams, TurnSteerParams, build_review_start_params, build_skill_turn_input,
@@ -58,7 +58,9 @@ pub(crate) async fn start_codex_session(
         }
     }
 
-    let (known_commands, skill_paths) = if spec.disable_tools {
+    let (known_commands, skill_paths) = if spec.tool_policy.disable_tools
+        || spec.tool_policy.read_only
+    {
         (codex_builtin_commands(), BTreeMap::new())
     } else {
         let skills_id = next_rpc_id;
@@ -252,11 +254,12 @@ impl CodexSessionActor {
             prepare_turn_local_images(Path::new(&self.spec.cwd), &request.attachments).await;
         let input = build_turn_input(&request.prompt, prepared);
         let rpc_id = self.alloc_rpc_id();
-        let sandbox_policy = if self.spec.disable_tools {
-            SANDBOX_POLICY_READ_ONLY
-        } else {
-            SANDBOX_POLICY_DANGER_FULL_ACCESS
-        };
+        let sandbox_policy =
+            if self.spec.tool_policy.disable_tools || self.spec.tool_policy.read_only {
+                SANDBOX_POLICY_READ_ONLY
+            } else {
+                SANDBOX_POLICY_DANGER_FULL_ACCESS
+            };
         self.child.send_json(&JsonRpcRequestOut {
             id: rpc_id,
             method: "turn/start",
@@ -300,11 +303,12 @@ impl CodexSessionActor {
         let rpc_id = self.alloc_rpc_id();
         if let Some(skill_path) = skill_path {
             let input = build_skill_turn_input(command_name, &skill_path, &request.args);
-            let sandbox_policy = if self.spec.disable_tools {
-                SANDBOX_POLICY_READ_ONLY
-            } else {
-                SANDBOX_POLICY_DANGER_FULL_ACCESS
-            };
+            let sandbox_policy =
+                if self.spec.tool_policy.disable_tools || self.spec.tool_policy.read_only {
+                    SANDBOX_POLICY_READ_ONLY
+                } else {
+                    SANDBOX_POLICY_DANGER_FULL_ACCESS
+                };
             self.child.send_json(&JsonRpcRequestOut {
                 id: rpc_id,
                 method: "turn/start",
@@ -519,8 +523,8 @@ impl CodexSessionActor {
                 cwd: self.spec.cwd.clone(),
                 model: non_empty_trimmed(&self.spec.model),
                 approval_policy: APPROVAL_POLICY_NEVER,
-                sandbox: if self.spec.disable_tools {
-                    crate::protocol::SANDBOX_MODE_READ_ONLY
+                sandbox: if self.spec.tool_policy.disable_tools || self.spec.tool_policy.read_only {
+                    SANDBOX_MODE_READ_ONLY
                 } else {
                     SANDBOX_MODE_DANGER_FULL_ACCESS
                 },
@@ -710,7 +714,7 @@ impl CodexSessionActor {
     }
 
     fn request_skills_refresh(&mut self) {
-        if self.spec.disable_tools {
+        if self.spec.tool_policy.disable_tools || self.spec.tool_policy.read_only {
             return;
         }
         if self.pending_skills_rpc_id.is_some() {

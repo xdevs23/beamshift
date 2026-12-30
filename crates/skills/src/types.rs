@@ -59,6 +59,7 @@ impl FromStr for SkillRole {
 impl SkillRole {
     pub const SUBAGENT_ROLES: &[Self] = &[
         Self::Implementer,
+        Self::QuickMechanical,
         Self::Designer,
         Self::Copywriter,
         Self::Reviewer,
@@ -80,15 +81,25 @@ impl SkillRole {
         }
 
         let effective_end = trim_trailing_revision_segments(&segments);
-        if let Some(&head) = segments[..effective_end].last()
-            && let Some(role) = match_role_token(head)
-        {
-            return role;
+        let effective = &segments[..effective_end];
+        if let Some(&head) = effective.last() {
+            if let Some(role) = match_role_token(head) {
+                return role;
+            }
+            if head == "review" {
+                return Self::Reviewer;
+            }
         }
-        if let Some(&first) = segments.first()
+        if matches!(effective, ["code", "review", ..]) {
+            return Self::Reviewer;
+        }
+        if let Some(&first) = effective.first()
             && let Some(role) = match_role_token(first)
         {
             return role;
+        }
+        if is_quick_mechanical(effective) {
+            return Self::QuickMechanical;
         }
         Self::Scratch
     }
@@ -120,6 +131,38 @@ fn match_role_token(token: &str) -> Option<SkillRole> {
         "copywriter" => Some(SkillRole::Copywriter),
         _ => None,
     }
+}
+
+fn is_quick_mechanical(segments: &[&str]) -> bool {
+    if segments.iter().any(|&token| {
+        matches!(
+            token,
+            "research" | "researcher" | "audit" | "auditor" | "review" | "reviewer"
+        )
+    }) {
+        return false;
+    }
+    if segments.contains(&"mechanical") {
+        return true;
+    }
+    segments.contains(&"quick")
+        && segments.iter().any(|&token| {
+            matches!(
+                token,
+                "edit"
+                    | "edits"
+                    | "fix"
+                    | "fixes"
+                    | "chore"
+                    | "chores"
+                    | "rename"
+                    | "renames"
+                    | "format"
+                    | "fmt"
+                    | "title"
+                    | "titles"
+            )
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,4 +247,70 @@ impl SkillResolutionRequest {
 pub struct ResolvedSkills<'a> {
     pub active: Vec<&'a SkillEntry>,
     pub available_on_demand: Vec<&'a SkillEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReviewLensContext {
+    pub include_language_skills: bool,
+    pub include_board_context: bool,
+    pub include_agents_md: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReviewLensEntry {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub always: bool,
+    pub require_touched_surface: bool,
+    pub context: ReviewLensContext,
+    pub extensions: &'static [&'static str],
+    pub path_patterns: &'static [&'static str],
+    pub signal_terms: &'static [&'static str],
+    pub body: &'static str,
+}
+
+impl ReviewLensEntry {
+    #[must_use]
+    pub const fn include_language_skills(&self) -> bool {
+        self.context.include_language_skills
+    }
+
+    #[must_use]
+    pub const fn include_board_context(&self) -> bool {
+        self.context.include_board_context
+    }
+
+    #[must_use]
+    pub const fn include_agents_md(&self) -> bool {
+        self.context.include_agents_md
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewLensSelectionRequest {
+    pub touched_paths: Vec<String>,
+    pub repo_paths: Vec<String>,
+    pub extensions: BTreeSet<String>,
+    pub context_text: String,
+    pub requested_lenses: Option<BTreeSet<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedReviewLens {
+    pub entry: &'static ReviewLensEntry,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedReviewLens {
+    pub entry: &'static ReviewLensEntry,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewLensSelection {
+    pub selected: Vec<SelectedReviewLens>,
+    pub skipped: Vec<SkippedReviewLens>,
+    pub unknown_requested: Vec<String>,
 }

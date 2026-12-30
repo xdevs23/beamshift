@@ -30,6 +30,7 @@ mod bus;
 mod change_bridge;
 mod clipboard;
 mod clock;
+mod code_review;
 mod daemon_events;
 mod dashboard;
 mod draft_storage;

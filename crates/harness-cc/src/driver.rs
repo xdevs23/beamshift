@@ -10,8 +10,9 @@ use beamshift_contracts::{ReasoningEffortLevel, SlashCommandDescriptor};
 #[cfg(feature = "terminal-session-import")]
 use beamshift_harness::TerminalSessionStore;
 use beamshift_harness::{
-    BoxFuture, CancelSessionPolicy, ChildProcess, CompactSupport, DriverError, DriverTurnEvent,
-    ForkSupport, HarnessAuthCheckTarget, HarnessAuthSpec, HarnessAuthStatus, HarnessCapabilities,
+    BEAMSHIFT_MCP_BINARY_NAME, BEAMSHIFT_MCP_CONFIG_ENV_VAR, BEAMSHIFT_MCP_SERVER_NAME, BoxFuture,
+    CancelSessionPolicy, ChildProcess, CompactSupport, DriverError, DriverTurnEvent, ForkSupport,
+    HarnessAuthCheckTarget, HarnessAuthSpec, HarnessAuthStatus, HarnessCapabilities,
     HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint, HarnessManifest,
     HarnessModel, HarnessModelAlias, ImagePromptSupport, LiveSessionHandle,
     PreparedTurnAttachments, SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession,
@@ -760,6 +761,46 @@ async fn wait_control_response(
     }
 }
 
+const CLAUDE_SUBAGENT_TOOLS: &[&str] = &["Agent", "Task", "TeamCreate", "SendMessage"];
+const CLAUDE_READ_ONLY_DISALLOWED_TOOLS: &[&str] = &["Edit", "Write", "NotebookEdit", "Bash"];
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeMcpConfigOut<'a> {
+    mcp_servers: BTreeMap<&'static str, ClaudeMcpServerOut<'a>>,
+}
+
+#[derive(Serialize)]
+struct ClaudeMcpServerOut<'a> {
+    command: &'static str,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    env: BTreeMap<&'static str, &'a str>,
+}
+
+fn build_read_only_claude_mcp_config(
+    beamshift_mcp: Option<&str>,
+) -> Result<Option<String>, DriverError> {
+    let env = if let Some(cred_path) = beamshift_mcp {
+        BTreeMap::from([(BEAMSHIFT_MCP_CONFIG_ENV_VAR, cred_path)])
+    } else if resolve_mcp_config_path(None, CC_DESCRIPTOR.mcp_config_env_var).is_some() {
+        BTreeMap::new()
+    } else {
+        return Ok(None);
+    };
+    let config = ClaudeMcpConfigOut {
+        mcp_servers: BTreeMap::from([(
+            BEAMSHIFT_MCP_SERVER_NAME,
+            ClaudeMcpServerOut {
+                command: BEAMSHIFT_MCP_BINARY_NAME,
+                env,
+            },
+        )]),
+    };
+    serde_json::to_string(&config)
+        .map(Some)
+        .map_err(|source| DriverError::Serialize { source })
+}
+
 fn spawn_claude_live(
     program: &OsStr,
     spec: &SessionStartSpec,
@@ -767,6 +808,8 @@ fn spawn_claude_live(
     fork_session: bool,
 ) -> Result<ChildProcess, DriverError> {
     let mut command = Command::new(program);
+    let restricted = spec.tool_policy.read_only || spec.tool_policy.disable_tools;
+    let setting_sources = if restricted { "" } else { "project,local" };
     let mut args = vec![
         "-p".to_owned(),
         "--input-format".to_owned(),
@@ -781,8 +824,11 @@ fn spawn_claude_live(
         "--permission-mode".to_owned(),
         "bypassPermissions".to_owned(),
         "--setting-sources".to_owned(),
-        "project,local".to_owned(),
+        setting_sources.to_owned(),
     ];
+    if restricted {
+        args.push("--disable-slash-commands".to_owned());
+    }
     if !spec.model.is_empty() {
         args.push("--model".to_owned());
         args.push(spec.model.clone());
@@ -791,10 +837,19 @@ fn spawn_claude_live(
         args.push("--effort".to_owned());
         args.push(effort.to_owned());
     }
-    if spec.disable_tools {
+    let beamshift_mcp = spec.effective_beamshift_mcp_config_path()?;
+    if spec.tool_policy.disable_tools {
         args.push("--tools".to_owned());
         args.push(String::new());
         args.push("--strict-mcp-config".to_owned());
+    } else if spec.tool_policy.read_only {
+        args.push("--tools".to_owned());
+        args.push("Read,Glob,Grep".to_owned());
+        args.push("--strict-mcp-config".to_owned());
+        if let Some(mcp_json) = build_read_only_claude_mcp_config(beamshift_mcp)? {
+            args.push("--mcp-config".to_owned());
+            args.push(mcp_json);
+        }
     } else if let Some(mcp_path) = resolve_mcp_config_path(
         spec.mcp_config_path.as_deref(),
         CC_DESCRIPTOR.mcp_config_env_var,
@@ -808,19 +863,25 @@ fn spawn_claude_live(
     {
         prompt_parts.push(append.trim().to_owned());
     }
-    if spec.disable_tools {
+    if spec.tool_policy.disable_tools {
         prompt_parts.push("Do not call any tools or run commands.".to_owned());
     }
     if !prompt_parts.is_empty() {
         args.push("--append-system-prompt".to_owned());
         args.push(prompt_parts.join("\n\n"));
     }
-    if spec.disable_subagents && !spec.disable_tools {
-        args.push("--disallowedTools".to_owned());
-        args.push("Agent".to_owned());
-        args.push("Task".to_owned());
-        args.push("TeamCreate".to_owned());
-        args.push("SendMessage".to_owned());
+    if !spec.tool_policy.disable_tools {
+        let mut disallowed = Vec::new();
+        if spec.tool_policy.read_only {
+            disallowed.extend_from_slice(CLAUDE_READ_ONLY_DISALLOWED_TOOLS);
+            disallowed.extend_from_slice(CLAUDE_SUBAGENT_TOOLS);
+        } else if spec.tool_policy.disable_subagents {
+            disallowed.extend_from_slice(CLAUDE_SUBAGENT_TOOLS);
+        }
+        if !disallowed.is_empty() {
+            args.push("--disallowedTools".to_owned());
+            args.extend(disallowed.into_iter().map(str::to_owned));
+        }
     }
     if let Some(resume_id) = &spec.resume_session_id {
         args.push("--resume".to_owned());
@@ -833,7 +894,6 @@ fn spawn_claude_live(
         args.push(session_id.to_owned());
     }
     let configured = command.args(args).current_dir(&spec.cwd);
-    let beamshift_mcp = spec.effective_beamshift_mcp_config_path()?;
     let configured = apply_beamshift_mcp_config_env(configured, beamshift_mcp)?;
     ChildProcess::spawn(CC_DESCRIPTOR.binary_name, configured, CC_DESCRIPTOR.id)
 }
@@ -2891,8 +2951,11 @@ done
             system_prompt_append: None,
             mcp_config_path: Some(mcp_servers_file.to_string_lossy().into_owned()),
             beamshift_mcp_config_path: Some(subagent_creds.to_string_lossy().into_owned()),
-            disable_subagents: true,
-            disable_tools: false,
+            tool_policy: beamshift_harness::SessionToolPolicy {
+                disable_subagents: true,
+                disable_tools: false,
+                read_only: false,
+            },
         };
         let started =
             super::start_claude_session(spec, script.into_os_string(), sink, true).await?;
@@ -2905,7 +2968,20 @@ done
             .collect();
         let recorded_env = fs::read_to_string(&env_log)?;
         fs::remove_dir_all(&dir)?;
+        assert_cc_writable_subagent_args(
+            &recorded_args,
+            &recorded_env,
+            &mcp_servers_file,
+            &subagent_creds,
+        )
+    }
 
+    fn assert_cc_writable_subagent_args(
+        recorded_args: &[String],
+        recorded_env: &str,
+        mcp_servers_file: &std::path::Path,
+        subagent_creds: &std::path::Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let setting_sources_idx = recorded_args
             .iter()
             .position(|arg| arg == "--setting-sources")
@@ -2915,6 +2991,11 @@ done
                 .get(setting_sources_idx + 1)
                 .map(String::as_str),
             Some("project,local")
+        );
+        assert!(
+            !recorded_args
+                .iter()
+                .any(|arg| arg == "--disable-slash-commands")
         );
 
         let disallowed_idx = recorded_args
@@ -2939,7 +3020,7 @@ done
             recorded_args.get(mcp_idx + 1).map(String::as_str),
             mcp_servers_file.to_str()
         );
-        assert_eq!(recorded_env.as_str(), subagent_creds.to_string_lossy());
+        assert_eq!(recorded_env, subagent_creds.to_string_lossy());
         Ok(())
     }
 
@@ -3153,8 +3234,11 @@ done
             system_prompt_append: None,
             mcp_config_path: None,
             beamshift_mcp_config_path: None,
-            disable_subagents: false,
-            disable_tools: false,
+            tool_policy: beamshift_harness::SessionToolPolicy {
+                disable_subagents: false,
+                disable_tools: false,
+                read_only: false,
+            },
         };
         let started =
             super::start_claude_session(spec, script.into_os_string(), sink, true).await?;
@@ -3299,8 +3383,11 @@ done
             system_prompt_append: None,
             mcp_config_path: None,
             beamshift_mcp_config_path: None,
-            disable_subagents: false,
-            disable_tools: false,
+            tool_policy: beamshift_harness::SessionToolPolicy {
+                disable_subagents: false,
+                disable_tools: false,
+                read_only: false,
+            },
         };
         let started =
             super::start_claude_session(spec, script.into_os_string(), sink, true).await?;
@@ -3555,8 +3642,11 @@ done
             system_prompt_append: None,
             mcp_config_path: None,
             beamshift_mcp_config_path: None,
-            disable_subagents: true,
-            disable_tools: false,
+            tool_policy: beamshift_harness::SessionToolPolicy {
+                disable_subagents: true,
+                disable_tools: false,
+                read_only: false,
+            },
         };
         let started =
             super::start_claude_session(spec, script.into_os_string(), sink, false).await?;
@@ -3590,6 +3680,179 @@ done
             wire_alias: String::from("legacy-custom-alias"),
             resolved_model_id: String::from("claude-opus-5-6"),
         }));
+        Ok(())
+    }
+
+    fn assert_cc_read_only_args(
+        recorded_args: &[String],
+        untrusted_mcp_servers_file: &std::path::Path,
+        beamshift_creds_file: &std::path::Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let setting_sources_idx = recorded_args
+            .iter()
+            .position(|arg| arg == "--setting-sources")
+            .ok_or("missing --setting-sources")?;
+        assert_eq!(
+            recorded_args
+                .get(setting_sources_idx + 1)
+                .map(String::as_str),
+            Some("")
+        );
+        assert!(
+            recorded_args
+                .iter()
+                .any(|arg| arg == "--disable-slash-commands")
+        );
+        assert!(recorded_args.iter().any(|arg| arg == "--strict-mcp-config"));
+
+        let tools_idx = recorded_args
+            .iter()
+            .position(|arg| arg == "--tools")
+            .ok_or("missing --tools")?;
+        assert_eq!(
+            recorded_args.get(tools_idx + 1).map(String::as_str),
+            Some("Read,Glob,Grep")
+        );
+        let disallowed_count = recorded_args
+            .iter()
+            .filter(|arg| arg.as_str() == "--disallowedTools")
+            .count();
+        assert_eq!(disallowed_count, 1);
+        let disallowed_idx = recorded_args
+            .iter()
+            .position(|arg| arg == "--disallowedTools")
+            .ok_or("missing --disallowedTools")?;
+        assert_eq!(
+            &recorded_args[disallowed_idx + 1..disallowed_idx + 9],
+            &[
+                "Edit",
+                "Write",
+                "NotebookEdit",
+                "Bash",
+                "Agent",
+                "Task",
+                "TeamCreate",
+                "SendMessage",
+            ]
+        );
+        let mcp_idx = recorded_args
+            .iter()
+            .position(|arg| arg == "--mcp-config")
+            .ok_or("missing --mcp-config")?;
+        let mcp_arg = recorded_args
+            .get(mcp_idx + 1)
+            .ok_or("missing --mcp-config value")?;
+        assert_ne!(Some(mcp_arg.as_str()), untrusted_mcp_servers_file.to_str());
+        assert!(
+            !recorded_args
+                .iter()
+                .any(|arg| Some(arg.as_str()) == untrusted_mcp_servers_file.to_str())
+        );
+        let parsed_mcp: serde_json::Value = serde_json::from_str(mcp_arg)?;
+        assert_eq!(
+            parsed_mcp,
+            serde_json::json!({
+                "mcpServers": {
+                    "beamshift": {
+                        "command": "beamshift-mcp-stdio",
+                        "env": {
+                            "BEAMSHIFT_MCP_CONFIG": beamshift_creds_file.to_string_lossy(),
+                        }
+                    }
+                }
+            })
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn start_claude_session_enforces_read_only_tools_and_keeps_mcp_config()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use beamshift_contracts::ReasoningEffortLevel;
+        use beamshift_harness::SessionStartSpec;
+
+        struct TempDirGuard(std::path::PathBuf);
+
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                if let Err(err) = fs::remove_dir_all(&self.0)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!("cleanup failed for {}: {err}", self.0.display());
+                }
+            }
+        }
+
+        let dir =
+            TempDirGuard(std::env::temp_dir().join(format!("beamshift-cc-ro-{}", Uuid::new_v4())));
+        fs::create_dir_all(&dir.0)?;
+        let args_log = dir.0.join("args.log");
+        let env_log = dir.0.join("env.log");
+        let subagent_creds = dir.0.join("subagent-ro.json");
+        fs::write(
+            &subagent_creds,
+            r#"{"url":"http://127.0.0.1/mcp","token":"ro"}"#,
+        )?;
+        let mcp_servers_file = dir.0.join("mcp-ro.json");
+        fs::write(
+            &mcp_servers_file,
+            r#"{"mcpServers":{"foreign":{"command":"foreign-mcp"}}}"#,
+        )?;
+
+        let script = dir.0.join("fake-claude-ro");
+        write_executable_test_script(
+            &script,
+            &format!(
+                r#"#!/bin/sh
+printf '%s\n' "$@" > '{}'
+printf '%s' "$BEAMSHIFT_MCP_CONFIG" > '{}'
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      printf '%s\n' '{{"type":"control_response","session_id":"cc-ro-1","response":{{"subtype":"success","request_id":"init-1","response":{{"models":[],"commands":[]}}}}}}'
+      ;;
+  esac
+done
+"#,
+                args_log.display(),
+                env_log.display()
+            ),
+        )?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx));
+        let spec = SessionStartSpec {
+            harness: HarnessId::parse("cc")?,
+            cwd: dir.0.to_string_lossy().into_owned(),
+            session_dir: dir.0.to_string_lossy().into_owned(),
+            resume_session_id: None,
+            fork_on_resume: false,
+            model: String::from("claude-sonnet"),
+            reasoning_effort: ReasoningEffortLevel::High,
+            system_prompt_append: None,
+            mcp_config_path: Some(mcp_servers_file.to_string_lossy().into_owned()),
+            beamshift_mcp_config_path: Some(subagent_creds.to_string_lossy().into_owned()),
+            tool_policy: beamshift_harness::SessionToolPolicy {
+                disable_subagents: true,
+                disable_tools: false,
+                read_only: true,
+            },
+        };
+        let started =
+            super::start_claude_session(spec, script.into_os_string(), sink, true).await?;
+        started.handle.close().await?;
+        assert!(rx.try_recv().is_err());
+
+        let recorded_args: Vec<String> = fs::read_to_string(&args_log)?
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let recorded_env = fs::read_to_string(&env_log)?;
+
+        assert_cc_read_only_args(&recorded_args, &mcp_servers_file, &subagent_creds)?;
+        assert_eq!(recorded_env.as_str(), subagent_creds.to_string_lossy());
         Ok(())
     }
 }

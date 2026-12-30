@@ -19,6 +19,8 @@ pub(crate) use schema::{SkillAction, SkillDelivery, SkillRole, SkillTier};
 
 const SKILLS_DIR: &str = "skills";
 const MODEL_GUIDANCE_DIR: &str = "model-guidance";
+const REVIEW_LENSES_DIR: &str = "review-lenses";
+const REVIEW_PROTOCOL_FILE: &str = "review-protocol.md";
 const GENERATED_FILE: &str = "embedded_registry.rs";
 const FRONTMATTER_DELIMITER: &str = "+++";
 
@@ -125,6 +127,32 @@ pub(crate) struct RawModelGuidanceFrontmatter {
     pub(crate) models: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawReviewLensFrontmatter {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) description: String,
+    #[serde(default)]
+    pub(crate) always: Option<bool>,
+    #[serde(default)]
+    pub(crate) require_touched_surface: Option<bool>,
+    #[serde(default)]
+    pub(crate) inherit_language_extensions: Option<bool>,
+    #[serde(default)]
+    pub(crate) include_language_skills: bool,
+    #[serde(default)]
+    pub(crate) include_board_context: bool,
+    #[serde(default)]
+    pub(crate) include_agents_md: bool,
+    #[serde(default)]
+    pub(crate) extensions: Vec<String>,
+    #[serde(default)]
+    pub(crate) path_patterns: Vec<String>,
+    #[serde(default)]
+    pub(crate) signal_terms: Vec<String>,
+}
+
 pub(crate) struct ParsedSkillDoc {
     pub(crate) id: String,
     pub(crate) title: String,
@@ -144,6 +172,25 @@ pub(crate) struct ParsedSkillDoc {
 pub(crate) struct ParsedGuidanceDoc {
     pub(crate) id: String,
     pub(crate) models: Vec<String>,
+    pub(crate) body: String,
+}
+
+pub(crate) struct ParsedReviewLensContext {
+    pub(crate) include_language_skills: bool,
+    pub(crate) include_board_context: bool,
+    pub(crate) include_agents_md: bool,
+}
+
+pub(crate) struct ParsedReviewLensDoc {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) description: String,
+    pub(crate) always: bool,
+    pub(crate) require_touched_surface: bool,
+    pub(crate) context: ParsedReviewLensContext,
+    pub(crate) extensions: Vec<String>,
+    pub(crate) path_patterns: Vec<String>,
+    pub(crate) signal_terms: Vec<String>,
     pub(crate) body: String,
 }
 
@@ -223,6 +270,22 @@ where
     Ok(docs)
 }
 
+fn load_plain_markdown(path: &Path) -> Result<String, SkillsBuildError> {
+    println!("cargo:rerun-if-changed={}", path.display());
+    let content = fs::read_to_string(path).map_err(|source| SkillsBuildError::ReadFile {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Err(SkillsBuildError::Validation {
+            path: path.to_path_buf(),
+            message: String::from("markdown body must not be empty"),
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
 fn main() -> Result<(), SkillsBuildError> {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").map_err(|source| {
         SkillsBuildError::MissingEnvVar {
@@ -250,7 +313,20 @@ fn main() -> Result<(), SkillsBuildError> {
         &manifest_dir.join(MODEL_GUIDANCE_DIR),
         &guidance,
     )?;
-    let generated = build_codegen::render_generated_source(&skills, &guidance)?;
+    let language_extensions = build_validate::collect_language_extensions(&skills);
+    let review_protocol = load_plain_markdown(&manifest_dir.join(REVIEW_PROTOCOL_FILE))?;
+    let review_lenses_dir = manifest_dir.join(REVIEW_LENSES_DIR);
+    let review_lenses = load_markdown_docs(&review_lenses_dir, |path, raw, body| {
+        build_validate::validate_review_lens(path, raw, body, &language_extensions)
+    })?;
+    build_validate::validate_review_lens_set(&review_lenses_dir, &review_lenses)?;
+
+    let generated = build_codegen::render_generated_source(
+        &skills,
+        &guidance,
+        &review_protocol,
+        &review_lenses,
+    )?;
     let out_path = out_dir.join(GENERATED_FILE);
     fs::write(&out_path, generated).map_err(|source| SkillsBuildError::WriteFile {
         path: out_path,

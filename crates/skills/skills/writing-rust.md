@@ -4,7 +4,7 @@ title = "Writing Rust"
 description = "Rust idioms, actors and message passing, strict lints, typed errors, safe concurrency, and workspace hygiene."
 delivery = "auto"
 tier = "language"
-roles = ["coding", "implementer", "reviewer"]
+roles = ["coding", "implementer", "quick_mechanical", "reviewer"]
 extensions = [".rs"]
 +++
 

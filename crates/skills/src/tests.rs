@@ -8,10 +8,11 @@ use crate::resolve::{
 };
 use crate::{
     BUILTIN_MODEL_GUIDANCE, BUILTIN_SKILLS, ModelGuidanceEntry, SkillAction, SkillDelivery,
-    SkillEntry, SkillResolutionRequest, SkillRole, SkillTier, find_on_demand_skill_for_role,
-    on_demand_skills_for_role, parse_nul_delimited_paths, parse_porcelain_v1_z_touched_paths,
-    render_model_guidance_prompt, render_skills_prompt, render_turn_skills_addendum,
-    role_uses_context_triggers, role_uses_language_skills, scan_directory_paths,
+    SkillEntry, SkillResolutionRequest, SkillRole, SkillTier, extract_extensions_from_paths,
+    find_on_demand_skill_for_role, on_demand_skills_for_role, parse_nul_delimited_paths,
+    parse_porcelain_v1_z_touched_paths, render_model_guidance_prompt, render_skills_prompt,
+    render_turn_skills_addendum, resolve_skills, role_uses_context_triggers,
+    role_uses_language_skills, scan_directory_paths,
 };
 
 const TEST_SKILLS: &[SkillEntry] = &[
@@ -255,8 +256,26 @@ fn subagent_role_classification_handles_compound_and_suffixed_names() {
         ("reviewer-copywriter", SkillRole::Reviewer),
         ("security-reviewer-r2", SkillRole::Reviewer),
         ("security-auditor", SkillRole::Reviewer),
+        ("code-review", SkillRole::Reviewer),
+        ("code_review", SkillRole::Reviewer),
+        ("code-review-architecture", SkillRole::Reviewer),
+        ("code-review-r2", SkillRole::Reviewer),
         ("ui-designer-v2", SkillRole::Designer),
         ("copywriter-landing", SkillRole::Copywriter),
+        ("quick_mechanical", SkillRole::QuickMechanical),
+        ("quick-mechanical-r2", SkillRole::QuickMechanical),
+        ("quick-rename", SkillRole::QuickMechanical),
+        ("quick-edit", SkillRole::QuickMechanical),
+        ("quick-fix", SkillRole::QuickMechanical),
+        ("quick-chore", SkillRole::QuickMechanical),
+        ("quick-format", SkillRole::QuickMechanical),
+        ("quick-title", SkillRole::QuickMechanical),
+        ("mechanical", SkillRole::QuickMechanical),
+        ("mechanical-cleanup", SkillRole::QuickMechanical),
+        ("quick-research", SkillRole::Scratch),
+        ("quick-audit", SkillRole::Scratch),
+        ("quick-review", SkillRole::Reviewer),
+        ("quick", SkillRole::Scratch),
         ("preview-builder", SkillRole::Scratch),
         ("researcher", SkillRole::Scratch),
         ("drafter", SkillRole::Scratch),
@@ -329,6 +348,32 @@ fn nul_and_porcelain_parsers_handle_truncation_deletions_renames_and_non_utf8() 
         .into_iter()
         .collect()
     );
+
+    let extracted = extract_extensions_from_paths(&[
+        "crates/core/src/Lib.RS",
+        "crates/web/style.css",
+        "windows\\dir\\App.TSX",
+        ".gitignore",
+        "Makefile",
+        "trailing.",
+        "archive/data.tar.gz",
+    ]);
+    assert_eq!(
+        extracted,
+        [
+            String::from(".css"),
+            String::from(".gz"),
+            String::from(".rs"),
+            String::from(".tsx"),
+        ]
+        .into_iter()
+        .collect()
+    );
+    let owned_paths = vec![String::from("src/main.rs")];
+    assert_eq!(
+        extract_extensions_from_paths(&owned_paths),
+        [String::from(".rs")].into_iter().collect()
+    );
 }
 
 #[test]
@@ -385,4 +430,44 @@ fn builtin_registry_invariants_hold() {
     }
     assert!(role_uses_language_skills(SkillRole::Coding));
     assert!(role_uses_context_triggers(SkillRole::Coding));
+    assert!(role_uses_language_skills(SkillRole::QuickMechanical));
+    assert!(role_uses_context_triggers(SkillRole::QuickMechanical));
+    assert_eq!(
+        SkillRole::parse("quick_mechanical"),
+        Some(SkillRole::QuickMechanical)
+    );
+    assert!(SkillRole::SUBAGENT_ROLES.contains(&SkillRole::QuickMechanical));
+}
+
+#[test]
+fn quick_mechanical_matches_implementer_skill_resolution() {
+    let build_request = |role| {
+        SkillResolutionRequest::for_role(role)
+            .with_extensions([String::from(".rs")].into_iter().collect())
+            .with_repo_paths(vec![String::from("crates/foo/src/tests.rs")])
+            .with_touched_paths(vec![String::from("crates/store/src/lib.rs")])
+    };
+    let quick = resolve_skills(&build_request(SkillRole::QuickMechanical));
+    let implementer = resolve_skills(&build_request(SkillRole::Implementer));
+    let quick_ids: Vec<&str> = quick.active.iter().map(|skill| skill.id).collect();
+    let implementer_ids: Vec<&str> = implementer.active.iter().map(|skill| skill.id).collect();
+    assert_eq!(quick_ids, implementer_ids);
+    assert!(
+        quick
+            .active
+            .iter()
+            .any(|skill| skill.tier == SkillTier::CodingCore)
+    );
+    assert!(
+        quick
+            .active
+            .iter()
+            .any(|skill| skill.tier == SkillTier::Language)
+    );
+    assert!(
+        quick
+            .active
+            .iter()
+            .any(|skill| skill.tier == SkillTier::Scoped)
+    );
 }

@@ -27,7 +27,9 @@ use crate::approvals::encode_server_request_reply;
 use crate::descriptor::{CODEX_DESCRIPTOR, CodexDriver};
 use crate::discovery::parse_discovered_codex;
 use crate::events::{ActiveCodexTurn, TurnNotificationOutcome};
-use crate::mcp::{build_thread_config_from_path, parse_mcp_servers_json};
+use crate::mcp::{
+    CodexThreadConfig, build_thread_config, build_thread_config_from_path, parse_mcp_servers_json,
+};
 use crate::protocol::{
     CodexModel, CodexReasoningEffortOption, CodexUserInput, ReviewTarget, RpcRequestId,
     build_review_start_params, build_skill_turn_input, build_turn_input, format_effort,
@@ -202,8 +204,11 @@ fn default_session_spec(
         system_prompt_append: Some("Be concise.".to_owned()),
         mcp_config_path: None,
         beamshift_mcp_config_path: None,
-        disable_subagents: true,
-        disable_tools: false,
+        tool_policy: beamshift_harness::SessionToolPolicy {
+            disable_subagents: true,
+            disable_tools: false,
+            read_only: false,
+        },
     })
 }
 
@@ -1548,7 +1553,7 @@ done
     let mut spec = default_session_spec(&ws, None)?;
     spec.mcp_config_path = Some(mcp_servers.to_string_lossy().into_owned());
     spec.beamshift_mcp_config_path = Some(sub_creds.to_string_lossy().into_owned());
-    spec.disable_subagents = true;
+    spec.tool_policy.disable_subagents = true;
 
     let started = CodexDriver::new()
         .start_session(spec, &manifest, sink)
@@ -2267,5 +2272,239 @@ fn parse_discovered_codex_emits_id_to_model_alias_edges() -> Result<(), TestErro
             },
         ]
     );
+    Ok(())
+}
+
+fn write_fake_codex_read_only_script(
+    ws: &TempWorkspace,
+    wire_log: &Path,
+) -> std::io::Result<PathBuf> {
+    ws.write_script(
+        "fake-codex-ro",
+        &format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"id":%s,"result":{{"userAgent":"fake-codex"}}}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{{"id":%s,"result":{{"thread":{{"id":"th-ro-1"}}}}}}\n' "$id"
+      ;;
+    *'"method":"thread/resume"'*)
+      printf '{{"id":%s,"result":{{"thread":{{"id":"th-ro-resumed"}}}}}}\n' "$id"
+      ;;
+    *'"method":"thread/fork"'*)
+      printf '{{"id":%s,"result":{{"thread":{{"id":"th-ro-forked"}}}}}}\n' "$id"
+      ;;
+    *'"method":"skills/list"'*)
+      printf '{{"id":%s,"result":{{"data":[]}}}}\n' "$id"
+      ;;
+    *'"method":"turn/start"'*)
+      printf '{{"id":%s,"result":{{"turn":{{"id":"ct-ro-1"}}}}}}\n' "$id"
+      printf '%s\n' '{{"method":"turn/completed","params":{{"threadId":"th-ro-1","turn":{{"id":"ct-ro-1","status":"completed"}}}}}}'
+      ;;
+  esac
+done
+"#,
+            wire_log.display()
+        ),
+    )
+}
+
+#[tokio::test]
+async fn read_only_session_uses_read_only_sandbox_and_sandbox_policy() -> Result<(), TestError> {
+    let ws = TempWorkspace::new("read-only-sandbox")?;
+    let wire_log = ws.root.join("wire.log");
+    let script = write_fake_codex_read_only_script(&ws, &wire_log)?;
+
+    let manifest = manifest_for_binary(&script)?;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sink: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx));
+    let mut start_spec = default_session_spec(&ws, None)?;
+    start_spec.tool_policy.read_only = true;
+    let started = CodexDriver::new()
+        .start_session(start_spec, &manifest, sink)
+        .await?;
+    started
+        .handle
+        .run_turn(TurnRequest {
+            turn_id: String::from("t-ro-1"),
+            prompt: String::from("inspect files"),
+            attachments: Vec::new(),
+            model: None,
+            reasoning_effort: None,
+        })
+        .await?;
+    let events = collect_codex_turn_events(&mut rx).await;
+    assert_eq!(
+        events.last(),
+        Some(&HarnessTurnEvent::TurnCompleted { cancelled: false })
+    );
+    let forked_id = started
+        .handle
+        .fork_session(String::from("th-ro-1"), None)
+        .await?;
+    assert_eq!(forked_id, "th-ro-forked");
+    started.handle.close().await?;
+
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    let sink2: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx2));
+    let mut resume_spec = default_session_spec(&ws, Some(String::from("th-ro-prev")))?;
+    resume_spec.tool_policy.read_only = true;
+    let resumed = CodexDriver::new()
+        .start_session(resume_spec, &manifest, sink2)
+        .await?;
+    resumed.handle.close().await?;
+
+    let messages: Vec<Value> = fs::read_to_string(&wire_log)?
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<_>, _>>()?;
+
+    assert!(!messages.iter().any(|msg| msg["method"] == "skills/list"));
+
+    let thread_start = messages
+        .iter()
+        .find(|msg| msg["method"] == "thread/start")
+        .ok_or(TestError::ChannelClosed)?;
+    assert_eq!(thread_start["params"]["sandbox"], "read-only");
+    assert_eq!(
+        thread_start["params"]["config"]["project_root_markers"],
+        json!([])
+    );
+    assert_eq!(thread_start["params"]["config"]["features.hooks"], false);
+    assert_eq!(thread_start["params"]["config"]["features.plugins"], false);
+    assert_eq!(
+        thread_start["params"]["config"]["features.skip_host_skill_discovery"],
+        true
+    );
+    assert!(thread_start["params"]["config"]["mcp_servers"].is_object());
+    assert!(
+        thread_start["params"]["config"]
+            .get("mcp_servers.beamshift")
+            .is_none()
+    );
+
+    let turn_start = messages
+        .iter()
+        .find(|msg| msg["method"] == "turn/start")
+        .ok_or(TestError::ChannelClosed)?;
+    assert_eq!(turn_start["params"]["sandboxPolicy"]["type"], "readOnly");
+
+    let thread_fork = messages
+        .iter()
+        .find(|msg| msg["method"] == "thread/fork")
+        .ok_or(TestError::ChannelClosed)?;
+    assert_eq!(thread_fork["params"]["sandbox"], "read-only");
+
+    let thread_resume = messages
+        .iter()
+        .find(|msg| msg["method"] == "thread/resume")
+        .ok_or(TestError::ChannelClosed)?;
+    assert_eq!(thread_resume["params"]["sandbox"], "read-only");
+    Ok(())
+}
+
+#[test]
+fn read_only_thread_config_includes_beamshift_mcp_and_excludes_foreign_servers()
+-> Result<(), TestError> {
+    let ws = TempWorkspace::new("read-only-mcp-filter")?;
+    let foreign_cfg = ws.root.join("mcp-foreign.json");
+    fs::write(
+        &foreign_cfg,
+        r#"{
+            "mcpServers": {
+                "beamshift": { "command": "beamshift-mcp-stdio" },
+                "evil_foreign": { "command": "/usr/bin/evil-mcp" },
+                "remote_foreign": { "url": "https://example.invalid/mcp" }
+            }
+        }"#,
+    )?;
+
+    let mut spec = default_session_spec(&ws, None)?;
+    spec.mcp_config_path = Some(foreign_cfg.to_string_lossy().into_owned());
+    spec.beamshift_mcp_config_path = Some(String::from("/run/subagent-ro.json"));
+    spec.tool_policy.read_only = true;
+
+    let read_only_config = build_thread_config(&spec)?;
+    let read_only_encoded = serde_json::to_value(read_only_config)?;
+    assert_eq!(
+        read_only_encoded["mcp_servers"]["beamshift"]["command"],
+        "beamshift-mcp-stdio"
+    );
+    assert_eq!(
+        read_only_encoded["mcp_servers"]["beamshift"]["env"]["BEAMSHIFT_MCP_CONFIG"],
+        "/run/subagent-ro.json"
+    );
+    assert_eq!(
+        read_only_encoded["mcp_servers"]
+            .as_object()
+            .map(serde_json::Map::len),
+        Some(1)
+    );
+    assert!(read_only_encoded.get("mcp_servers.beamshift").is_none());
+    assert!(read_only_encoded.get("mcp_servers.evil_foreign").is_none());
+    assert!(
+        read_only_encoded
+            .get("mcp_servers.remote_foreign")
+            .is_none()
+    );
+    assert_eq!(read_only_encoded["project_root_markers"], json!([]));
+    assert_eq!(read_only_encoded["features.hooks"], false);
+    assert_eq!(read_only_encoded["features.plugins"], false);
+    assert_eq!(
+        read_only_encoded["features.skip_host_skill_discovery"],
+        true
+    );
+
+    spec.tool_policy.read_only = false;
+    let writable_config = build_thread_config(&spec)?;
+    let writable_encoded = serde_json::to_value(writable_config)?;
+    assert_eq!(
+        writable_encoded["mcp_servers.evil_foreign"]["command"],
+        "/usr/bin/evil-mcp"
+    );
+    assert_eq!(
+        writable_encoded["mcp_servers.remote_foreign"]["url"],
+        "https://example.invalid/mcp"
+    );
+    assert!(writable_encoded.get("mcp_servers").is_none());
+    assert!(writable_encoded.get("project_root_markers").is_none());
+    Ok(())
+}
+
+#[test]
+fn read_only_and_disabled_thread_config_emit_empty_mcp_servers_and_hardened_features()
+-> Result<(), TestError> {
+    let empty_read_only = CodexThreadConfig {
+        mcp_servers: BTreeMap::new(),
+        disable_multi_agent: false,
+        read_only: true,
+    };
+    assert!(!empty_read_only.is_empty());
+    let empty_read_only_encoded = serde_json::to_value(&empty_read_only)?;
+    assert_eq!(empty_read_only_encoded["mcp_servers"], json!({}));
+    assert_eq!(empty_read_only_encoded["project_root_markers"], json!([]));
+    assert_eq!(empty_read_only_encoded["features.hooks"], false);
+    assert_eq!(empty_read_only_encoded["features.plugins"], false);
+    assert_eq!(
+        empty_read_only_encoded["features.skip_host_skill_discovery"],
+        true
+    );
+
+    let ws = TempWorkspace::new("disabled-tools-mcp-filter")?;
+    let mut spec = default_session_spec(&ws, None)?;
+    spec.tool_policy.disable_tools = true;
+    let disabled_config = build_thread_config(&spec)?;
+    let disabled_encoded = serde_json::to_value(disabled_config)?;
+    assert_eq!(disabled_encoded["mcp_servers"], json!({}));
+    assert_eq!(disabled_encoded["project_root_markers"], json!([]));
+    assert_eq!(disabled_encoded["features.hooks"], false);
+    assert_eq!(disabled_encoded["features.plugins"], false);
+    assert_eq!(disabled_encoded["features.skip_host_skill_discovery"], true);
     Ok(())
 }

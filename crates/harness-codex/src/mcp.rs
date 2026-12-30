@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use beamshift_harness::{
+    BEAMSHIFT_MCP_BINARY_NAME, BEAMSHIFT_MCP_CONFIG_ENV_VAR, BEAMSHIFT_MCP_SERVER_NAME,
     DriverError, SessionStartSpec, inject_beamshift_mcp_config_env, resolve_mcp_config_path,
     validate_beamshift_mcp_config_path,
 };
@@ -17,16 +18,18 @@ use crate::protocol::non_empty_trimmed;
 pub(crate) struct CodexThreadConfig {
     pub(crate) mcp_servers: BTreeMap<String, CodexMcpServerConfig>,
     pub(crate) disable_multi_agent: bool,
+    pub(crate) read_only: bool,
 }
 
 impl CodexThreadConfig {
     #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
-        self.mcp_servers.is_empty() && !self.disable_multi_agent
+        self.mcp_servers.is_empty() && !self.disable_multi_agent && !self.read_only
     }
 }
 
 const DISABLED_MULTI_AGENT_FEATURES: &[&str] = &["features.multi_agent", "features.multi_agent_v2"];
+const EMPTY_PROJECT_ROOT_MARKERS: &[&str] = &[];
 
 impl Serialize for CodexThreadConfig {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -35,6 +38,19 @@ impl Serialize for CodexThreadConfig {
         } else {
             &[]
         };
+        if self.read_only {
+            let len = feature_entries.len() + 5;
+            let mut map = serializer.serialize_map(Some(len))?;
+            for key in feature_entries {
+                map.serialize_entry(key, &false)?;
+            }
+            map.serialize_entry("features.hooks", &false)?;
+            map.serialize_entry("features.plugins", &false)?;
+            map.serialize_entry("features.skip_host_skill_discovery", &true)?;
+            map.serialize_entry("project_root_markers", EMPTY_PROJECT_ROOT_MARKERS)?;
+            map.serialize_entry("mcp_servers", &self.mcp_servers)?;
+            return map.end();
+        }
         let len = self.mcp_servers.len() + feature_entries.len();
         let mut map = serializer.serialize_map(Some(len))?;
         for key in feature_entries {
@@ -93,16 +109,69 @@ struct McpServerEntry {
 pub(crate) fn build_thread_config(
     spec: &SessionStartSpec,
 ) -> Result<Option<CodexThreadConfig>, DriverError> {
-    let mcp_path = (!spec.disable_tools)
-        .then(|| {
-            resolve_mcp_config_path(
-                spec.mcp_config_path.as_deref(),
-                CODEX_DESCRIPTOR.mcp_config_env_var,
-            )
-        })
-        .flatten();
     let beamshift_mcp = spec.effective_beamshift_mcp_config_path()?;
-    build_thread_config_from_path(mcp_path.as_deref(), beamshift_mcp, spec.disable_subagents)
+    if spec.tool_policy.disable_tools {
+        return Ok(Some(CodexThreadConfig {
+            mcp_servers: BTreeMap::new(),
+            disable_multi_agent: spec.tool_policy.disable_subagents,
+            read_only: true,
+        }));
+    }
+    if spec.tool_policy.read_only {
+        return build_read_only_thread_config(beamshift_mcp, spec.tool_policy.disable_subagents);
+    }
+    let mcp_path = resolve_mcp_config_path(
+        spec.mcp_config_path.as_deref(),
+        CODEX_DESCRIPTOR.mcp_config_env_var,
+    );
+    build_thread_config_from_path(
+        mcp_path.as_deref(),
+        beamshift_mcp,
+        spec.tool_policy.disable_subagents,
+    )
+}
+
+fn build_read_only_thread_config(
+    beamshift_mcp_config_path: Option<&str>,
+    disable_subagents: bool,
+) -> Result<Option<CodexThreadConfig>, DriverError> {
+    let mcp_servers =
+        if let Some(cred_path) = validate_beamshift_mcp_config_path(beamshift_mcp_config_path)? {
+            BTreeMap::from([(
+                BEAMSHIFT_MCP_SERVER_NAME.to_owned(),
+                CodexMcpServerConfig::Stdio {
+                    command: BEAMSHIFT_MCP_BINARY_NAME.to_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::from([(
+                        BEAMSHIFT_MCP_CONFIG_ENV_VAR.to_owned(),
+                        cred_path.to_owned(),
+                    )]),
+                    cwd: None,
+                },
+            )])
+        } else if resolve_mcp_config_path(None, CODEX_DESCRIPTOR.mcp_config_env_var).is_some() {
+            BTreeMap::from([(
+                BEAMSHIFT_MCP_SERVER_NAME.to_owned(),
+                CodexMcpServerConfig::Stdio {
+                    command: BEAMSHIFT_MCP_BINARY_NAME.to_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    cwd: None,
+                },
+            )])
+        } else {
+            BTreeMap::new()
+        };
+    let config = CodexThreadConfig {
+        mcp_servers,
+        disable_multi_agent: disable_subagents,
+        read_only: true,
+    };
+    if config.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(config))
+    }
 }
 
 pub(crate) fn build_thread_config_from_path(
@@ -124,6 +193,7 @@ pub(crate) fn build_thread_config_from_path(
     let config = CodexThreadConfig {
         mcp_servers,
         disable_multi_agent: disable_subagents,
+        read_only: false,
     };
     if config.is_empty() {
         Ok(None)

@@ -274,7 +274,7 @@ fn scan_directory_fallback(root: &Path) -> WorkspacePathScan {
     }
 }
 
-fn is_not_git_repo_stderr(stderr: &str) -> bool {
+pub(crate) fn is_not_git_repo_stderr(stderr: &str) -> bool {
     stderr.to_ascii_lowercase().contains("not a git repository")
 }
 

@@ -1188,6 +1188,9 @@ async fn stop_live_parent_subagent_via_ui_route_cancels_parent_and_child()
                     allow_nested_subagents: true,
                     ..SubagentAttenuation::default()
                 },
+                read_only: false,
+                skip_default_skills: false,
+                extra_system_prompt: None,
             },
         )
         .await?;
@@ -1208,6 +1211,9 @@ async fn stop_live_parent_subagent_via_ui_route_cancels_parent_and_child()
                 reasoning_effort: None,
                 workspace_subdir: String::new(),
                 attenuation: SubagentAttenuation::default(),
+                read_only: false,
+                skip_default_skills: false,
+                extra_system_prompt: None,
             },
         )
         .await?;

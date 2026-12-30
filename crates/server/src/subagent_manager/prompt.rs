@@ -13,26 +13,37 @@ pub(super) enum SubagentPromptMounts {
     },
 }
 
+pub(super) struct SubagentSystemPromptInput<'a> {
+    pub(super) role: &'a str,
+    pub(super) workspace_subdir: &'a str,
+    pub(super) mounts: SubagentPromptMounts,
+    pub(super) can_spawn_nested: bool,
+    pub(super) read_only: bool,
+    pub(super) include_review_protocol: bool,
+    pub(super) skills_section: &'a str,
+    pub(super) extra_system_prompt: Option<&'a str>,
+}
+
 #[must_use]
-pub(super) fn build_subagent_system_prompt(
-    role: &str,
-    workspace_subdir: &str,
-    mounts: SubagentPromptMounts,
-    can_spawn_nested: bool,
-    skills_section: &str,
-) -> String {
+pub(super) fn build_subagent_system_prompt(input: &SubagentSystemPromptInput<'_>) -> String {
     let mut prompt = format!(
-        "You are a focused Beamshift subagent assigned the role '{role}'. Complete the delegated task directly in your working directory",
+        "You are a focused Beamshift subagent assigned the role '{}'. Complete the delegated task directly in your working directory",
+        input.role,
     );
-    if !workspace_subdir.is_empty() {
+    if !input.workspace_subdir.is_empty() {
         prompt.push_str(" (workspace subdirectory '");
-        prompt.push_str(workspace_subdir);
+        prompt.push_str(input.workspace_subdir);
         prompt.push_str("')");
     }
     prompt.push_str(
         ". When you finish your task, you MUST call `subagent_submit_result` with a concise `summary` and complete `content` containing your full deliverable; calling `subagent_submit_result` permanently closes this subagent session and delivers your summary to your parent. Do not end your turn without calling `subagent_submit_result` once your work is complete. Do not run host commands.",
     );
-    if can_spawn_nested {
+    if input.read_only {
+        prompt.push_str(
+            " You are running in strict read-only mode: inspect files, git state, and board items read-only, and do not modify files, run mutating commands, or perform write operations.",
+        );
+    }
+    if input.can_spawn_nested {
         prompt.push_str(
             " If you spawn child subagents, you may end your turn while they are running and you will be woken automatically when they finish.",
         );
@@ -40,7 +51,7 @@ pub(super) fn build_subagent_system_prompt(
     if let SubagentPromptMounts::Manager {
         has_git_repo,
         has_project_dir,
-    } = mounts
+    } = input.mounts
     {
         if has_project_dir {
             prompt.push_str(" A read-only view of the project's local working tree is mounted at ");
@@ -53,7 +64,20 @@ pub(super) fn build_subagent_system_prompt(
             );
         }
     }
-    crate::skill_detect::append_markdown_block(prompt, skills_section)
+    let prompt = crate::skill_detect::append_markdown_block(prompt, input.skills_section);
+    let prompt = if input.include_review_protocol {
+        let protocol_block = format!(
+            "# Review Protocol\n\n{}",
+            beamshift_skills::review_protocol()
+        );
+        crate::skill_detect::append_markdown_block(prompt, &protocol_block)
+    } else {
+        prompt
+    };
+    match input.extra_system_prompt {
+        Some(extra) => crate::skill_detect::append_markdown_block(prompt, extra),
+        None => prompt,
+    }
 }
 
 #[must_use]

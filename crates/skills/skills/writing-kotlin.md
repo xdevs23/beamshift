@@ -4,7 +4,7 @@ title = "Writing Kotlin"
 description = "Idiomatic Kotlin, value types, sealed state machines, small mockable interfaces, coroutines, and strict boundary typing."
 delivery = "auto"
 tier = "language"
-roles = ["coding", "implementer", "reviewer"]
+roles = ["coding", "implementer", "quick_mechanical", "reviewer"]
 extensions = [".kt", ".kts"]
 +++
 

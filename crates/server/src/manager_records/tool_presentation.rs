@@ -629,6 +629,7 @@ fn classify_tool(
             | BoardTool::ScheduleUpdate
             | BoardTool::ScheduleCancel
             | BoardTool::SubagentSpawn
+            | BoardTool::CodeReview
             | BoardTool::SubagentSendMessage
             | BoardTool::SubagentStop
             | BoardTool::SubagentSubmitResult => ManagerToolKind::BoardWrite,
@@ -1122,6 +1123,7 @@ fn build_milestone_label(ctx: &PresentationContext<'_>) -> String {
             None => String::from("Stopped subagent"),
         },
         (Some(BoardTool::SubagentSubmitResult), _) => String::from("Submitted result"),
+        (Some(BoardTool::CodeReview), _) => String::from("Started code review"),
         (
             Some(
                 BoardTool::GetOverview

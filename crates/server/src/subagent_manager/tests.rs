@@ -653,7 +653,7 @@ async fn accept_started_session(
     Ok(StartedSubagentSession {
         session_key,
         cwd: spec.cwd,
-        disable_subagents: spec.disable_subagents,
+        disable_subagents: spec.tool_policy.disable_subagents,
         system_prompt_append: spec.system_prompt_append,
         mcp_path,
         token: sub_cfg.token,
@@ -3212,6 +3212,9 @@ async fn subagent_list_models_and_spawn_respect_model_curation_and_allowlist()
                 reasoning_effort: None,
                 workspace_subdir: String::new(),
                 attenuation: SubagentAttenuation::default(),
+                read_only: false,
+                skip_default_skills: false,
+                extra_system_prompt: None,
             },
         )
         .await;
@@ -3234,11 +3237,11 @@ async fn subagent_list_models_and_spawn_respect_model_curation_and_allowlist()
     let fallback_cfg = fx
         .runtime
         .subagents
-        .resolve_subagent_config(fx.conv_id, None, None)
+        .resolve_subagent_config(fx.conv_id, None, None, None)
         .await
         .map_err(|err| SubagentTestError::Subagent(Box::new(err)))?;
-    assert_eq!(fallback_cfg.harness, pi);
-    assert_eq!(fallback_cfg.model, "pi-default");
+    assert_eq!(fallback_cfg.config.harness, pi);
+    assert_eq!(fallback_cfg.config.model, "pi-default");
 
     let strict_cfg = fx.store.set_model_curation_enforce_allowlist(true)?;
     assert!(strict_cfg.enforce_allowlist);
@@ -3256,6 +3259,9 @@ async fn subagent_list_models_and_spawn_respect_model_curation_and_allowlist()
                 reasoning_effort: None,
                 workspace_subdir: String::new(),
                 attenuation: SubagentAttenuation::default(),
+                read_only: false,
+                skip_default_skills: false,
+                extra_system_prompt: None,
             },
         )
         .await;
@@ -3294,11 +3300,11 @@ async fn subagent_spawn_prefers_consent_error_over_allowlist() -> Result<(), Sub
     let consent_err = fx
         .runtime
         .subagents
-        .resolve_subagent_config(fx.conv_id, Some("claude-opus-4-6"), None)
+        .resolve_subagent_config(fx.conv_id, Some("claude-opus-4-6"), None, None)
         .await;
     assert!(matches!(
         consent_err,
-        Err(SubagentRuntimeError::HarnessConsentRequired { ref harness, .. }) if harness == &cc
+        Err(SubagentRuntimeError::HarnessConsentRequired)
     ));
 
     let pm = fx.provision_manager_principal(fx.conv_id).await?;
@@ -3568,5 +3574,1332 @@ async fn subagent_mcp_tools_expose_only_canonical_slugs_and_resolve_via_identity
     assert_eq!(stored.model, "claude-opus-5-5[1m]");
 
     drop(ws);
+    fx.finish().await
+}
+
+fn catalog_model_entry(harness: &HarnessId, id: &str, name: &str) -> CatalogModel {
+    CatalogModel {
+        harness: harness.clone(),
+        id: id.to_owned(),
+        name: name.to_owned(),
+        provider: None,
+        context: Some(String::from("200k")),
+        default_effort: ReasoningEffort::Medium,
+        supported_efforts: vec![
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+        ],
+    }
+}
+
+async fn recv_start_session_spec(
+    ws: &mut MockWsStream,
+) -> Result<
+    (
+        String,
+        SessionKey,
+        beamshift_agent_protocol::StartSessionSpec,
+    ),
+    SubagentTestError,
+> {
+    loop {
+        match recv_host_command(ws).await? {
+            HostToAgentd::StartSession {
+                request_id,
+                session_key,
+                spec,
+            } => return Ok((request_id, session_key, spec)),
+            HostToAgentd::CloseSession { .. }
+            | HostToAgentd::AckTurnEvents { .. }
+            | HostToAgentd::CancelTurn { .. } => {}
+            _ => return Err(SubagentTestError::Unexpected("expected StartSession")),
+        }
+    }
+}
+
+async fn recv_run_turn_with_model(
+    ws: &mut MockWsStream,
+    expected_key: &SessionKey,
+) -> Result<(String, String, Option<String>), SubagentTestError> {
+    loop {
+        match recv_host_command(ws).await? {
+            HostToAgentd::RunTurn {
+                request_id,
+                session_key,
+                turn_id,
+                prompt,
+                model,
+                ..
+            } if session_key == *expected_key => {
+                send_agentd_msg(
+                    ws,
+                    &AgentdToHost::TurnAccepted {
+                        request_id,
+                        session_key,
+                        turn_id: turn_id.clone(),
+                    },
+                )
+                .await?;
+                return Ok((turn_id, prompt, model));
+            }
+            HostToAgentd::CloseSession { .. }
+            | HostToAgentd::AckTurnEvents { .. }
+            | HostToAgentd::CancelTurn { .. } => {}
+            _ => return Err(SubagentTestError::Unexpected("expected RunTurn")),
+        }
+    }
+}
+
+fn authenticate_spec_mcp_principal(
+    fx: &SubagentFixture,
+    spec: &beamshift_agent_protocol::StartSessionSpec,
+) -> Result<McpPrincipal, SubagentTestError> {
+    let mcp_path = PathBuf::from(spec.beamshift_mcp_config_path.as_deref().ok_or(
+        SubagentTestError::Unexpected("missing beamshift_mcp_config_path"),
+    )?);
+    let sub_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&mcp_path)?)?;
+    Ok(fx.runtime.mcp_auth.authenticate(&sub_cfg.token)?)
+}
+
+fn seed_fallback_implementer_models(fx: &SubagentFixture) -> Result<(), SubagentTestError> {
+    use beamshift_core::model_roles::{ModelRole, ModelRolesStore, RoleModelEntry};
+
+    assert!(fx.store.replace_harness_models_if_allowed(
+        &fx.harness,
+        CatalogWriteGate::Unconditional,
+        &[
+            catalog_model_entry(&fx.harness, "pi-fast", "Pi Fast"),
+            catalog_model_entry(&fx.harness, "pi-primary", "Pi Primary"),
+            catalog_model_entry(&fx.harness, "pi-backup", "Pi Backup"),
+        ],
+    )?);
+    fx.store.set_model_role_default(
+        ModelRole::Implementer,
+        &[
+            RoleModelEntry::Specific {
+                harness: fx.harness.clone(),
+                model_id: String::from("pi-primary"),
+                reasoning_effort: ReasoningEffort::High,
+            },
+            RoleModelEntry::Specific {
+                harness: fx.harness.clone(),
+                model_id: String::from("pi-backup"),
+                reasoning_effort: ReasoningEffort::Medium,
+            },
+        ],
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn reviewer_subagent_enforces_read_only_and_uses_code_reviewer_role_chain()
+-> Result<(), SubagentTestError> {
+    use beamshift_contracts::ReasoningEffortLevel;
+    use beamshift_core::model_roles::{ModelRole, ModelRolesStore, RoleModelEntry};
+    use beamshift_core::subagent::SubagentAttenuation;
+
+    let fx = SubagentFixture::new("beamshift-subagent-reviewer-ro").await?;
+    let pm = fx.provision_manager_principal(fx.conv_id).await?;
+    let mut ws = fx.connect_mock_peer(fx.conv_id).await?;
+
+    assert!(fx.store.replace_harness_models_if_allowed(
+        &fx.harness,
+        CatalogWriteGate::Unconditional,
+        &[
+            catalog_model_entry(&fx.harness, "pi-fast", "Pi Fast"),
+            catalog_model_entry(&fx.harness, "pi-reviewer", "Pi Reviewer"),
+        ],
+    )?);
+    fx.store.set_model_role_default(
+        ModelRole::CodeReviewer,
+        &[RoleModelEntry::Specific {
+            harness: fx.harness.clone(),
+            model_id: String::from("pi-reviewer"),
+            reasoning_effort: ReasoningEffort::High,
+        }],
+    )?;
+
+    let run = fx
+        .runtime
+        .subagents
+        .spawn_subagent(
+            &pm,
+            super::SpawnSubagentRequest {
+                role: String::from("reviewer"),
+                skill_role: None,
+                actions: std::collections::BTreeSet::new(),
+                prompt: String::from("Audit this diff for races"),
+                model: None,
+                reasoning_effort: None,
+                workspace_subdir: String::new(),
+                attenuation: SubagentAttenuation {
+                    allow_nested_subagents: true,
+                    allowed_permissions: Some(
+                        [
+                            McpPermission::BoardTasksRead,
+                            McpPermission::BoardTasksCreate,
+                            McpPermission::BoardCommentsCreate,
+                            McpPermission::SubagentsManage,
+                        ]
+                        .into_iter()
+                        .collect(),
+                    ),
+                    ..SubagentAttenuation::default()
+                },
+                read_only: false,
+                skip_default_skills: false,
+                extra_system_prompt: Some(String::from("Focus on concurrency hazards.")),
+            },
+        )
+        .await?;
+    assert_eq!(run.harness, fx.harness);
+    assert_eq!(run.model, "pi-reviewer");
+    assert_eq!(run.reasoning_effort, ReasoningEffort::High);
+
+    let (_, _, spec) = recv_start_session_spec(&mut ws).await?;
+    assert_eq!(spec.model, "pi-reviewer");
+    assert_eq!(spec.reasoning_effort, ReasoningEffortLevel::High);
+    assert!(spec.tool_policy.disable_subagents);
+    assert!(spec.tool_policy.read_only);
+    let system_prompt =
+        spec.system_prompt_append
+            .as_deref()
+            .ok_or(SubagentTestError::Unexpected(
+                "missing system_prompt_append",
+            ))?;
+    assert!(system_prompt.contains("strict read-only mode"));
+    assert!(system_prompt.contains(beamshift_skills::review_protocol()));
+    assert!(system_prompt.contains("Focus on concurrency hazards."));
+
+    let reviewer_principal = authenticate_spec_mcp_principal(&fx, &spec)?;
+    assert!(reviewer_principal.has_permission(McpPermission::BoardTasksRead));
+    assert!(reviewer_principal.has_permission(McpPermission::SubagentSubmitResult));
+    assert!(!reviewer_principal.has_permission(McpPermission::BoardTasksCreate));
+    assert!(!reviewer_principal.has_permission(McpPermission::BoardCommentsCreate));
+    assert!(!reviewer_principal.has_permission(McpPermission::SubagentsManage));
+
+    let spawn_denied = fx
+        .call_err(
+            &reviewer_principal,
+            BoardTool::SubagentSpawn,
+            json!({ "role": "child", "prompt": "Should fail" }),
+        )
+        .await?;
+    assert!(spawn_denied.contains("Permission denied"));
+    let create_denied = fx
+        .call_err(
+            &reviewer_principal,
+            BoardTool::CreateTask,
+            json!({ "title": "Should fail" }),
+        )
+        .await?;
+    assert!(create_denied.contains("Permission denied"));
+
+    drop(ws);
+    fx.finish().await
+}
+
+#[tokio::test]
+async fn reviewer_subagent_default_permissions_strip_all_mutating_mcp_permissions()
+-> Result<(), SubagentTestError> {
+    let fx = SubagentFixture::new("beamshift-subagent-reviewer-perms").await?;
+    let pm = fx.provision_manager_principal(fx.conv_id).await?;
+    let mut ws = fx.connect_mock_peer(fx.conv_id).await?;
+
+    let mcp_spawn: SpawnOutput = fx
+        .call_ok(
+            &pm,
+            BoardTool::SubagentSpawn,
+            json!({
+                "role": "reviewer",
+                "prompt": "Audit with default permissions",
+                "allow_nested_subagents": true
+            }),
+        )
+        .await?;
+    assert!(mcp_spawn.subagent_id > 0);
+
+    let (_, _, mcp_spec) = recv_start_session_spec(&mut ws).await?;
+    let default_reviewer = authenticate_spec_mcp_principal(&fx, &mcp_spec)?;
+    for allowed in [
+        McpPermission::BoardTasksRead,
+        McpPermission::BoardMilestonesRead,
+        McpPermission::BoardCommentsRead,
+        McpPermission::BoardEvidenceRead,
+        McpPermission::BoardRequestsRead,
+        McpPermission::BoardDraftsRead,
+        McpPermission::SubagentSubmitResult,
+    ] {
+        assert!(default_reviewer.has_permission(allowed));
+    }
+    for forbidden in [
+        McpPermission::BoardTasksCreate,
+        McpPermission::BoardTasksEditFields,
+        McpPermission::BoardTasksMoveStatus,
+        McpPermission::BoardTasksSetTrack,
+        McpPermission::BoardTasksClaim,
+        McpPermission::BoardMilestonesWrite,
+        McpPermission::BoardCommentsCreate,
+        McpPermission::BoardCommentsReply,
+        McpPermission::BoardEvidenceWrite,
+        McpPermission::BoardRequestsCreate,
+        McpPermission::BoardDraftsWrite,
+        McpPermission::BoardSnippetsWrite,
+        McpPermission::SchedulesManageOwn,
+        McpPermission::SubagentsManage,
+    ] {
+        assert!(!default_reviewer.has_permission(forbidden));
+    }
+
+    drop(ws);
+    fx.finish().await
+}
+
+#[tokio::test]
+async fn predefined_subagent_roles_resolve_configured_model_role_chains()
+-> Result<(), SubagentTestError> {
+    use beamshift_core::model_roles::{ModelRole, ModelRolesStore, RoleModelEntry};
+
+    let fx = SubagentFixture::new("beamshift-subagent-role-chains").await?;
+    let pm = fx.provision_manager_principal(fx.conv_id).await?;
+    let mut ws = fx.connect_mock_peer(fx.conv_id).await?;
+
+    assert!(fx.store.replace_harness_models_if_allowed(
+        &fx.harness,
+        CatalogWriteGate::Unconditional,
+        &[
+            catalog_model_entry(&fx.harness, "pi-fast", "Pi Fast"),
+            catalog_model_entry(&fx.harness, "pi-impl", "Pi Impl"),
+            catalog_model_entry(&fx.harness, "pi-design", "Pi Design"),
+            catalog_model_entry(&fx.harness, "pi-copy", "Pi Copy"),
+            catalog_model_entry(&fx.harness, "pi-quick", "Pi Quick"),
+        ],
+    )?);
+    let seeded_parent = fx.store.append_blocks(
+        fx.conv_id,
+        &[config_block(ConversationConfig {
+            harness: fx.harness.clone(),
+            model: String::from("pi-fast"),
+            reasoning_effort: ReasoningEffort::Medium,
+        })],
+    )?;
+    assert_eq!(seeded_parent.len(), 1);
+
+    let role_cases = [
+        (
+            ModelRole::Implementer,
+            "implementer",
+            "pi-impl",
+            ReasoningEffort::High,
+        ),
+        (
+            ModelRole::Designer,
+            "designer",
+            "pi-design",
+            ReasoningEffort::Medium,
+        ),
+        (
+            ModelRole::Copywriter,
+            "copywriter",
+            "pi-copy",
+            ReasoningEffort::Low,
+        ),
+        (
+            ModelRole::QuickMechanical,
+            "quick_mechanical",
+            "pi-quick",
+            ReasoningEffort::Low,
+        ),
+    ];
+    for (model_role, role_name, expected_model, expected_effort) in role_cases {
+        fx.store.set_model_role_default(
+            model_role,
+            &[RoleModelEntry::Specific {
+                harness: fx.harness.clone(),
+                model_id: expected_model.to_owned(),
+                reasoning_effort: expected_effort,
+            }],
+        )?;
+        assert_role_spawn_model(
+            &fx,
+            &pm,
+            &mut ws,
+            role_name,
+            expected_model,
+            expected_effort,
+        )
+        .await?;
+    }
+    assert_role_spawn_model(
+        &fx,
+        &pm,
+        &mut ws,
+        "scratch",
+        "pi-fast",
+        ReasoningEffort::Medium,
+    )
+    .await?;
+
+    drop(ws);
+    fx.finish().await
+}
+
+async fn assert_role_spawn_model(
+    fx: &SubagentFixture,
+    principal: &McpPrincipal,
+    ws: &mut MockWsStream,
+    role_name: &str,
+    expected_model: &str,
+    expected_effort: ReasoningEffort,
+) -> Result<(), SubagentTestError> {
+    let spawned: SpawnOutput = fx
+        .call_ok(
+            principal,
+            BoardTool::SubagentSpawn,
+            json!({ "role": role_name, "prompt": format!("Execute {role_name} task") }),
+        )
+        .await?;
+    let stored = fx
+        .store
+        .get_subagent(SubagentId::new(spawned.subagent_id))?
+        .ok_or(SubagentTestError::Unexpected("missing stored role run"))?;
+    assert_eq!(stored.harness, fx.harness);
+    assert_eq!(stored.model, expected_model);
+    assert_eq!(stored.reasoning_effort, expected_effort);
+    let (_, _, spec) = recv_start_session_spec(ws).await?;
+    assert_eq!(spec.model, expected_model);
+    assert!(!spec.tool_policy.read_only);
+    Ok(())
+}
+
+#[tokio::test]
+async fn predefined_subagent_roles_fail_closed_on_consent_and_allowlist()
+-> Result<(), SubagentTestError> {
+    use beamshift_core::model_curation::{DiscoveredModelOverrideSpec, ModelCurationStore};
+    use beamshift_core::model_roles::{ModelRole, ModelRolesStore, RoleModelEntry};
+
+    let fx = SubagentFixture::new("beamshift-subagent-role-fail-closed").await?;
+    let cc = HarnessId::parse("cc")?;
+    assert!(fx.store.replace_harness_models_if_allowed(
+        &fx.harness,
+        CatalogWriteGate::Unconditional,
+        &[catalog_model_entry(&fx.harness, "pi-fast", "Pi Fast")],
+    )?);
+    assert!(fx.store.replace_harness_models_if_allowed(
+        &cc,
+        CatalogWriteGate::Unconditional,
+        &[catalog_model_entry(&cc, "model-blocked", "Blocked Model")],
+    )?);
+
+    fx.store.set_model_role_default(
+        ModelRole::Designer,
+        &[RoleModelEntry::Specific {
+            harness: cc.clone(),
+            model_id: String::from("model-blocked"),
+            reasoning_effort: ReasoningEffort::High,
+        }],
+    )?;
+    let consent_err = fx
+        .runtime
+        .subagents
+        .resolve_subagent_config(fx.conv_id, None, None, Some(ModelRole::Designer))
+        .await;
+    assert!(matches!(
+        consent_err,
+        Err(SubagentRuntimeError::HarnessConsentRequired)
+    ));
+
+    let strict_cfg = fx.store.set_model_curation_enforce_allowlist(true)?;
+    assert!(strict_cfg.enforce_allowlist);
+    fx.store.set_model_role_default(
+        ModelRole::Copywriter,
+        &[RoleModelEntry::Specific {
+            harness: fx.harness.clone(),
+            model_id: String::from("not-in-allowlist"),
+            reasoning_effort: ReasoningEffort::Medium,
+        }],
+    )?;
+    let empty_err = fx
+        .runtime
+        .subagents
+        .resolve_subagent_config(fx.conv_id, None, None, Some(ModelRole::Copywriter))
+        .await;
+    assert!(matches!(
+        empty_err,
+        Err(SubagentRuntimeError::ConfigSelection {
+            source: crate::manager_catalog::CatalogSelectionError::AllowlistEmpty,
+        })
+    ));
+    let updated = fx
+        .store
+        .upsert_discovered_model_override(&DiscoveredModelOverrideSpec {
+            harness: fx.harness.clone(),
+            model_id: String::from("pi-fast"),
+            enabled: Some(true),
+            display_name: None,
+        })?;
+    assert!(updated.enforce_allowlist);
+    let allowlist_err = fx
+        .runtime
+        .subagents
+        .resolve_subagent_config(fx.conv_id, None, None, Some(ModelRole::Copywriter))
+        .await;
+    assert!(matches!(
+        allowlist_err,
+        Err(SubagentRuntimeError::ConfigSelection {
+            source: crate::manager_catalog::CatalogSelectionError::ModelNotAllowed,
+        })
+    ));
+
+    fx.finish().await
+}
+
+#[tokio::test]
+async fn subagent_role_chain_fallback_advances_on_unrecoverable_turn_failure()
+-> Result<(), SubagentTestError> {
+    use beamshift_contracts::ReasoningEffortLevel;
+
+    let fx = SubagentFixture::new("beamshift-subagent-fallback-turn").await?;
+    let pm = fx.provision_manager_principal(fx.conv_id).await?;
+    let mut ws = fx.connect_mock_peer(fx.conv_id).await?;
+    seed_fallback_implementer_models(&fx)?;
+
+    let spawned: SpawnOutput = fx
+        .call_ok(
+            &pm,
+            BoardTool::SubagentSpawn,
+            json!({ "role": "implementer", "prompt": "Implement fallback test A" }),
+        )
+        .await?;
+    let sub_id = SubagentId::new(spawned.subagent_id);
+    let (req1, key1, spec1) = recv_start_session_spec(&mut ws).await?;
+    assert_eq!(spec1.model, "pi-primary");
+    assert_eq!(spec1.reasoning_effort, ReasoningEffortLevel::High);
+    send_agentd_msg(
+        &mut ws,
+        &AgentdToHost::SessionReady {
+            request_id: req1,
+            session_key: key1.clone(),
+            harness: fx.harness.clone(),
+            session_id: String::from("sess-fb-a1"),
+            commands: Vec::new(),
+        },
+    )
+    .await?;
+
+    let (turn1, prompt1, model1) = recv_run_turn_with_model(&mut ws, &key1).await?;
+    assert_eq!(prompt1, "Implement fallback test A");
+    assert_eq!(model1.as_deref(), Some("pi-primary"));
+    send_agentd_msg(
+        &mut ws,
+        &AgentdToHost::TurnEvent {
+            session_key: key1.clone(),
+            turn_id: turn1,
+            event_seq: None,
+            event: HarnessTurnEvent::TurnFailed {
+                message: String::from("HTTP 401 Unauthorized: invalid API key"),
+            },
+        },
+    )
+    .await?;
+
+    let (req2, key2, spec2) = recv_start_session_spec(&mut ws).await?;
+    assert_eq!(key2, key1);
+    assert_eq!(spec2.model, "pi-backup");
+    assert_eq!(spec2.reasoning_effort, ReasoningEffortLevel::Medium);
+    let principal = authenticate_spec_mcp_principal(&fx, &spec2)?;
+    send_agentd_msg(
+        &mut ws,
+        &AgentdToHost::SessionReady {
+            request_id: req2,
+            session_key: key2.clone(),
+            harness: fx.harness.clone(),
+            session_id: String::from("sess-fb-a2"),
+            commands: Vec::new(),
+        },
+    )
+    .await?;
+
+    let (_, prompt2, model2) = recv_run_turn_with_model(&mut ws, &key2).await?;
+    assert_eq!(prompt2, "Implement fallback test A");
+    assert_eq!(model2.as_deref(), Some("pi-backup"));
+    let submitted: SubmitOutput = fx
+        .call_ok(
+            &principal,
+            BoardTool::SubagentSubmitResult,
+            json!({ "summary": "Completed on backup", "content": "Backup result" }),
+        )
+        .await?;
+    assert_eq!(submitted.status, "completed");
+    let completed =
+        wait_for_subagent_status(&fx.bus, &fx.store, sub_id, SubagentStatus::Completed).await?;
+    assert_eq!(completed.harness, fx.harness);
+    assert_eq!(completed.model, "pi-backup");
+    assert_eq!(completed.reasoning_effort, ReasoningEffort::Medium);
+    let ledger_blocks = fx.store.list_blocks(completed.ledger_conversation_id)?;
+    assert!(ledger_blocks.iter().any(|block| matches!(
+        &block.payload,
+        BlockPayload::ConversationConfig { model, .. } if model == "pi-backup"
+    )));
+
+    drop(ws);
+    fx.finish().await
+}
+
+#[tokio::test]
+async fn subagent_role_chain_fallback_advances_on_unrecoverable_session_start_failure()
+-> Result<(), SubagentTestError> {
+    use beamshift_agent_protocol::AgentErrorCode;
+
+    let fx = SubagentFixture::new("beamshift-subagent-fallback-start").await?;
+    let pm = fx.provision_manager_principal(fx.conv_id).await?;
+    let mut ws = fx.connect_mock_peer(fx.conv_id).await?;
+    seed_fallback_implementer_models(&fx)?;
+
+    let spawned: SpawnOutput = fx
+        .call_ok(
+            &pm,
+            BoardTool::SubagentSpawn,
+            json!({ "role": "implementer", "prompt": "Implement fallback test B" }),
+        )
+        .await?;
+    let sub_id = SubagentId::new(spawned.subagent_id);
+    let (start_req1, key1, start_spec1) = recv_start_session_spec(&mut ws).await?;
+    assert_eq!(start_spec1.model, "pi-primary");
+    send_agentd_msg(
+        &mut ws,
+        &AgentdToHost::CommandError {
+            request_id: start_req1,
+            code: AgentErrorCode::HarnessUnavailable,
+            message: String::from("primary harness binary missing"),
+        },
+    )
+    .await?;
+
+    let (start_req2, key2, start_spec2) = recv_start_session_spec(&mut ws).await?;
+    assert_eq!(key2, key1);
+    assert_eq!(start_spec2.model, "pi-backup");
+    let principal = authenticate_spec_mcp_principal(&fx, &start_spec2)?;
+    send_agentd_msg(
+        &mut ws,
+        &AgentdToHost::SessionReady {
+            request_id: start_req2,
+            session_key: key2.clone(),
+            harness: fx.harness.clone(),
+            session_id: String::from("sess-fb-b2"),
+            commands: Vec::new(),
+        },
+    )
+    .await?;
+    let (_, _, model2) = recv_run_turn_with_model(&mut ws, &key2).await?;
+    assert_eq!(model2.as_deref(), Some("pi-backup"));
+    let submitted: SubmitOutput = fx
+        .call_ok(
+            &principal,
+            BoardTool::SubagentSubmitResult,
+            json!({ "summary": "Recovered start failure", "content": "Backup start result" }),
+        )
+        .await?;
+    assert_eq!(submitted.status, "completed");
+    let completed =
+        wait_for_subagent_status(&fx.bus, &fx.store, sub_id, SubagentStatus::Completed).await?;
+    assert_eq!(completed.status, SubagentStatus::Completed);
+    assert_eq!(completed.harness, fx.harness);
+    assert_eq!(completed.model, "pi-backup");
+    assert_eq!(completed.reasoning_effort, ReasoningEffort::Medium);
+
+    drop(ws);
+    fx.finish().await
+}
+
+#[tokio::test]
+async fn subagent_role_chain_does_not_fallback_on_transient_errors() -> Result<(), SubagentTestError>
+{
+    let fx = SubagentFixture::new("beamshift-subagent-no-transient-fb").await?;
+    let pm = fx.provision_manager_principal(fx.conv_id).await?;
+    let mut ws = fx.connect_mock_peer(fx.conv_id).await?;
+    seed_fallback_implementer_models(&fx)?;
+
+    let spawned: SpawnOutput = fx
+        .call_ok(
+            &pm,
+            BoardTool::SubagentSpawn,
+            json!({ "role": "implementer", "prompt": "Hit transient 429" }),
+        )
+        .await?;
+    let sub_id = SubagentId::new(spawned.subagent_id);
+    let (req1, key1, spec1) = recv_start_session_spec(&mut ws).await?;
+    assert_eq!(spec1.model, "pi-primary");
+    send_agentd_msg(
+        &mut ws,
+        &AgentdToHost::SessionReady {
+            request_id: req1,
+            session_key: key1.clone(),
+            harness: fx.harness.clone(),
+            session_id: String::from("sess-transient"),
+            commands: Vec::new(),
+        },
+    )
+    .await?;
+
+    let (turn1, _, model1) = recv_run_turn_with_model(&mut ws, &key1).await?;
+    assert_eq!(model1.as_deref(), Some("pi-primary"));
+    send_agentd_msg(
+        &mut ws,
+        &AgentdToHost::TurnEvent {
+            session_key: key1.clone(),
+            turn_id: turn1,
+            event_seq: None,
+            event: HarnessTurnEvent::TurnFailed {
+                message: String::from("HTTP 429 Too Many Requests: rate limit exceeded"),
+            },
+        },
+    )
+    .await?;
+
+    let failed =
+        wait_for_subagent_status(&fx.bus, &fx.store, sub_id, SubagentStatus::Failed).await?;
+    assert!(
+        failed
+            .error_message
+            .as_deref()
+            .is_some_and(|msg| msg.contains("429"))
+    );
+    let ledger_blocks = fx.store.list_blocks(failed.ledger_conversation_id)?;
+    assert!(!ledger_blocks.iter().any(|block| matches!(
+        &block.payload,
+        BlockPayload::ConversationConfig { model, .. } if model == "pi-backup"
+    )));
+
+    drop(ws);
+    fx.finish().await
+}
+
+#[tokio::test]
+async fn subagent_role_chain_blocks_fallback_after_tool_call_side_effects()
+-> Result<(), SubagentTestError> {
+    let fx = SubagentFixture::new("beamshift-subagent-no-fb-tool").await?;
+    let pm = fx.provision_manager_principal(fx.conv_id).await?;
+    let mut ws = fx.connect_mock_peer(fx.conv_id).await?;
+    seed_fallback_implementer_models(&fx)?;
+
+    let tool_spawned: SpawnOutput = fx
+        .call_ok(
+            &pm,
+            BoardTool::SubagentSpawn,
+            json!({ "role": "implementer", "prompt": "Mutate then fail" }),
+        )
+        .await?;
+    let tool_sub_id = SubagentId::new(tool_spawned.subagent_id);
+    let (req1, key1, spec1) = recv_start_session_spec(&mut ws).await?;
+    assert_eq!(spec1.model, "pi-primary");
+    send_agentd_msg(
+        &mut ws,
+        &AgentdToHost::SessionReady {
+            request_id: req1,
+            session_key: key1.clone(),
+            harness: fx.harness.clone(),
+            session_id: String::from("sess-se-tool"),
+            commands: Vec::new(),
+        },
+    )
+    .await?;
+    let (turn1, _, _) = recv_run_turn_with_model(&mut ws, &key1).await?;
+    for event in [
+        HarnessTurnEvent::ToolCallStart {
+            stream_id: String::from("tc-1"),
+            call_id: String::from("call-1"),
+            name: String::from("edit_file"),
+        },
+        HarnessTurnEvent::ToolCallEnd {
+            call_id: String::from("call-1"),
+            name: String::from("edit_file"),
+            input: String::from("{\"path\":\"src/lib.rs\"}"),
+        },
+        HarnessTurnEvent::TurnFailed {
+            message: String::from("HTTP 401 Unauthorized: invalid API key"),
+        },
+    ] {
+        send_agentd_msg(
+            &mut ws,
+            &AgentdToHost::TurnEvent {
+                session_key: key1.clone(),
+                turn_id: turn1.clone(),
+                event_seq: None,
+                event,
+            },
+        )
+        .await?;
+    }
+
+    let tool_failed =
+        wait_for_subagent_status(&fx.bus, &fx.store, tool_sub_id, SubagentStatus::Failed).await?;
+    assert_eq!(tool_failed.model, "pi-primary");
+    assert_eq!(tool_failed.reasoning_effort, ReasoningEffort::High);
+
+    drop(ws);
+    fx.finish().await
+}
+
+#[tokio::test]
+async fn subagent_role_chain_blocks_fallback_after_committed_assistant_output()
+-> Result<(), SubagentTestError> {
+    let fx = SubagentFixture::new("beamshift-subagent-no-fb-text").await?;
+    let pm = fx.provision_manager_principal(fx.conv_id).await?;
+    let mut ws = fx.connect_mock_peer(fx.conv_id).await?;
+    seed_fallback_implementer_models(&fx)?;
+
+    let text_spawned: SpawnOutput = fx
+        .call_ok(
+            &pm,
+            BoardTool::SubagentSpawn,
+            json!({ "role": "implementer", "prompt": "Commit assistant text then fail" }),
+        )
+        .await?;
+    let text_sub_id = SubagentId::new(text_spawned.subagent_id);
+    let (req2, key2, spec2) = recv_start_session_spec(&mut ws).await?;
+    assert_eq!(spec2.model, "pi-primary");
+    send_agentd_msg(
+        &mut ws,
+        &AgentdToHost::SessionReady {
+            request_id: req2,
+            session_key: key2.clone(),
+            harness: fx.harness.clone(),
+            session_id: String::from("sess-se-text"),
+            commands: Vec::new(),
+        },
+    )
+    .await?;
+    let (turn2, _, _) = recv_run_turn_with_model(&mut ws, &key2).await?;
+    for event in [
+        HarnessTurnEvent::TextStart {
+            stream_id: String::from("txt-1"),
+        },
+        HarnessTurnEvent::TextEnd {
+            stream_id: String::from("txt-1"),
+            content: String::from("Partial committed output"),
+        },
+        HarnessTurnEvent::TurnFailed {
+            message: String::from("blocked by cyber safeguard"),
+        },
+    ] {
+        send_agentd_msg(
+            &mut ws,
+            &AgentdToHost::TurnEvent {
+                session_key: key2.clone(),
+                turn_id: turn2.clone(),
+                event_seq: None,
+                event,
+            },
+        )
+        .await?;
+    }
+
+    let text_failed =
+        wait_for_subagent_status(&fx.bus, &fx.store, text_sub_id, SubagentStatus::Failed).await?;
+    assert_eq!(text_failed.model, "pi-primary");
+    assert_eq!(text_failed.reasoning_effort, ReasoningEffort::High);
+
+    drop(ws);
+    fx.finish().await
+}
+
+#[tokio::test]
+async fn subagent_role_chain_blocks_fallback_when_child_subagent_is_active()
+-> Result<(), SubagentTestError> {
+    let fx = SubagentFixture::new("beamshift-subagent-no-fb-child").await?;
+    let pm = fx.provision_manager_principal(fx.conv_id).await?;
+    let mut ws = fx.connect_mock_peer(fx.conv_id).await?;
+    seed_fallback_implementer_models(&fx)?;
+
+    let parent_spawned: SpawnOutput = fx
+        .call_ok(
+            &pm,
+            BoardTool::SubagentSpawn,
+            json!({
+                "role": "implementer",
+                "prompt": "Spawn child then fail",
+                "allow_nested_subagents": true
+            }),
+        )
+        .await?;
+    let parent_id = SubagentId::new(parent_spawned.subagent_id);
+    let (parent_req, parent_key, parent_spec) = recv_start_session_spec(&mut ws).await?;
+    assert_eq!(parent_spec.model, "pi-primary");
+    let parent_principal = authenticate_spec_mcp_principal(&fx, &parent_spec)?;
+    send_agentd_msg(
+        &mut ws,
+        &AgentdToHost::SessionReady {
+            request_id: parent_req,
+            session_key: parent_key.clone(),
+            harness: fx.harness.clone(),
+            session_id: String::from("sess-parent-child"),
+            commands: Vec::new(),
+        },
+    )
+    .await?;
+    let (parent_turn, _, _) = recv_run_turn_with_model(&mut ws, &parent_key).await?;
+
+    let child_spawned: SpawnOutput = fx
+        .call_ok(
+            &parent_principal,
+            BoardTool::SubagentSpawn,
+            json!({ "role": "scratch", "prompt": "Child work" }),
+        )
+        .await?;
+    assert!(child_spawned.subagent_id > 0);
+    let (_, _, child_spec) = recv_start_session_spec(&mut ws).await?;
+    assert!(child_spec.tool_policy.disable_subagents);
+
+    send_agentd_msg(
+        &mut ws,
+        &AgentdToHost::TurnEvent {
+            session_key: parent_key,
+            turn_id: parent_turn,
+            event_seq: None,
+            event: HarnessTurnEvent::TurnFailed {
+                message: String::from("HTTP 401 Unauthorized: invalid API key"),
+            },
+        },
+    )
+    .await?;
+
+    let parent_failed =
+        wait_for_subagent_status(&fx.bus, &fx.store, parent_id, SubagentStatus::Failed).await?;
+    assert_eq!(parent_failed.model, "pi-primary");
+
+    drop(ws);
+    fx.finish().await
+}
+
+fn seed_live_revalidation_fallback_models(
+    fx: &SubagentFixture,
+) -> Result<HarnessId, SubagentTestError> {
+    use beamshift_core::harness_consent::HarnessConsentStore;
+    use beamshift_core::model_roles::{ModelRole, ModelRolesStore, RoleModelEntry};
+
+    let cc = HarnessId::parse("cc")?;
+    assert!(fx.store.set_stored_harness_consent(&cc, true)?);
+    assert!(fx.store.replace_harness_models_if_allowed(
+        &fx.harness,
+        CatalogWriteGate::Unconditional,
+        &[
+            catalog_model_entry(&fx.harness, "pi-primary", "Pi Primary"),
+            catalog_model_entry(&fx.harness, "pi-disabled-mid", "Pi Disabled Mid"),
+            catalog_model_entry(&fx.harness, "pi-final", "Pi Final"),
+        ],
+    )?);
+    assert!(fx.store.replace_harness_models_if_allowed(
+        &cc,
+        CatalogWriteGate::Unconditional,
+        &[catalog_model_entry(&cc, "cc-revoked", "CC Revoked")],
+    )?);
+    fx.store.set_model_role_default(
+        ModelRole::Implementer,
+        &[
+            RoleModelEntry::Specific {
+                harness: fx.harness.clone(),
+                model_id: String::from("pi-primary"),
+                reasoning_effort: ReasoningEffort::High,
+            },
+            RoleModelEntry::Specific {
+                harness: cc.clone(),
+                model_id: String::from("cc-revoked"),
+                reasoning_effort: ReasoningEffort::High,
+            },
+            RoleModelEntry::Specific {
+                harness: fx.harness.clone(),
+                model_id: String::from("pi-disabled-mid"),
+                reasoning_effort: ReasoningEffort::Medium,
+            },
+            RoleModelEntry::Specific {
+                harness: fx.harness.clone(),
+                model_id: String::from("pi-final"),
+                reasoning_effort: ReasoningEffort::Low,
+            },
+        ],
+    )?;
+    Ok(cc)
+}
+
+#[tokio::test]
+async fn subagent_role_chain_fallback_revalidates_live_consent_and_curation()
+-> Result<(), SubagentTestError> {
+    use beamshift_core::harness_consent::HarnessConsentStore;
+    use beamshift_core::model_curation::{DiscoveredModelOverrideSpec, ModelCurationStore};
+
+    let fx = SubagentFixture::new("beamshift-subagent-live-consent-fb").await?;
+    let pm = fx.provision_manager_principal(fx.conv_id).await?;
+    let mut ws = fx.connect_mock_peer(fx.conv_id).await?;
+    let cc = seed_live_revalidation_fallback_models(&fx)?;
+
+    let spawned: SpawnOutput = fx
+        .call_ok(
+            &pm,
+            BoardTool::SubagentSpawn,
+            json!({ "role": "implementer", "prompt": "Test live fallback skip" }),
+        )
+        .await?;
+    let sub_id = SubagentId::new(spawned.subagent_id);
+    let (req1, key1, spec1) = recv_start_session_spec(&mut ws).await?;
+    assert_eq!(spec1.model, "pi-primary");
+    send_agentd_msg(
+        &mut ws,
+        &AgentdToHost::SessionReady {
+            request_id: req1,
+            session_key: key1.clone(),
+            harness: fx.harness.clone(),
+            session_id: String::from("sess-live-1"),
+            commands: Vec::new(),
+        },
+    )
+    .await?;
+    let (turn1, _, _) = recv_run_turn_with_model(&mut ws, &key1).await?;
+
+    assert!(!fx.store.set_stored_harness_consent(&cc, false)?);
+    let curation = fx
+        .store
+        .upsert_discovered_model_override(&DiscoveredModelOverrideSpec {
+            harness: fx.harness.clone(),
+            model_id: String::from("pi-disabled-mid"),
+            enabled: Some(false),
+            display_name: None,
+        })?;
+    assert!(curation.is_explicitly_disabled(&fx.harness, "pi-disabled-mid"));
+
+    send_agentd_msg(
+        &mut ws,
+        &AgentdToHost::TurnEvent {
+            session_key: key1.clone(),
+            turn_id: turn1,
+            event_seq: None,
+            event: HarnessTurnEvent::TurnFailed {
+                message: String::from("HTTP 401 Unauthorized: invalid API key"),
+            },
+        },
+    )
+    .await?;
+
+    let (req2, key2, spec2) = recv_start_session_spec(&mut ws).await?;
+    assert_eq!(key2, key1);
+    assert_eq!(spec2.harness, fx.harness);
+    assert_eq!(spec2.model, "pi-final");
+    let principal = authenticate_spec_mcp_principal(&fx, &spec2)?;
+    send_agentd_msg(
+        &mut ws,
+        &AgentdToHost::SessionReady {
+            request_id: req2,
+            session_key: key2.clone(),
+            harness: fx.harness.clone(),
+            session_id: String::from("sess-live-2"),
+            commands: Vec::new(),
+        },
+    )
+    .await?;
+    let (_, _, model2) = recv_run_turn_with_model(&mut ws, &key2).await?;
+    assert_eq!(model2.as_deref(), Some("pi-final"));
+
+    let submitted: SubmitOutput = fx
+        .call_ok(
+            &principal,
+            BoardTool::SubagentSubmitResult,
+            json!({ "summary": "Completed on final", "content": "Final result" }),
+        )
+        .await?;
+    assert_eq!(submitted.status, "completed");
+    let completed =
+        wait_for_subagent_status(&fx.bus, &fx.store, sub_id, SubagentStatus::Completed).await?;
+    assert_eq!(completed.harness, fx.harness);
+    assert_eq!(completed.model, "pi-final");
+    assert_eq!(completed.reasoning_effort, ReasoningEffort::Low);
+
+    drop(ws);
+    fx.finish().await
+}
+
+#[tokio::test]
+async fn subagent_initial_attempt_honors_detach_signal_without_failing()
+-> Result<(), SubagentTestError> {
+    let fx = SubagentFixture::new("beamshift-subagent-initial-detach").await?;
+    let pm = fx.provision_manager_principal(fx.conv_id).await?;
+    let mut ws = fx.connect_mock_peer(fx.conv_id).await?;
+
+    let spawned: SpawnOutput = fx
+        .call_ok(
+            &pm,
+            BoardTool::SubagentSpawn,
+            json!({ "role": "implementer", "prompt": "Detach during start_session" }),
+        )
+        .await?;
+    let sub_id = SubagentId::new(spawned.subagent_id);
+    let (_, start_key, _) = recv_start_session_spec(&mut ws).await?;
+    assert_eq!(start_key.as_str(), format!("subagent-{}", sub_id.as_i64()));
+
+    fx.runtime.subagents.begin_detach_for_shutdown();
+    fx.runtime.subagents.shutdown(true).await;
+
+    let stored = fx
+        .store
+        .get_subagent(sub_id)?
+        .ok_or(SubagentTestError::Unexpected("missing detached subagent"))?;
+    assert_eq!(stored.status, SubagentStatus::Running);
+    assert!(stored.error_message.is_none());
+
+    drop(ws);
+    fx.finish().await
+}
+
+#[tokio::test]
+async fn reviewer_skip_default_skills_omits_default_skills_and_review_protocol()
+-> Result<(), SubagentTestError> {
+    use beamshift_core::subagent::SubagentAttenuation;
+
+    let fx = SubagentFixture::new("beamshift-subagent-skip-skills").await?;
+    let pm = fx.provision_manager_principal(fx.conv_id).await?;
+    let mut ws = fx.connect_mock_peer(fx.conv_id).await?;
+
+    let run = fx
+        .runtime
+        .subagents
+        .spawn_subagent(
+            &pm,
+            super::SpawnSubagentRequest {
+                role: String::from("code-review-correctness"),
+                skill_role: Some(beamshift_skills::SkillRole::Reviewer),
+                actions: std::collections::BTreeSet::new(),
+                prompt: String::from("Audit lens"),
+                model: None,
+                reasoning_effort: None,
+                workspace_subdir: String::new(),
+                attenuation: SubagentAttenuation::default(),
+                read_only: true,
+                skip_default_skills: true,
+                extra_system_prompt: Some(String::from("Custom lens system prompt")),
+            },
+        )
+        .await?;
+    assert_eq!(run.status, SubagentStatus::Running);
+
+    let (_, _, spec) = recv_start_session_spec(&mut ws).await?;
+    assert!(spec.tool_policy.read_only);
+    let system_prompt =
+        spec.system_prompt_append
+            .as_deref()
+            .ok_or(SubagentTestError::Unexpected(
+                "missing system_prompt_append",
+            ))?;
+    assert!(system_prompt.contains("Custom lens system prompt"));
+    assert!(!system_prompt.contains(beamshift_skills::review_protocol()));
+    assert!(!system_prompt.contains("# Beamshift Engineering Guidance"));
+
+    drop(ws);
+    fx.finish().await
+}
+
+#[tokio::test]
+async fn read_only_coding_subagent_rejects_missing_subdir_without_creating_it()
+-> Result<(), SubagentTestError> {
+    use beamshift_core::subagent::{SubagentAttenuation, SubagentValidationError};
+
+    let fx = SubagentFixture::new("beamshift-subagent-ro-coding-no-mkdir").await?;
+    let project_root = TempDirGuard::new("beamshift-subagent-ro-coding-proj")?;
+    let existing_subdir = project_root.path.join("existing/sub");
+    fs::create_dir_all(&existing_subdir)?;
+    let (coding_conv_id, coding_principal) =
+        setup_coding_subagent_caller(&fx, &project_root.path).await?;
+    let mut coding_ws = fx.connect_mock_peer(coding_conv_id).await?;
+
+    let missing_err = fx
+        .runtime
+        .subagents
+        .spawn_subagent(
+            &coding_principal,
+            super::SpawnSubagentRequest {
+                role: String::from("reviewer"),
+                skill_role: Some(beamshift_skills::SkillRole::Reviewer),
+                actions: std::collections::BTreeSet::new(),
+                prompt: String::from("Review missing subdir"),
+                model: None,
+                reasoning_effort: None,
+                workspace_subdir: String::from("does/not/exist"),
+                attenuation: SubagentAttenuation::default(),
+                read_only: true,
+                skip_default_skills: false,
+                extra_system_prompt: None,
+            },
+        )
+        .await;
+    assert!(matches!(
+        missing_err,
+        Err(SubagentRuntimeError::Validation(
+            SubagentValidationError::InvalidWorkspaceSubdir { ref raw }
+        )) if raw == "does/not/exist"
+    ));
+    assert!(!project_root.path.join("does").exists());
+
+    let ok_coding = fx
+        .runtime
+        .subagents
+        .spawn_subagent(
+            &coding_principal,
+            super::SpawnSubagentRequest {
+                role: String::from("reviewer"),
+                skill_role: Some(beamshift_skills::SkillRole::Reviewer),
+                actions: std::collections::BTreeSet::new(),
+                prompt: String::from("Review existing subdir"),
+                model: None,
+                reasoning_effort: None,
+                workspace_subdir: String::from("existing/sub"),
+                attenuation: SubagentAttenuation::default(),
+                read_only: true,
+                skip_default_skills: false,
+                extra_system_prompt: None,
+            },
+        )
+        .await?;
+    assert_eq!(ok_coding.workspace_subdir, "existing/sub");
+    let (_, _, coding_spec) = recv_start_session_spec(&mut coding_ws).await?;
+    assert!(coding_spec.tool_policy.read_only);
+    assert_eq!(
+        PathBuf::from(&coding_spec.cwd),
+        fs::canonicalize(&existing_subdir)?
+    );
+
+    drop(coding_ws);
+    fx.finish().await
+}
+
+#[tokio::test]
+async fn read_only_manager_subagent_keeps_workspace_root_without_creating_subdir()
+-> Result<(), SubagentTestError> {
+    use beamshift_core::subagent::SubagentAttenuation;
+
+    let fx = SubagentFixture::new("beamshift-subagent-ro-pm-no-mkdir").await?;
+    let pm = fx.provision_manager_principal(fx.conv_id).await?;
+    let mut pm_ws = fx.connect_mock_peer(fx.conv_id).await?;
+    let ok_pm = fx
+        .runtime
+        .subagents
+        .spawn_subagent(
+            &pm,
+            super::SpawnSubagentRequest {
+                role: String::from("reviewer"),
+                skill_role: Some(beamshift_skills::SkillRole::Reviewer),
+                actions: std::collections::BTreeSet::new(),
+                prompt: String::from("Review from manager"),
+                model: None,
+                reasoning_effort: None,
+                workspace_subdir: String::from("never-created/nested"),
+                attenuation: SubagentAttenuation::default(),
+                read_only: true,
+                skip_default_skills: false,
+                extra_system_prompt: None,
+            },
+        )
+        .await?;
+    assert_eq!(ok_pm.workspace_subdir, "never-created/nested");
+    let (_, _, pm_spec) = recv_start_session_spec(&mut pm_ws).await?;
+    assert!(pm_spec.tool_policy.read_only);
+    assert!(!pm_spec.cwd.ends_with("never-created/nested"));
+    assert!(!PathBuf::from(&pm_spec.cwd).join("never-created").exists());
+
+    drop(pm_ws);
+    fx.finish().await
+}
+
+fn assert_model_not_allowed(
+    outcome: &Result<super::ResolvedSubagentModelPlan, SubagentRuntimeError>,
+    context: &str,
+) {
+    assert!(
+        matches!(
+            outcome,
+            Err(SubagentRuntimeError::ConfigSelection {
+                source: crate::manager_catalog::CatalogSelectionError::ModelNotAllowed,
+            })
+        ),
+        "expected {context} to be rejected as ModelNotAllowed"
+    );
+}
+
+#[tokio::test]
+async fn subagent_blocks_disabled_model_across_sibling_aliases_and_variants()
+-> Result<(), SubagentTestError> {
+    use beamshift_core::harness_consent::HarnessConsentStore;
+    use beamshift_core::manager_catalog::HarnessModelAliasRecord;
+    use beamshift_core::model_curation::{DiscoveredModelOverrideSpec, ModelCurationStore};
+    use beamshift_core::model_roles::ModelRole;
+
+    let fx = SubagentFixture::new("beamshift-subagent-disabled-alias").await?;
+    let pm = fx.provision_manager_principal(fx.conv_id).await?;
+    let cc = HarnessId::parse("cc")?;
+    assert!(fx.store.set_stored_harness_consent(&cc, true)?);
+    assert!(fx.store.replace_harness_models_if_allowed(
+        &cc,
+        CatalogWriteGate::Unconditional,
+        &[
+            catalog_model_entry(&cc, "claude-opus-5-6", "Claude Opus 5.6"),
+            catalog_model_entry(&cc, "claude-opus-5-6[1m]", "Claude Opus 5.6 1M"),
+            catalog_model_entry(&cc, "opus", "Opus"),
+        ],
+    )?);
+    assert!(fx.store.upsert_harness_model_aliases_if_allowed(
+        &cc,
+        CatalogWriteGate::Unconditional,
+        &[HarnessModelAliasRecord {
+            harness: cc.clone(),
+            wire_alias: String::from("opus"),
+            resolved_model_id: String::from("claude-opus-5-6"),
+        }],
+    )?);
+    let curation = fx
+        .store
+        .upsert_discovered_model_override(&DiscoveredModelOverrideSpec {
+            harness: cc.clone(),
+            model_id: String::from("claude-opus-5-6"),
+            enabled: Some(false),
+            display_name: None,
+        })?;
+    assert!(curation.is_explicitly_disabled(&cc, "claude-opus-5-6"));
+
+    let listed = fx.runtime.subagents.list_models(&pm).await?;
+    let listed_slugs: Vec<&str> = listed.iter().map(|m| m.slug.as_str()).collect();
+    assert!(!listed_slugs.contains(&"claude-opus-5-6"));
+    assert!(!listed_slugs.contains(&"opus"));
+
+    for blocked in ["claude-opus-5-6", "opus", "claude-opus-5-6[1m]"] {
+        let explicit_err = fx
+            .runtime
+            .subagents
+            .resolve_subagent_config(fx.conv_id, Some(blocked), None, None)
+            .await;
+        assert_model_not_allowed(&explicit_err, blocked);
+    }
+
+    for inherited in ["opus", "claude-opus-5-6[1m]"] {
+        let appended = fx.store.append_blocks(
+            fx.conv_id,
+            &[NewBlock::hidden(BlockPayload::ConversationConfig {
+                harness: cc.as_str().to_owned(),
+                model: inherited.to_owned(),
+                reasoning_effort: ReasoningEffort::High,
+            })],
+        )?;
+        assert_eq!(appended.len(), 1);
+        let default_err = fx
+            .runtime
+            .subagents
+            .resolve_subagent_config(fx.conv_id, None, None, None)
+            .await;
+        assert_model_not_allowed(&default_err, inherited);
+        let role_err = fx
+            .runtime
+            .subagents
+            .resolve_subagent_config(fx.conv_id, None, None, Some(ModelRole::CodeReviewer))
+            .await;
+        assert_model_not_allowed(&role_err, inherited);
+    }
+
     fx.finish().await
 }

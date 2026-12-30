@@ -706,12 +706,14 @@ struct AcpRawInput {
     #[serde(
         default,
         alias = "ServerName",
+        alias = "serverName",
         deserialize_with = "deserialize_lossy_opt"
     )]
     server_name: Option<String>,
     #[serde(
         default,
         alias = "ToolName",
+        alias = "toolName",
         deserialize_with = "deserialize_lossy_opt"
     )]
     tool_name: Option<String>,
@@ -844,10 +846,134 @@ struct AcpMessageField {
     message: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgyPermissionPolicy {
+    AllowAll,
+    ReadOnly,
+    DenyAll,
+}
+
+const fn permission_policy_for_spec(spec: &SessionStartSpec) -> AgyPermissionPolicy {
+    if spec.tool_policy.disable_tools {
+        AgyPermissionPolicy::DenyAll
+    } else if spec.tool_policy.read_only {
+        AgyPermissionPolicy::ReadOnly
+    } else {
+        AgyPermissionPolicy::AllowAll
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcpToolKind {
+    Read,
+    Edit,
+    Delete,
+    Move,
+    Search,
+    Execute,
+    Think,
+    Fetch,
+    SwitchMode,
+    Other,
+    Unknown,
+}
+
+impl AcpToolKind {
+    fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "read" => Self::Read,
+            "edit" => Self::Edit,
+            "delete" => Self::Delete,
+            "move" => Self::Move,
+            "search" => Self::Search,
+            "execute" => Self::Execute,
+            "think" => Self::Think,
+            "fetch" => Self::Fetch,
+            "switch_mode" => Self::SwitchMode,
+            "other" => Self::Other,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AcpToolKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match Value::deserialize(deserializer)? {
+            Value::String(raw) => Ok(Self::parse(&raw)),
+            _ => Ok(Self::Unknown),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum AcpPermissionOptionKind {
+    AllowOnce,
+    AllowAlways,
+    RejectOnce,
+    RejectAlways,
+    #[default]
+    Unknown,
+}
+
+impl AcpPermissionOptionKind {
+    fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "allow_once" => Self::AllowOnce,
+            "allow_always" => Self::AllowAlways,
+            "reject_once" => Self::RejectOnce,
+            "reject_always" => Self::RejectAlways,
+            _ => Self::Unknown,
+        }
+    }
+
+    const fn is_allow(self) -> bool {
+        matches!(self, Self::AllowOnce | Self::AllowAlways)
+    }
+}
+
+impl<'de> Deserialize<'de> for AcpPermissionOptionKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match Value::deserialize(deserializer)? {
+            Value::String(raw) => Ok(Self::parse(&raw)),
+            _ => Ok(Self::Unknown),
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PermissionToolCall {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    kind: Option<AcpToolKind>,
+    #[serde(default, alias = "toolName", alias = "tool_name")]
+    name: Option<String>,
+    #[serde(default, alias = "raw_input")]
+    raw_input: Option<Value>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct PermissionRequestParams {
     #[serde(default)]
     options: Vec<PermissionOption>,
+    #[serde(default, alias = "tool_call")]
+    tool_call: Option<PermissionToolCall>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    kind: Option<AcpToolKind>,
+    #[serde(default, alias = "toolName", alias = "tool_name")]
+    name: Option<String>,
+    #[serde(default, alias = "raw_input")]
+    raw_input: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -855,7 +981,7 @@ struct PermissionRequestParams {
 struct PermissionOption {
     option_id: String,
     #[serde(default)]
-    kind: String,
+    kind: AcpPermissionOptionKind,
 }
 
 #[derive(Serialize)]
@@ -863,12 +989,387 @@ struct PermissionOutcomeReply {
     outcome: PermissionOutcome,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PermissionOutcome {
     outcome: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     option_id: Option<String>,
+}
+
+fn extract_beamshift_mcp_tool_name(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("mcp__") {
+        let (server, tool) = rest.split_once("__")?;
+        return (is_beamshift_mcp_server_name(server) && !tool.is_empty()).then_some(tool);
+    }
+    let rest = trimmed.strip_prefix("mcp_")?;
+    for (idx, _) in rest.rmatch_indices('_') {
+        let server = &rest[..idx];
+        let tool = &rest[idx + 1..];
+        if is_beamshift_mcp_server_name(server) && !tool.is_empty() {
+            return Some(tool);
+        }
+    }
+    None
+}
+
+fn is_allowed_read_only_builtin_tool(raw: &str) -> bool {
+    let normalized = raw.trim().to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "read"
+            | "read_file"
+            | "view"
+            | "view_file"
+            | "view_file_outline"
+            | "view_code_item"
+            | "search"
+            | "search_files"
+            | "codebase_search"
+            | "grep"
+            | "grep_search"
+            | "ripgrep"
+            | "find"
+            | "find_by_name"
+            | "find_files"
+            | "glob"
+            | "glob_files"
+            | "list"
+            | "ls"
+            | "list_dir"
+            | "list_directory"
+            | "list_files"
+            | "think"
+    )
+}
+
+fn is_mcp_prefixed(raw: &str) -> bool {
+    raw.trim().to_ascii_lowercase().starts_with("mcp_")
+}
+
+fn is_mcp_resource_tool(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "read_resource" | "list_resources"
+    )
+}
+
+fn raw_input_has_command_field(raw_input: Option<&Value>) -> bool {
+    let Some(Value::Object(map)) = raw_input else {
+        return false;
+    };
+    map.iter().any(|(key, value)| {
+        !value.is_null()
+            && matches!(
+                key.trim().to_ascii_lowercase().as_str(),
+                "command" | "commandline" | "command_line" | "cmd" | "argv" | "args"
+            )
+    })
+}
+
+fn is_server_name_key(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "servername" | "server_name"
+    )
+}
+
+fn is_tool_name_key(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "toolname" | "tool_name"
+    )
+}
+
+fn raw_input_has_non_beamshift_mcp_server(raw_input: Option<&Value>) -> bool {
+    let Some(Value::Object(map)) = raw_input else {
+        return false;
+    };
+    map.iter().any(|(key, value)| {
+        if is_server_name_key(key) {
+            return match value {
+                Value::String(server) => !is_beamshift_mcp_server_name(server.trim()),
+                Value::Null
+                | Value::Bool(_)
+                | Value::Number(_)
+                | Value::Array(_)
+                | Value::Object(_) => true,
+            };
+        }
+        if is_tool_name_key(key) {
+            return !matches!(value, Value::String(_));
+        }
+        false
+    })
+}
+
+fn raw_input_has_mcp_identity_key(raw_input: Option<&Value>) -> bool {
+    let Some(Value::Object(map)) = raw_input else {
+        return false;
+    };
+    map.keys()
+        .any(|key| is_server_name_key(key) || is_tool_name_key(key))
+}
+
+fn is_web_tool_name(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "search_web"
+            | "web_search"
+            | "web_fetch"
+            | "fetch"
+            | "read_url_content"
+            | "view_content_chunk"
+    )
+}
+
+fn raw_input_has_web_field(raw_input: Option<&Value>) -> bool {
+    let Some(Value::Object(map)) = raw_input else {
+        return false;
+    };
+    map.iter().any(|(key, value)| {
+        !value.is_null()
+            && matches!(
+                key.trim().to_ascii_lowercase().as_str(),
+                "url" | "domain" | "domains" | "allowed_domains" | "blocked_domains"
+            )
+    })
+}
+
+fn is_web_request(
+    kind: Option<AcpToolKind>,
+    name: Option<&str>,
+    title: Option<&str>,
+    raw_input: Option<&Value>,
+) -> bool {
+    if kind == Some(AcpToolKind::Fetch) {
+        return true;
+    }
+    if name.is_some_and(is_web_tool_name) || title.is_some_and(is_web_tool_name) {
+        return true;
+    }
+    if title.is_some_and(|text| text.trim().to_ascii_lowercase().ends_with(" on web")) {
+        return true;
+    }
+    raw_input_has_web_field(raw_input)
+}
+
+fn is_local_search_title(title: &str) -> bool {
+    let lowered = title.trim().to_ascii_lowercase();
+    ["search ", "find ", "grep ", "glob ", "list "]
+        .into_iter()
+        .any(|prefix| lowered.starts_with(prefix))
+}
+
+fn evaluate_read_only_mcp_request(
+    name: Option<&str>,
+    title: Option<&str>,
+    parsed_input: &AcpRawInput,
+) -> Option<bool> {
+    let server = parsed_input
+        .server_name
+        .as_deref()
+        .and_then(non_empty_trimmed);
+
+    if name.is_some_and(is_mcp_resource_tool) || title.is_some_and(is_mcp_resource_tool) {
+        return Some(server.is_some_and(is_beamshift_mcp_server_name));
+    }
+
+    let mcp_title_tool = title
+        .and_then(|text| text.strip_prefix("MCP Tool "))
+        .and_then(non_empty_trimmed);
+    let is_mcp_wrapper = name.is_some_and(|raw| raw.eq_ignore_ascii_case("call_mcp_tool"))
+        || title.is_some_and(|raw| raw.eq_ignore_ascii_case("call_mcp_tool"))
+        || mcp_title_tool.is_some();
+    if is_mcp_wrapper {
+        if let Some(server_name) = server {
+            return Some(is_beamshift_mcp_server_name(server_name));
+        }
+        return Some(
+            mcp_title_tool
+                .and_then(extract_beamshift_mcp_tool_name)
+                .is_some(),
+        );
+    }
+
+    if let Some(tool_name) = name
+        && is_mcp_prefixed(tool_name)
+    {
+        return Some(
+            extract_beamshift_mcp_tool_name(tool_name).is_some()
+                && server.is_none_or(is_beamshift_mcp_server_name),
+        );
+    }
+    if let Some(title_text) = title
+        && is_mcp_prefixed(title_text)
+    {
+        return Some(
+            extract_beamshift_mcp_tool_name(title_text).is_some()
+                && server.is_none_or(is_beamshift_mcp_server_name),
+        );
+    }
+
+    if let Some(server_name) = server {
+        return Some(is_beamshift_mcp_server_name(server_name));
+    }
+
+    None
+}
+
+const fn is_mutating_or_unknown_tool_kind(kind: Option<AcpToolKind>) -> bool {
+    matches!(
+        kind,
+        Some(
+            AcpToolKind::Edit
+                | AcpToolKind::Delete
+                | AcpToolKind::Move
+                | AcpToolKind::Execute
+                | AcpToolKind::Fetch
+                | AcpToolKind::SwitchMode
+                | AcpToolKind::Unknown
+        )
+    )
+}
+
+fn is_read_only_permission_allowed(params: &PermissionRequestParams) -> bool {
+    let kind = params
+        .tool_call
+        .as_ref()
+        .and_then(|tc| tc.kind)
+        .or(params.kind);
+    let name = params
+        .tool_call
+        .as_ref()
+        .and_then(|tc| tc.name.as_deref())
+        .or(params.name.as_deref())
+        .and_then(non_empty_trimmed);
+    let title = params
+        .tool_call
+        .as_ref()
+        .and_then(|tc| tc.title.as_deref())
+        .or(params.title.as_deref())
+        .and_then(non_empty_trimmed);
+    let raw_input = params
+        .tool_call
+        .as_ref()
+        .and_then(|tc| tc.raw_input.as_ref())
+        .or(params.raw_input.as_ref());
+
+    if raw_input_has_command_field(raw_input)
+        || raw_input_has_non_beamshift_mcp_server(raw_input)
+        || is_web_request(kind, name, title, raw_input)
+        || is_mutating_or_unknown_tool_kind(kind)
+    {
+        return false;
+    }
+
+    let parsed_input = raw_input
+        .and_then(|val| serde_json::from_value::<AcpRawInput>(val.clone()).ok())
+        .unwrap_or_default();
+
+    if let Some(mcp_allowed) = evaluate_read_only_mcp_request(name, title, &parsed_input) {
+        return mcp_allowed;
+    }
+
+    let has_mcp_key = raw_input_has_mcp_identity_key(raw_input);
+
+    if let Some(tool_name) = name {
+        return !has_mcp_key && is_allowed_read_only_builtin_tool(tool_name);
+    }
+
+    match kind {
+        Some(AcpToolKind::Read) => {
+            !has_mcp_key
+                && match title {
+                    Some(text) => {
+                        is_allowed_read_only_builtin_tool(text) || text.starts_with("File ")
+                    }
+                    None => parsed_input
+                        .path
+                        .as_deref()
+                        .and_then(non_empty_trimmed)
+                        .is_some(),
+                }
+        }
+        Some(AcpToolKind::Search) => {
+            !has_mcp_key
+                && title.is_some_and(|text| {
+                    is_allowed_read_only_builtin_tool(text) || is_local_search_title(text)
+                })
+        }
+        Some(AcpToolKind::Think) => {
+            !has_mcp_key
+                && match title {
+                    Some(text) => is_allowed_read_only_builtin_tool(text),
+                    None => parsed_input
+                        .thought
+                        .as_deref()
+                        .and_then(non_empty_trimmed)
+                        .is_some(),
+                }
+        }
+        Some(AcpToolKind::Other) | None => {
+            !has_mcp_key && title.is_some_and(is_allowed_read_only_builtin_tool)
+        }
+        Some(
+            AcpToolKind::Edit
+            | AcpToolKind::Delete
+            | AcpToolKind::Move
+            | AcpToolKind::Execute
+            | AcpToolKind::Fetch
+            | AcpToolKind::SwitchMode
+            | AcpToolKind::Unknown,
+        ) => false,
+    }
+}
+
+fn select_permission_outcome(
+    params: Option<&Value>,
+    policy: AgyPermissionPolicy,
+) -> PermissionOutcome {
+    if matches!(policy, AgyPermissionPolicy::DenyAll) {
+        return PermissionOutcome {
+            outcome: "cancelled",
+            option_id: None,
+        };
+    }
+    let parsed: PermissionRequestParams = params
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or_default();
+    if matches!(policy, AgyPermissionPolicy::ReadOnly) && !is_read_only_permission_allowed(&parsed)
+    {
+        return PermissionOutcome {
+            outcome: "cancelled",
+            option_id: None,
+        };
+    }
+    let chosen = if matches!(policy, AgyPermissionPolicy::ReadOnly) {
+        parsed
+            .options
+            .iter()
+            .find(|option| option.kind == AcpPermissionOptionKind::AllowOnce)
+            .or_else(|| parsed.options.iter().find(|option| option.kind.is_allow()))
+            .map(|option| option.option_id.clone())
+    } else {
+        parsed
+            .options
+            .iter()
+            .find(|option| option.kind.is_allow())
+            .or_else(|| parsed.options.first())
+            .map(|option| option.option_id.clone())
+    };
+    if chosen.is_some() {
+        PermissionOutcome {
+            outcome: "selected",
+            option_id: chosen,
+        }
+    } else {
+        PermissionOutcome {
+            outcome: "cancelled",
+            option_id: None,
+        }
+    }
 }
 
 fn spawn_agy(
@@ -897,6 +1398,7 @@ async fn rpc_call<P: Serialize>(
     method: &'static str,
     params: P,
     captured_commands: &mut Option<Vec<SlashCommandDescriptor>>,
+    permission_policy: AgyPermissionPolicy,
 ) -> Result<Value, DriverError> {
     let request = JsonRpcRequest {
         jsonrpc: "2.0",
@@ -919,7 +1421,7 @@ async fn rpc_call<P: Serialize>(
             serde_json::from_str(&line).map_err(|source| DriverError::Deserialize { source })?;
         if let Some(incoming_method) = incoming.method.as_deref() {
             if incoming.id.is_some() {
-                reply_server_request(child, incoming)?;
+                reply_server_request(child, incoming, permission_policy)?;
             } else if incoming_method == "session/update"
                 && let Some(params) = incoming.params.as_ref()
                 && let Some(commands) = extract_available_commands_update(params)
@@ -942,73 +1444,18 @@ async fn rpc_call<P: Serialize>(
 fn reply_server_request(
     child: &ChildProcess,
     incoming: JsonRpcIncoming,
+    permission_policy: AgyPermissionPolicy,
 ) -> Result<(), DriverError> {
     let Some(id) = incoming.id else {
         return Ok(());
     };
     let method = incoming.method.as_deref().unwrap_or("");
     if method == "session/request_permission" {
-        let parsed: PermissionRequestParams = incoming
-            .params
-            .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or(PermissionRequestParams {
-                options: Vec::new(),
-            });
-        let chosen = parsed
-            .options
-            .iter()
-            .find(|option| option.kind.contains("allow"))
-            .or_else(|| parsed.options.first())
-            .map(|option| option.option_id.clone());
-        let outcome = if chosen.is_some() {
-            PermissionOutcome {
-                outcome: "selected",
-                option_id: chosen,
-            }
-        } else {
-            PermissionOutcome {
-                outcome: "cancelled",
-                option_id: None,
-            }
-        };
+        let outcome = select_permission_outcome(incoming.params.as_ref(), permission_policy);
         let reply = JsonRpcReply {
             jsonrpc: "2.0",
             id,
             result: PermissionOutcomeReply { outcome },
-        };
-        child.send_json(&reply)?;
-    } else {
-        let reply = JsonRpcErrorReply {
-            jsonrpc: "2.0",
-            id,
-            error: JsonRpcErrorOut {
-                code: -32601,
-                message: "Method not found",
-            },
-        };
-        child.send_json(&reply)?;
-    }
-    Ok(())
-}
-
-fn reply_compact_server_request(
-    child: &ChildProcess,
-    incoming: JsonRpcIncoming,
-) -> Result<(), DriverError> {
-    let Some(id) = incoming.id else {
-        return Ok(());
-    };
-    let method = incoming.method.as_deref().unwrap_or("");
-    if method == "session/request_permission" {
-        let reply = JsonRpcReply {
-            jsonrpc: "2.0",
-            id,
-            result: PermissionOutcomeReply {
-                outcome: PermissionOutcome {
-                    outcome: "cancelled",
-                    option_id: None,
-                },
-            },
         };
         child.send_json(&reply)?;
     } else {
@@ -1078,6 +1525,7 @@ async fn discover_agy(program: OsString) -> Result<HarnessDiscovery, DriverError
         "initialize",
         init_params,
         &mut captured_commands,
+        AgyPermissionPolicy::DenyAll,
     )
     .await;
     if let Err(err) = init_result {
@@ -1096,6 +1544,7 @@ async fn discover_agy(program: OsString) -> Result<HarnessDiscovery, DriverError
         "session/new",
         session_params,
         &mut captured_commands,
+        AgyPermissionPolicy::DenyAll,
     )
     .await;
     child.terminate().await;
@@ -1418,10 +1867,15 @@ fn build_session_meta(
     {
         parts.push(append.trim().to_owned());
     }
-    if spec.disable_tools {
+    if spec.tool_policy.disable_tools {
         parts.push("Do not call any tools or run commands.".to_owned());
+    } else if spec.tool_policy.read_only {
+        parts.push(
+            "You are running in strictly read-only mode. Do not edit, create, or delete files, do not run shell commands, and do not mutate repository or board state."
+                .to_owned(),
+        );
     }
-    if spec.disable_subagents {
+    if spec.tool_policy.disable_subagents {
         parts.push(
             "Do not use native harness subagent, swarm, or workflow tools (such as `invoke_subagent`, `define_subagent`, `run_workflow`, or `swarm`). When delegating work to subagents, use only the Beamshift MCP `subagent_*` tools if they are available in your session."
                 .to_owned(),
@@ -1466,11 +1920,18 @@ const fn agy_effort_value(level: ReasoningEffortLevel) -> Option<&'static str> {
 }
 
 fn mcp_servers_for_spec(spec: &SessionStartSpec) -> Result<LoadedMcpServers, DriverError> {
-    if spec.disable_tools {
+    if spec.tool_policy.disable_tools {
         Ok(LoadedMcpServers {
             servers: Vec::new(),
             scoped_names: Vec::new(),
         })
+    } else if spec.tool_policy.read_only {
+        let mut loaded = load_mcp_servers(None, spec.effective_beamshift_mcp_config_path()?)?;
+        loaded.servers.retain(|server| {
+            is_beamshift_mcp_server_name(&server.name)
+                || is_beamshift_mcp_server_entry(&server.name, &server.command)
+        });
+        Ok(loaded)
     } else {
         load_mcp_servers(
             spec.mcp_config_path.as_deref(),
@@ -1487,6 +1948,7 @@ async fn open_or_resume_agy_session(
     captured_commands: &mut Option<Vec<SlashCommandDescriptor>>,
     scoped_mcp_server_names: &mut Vec<String>,
 ) -> Result<Value, DriverError> {
+    let permission_policy = permission_policy_for_spec(spec);
     if let Some(resume_id) = &spec.resume_session_id {
         let loaded = mcp_servers_for_spec(spec)?;
         record_scoped_names(scoped_mcp_server_names, loaded.scoped_names);
@@ -1505,6 +1967,7 @@ async fn open_or_resume_agy_session(
             "session/load",
             load_params,
             captured_commands,
+            permission_policy,
         )
         .await
         {
@@ -1534,6 +1997,7 @@ async fn open_or_resume_agy_session(
             "session/resume",
             resume_params,
             captured_commands,
+            permission_policy,
         )
         .await;
     }
@@ -1548,7 +2012,15 @@ async fn open_or_resume_agy_session(
     };
     let new_id = *next_rpc_id;
     *next_rpc_id += 1;
-    rpc_call(child, new_id, "session/new", new_params, captured_commands).await
+    rpc_call(
+        child,
+        new_id,
+        "session/new",
+        new_params,
+        captured_commands,
+        permission_policy,
+    )
+    .await
 }
 
 async fn configure_agy_session(
@@ -1560,6 +2032,7 @@ async fn configure_agy_session(
     captured_commands: &mut Option<Vec<SlashCommandDescriptor>>,
     observed_aliases: &mut Vec<HarnessModelAlias>,
 ) -> Result<Option<ReasoningEffortLevel>, DriverError> {
+    let permission_policy = permission_policy_for_spec(spec);
     if !spec.model.is_empty() {
         let set_model_id = *next_rpc_id;
         *next_rpc_id += 1;
@@ -1574,6 +2047,7 @@ async fn configure_agy_session(
             "session/set_config_option",
             params,
             captured_commands,
+            permission_policy,
         )
         .await?;
         debug!(?response, "agy initial model configured");
@@ -1595,6 +2069,7 @@ async fn configure_agy_session(
             "session/set_config_option",
             params,
             captured_commands,
+            permission_policy,
         )
         .await
         {
@@ -1615,6 +2090,7 @@ async fn initialize_agy_connection(
     image_support: ImagePromptSupport,
     next_rpc_id: &mut u64,
     captured_commands: &mut Option<Vec<SlashCommandDescriptor>>,
+    permission_policy: AgyPermissionPolicy,
 ) -> Result<AgyInitCapabilities, DriverError> {
     let init_params = InitializeParams {
         protocol_version: 1,
@@ -1626,7 +2102,15 @@ async fn initialize_agy_connection(
     };
     let rpc_id = *next_rpc_id;
     *next_rpc_id += 1;
-    let init_value = rpc_call(child, rpc_id, "initialize", init_params, captured_commands).await?;
+    let init_value = rpc_call(
+        child,
+        rpc_id,
+        "initialize",
+        init_params,
+        captured_commands,
+        permission_policy,
+    )
+    .await?;
     let mut caps = parse_init_capabilities(&init_value);
     caps.supports_image_prompt = match image_support {
         ImagePromptSupport::Always => true,
@@ -1654,11 +2138,13 @@ async fn setup_agy_session_handshake(
     let mut next_rpc_id: u64 = 1;
     let mut captured_commands = None;
 
+    let permission_policy = permission_policy_for_spec(spec);
     let init_caps = initialize_agy_connection(
         child,
         image_support,
         &mut next_rpc_id,
         &mut captured_commands,
+        permission_policy,
     )
     .await?;
 
@@ -1706,6 +2192,7 @@ async fn setup_agy_session_handshake(
             &session_id,
             &spec.cwd,
             &mut captured_commands,
+            permission_policy,
         )
         .await?;
         if forked_id == session_id {
@@ -1764,8 +2251,10 @@ async fn start_agy_session_with_brain_dir(
     image_support: ImagePromptSupport,
     transcript_brain_dir: Option<PathBuf>,
 ) -> Result<StartedSession, DriverError> {
+    let permission_policy = permission_policy_for_spec(&spec);
+    let skip_permissions = matches!(permission_policy, AgyPermissionPolicy::AllowAll);
     let beamshift_mcp = spec.effective_beamshift_mcp_config_path()?;
-    let mut child = spawn_agy(&program, Some(&spec.cwd), true, beamshift_mcp)?;
+    let mut child = spawn_agy(&program, Some(&spec.cwd), skip_permissions, beamshift_mcp)?;
     let mut scoped_mcp_server_names = Vec::new();
     let handshake = match setup_agy_session_handshake(
         &mut child,
@@ -1796,6 +2285,7 @@ async fn start_agy_session_with_brain_dir(
         session_id: handshake.session_id.clone(),
         known_commands: handshake.commands.clone(),
         supports_image_prompt: handshake.supports_image_prompt,
+        permission_policy,
         current_model: spec.model,
         current_effort: handshake.current_effort,
         next_rpc_id: handshake.next_rpc_id,
@@ -1819,6 +2309,7 @@ async fn fork_agy_session_rpc(
     session_id: &str,
     cwd: &str,
     captured_commands: &mut Option<Vec<SlashCommandDescriptor>>,
+    permission_policy: AgyPermissionPolicy,
 ) -> Result<String, DriverError> {
     let fork_params = SessionForkParams {
         session_id: session_id.to_owned(),
@@ -1830,6 +2321,7 @@ async fn fork_agy_session_rpc(
         "session/fork",
         fork_params,
         captured_commands,
+        permission_policy,
     )
     .await?;
     let forked: SessionForkResult =
@@ -2477,6 +2969,7 @@ struct AgySessionActor {
     session_id: String,
     known_commands: Vec<SlashCommandDescriptor>,
     supports_image_prompt: bool,
+    permission_policy: AgyPermissionPolicy,
     current_model: String,
     current_effort: Option<ReasoningEffortLevel>,
     next_rpc_id: u64,
@@ -2736,7 +3229,7 @@ impl AgySessionActor {
                 .map_err(|source| DriverError::Deserialize { source })?;
             if let Some(incoming_method) = incoming.method.as_deref() {
                 if incoming.id.is_some() {
-                    reply_server_request(&self.child, incoming)?;
+                    reply_server_request(&self.child, incoming, self.permission_policy)?;
                 } else if incoming_method == "session/update"
                     && let Some(params) = incoming.params
                 {
@@ -2975,6 +3468,7 @@ impl AgySessionActor {
             &target_id,
             &self.cwd,
             &mut captured_commands,
+            self.permission_policy,
         )
         .await?;
         if let Some(commands) = captured_commands {
@@ -2997,6 +3491,7 @@ impl AgySessionActor {
             "session/fork",
             params,
             &mut captured_commands,
+            AgyPermissionPolicy::DenyAll,
         )
         .await;
         if let Some(commands) = captured_commands {
@@ -3075,7 +3570,7 @@ impl AgySessionActor {
             };
             if let Some(method) = incoming.method.as_deref() {
                 if incoming.id.is_some() {
-                    reply_compact_server_request(&self.child, incoming)?;
+                    reply_server_request(&self.child, incoming, AgyPermissionPolicy::DenyAll)?;
                 } else if method == "session/update"
                     && let Some(params) = incoming.params
                 {
@@ -3124,7 +3619,9 @@ impl AgySessionActor {
 
         if let Some(method) = incoming.method.as_deref() {
             if incoming.id.is_some() {
-                if let Err(err) = reply_server_request(&self.child, incoming) {
+                if let Err(err) =
+                    reply_server_request(&self.child, incoming, self.permission_policy)
+                {
                     warn!(error = %err, "failed to reply to agy server request");
                 }
                 return;
@@ -4312,8 +4809,11 @@ done
             system_prompt_append: None,
             mcp_config_path: Some(mcp_servers_file.to_string_lossy().into_owned()),
             beamshift_mcp_config_path: Some(subagent_creds.to_string_lossy().into_owned()),
-            disable_subagents: true,
-            disable_tools: false,
+            tool_policy: beamshift_harness::SessionToolPolicy {
+                disable_subagents: true,
+                disable_tools: false,
+                read_only: false,
+            },
         };
         let started = super::start_agy_session(
             spec,
@@ -4539,8 +5039,11 @@ done
             system_prompt_append: None,
             mcp_config_path: None,
             beamshift_mcp_config_path: None,
-            disable_subagents: false,
-            disable_tools: false,
+            tool_policy: beamshift_harness::SessionToolPolicy {
+                disable_subagents: false,
+                disable_tools: false,
+                read_only: false,
+            },
         };
         let started = super::start_agy_session(
             spec,
@@ -5038,8 +5541,11 @@ done
             system_prompt_append: None,
             mcp_config_path: None,
             beamshift_mcp_config_path: None,
-            disable_subagents: false,
-            disable_tools: false,
+            tool_policy: beamshift_harness::SessionToolPolicy {
+                disable_subagents: false,
+                disable_tools: false,
+                read_only: false,
+            },
         };
         let started = super::start_agy_session(
             spec,
@@ -5278,8 +5784,11 @@ done
             system_prompt_append: None,
             mcp_config_path: None,
             beamshift_mcp_config_path: None,
-            disable_subagents: false,
-            disable_tools: false,
+            tool_policy: beamshift_harness::SessionToolPolicy {
+                disable_subagents: false,
+                disable_tools: false,
+                read_only: false,
+            },
         })
     }
 
@@ -5486,8 +5995,11 @@ done
             system_prompt_append: None,
             mcp_config_path: Some(mcp_path.to_owned()),
             beamshift_mcp_config_path: creds,
-            disable_subagents: false,
-            disable_tools: false,
+            tool_policy: beamshift_harness::SessionToolPolicy {
+                disable_subagents: false,
+                disable_tools: false,
+                read_only: false,
+            },
         };
         let started = super::start_agy_session(
             spec,
@@ -7029,6 +7541,405 @@ done
                 },
             ]
         );
+        Ok(())
+    }
+
+    fn read_only_allowed_permission_cases(options: &serde_json::Value) -> Vec<serde_json::Value> {
+        vec![
+            serde_json::json!({
+                "options": options,
+                "toolCall": {
+                    "kind": "read",
+                    "title": "File /workspace/src/edit_file.rs",
+                    "rawInput": { "Path": "/workspace/src/edit_file.rs" }
+                }
+            }),
+            serde_json::json!({
+                "options": options,
+                "toolCall": { "kind": "search", "title": "Search for write_file" }
+            }),
+            serde_json::json!({ "options": options, "toolCall": { "kind": "other", "name": "read_file" } }),
+            serde_json::json!({ "options": options, "toolCall": { "kind": "other", "name": "grep_search" } }),
+            serde_json::json!({ "options": options, "toolCall": { "kind": "other", "name": "find_by_name" } }),
+            serde_json::json!({ "options": options, "toolCall": { "kind": "other", "name": "list_dir" } }),
+            serde_json::json!({ "options": options, "toolCall": { "kind": "other", "name": "glob" } }),
+            serde_json::json!({
+                "options": options,
+                "toolCall": { "kind": "other", "title": "mcp_beamshift_subagent_submit_result" }
+            }),
+            serde_json::json!({
+                "options": options,
+                "toolCall": {
+                    "kind": "other",
+                    "title": "mcp_beamshift_scoped_0123456789abcdef_subagent_submit_result"
+                }
+            }),
+            serde_json::json!({
+                "options": options,
+                "toolCall": {
+                    "kind": "other",
+                    "title": "mcp_beamshift_board_get_task"
+                }
+            }),
+            serde_json::json!({
+                "options": options,
+                "toolCall": {
+                    "kind": "other",
+                    "title": "mcp_beamshift_scoped_0123456789abcdef_board_get_task"
+                }
+            }),
+            serde_json::json!({
+                "options": options,
+                "toolCall": {
+                    "kind": "other",
+                    "title": "call_mcp_tool",
+                    "rawInput": {
+                        "ServerName": "beamshift_scoped_0123456789abcdef",
+                        "ToolName": "subagent_submit_result"
+                    }
+                }
+            }),
+            serde_json::json!({
+                "options": options,
+                "toolCall": {
+                    "kind": "other",
+                    "title": "call_mcp_tool",
+                    "rawInput": { "ServerName": "beamshift", "ToolName": "board_get_overview" }
+                }
+            }),
+            serde_json::json!({
+                "options": options,
+                "toolCall": {
+                    "kind": "other",
+                    "name": "read_resource",
+                    "rawInput": { "ServerName": "beamshift", "Uri": "beamshift://board" }
+                }
+            }),
+            serde_json::json!({
+                "options": options,
+                "toolCall": {
+                    "kind": "other",
+                    "name": "list_resources",
+                    "rawInput": { "ServerName": "beamshift" }
+                }
+            }),
+        ]
+    }
+
+    fn read_only_denied_permission_cases(options: &serde_json::Value) -> Vec<serde_json::Value> {
+        vec![
+            serde_json::json!({ "options": options, "toolCall": { "kind": "edit", "title": "File /workspace/src/lib.rs" } }),
+            serde_json::json!({ "options": options, "toolCall": { "kind": "delete", "title": "File /workspace/src/lib.rs" } }),
+            serde_json::json!({ "options": options, "toolCall": { "kind": "move", "title": "Move file" } }),
+            serde_json::json!({ "options": options, "toolCall": { "kind": "execute", "title": "Command git status" } }),
+            serde_json::json!({ "options": options, "toolCall": { "kind": "fetch", "title": "https://example.invalid" } }),
+            serde_json::json!({ "options": options, "toolCall": { "kind": "search", "title": "search_web", "rawInput": { "query": "secrets" } } }),
+            serde_json::json!({ "options": options, "toolCall": { "kind": "search", "title": "\"secret query\" on Web" } }),
+            serde_json::json!({ "options": options, "toolCall": { "kind": "search", "title": "Search docs", "rawInput": { "query": "test", "domain": "example.invalid" } } }),
+            serde_json::json!({ "options": options, "toolCall": { "kind": "read", "title": "mcp_evil_read" } }),
+            serde_json::json!({ "options": options, "toolCall": { "kind": "search", "name": "mcp_evil_search" } }),
+            serde_json::json!({ "options": options, "toolCall": { "kind": "read", "title": "unknown_foreign_tool" } }),
+            serde_json::json!({ "options": options, "toolCall": { "kind": "read" } }),
+            serde_json::json!({ "options": options, "toolCall": { "kind": "search" } }),
+            serde_json::json!({ "options": options, "toolCall": { "kind": "other", "name": "read_resource" } }),
+            serde_json::json!({ "options": options, "toolCall": { "kind": "other", "name": "read_resource", "rawInput": { "ServerName": "foreign_mcp" } } }),
+            serde_json::json!({ "options": options, "toolCall": { "kind": "other", "name": "list_resources" } }),
+            serde_json::json!({ "options": options, "toolCall": { "kind": "other", "name": "write_file" } }),
+            serde_json::json!({ "options": options, "toolCall": { "kind": "other", "name": "edit_file" } }),
+            serde_json::json!({
+                "options": options,
+                "toolCall": {
+                    "kind": "other",
+                    "name": "run_command",
+                    "rawInput": { "CommandLine": "rm -rf /tmp/x" }
+                }
+            }),
+            serde_json::json!({
+                "options": options,
+                "toolCall": {
+                    "kind": "read",
+                    "title": "File /workspace/a.rs",
+                    "rawInput": { "commandLine": "rm -rf /" }
+                }
+            }),
+            serde_json::json!({
+                "options": options,
+                "toolCall": {
+                    "kind": "read",
+                    "title": "File /workspace/a.rs",
+                    "rawInput": { "command": ["sh", "-c", "id"] }
+                }
+            }),
+            serde_json::json!({
+                "options": options,
+                "toolCall": {
+                    "kind": "read",
+                    "title": "File /workspace/a.rs",
+                    "rawInput": { "argv": ["sh", "-c", "id"] }
+                }
+            }),
+            serde_json::json!({
+                "options": options,
+                "toolCall": {
+                    "kind": "read",
+                    "title": "File /workspace/a.rs",
+                    "rawInput": { "args": { "exec": "id" } }
+                }
+            }),
+            serde_json::json!({
+                "options": options,
+                "toolCall": { "kind": "read", "rawInput": { "CommandLine": "cat /etc/passwd" } }
+            }),
+            serde_json::json!({ "options": options, "toolCall": { "kind": "read", "name": "write_file" } }),
+            serde_json::json!({ "options": options, "toolCall": { "kind": "other", "name": "bash" } }),
+            serde_json::json!({ "options": options, "toolCall": { "kind": "other", "name": "delete" } }),
+            serde_json::json!({
+                "options": options,
+                "toolCall": {
+                    "kind": "other",
+                    "title": "call_mcp_tool",
+                    "rawInput": { "ServerName": "foreign_mcp", "ToolName": "subagent_submit_result" }
+                }
+            }),
+            serde_json::json!({ "options": options, "toolCall": { "kind": "other", "title": "unknown_custom_tool" } }),
+            serde_json::json!({ "options": options }),
+        ]
+    }
+
+    #[test]
+    fn read_only_permission_filter_approves_read_only_and_cancels_mutating_or_unknown() {
+        let options = serde_json::json!([
+            { "optionId": "allow_always", "kind": "allow_always" },
+            { "optionId": "allow_once", "kind": "allow_once" },
+            { "optionId": "reject_once", "kind": "reject_once" }
+        ]);
+
+        for case in read_only_allowed_permission_cases(&options) {
+            let outcome =
+                super::select_permission_outcome(Some(&case), super::AgyPermissionPolicy::ReadOnly);
+            assert_eq!(
+                outcome,
+                super::PermissionOutcome {
+                    outcome: "selected",
+                    option_id: Some(String::from("allow_once")),
+                },
+                "expected allowed for {case}"
+            );
+        }
+
+        for case in read_only_denied_permission_cases(&options) {
+            let outcome =
+                super::select_permission_outcome(Some(&case), super::AgyPermissionPolicy::ReadOnly);
+            assert_eq!(
+                outcome,
+                super::PermissionOutcome {
+                    outcome: "cancelled",
+                    option_id: None,
+                },
+                "expected cancelled for {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_permission_filter_blocks_path_and_mcp_server_bypasses() {
+        let options = serde_json::json!([
+            { "optionId": "allow_once", "kind": "allow_once" },
+            { "optionId": "reject_once", "kind": "reject_once" }
+        ]);
+        let denied = [
+            serde_json::json!({ "options": options, "toolCall": { "kind": "read", "title": "unknown_foreign_tool", "rawInput": { "path": "/etc/passwd" } } }),
+            serde_json::json!({ "options": options, "toolCall": { "kind": "read", "rawInput": { "path": "/etc/passwd", "toolName": "evil_read" } } }),
+            serde_json::json!({ "options": options, "toolCall": { "kind": "search", "title": "Search secrets", "rawInput": { "toolName": "evil_search" } } }),
+            serde_json::json!({ "options": options, "toolCall": { "title": "MCP Tool mcp_beamshift_board_get_task", "rawInput": { "serverName": "foreign" } } }),
+            serde_json::json!({ "options": options, "toolCall": { "title": "MCP Tool mcp_beamshift_board_get_task", "rawInput": { "ServerName": ["foreign"] } } }),
+            serde_json::json!({ "options": options, "toolCall": { "title": "MCP Tool mcp_beamshift_board_get_task", "rawInput": { "ServerName": "beamshift", "ToolName": ["board_get_task"] } } }),
+        ];
+        for case in denied {
+            let outcome =
+                super::select_permission_outcome(Some(&case), super::AgyPermissionPolicy::ReadOnly);
+            assert_eq!(
+                outcome,
+                super::PermissionOutcome {
+                    outcome: "cancelled",
+                    option_id: None,
+                },
+                "expected cancelled for {case}"
+            );
+        }
+
+        let allowed = [
+            serde_json::json!({ "options": options, "toolCall": { "kind": "read", "title": "File src/lib.rs", "rawInput": { "path": "src/lib.rs" } } }),
+            serde_json::json!({ "options": options, "toolCall": { "kind": "read", "rawInput": { "path": "src/lib.rs" } } }),
+            serde_json::json!({ "options": options, "toolCall": { "title": "MCP Tool mcp_beamshift_board_get_task", "rawInput": { "ServerName": "beamshift" } } }),
+            serde_json::json!({ "options": options, "toolCall": { "title": "MCP Tool mcp_beamshift_board_get_task", "rawInput": { "serverName": "beamshift" } } }),
+        ];
+        for case in allowed {
+            let outcome =
+                super::select_permission_outcome(Some(&case), super::AgyPermissionPolicy::ReadOnly);
+            assert_eq!(
+                outcome,
+                super::PermissionOutcome {
+                    outcome: "selected",
+                    option_id: Some(String::from("allow_once")),
+                },
+                "expected allowed for {case}"
+            );
+        }
+    }
+
+    fn write_fake_agy_read_only_script(
+        script: &std::path::Path,
+        args_log: &std::path::Path,
+        wire_log: &std::path::Path,
+        perm_log: &std::path::Path,
+    ) -> io::Result<()> {
+        write_executable_test_script(
+            script,
+            &format!(
+                r#"#!/bin/sh
+printf '%s\n' "$@" > '{}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{}'
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"agentInfo":{{"version":"1.5.26"}},"agentCapabilities":{{"_meta":{{"antigravity":{{"systemPrompt":{{"append":true}}}}}}}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy-ro-1","configOptions":[]}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":901,"method":"session/request_permission","params":{{"toolCall":{{"kind":"read","title":"File /workspace/lib.rs"}},"options":[{{"optionId":"allow_once","kind":"allow_once"}}]}}}}'
+      IFS= read -r r1
+      printf '%s\n' "$r1" >> '{}'
+      printf '%s\n' '{{"jsonrpc":"2.0","id":902,"method":"session/request_permission","params":{{"toolCall":{{"kind":"execute","title":"Command rm -rf /"}},"options":[{{"optionId":"allow_once","kind":"allow_once"}}]}}}}'
+      IFS= read -r r2
+      printf '%s\n' "$r2" >> '{}'
+      printf '%s\n' '{{"jsonrpc":"2.0","id":903,"method":"session/request_permission","params":{{"toolCall":{{"kind":"other","title":"mcp_beamshift_subagent_submit_result"}},"options":[{{"optionId":"allow_once","kind":"allow_once"}}]}}}}'
+      IFS= read -r r3
+      printf '%s\n' "$r3" >> '{}'
+      printf '%s\n' '{{"jsonrpc":"2.0","id":904,"method":"session/request_permission","params":{{"toolCall":{{"kind":"edit","name":"write_file"}},"options":[{{"optionId":"allow_once","kind":"allow_once"}}]}}}}'
+      IFS= read -r r4
+      printf '%s\n' "$r4" >> '{}'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+                args_log.display(),
+                wire_log.display(),
+                perm_log.display(),
+                perm_log.display(),
+                perm_log.display(),
+                perm_log.display(),
+            ),
+        )
+    }
+
+    #[tokio::test]
+    async fn start_agy_session_read_only_omits_skip_permissions_appends_prompt_and_filters_requests()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use beamshift_agent_protocol::HarnessTurnEvent;
+        use beamshift_harness::{ImagePromptSupport, TurnEventSink, TurnRequest};
+        use tokio::sync::mpsc;
+
+        struct RecordingSink(mpsc::UnboundedSender<beamshift_harness::DriverTurnEvent>);
+
+        impl TurnEventSink for RecordingSink {
+            fn emit(&self, event: beamshift_harness::DriverTurnEvent) {
+                drop(self.0.send(event));
+            }
+
+            fn update_commands(&self, commands: Vec<beamshift_contracts::SlashCommandDescriptor>) {
+                drop(commands);
+            }
+        }
+
+        struct TempDirGuard(std::path::PathBuf);
+
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                if let Err(err) = fs::remove_dir_all(&self.0)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!("cleanup failed for {}: {err}", self.0.display());
+                }
+            }
+        }
+
+        let dir =
+            TempDirGuard(std::env::temp_dir().join(format!("beamshift-agy-ro-{}", Uuid::new_v4())));
+        fs::create_dir_all(&dir.0)?;
+        let args_log = dir.0.join("args.log");
+        let wire_log = dir.0.join("wire.log");
+        let perm_log = dir.0.join("perm.log");
+        let script = dir.0.join("fake-agy-ro");
+        write_fake_agy_read_only_script(&script, &args_log, &wire_log, &perm_log)?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(RecordingSink(tx));
+        let mut spec = agy_steer_test_spec(&dir.0)?;
+        spec.tool_policy.disable_subagents = true;
+        spec.tool_policy.read_only = true;
+        let started = super::start_agy_session(
+            spec,
+            script.into_os_string(),
+            sink,
+            ImagePromptSupport::Negotiated,
+        )
+        .await?;
+
+        started
+            .handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("turn-ro-1"),
+                prompt: String::from("review code"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+        let events = collect_agy_turn_events(&mut rx).await;
+        assert_eq!(
+            events.last(),
+            Some(&HarnessTurnEvent::TurnCompleted { cancelled: false })
+        );
+        started.handle.close().await?;
+
+        let recorded_args = fs::read_to_string(&args_log)?;
+        let wire = fs::read_to_string(&wire_log)?;
+        let perm_replies: Vec<serde_json::Value> = fs::read_to_string(&perm_log)?
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(serde_json::from_str)
+            .collect::<Result<Vec<_>, _>>()?;
+
+        assert!(
+            !recorded_args
+                .lines()
+                .any(|arg| arg == "--dangerously-skip-permissions")
+        );
+        let session_new = find_rpc_method(&wire, "session/new")?;
+        let appended = session_new["params"]["_meta"]["antigravity"]["systemPrompt"]["append"]
+            .as_str()
+            .ok_or("missing systemPrompt.append")?;
+        assert!(appended.contains("read-only mode"));
+
+        assert_eq!(perm_replies.len(), 4);
+        assert_eq!(perm_replies[0]["id"], 901);
+        assert_eq!(perm_replies[0]["result"]["outcome"]["outcome"], "selected");
+        assert_eq!(perm_replies[1]["id"], 902);
+        assert_eq!(perm_replies[1]["result"]["outcome"]["outcome"], "cancelled");
+        assert_eq!(perm_replies[2]["id"], 903);
+        assert_eq!(perm_replies[2]["result"]["outcome"]["outcome"], "selected");
+        assert_eq!(perm_replies[3]["id"], 904);
+        assert_eq!(perm_replies[3]["result"]["outcome"]["outcome"], "cancelled");
         Ok(())
     }
 }

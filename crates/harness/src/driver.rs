@@ -216,13 +216,12 @@ pub struct SessionStartSpec {
     pub system_prompt_append: Option<String>,
     pub mcp_config_path: Option<String>,
     pub beamshift_mcp_config_path: Option<String>,
-    pub disable_subagents: bool,
-    pub disable_tools: bool,
+    pub tool_policy: crate::SessionToolPolicy,
 }
 
 impl SessionStartSpec {
     pub fn effective_beamshift_mcp_config_path(&self) -> Result<Option<&str>, DriverError> {
-        if self.disable_tools {
+        if self.tool_policy.disable_tools {
             Ok(None)
         } else {
             validate_beamshift_mcp_config_path(self.beamshift_mcp_config_path.as_deref())

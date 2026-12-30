@@ -6,7 +6,20 @@ use beamshift_core::subagent::SubagentStatus;
 use beamshift_skills::{SkillAction, SkillRole};
 use serde_json::{Value, json};
 
+use crate::mcp_tools::BoardTool;
 use crate::mcp_tools::media::MAX_MCP_TEXT_BYTES;
+
+const fn subagent_role_summary(role: SkillRole) -> &'static str {
+    match role {
+        SkillRole::Implementer => "scoped coding",
+        SkillRole::QuickMechanical => "small targeted edits",
+        SkillRole::Designer => "UI/visual drafts",
+        SkillRole::Copywriter => "product/marketing copy",
+        SkillRole::Reviewer => "strict read-only audit/review",
+        SkillRole::Scratch => "general research/analysis",
+        SkillRole::Coding | SkillRole::ProjectManager => "general task",
+    }
+}
 
 pub(in crate::mcp_tools) fn schema_subagent_list_models() -> Value {
     json!({
@@ -30,6 +43,14 @@ pub(in crate::mcp_tools) fn schema_subagent_spawn() -> Value {
         .iter()
         .map(|role| role.as_str())
         .collect();
+    let role_summaries = SkillRole::SUBAGENT_ROLES
+        .iter()
+        .map(|role| format!("{} ({})", role.as_str(), subagent_role_summary(*role)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let role_list = skill_roles.join(", ");
+    let reviewer_role = SkillRole::Reviewer.as_str();
+    let list_models_tool = BoardTool::SubagentListModels.as_str();
     let actions: Vec<&str> = SkillAction::ALL
         .iter()
         .map(|action| action.as_str())
@@ -40,12 +61,12 @@ pub(in crate::mcp_tools) fn schema_subagent_spawn() -> Value {
         "properties": {
             "role": {
                 "type": "string",
-                "description": "Short descriptive role for the subagent (e.g. researcher, reviewer, drafter)."
+                "description": format!("Short descriptive role for the subagent. Built-in predefined roles: {role_summaries}.")
             },
             "skill_role": {
                 "type": "string",
                 "enum": skill_roles,
-                "description": "Optional explicit built-in guidance role controlling which automatic Beamshift guidance is injected."
+                "description": format!("Optional explicit built-in guidance role ({role_list}) controlling injected Beamshift guidance, default model-role routing, and read-only enforcement for {reviewer_role}.")
             },
             "actions": {
                 "type": "array",
@@ -58,7 +79,7 @@ pub(in crate::mcp_tools) fn schema_subagent_spawn() -> Value {
             },
             "model": {
                 "type": "string",
-                "description": "Optional canonical model slug from subagent_list_models. Defaults to the parent conversation model."
+                "description": format!("Optional canonical model slug from {list_models_tool}. When omitted, predefined roles automatically route through their configured Settings → Models → Role defaults preference chain (with strict unrecoverable-only fallback), falling back to the parent conversation model when unconfigured.")
             },
             "reasoning_effort": {
                 "type": "string",

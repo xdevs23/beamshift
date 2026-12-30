@@ -54,7 +54,7 @@ use crate::manager_vm::ManagerVmLeaseError;
 use crate::model_identity::ModelAliasIndex;
 use crate::model_roles::{
     ResolvedRoleTarget, RoleResolutionContext, RoleSkipReason, execute_role_chain,
-    is_model_permitted_by_curation, resolve_role_chain,
+    filter_disabled_canonical_models, is_model_permitted_by_curation, resolve_role_chain,
 };
 
 pub use deriver::AgentdTitleDeriver;
@@ -715,8 +715,13 @@ impl TitleGenerator {
                 .map_err(TitleDeriveError::Store)?;
             let catalog_data =
                 load_catalog_curation_data(&store).map_err(TitleDeriveError::Store)?;
-            let allowed_models =
-                filter_allowed_models(&harnesses, catalog_data.effective, &allowed);
+            let aliases = ModelAliasIndex::load(&store).map_err(TitleDeriveError::Store)?;
+            let allowed_models = filter_disabled_canonical_models(
+                &harnesses,
+                filter_allowed_models(&harnesses, catalog_data.effective, &allowed),
+                &catalog_data.curation,
+                &aliases,
+            );
             let role_entries = store
                 .get_model_role_default(ModelRole::TitleGeneration)
                 .map_err(TitleDeriveError::Store)?;
@@ -744,6 +749,7 @@ impl TitleGenerator {
                     allowed: &allowed,
                     allowed_models: &allowed_models,
                     discovered_models: &catalog_data.discovered,
+                    aliases: &aliases,
                     curation: &catalog_data.curation,
                 };
                 let targets = match resolve_derivation_targets(
@@ -1061,8 +1067,13 @@ impl TitleGenerator {
                 .map_err(TitleRegenerateError::Store)?;
             let catalog_data =
                 load_catalog_curation_data(&store).map_err(TitleRegenerateError::Store)?;
-            let allowed_models =
-                filter_allowed_models(&harnesses, catalog_data.effective, &allowed);
+            let aliases = ModelAliasIndex::load(&store).map_err(TitleRegenerateError::Store)?;
+            let allowed_models = filter_disabled_canonical_models(
+                &harnesses,
+                filter_allowed_models(&harnesses, catalog_data.effective, &allowed),
+                &catalog_data.curation,
+                &aliases,
+            );
             let role_entries = store
                 .get_model_role_default(ModelRole::TitleGeneration)
                 .map_err(TitleRegenerateError::Store)?;
@@ -1071,6 +1082,7 @@ impl TitleGenerator {
                 allowed: &allowed,
                 allowed_models: &allowed_models,
                 discovered_models: &catalog_data.discovered,
+                aliases: &aliases,
                 curation: &catalog_data.curation,
             };
             let targets = resolve_derivation_targets(
@@ -1114,6 +1126,7 @@ struct TitleCatalogContext<'a> {
     allowed: &'a [HarnessId],
     allowed_models: &'a [CatalogModel],
     discovered_models: &'a [CatalogModel],
+    aliases: &'a ModelAliasIndex,
     curation: &'a ModelCurationConfig,
 }
 
@@ -1207,12 +1220,11 @@ fn resolve_derivation_targets(
         && !entries.is_empty()
     {
         let conv_target = resolve_conversation_title_target(store, catalog, conv_id, blocks)?;
-        let aliases = ModelAliasIndex::load(store).map_err(TitleRegenerateError::Store)?;
         let role_ctx = RoleResolutionContext {
             harnesses: catalog.harnesses,
             allowed: catalog.allowed,
             allowed_models: catalog.allowed_models,
-            aliases: &aliases,
+            aliases: catalog.aliases,
             curation: catalog.curation,
         };
         let chain = resolve_role_chain(
@@ -1265,8 +1277,14 @@ fn resolve_default_conversation_title_target(
     if let Some(active) = active_conversation_config(blocks) {
         ensure_manager_harness_allowed(harnesses, allowed, &active.harness)
             .map_err(map_service_error)?;
-        if is_model_permitted_by_curation(allowed_models, curation, &active.harness, &active.model)
-        {
+        if is_model_permitted_by_curation(
+            harnesses,
+            allowed_models,
+            curation,
+            catalog.aliases,
+            &active.harness,
+            &active.model,
+        ) {
             let effort =
                 effort_for_title_model_core(allowed_models, &active.harness, &active.model);
             return Ok(ResolvedRoleTarget {

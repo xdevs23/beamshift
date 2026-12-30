@@ -97,8 +97,7 @@ pub(crate) fn session_spec_from_protocol(
         system_prompt_append,
         mcp_config_path,
         beamshift_mcp_config_path,
-        disable_subagents,
-        disable_tools,
+        tool_policy,
     } = spec;
     let trimmed_vm_prompt = guest_vm_prompt.map(str::trim).filter(|s| !s.is_empty());
     let system_prompt_append = match (trimmed_vm_prompt, system_prompt_append) {
@@ -119,8 +118,11 @@ pub(crate) fn session_spec_from_protocol(
         system_prompt_append,
         mcp_config_path,
         beamshift_mcp_config_path,
-        disable_subagents,
-        disable_tools,
+        tool_policy: beamshift_harness::SessionToolPolicy {
+            disable_subagents: tool_policy.disable_subagents,
+            disable_tools: tool_policy.disable_tools,
+            read_only: tool_policy.read_only,
+        },
     }
 }
 
@@ -1028,7 +1030,7 @@ async fn prepare_ephemeral_scratch_for_session(
     relay: &OutboundRelay,
     session: &mut ActiveSessionState,
 ) -> bool {
-    if !start_spec.disable_tools {
+    if !start_spec.tool_policy.disable_tools {
         return true;
     }
     let Some(scratch_root) = ephemeral_scratch_root(&start_spec.cwd)
@@ -1084,7 +1086,7 @@ async fn handle_start_session(
         );
         return;
     };
-    let guest_vm_prompt = if !spec.disable_tools
+    let guest_vm_prompt = if !spec.tool_policy.disable_tools
         && !driver
             .descriptor()
             .capabilities
@@ -1139,12 +1141,20 @@ async fn handle_start_session(
             if let Some(scratch_root) = session.ephemeral_scratch_dir.take() {
                 cleanup_ephemeral_scratch_dir(&scratch_root).await;
             }
-            relay.emit_command_error(
-                request_id,
-                AgentErrorCode::SessionStartFailed,
-                err.to_string(),
-            );
+            relay.emit_command_error(request_id, start_session_error_code(&err), err.to_string());
         }
+    }
+}
+
+const fn start_session_error_code(err: &DriverError) -> AgentErrorCode {
+    match err {
+        DriverError::SpawnFailed {
+            cwd_missing: true, ..
+        } => AgentErrorCode::SessionStartFailed,
+        other => match other.error_code() {
+            AgentErrorCode::Internal => AgentErrorCode::SessionStartFailed,
+            code => code,
+        },
     }
 }
 
@@ -1319,4 +1329,58 @@ async fn handle_close_session(
         request_id,
         session_key: session_key.clone(),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::path::PathBuf;
+
+    use beamshift_agent_protocol::AgentErrorCode;
+    use beamshift_harness::DriverError;
+
+    use super::start_session_error_code;
+
+    #[test]
+    fn start_session_error_code_preserves_harness_unavailable_unless_cwd_missing() {
+        let missing_binary = DriverError::SpawnFailed {
+            program: "claude",
+            resolved_program: PathBuf::from("claude"),
+            cwd: Some(PathBuf::from("/workspace")),
+            cwd_missing: false,
+            source: io::Error::new(io::ErrorKind::NotFound, "binary missing"),
+        };
+        assert_eq!(
+            start_session_error_code(&missing_binary),
+            AgentErrorCode::HarnessUnavailable
+        );
+
+        let missing_cwd = DriverError::SpawnFailed {
+            program: "claude",
+            resolved_program: PathBuf::from("claude"),
+            cwd: Some(PathBuf::from("/missing")),
+            cwd_missing: true,
+            source: io::Error::new(io::ErrorKind::NotFound, "cwd missing"),
+        };
+        assert_eq!(
+            start_session_error_code(&missing_cwd),
+            AgentErrorCode::SessionStartFailed
+        );
+
+        let invalid_config = DriverError::InvalidConfiguration {
+            message: String::from("blank mcp path"),
+        };
+        assert_eq!(
+            start_session_error_code(&invalid_config),
+            AgentErrorCode::InvalidRequest
+        );
+
+        let protocol_err = DriverError::Protocol {
+            message: String::from("rate limit exceeded"),
+        };
+        assert_eq!(
+            start_session_error_code(&protocol_err),
+            AgentErrorCode::SessionStartFailed
+        );
+    }
 }

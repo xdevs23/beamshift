@@ -969,8 +969,11 @@ mod tests {
             system_prompt_append: Some(String::from("extra")),
             mcp_config_path: Some(String::from("/etc/mcp.json")),
             beamshift_mcp_config_path: Some(String::from("/run/subagent-7.json")),
-            disable_subagents: true,
-            disable_tools: true,
+            tool_policy: beamshift_agent_protocol::ProtocolToolPolicy {
+                disable_subagents: true,
+                disable_tools: true,
+                read_only: true,
+            },
         };
         let mapped = session_spec_from_protocol(spec, None);
         assert_eq!(mapped.harness, pi);
@@ -986,8 +989,9 @@ mod tests {
             mapped.beamshift_mcp_config_path.as_deref(),
             Some("/run/subagent-7.json")
         );
-        assert!(mapped.disable_subagents);
-        assert!(mapped.disable_tools);
+        assert!(mapped.tool_policy.disable_subagents);
+        assert!(mapped.tool_policy.disable_tools);
+        assert!(mapped.tool_policy.read_only);
         Ok(())
     }
 
@@ -1020,8 +1024,11 @@ mod tests {
                 system_prompt_append: append.map(str::to_owned),
                 mcp_config_path: None,
                 beamshift_mcp_config_path: None,
-                disable_subagents: false,
-                disable_tools,
+                tool_policy: beamshift_agent_protocol::ProtocolToolPolicy {
+                    disable_subagents: false,
+                    disable_tools,
+                    read_only: false,
+                },
             })
         };
 

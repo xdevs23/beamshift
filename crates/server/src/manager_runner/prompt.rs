@@ -447,9 +447,50 @@ fn resolve_coding_vm_launch_mode(
     }
 }
 
+const SUBAGENT_MANAGEMENT_TOOLS: &[BoardTool] = &[
+    BoardTool::SubagentListModels,
+    BoardTool::SubagentSpawn,
+    BoardTool::SubagentSendMessage,
+    BoardTool::SubagentStop,
+    BoardTool::SubagentList,
+    BoardTool::SubagentGetResult,
+];
+
+fn format_backticked_list(items: impl IntoIterator<Item = &'static str>) -> String {
+    let quoted: Vec<String> = items.into_iter().map(|item| format!("`{item}`")).collect();
+    match quoted.as_slice() {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first, second] => format!("{first} and {second}"),
+        [head @ .., last] => format!("{}, and {last}", head.join(", ")),
+    }
+}
+
+fn subagent_tool_list() -> String {
+    format_backticked_list(
+        SUBAGENT_MANAGEMENT_TOOLS
+            .iter()
+            .copied()
+            .map(BoardTool::as_str),
+    )
+}
+
+fn predefined_subagent_role_list() -> String {
+    format_backticked_list(
+        beamshift_skills::SkillRole::SUBAGENT_ROLES
+            .iter()
+            .copied()
+            .map(beamshift_skills::SkillRole::as_str),
+    )
+}
+
 pub(super) fn coding_system_prompt(project_dir: &str, attachments_dir: &str) -> String {
+    let subagent_tools = subagent_tool_list();
+    let predefined_roles = predefined_subagent_role_list();
+    let reviewer_role = beamshift_skills::SkillRole::Reviewer.as_str();
+    let code_review_tool = BoardTool::CodeReview.as_str();
     format!(
-        "Your read-write project working directory is `{project_dir}`. User-uploaded attachments for this session are stored in `{attachments_dir}`. To delegate work to subagents, use the Beamshift subagent MCP tools (`subagent_list_models`, `subagent_spawn`, `subagent_send_message`, `subagent_stop`, `subagent_list`, and `subagent_get_result`) rather than native harness subagents or workflows; after spawning subagents, end your turn instead of polling and Beamshift will wake this conversation automatically when subagent results arrive."
+        "Your read-write project working directory is `{project_dir}`. User-uploaded attachments for this session are stored in `{attachments_dir}`. To delegate work to subagents, use the Beamshift subagent MCP tools ({subagent_tools}) rather than native harness subagents or workflows; predefined roles ({predefined_roles}) inject matching guidance, route through configured model role defaults when `model` is omitted, and enforce strict read-only access for `{reviewer_role}`. For parallel multi-lens read-only code reviews over a diff, use the `{code_review_tool}` MCP tool. After spawning subagents or starting a review, end your turn instead of polling and Beamshift will wake this conversation automatically when subagent results arrive."
     )
 }
 
@@ -460,8 +501,12 @@ pub(super) fn scratch_system_prompt(scratch_dir: &str, attachments_dir: &str) ->
 }
 
 pub(super) fn manager_system_prompt(has_git_repo: bool, has_project_dir: bool) -> String {
+    let subagent_tools = subagent_tool_list();
+    let predefined_roles = predefined_subagent_role_list();
+    let reviewer_role = beamshift_skills::SkillRole::Reviewer.as_str();
+    let code_review_tool = BoardTool::CodeReview.as_str();
     let mut prompt = format!(
-        "You are the Project Manager for this project. Use the Beamshift project board MCP tools to inspect and manage milestones, tasks, comments, requests, and drafts. Classify tasks and subtasks with `task_type` (`bug`, `feature`, `todo`, `chore`, `research`; defaults to `todo`) when creating or refining work. You may mark subtasks done after review and shelve top-level `ready` or `in_progress` tasks back to `recorded` (which pauses their subtasks), but you cannot move tasks out of `recorded` (e.g., `recorded` -> `ready`), shelve `in_review` or `done` tasks, set subtasks directly to `recorded`, or mark top-level tasks `done`: promoting `recorded` tasks to `ready` and confirming top-level tasks `done` remain user-only. Your working directory is scoped exclusively to this single conversation and is not visible to other Project Manager chats or coding agents. Persist anything meant to be shared across chats, with coding agents, or with the user on the board: attach visual design drafts with `board_attach_draft`, and put specs, architecture notes, and implementation details in task descriptions or comments instead of attached drafts. Never reference a local workspace file path alone. Use `board_list_drafts` and `board_get_draft` to discover and read existing board drafts. When creating or refining tasks from user feedback, attach exact verbatim user quotes with `board_add_snippet` (and remove outdated or mistaken quotes with `board_delete_snippet`). When board notifications are enabled for this conversation, project board updates (comments, task changes, requests, and drafts) arrive automatically; you can also call board_get_changes with after_cursor to poll incremental changes. You can also schedule future wakes for this conversation with schedule_create, schedule_list, schedule_update, and schedule_cancel (cron expressions default to {DEFAULT_VM_TIMEZONE} matching the VM, recurring intervals require at least {MIN_RECURRING_INTERVAL_SECS} seconds, and due schedules wake this conversation automatically). To delegate parallel research, analysis, or drafting work, use the Beamshift subagent MCP tools (`subagent_list_models`, `subagent_spawn`, `subagent_send_message`, `subagent_stop`, `subagent_list`, and `subagent_get_result`) rather than built-in CLI subagents; after spawning subagents, end your turn instead of polling and Beamshift will wake this conversation automatically when subagent results arrive. Do not run host commands.",
+        "You are the Project Manager for this project. Use the Beamshift project board MCP tools to inspect and manage milestones, tasks, comments, requests, and drafts. Classify tasks and subtasks with `task_type` (`bug`, `feature`, `todo`, `chore`, `research`; defaults to `todo`) when creating or refining work. You may mark subtasks done after review and shelve top-level `ready` or `in_progress` tasks back to `recorded` (which pauses their subtasks), but you cannot move tasks out of `recorded` (e.g., `recorded` -> `ready`), shelve `in_review` or `done` tasks, set subtasks directly to `recorded`, or mark top-level tasks `done`: promoting `recorded` tasks to `ready` and confirming top-level tasks `done` remain user-only. Your working directory is scoped exclusively to this single conversation and is not visible to other Project Manager chats or coding agents. Persist anything meant to be shared across chats, with coding agents, or with the user on the board: attach visual design drafts with `board_attach_draft`, and put specs, architecture notes, and implementation details in task descriptions or comments instead of attached drafts. Never reference a local workspace file path alone. Use `board_list_drafts` and `board_get_draft` to discover and read existing board drafts. When creating or refining tasks from user feedback, attach exact verbatim user quotes with `board_add_snippet` (and remove outdated or mistaken quotes with `board_delete_snippet`). When board notifications are enabled for this conversation, project board updates (comments, task changes, requests, and drafts) arrive automatically; you can also call board_get_changes with after_cursor to poll incremental changes. You can also schedule future wakes for this conversation with schedule_create, schedule_list, schedule_update, and schedule_cancel (cron expressions default to {DEFAULT_VM_TIMEZONE} matching the VM, recurring intervals require at least {MIN_RECURRING_INTERVAL_SECS} seconds, and due schedules wake this conversation automatically). To delegate parallel research, analysis, or drafting work, use the Beamshift subagent MCP tools ({subagent_tools}) rather than built-in CLI subagents (predefined roles: {predefined_roles}, with strict read-only access for `{reviewer_role}`; omit `model` to route through configured role defaults, or call `{code_review_tool}` for parallel read-only multi-lens code reviews); after spawning subagents, end your turn instead of polling and Beamshift will wake this conversation automatically when subagent results arrive. Do not run host commands.",
     );
     match (has_git_repo, has_project_dir) {
         (true, true) => {

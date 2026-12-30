@@ -234,10 +234,7 @@ impl NewSubagentRun {
         if self.task_prompt.trim().is_empty() {
             return Err(SubagentValidationError::BlankTaskPrompt);
         }
-        let model = self.model.trim();
-        if model.is_empty() {
-            return Err(SubagentValidationError::BlankModel);
-        }
+        let model = validate_model(&self.model)?;
         let workspace_subdir = normalize_workspace_subdir(&self.workspace_subdir)?;
         if self.depth == 0 || self.depth > MAX_SUBAGENT_DEPTH {
             return Err(SubagentValidationError::DepthOutOfRange {
@@ -300,6 +297,14 @@ pub fn normalize_workspace_subdir(raw: &str) -> Result<String, SubagentValidatio
         }
     }
     Ok(segments.join("/"))
+}
+
+pub fn validate_model(model: &str) -> Result<&str, SubagentValidationError> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return Err(SubagentValidationError::BlankModel);
+    }
+    Ok(trimmed)
 }
 
 pub fn validate_result_submission<'a>(
@@ -460,6 +465,14 @@ pub trait SubagentStore: Send + Sync {
     fn list_running_subagents(&self) -> Result<Vec<SubagentRun>, Self::Error>;
 
     fn increment_subagent_nudge(&self, id: SubagentId) -> Result<SubagentRun, Self::Error>;
+
+    fn update_subagent_execution_model(
+        &self,
+        id: SubagentId,
+        harness: &HarnessId,
+        model: &str,
+        reasoning_effort: ReasoningEffort,
+    ) -> Result<SubagentRun, Self::Error>;
 
     fn complete_subagent(
         &self,

@@ -39,7 +39,11 @@ use crate::http_ranges::set_header;
 use crate::manager_catalog::{
     effort_to_wire, filter_allowed_models, load_catalog_curation_data, wire_to_effort,
 };
-use crate::model_roles::{build_role_default_dtos, is_model_permitted_by_curation, wire_to_entry};
+use crate::model_identity::ModelAliasIndex;
+use crate::model_roles::{
+    build_role_default_dtos, filter_disabled_canonical_models, is_model_permitted_by_curation,
+    wire_to_entry,
+};
 use crate::routes::ServerContext;
 
 pub fn routes() -> Router<Arc<ServerContext>> {
@@ -161,6 +165,7 @@ fn validate_role_entries_against_catalog(
         .allowed_harnesses(store)
         .map_err(ApiError::from_store)?;
     let data = load_catalog_curation_data(store).map_err(ApiError::from_store)?;
+    let aliases = ModelAliasIndex::load(store).map_err(ApiError::from_store)?;
     let existing_keys: HashSet<(HarnessId, String)> = store
         .get_model_role_default(role)
         .map_err(ApiError::from_store)?
@@ -210,7 +215,14 @@ fn validate_role_entries_against_catalog(
         if existing_keys.contains(&(harness.clone(), model_id.clone())) {
             continue;
         }
-        if !is_model_permitted_by_curation(&data.effective, &data.curation, harness, model_id) {
+        if !is_model_permitted_by_curation(
+            harnesses,
+            &data.effective,
+            &data.curation,
+            &aliases,
+            harness,
+            model_id,
+        ) {
             return Err(ApiError::bad_request(
                 "model_not_allowed",
                 "Selected model is disabled or not allowed by global model settings.",
@@ -525,7 +537,13 @@ fn build_snapshot_with_curation(
         .map_err(ApiError::from_store)?;
     let discovered = store.list_catalog_models().map_err(ApiError::from_store)?;
     let effective = apply_model_curation(&discovered, curation);
-    let allowed_models = filter_allowed_models(harnesses, effective, &allowed);
+    let aliases = ModelAliasIndex::load(store).map_err(ApiError::from_store)?;
+    let allowed_models = filter_disabled_canonical_models(
+        harnesses,
+        filter_allowed_models(harnesses, effective, &allowed),
+        curation,
+        &aliases,
+    );
     let stored_roles = store
         .list_model_role_defaults()
         .map_err(ApiError::from_store)?;

@@ -511,7 +511,7 @@ pub(crate) fn build_developer_instructions(spec: &SessionStartSpec) -> Option<St
     {
         parts.push(append);
     }
-    if spec.disable_tools {
+    if spec.tool_policy.disable_tools {
         parts.push("Do not call any tools or run commands.".to_owned());
     }
     if parts.is_empty() {
@@ -556,7 +556,7 @@ pub(crate) async fn open_initial_thread(
     let request_id = 2_u64;
     let model = non_empty_trimmed(&spec.model);
     let developer_instructions = build_developer_instructions(spec);
-    let sandbox = if spec.disable_tools {
+    let sandbox = if spec.tool_policy.disable_tools || spec.tool_policy.read_only {
         SANDBOX_MODE_READ_ONLY
     } else {
         SANDBOX_MODE_DANGER_FULL_ACCESS

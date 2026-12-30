@@ -2872,8 +2872,11 @@ mod tests {
             system_prompt_append: None,
             mcp_config_path: None,
             beamshift_mcp_config_path: None,
-            disable_subagents: true,
-            disable_tools: false,
+            tool_policy: beamshift_agent_protocol::ProtocolToolPolicy {
+                disable_subagents: true,
+                disable_tools: false,
+                read_only: false,
+            },
         })
     }
 

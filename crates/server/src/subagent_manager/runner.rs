@@ -8,14 +8,19 @@ use beamshift_agent_protocol::{
     AgentErrorCode, CompactionReason, HarnessTurnEvent, LiveTurnSnapshot, SessionKey,
     StartSessionSpec,
 };
-use beamshift_contracts::ReasoningEffortLevel;
+use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
 use beamshift_core::ledger::{
     Block, BlockId, BlockPayload, BlockRef, CompactionCause, ConversationId, LedgerStore, NewBlock,
-    RenderVersion, Role, StatusKind, StreamId, StreamableBlockKind, StreamingDelta, StreamingKind,
+    ReasoningEffort, RenderVersion, Role, StatusKind, StreamId, StreamableBlockKind,
+    StreamingDelta, StreamingKind,
 };
 use beamshift_core::manager_session::{TurnId, TurnReplayCursor};
+use beamshift_core::model_roles::{
+    FallbackFailureClass, ModelRole, RoleExecutionFailureKind, classify_provider_error_message,
+    classify_role_execution_failure,
+};
 use beamshift_core::subagent::{SubagentId, SubagentRun, SubagentStatus, SubagentStore};
-use beamshift_store::{StoreError, SubagentStoreError};
+use beamshift_store::{SqliteStore, StoreError, SubagentStoreError};
 use tokio::sync::{mpsc, watch};
 use tokio::task;
 use tokio_util::sync::CancellationToken;
@@ -24,6 +29,12 @@ use uuid::Uuid;
 
 use crate::agentd_bridge::{AgentdBridgeError, RunTurnParams, SequencedTurnEvent};
 use crate::bus::push_conversation_ledger;
+use crate::harness_policy::HarnessPolicy;
+use crate::manager_catalog::{
+    ConversationConfig, config_block, effort_to_wire, load_catalog_curation_data,
+};
+use crate::model_identity::ModelAliasIndex;
+use crate::model_roles::{ResolvedRoleTarget, is_model_disabled_for_harness};
 
 use super::SubagentManager;
 use super::prompt::{MAX_SUBAGENT_NUDGES, build_nudge_prompt};
@@ -39,7 +50,8 @@ pub(super) struct SubagentLaunch {
     pub(super) peer_id: Uuid,
     pub(super) session_key: SessionKey,
     pub(super) start_spec: StartSessionSpec,
-    pub(super) effort: ReasoningEffortLevel,
+    pub(super) fallback_candidates: Vec<ResolvedRoleTarget>,
+    pub(super) model_role: Option<ModelRole>,
     pub(super) cancel: CancellationToken,
     pub(super) steering_rx: mpsc::UnboundedReceiver<String>,
     pub(super) done_tx: watch::Sender<bool>,
@@ -120,7 +132,9 @@ struct SubagentTurnStreamState {
     name_by_call_id: HashMap<String, String>,
     committed_tool_calls: HashMap<String, BlockId>,
     unresolved_tool_calls: BTreeMap<BlockId, String>,
+    committed_assistant_blocks: usize,
     failure_message: Option<String>,
+    failure_class: Option<FallbackFailureClass>,
     cancelled_by_harness: bool,
     detached_for_shutdown: bool,
     last_event_seq: u64,
@@ -128,6 +142,14 @@ struct SubagentTurnStreamState {
 }
 
 impl SubagentTurnStreamState {
+    fn has_partial_side_effects(&self) -> bool {
+        !self.committed_tool_calls.is_empty()
+            || !self.unresolved_tool_calls.is_empty()
+            || !self.stream_id_by_call_id.is_empty()
+            || !self.name_by_call_id.is_empty()
+            || self.committed_assistant_blocks > 0
+    }
+
     fn from_existing_blocks(blocks: &[Block], after_seq: u64) -> Self {
         let mut state = Self {
             last_event_seq: after_seq,
@@ -148,6 +170,14 @@ impl SubagentTurnStreamState {
         let mut resolved_ids = HashSet::new();
         for block in &blocks[turn_start_idx..] {
             match &block.payload {
+                BlockPayload::Text {
+                    role: Role::Assistant,
+                    ..
+                }
+                | BlockPayload::Thinking { .. } => {
+                    state.committed_assistant_blocks =
+                        state.committed_assistant_blocks.saturating_add(1);
+                }
                 BlockPayload::ToolCall { call_id, .. } => {
                     if state
                         .committed_tool_calls
@@ -257,13 +287,582 @@ enum TurnLoopControl {
     Stop,
 }
 
+enum SubagentTurnExecution {
+    Completed {
+        turn_id: TurnId,
+        state: Box<SubagentTurnStreamState>,
+    },
+    StartFailed(AgentdBridgeError),
+    Aborted,
+}
+
+enum InitialTurnOutcome {
+    Continue {
+        model: String,
+        effort: ReasoningEffortLevel,
+        next_prompt: String,
+    },
+    Stop,
+}
+
+fn classify_agentd_failure(err: &AgentdBridgeError) -> FallbackFailureClass {
+    match err {
+        AgentdBridgeError::CommandFailed {
+            code: AgentErrorCode::UnsupportedHarness | AgentErrorCode::HarnessUnavailable,
+            ..
+        } => classify_role_execution_failure(RoleExecutionFailureKind::HarnessUnavailable),
+        AgentdBridgeError::CommandFailed {
+            code: AgentErrorCode::SessionStartFailed | AgentErrorCode::TurnFailed,
+            message,
+        } => {
+            classify_role_execution_failure(RoleExecutionFailureKind::ProviderErrorMessage(message))
+        }
+        AgentdBridgeError::Cancelled => {
+            classify_role_execution_failure(RoleExecutionFailureKind::Cancelled)
+        }
+        AgentdBridgeError::ConnectionClosed => {
+            classify_role_execution_failure(RoleExecutionFailureKind::ConnectionClosed)
+        }
+        AgentdBridgeError::RandomToken { .. }
+        | AgentdBridgeError::EncodeConfig { .. }
+        | AgentdBridgeError::Credentials(_)
+        | AgentdBridgeError::MultiplexUnsupported
+        | AgentdBridgeError::SlashCommandsUnsupported
+        | AgentdBridgeError::ReconnectResumeUnsupported
+        | AgentdBridgeError::SteerUnsupported
+        | AgentdBridgeError::CommandFailed { .. }
+        | AgentdBridgeError::UnexpectedReply
+        | AgentdBridgeError::Store(_)
+        | AgentdBridgeError::StorageTaskFailed { .. } => {
+            classify_role_execution_failure(RoleExecutionFailureKind::InternalInfrastructure)
+        }
+    }
+}
+
+struct InitialAttemptRunner<'a> {
+    manager: &'a Arc<SubagentManager>,
+    subagent_id: SubagentId,
+    ledger_conv_id: ConversationId,
+    peer_id: Uuid,
+    session_key: &'a SessionKey,
+    start_spec: StartSessionSpec,
+    harness: HarnessId,
+    model: String,
+    reasoning_effort: ReasoningEffort,
+    task_prompt: String,
+    fallback_candidates: std::vec::IntoIter<ResolvedRoleTarget>,
+    model_role: Option<ModelRole>,
+    cancel: &'a CancellationToken,
+    attempt_index: usize,
+}
+
+enum StartSessionStep {
+    Ready,
+    RetryNextCandidate,
+    Stop,
+}
+
+enum InitialCompletedStep {
+    RetryNextCandidate,
+    Finished(InitialTurnOutcome),
+}
+
+enum AdvanceOutcome {
+    Advanced,
+    NoLiveCandidate,
+    SubagentNotRunning,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FallbackSessionAction {
+    StartFresh,
+    ClosePrevious,
+}
+
+enum LiveFallbackSelection {
+    Selected {
+        target: ResolvedRoleTarget,
+        remaining: Vec<ResolvedRoleTarget>,
+    },
+    Exhausted,
+    AlreadyTerminal,
+    StoreFailed(StoreError),
+}
+
+fn select_and_persist_live_fallback_candidate(
+    store: &SqliteStore,
+    harnesses: &HarnessPolicy,
+    subagent_id: SubagentId,
+    candidates: Vec<ResolvedRoleTarget>,
+) -> LiveFallbackSelection {
+    let data = match load_catalog_curation_data(store) {
+        Ok(data) => data,
+        Err(err) => return LiveFallbackSelection::StoreFailed(err),
+    };
+    let aliases = match ModelAliasIndex::load(store) {
+        Ok(aliases) => aliases,
+        Err(err) => return LiveFallbackSelection::StoreFailed(err),
+    };
+    let mut iter = candidates.into_iter();
+    let mut selected = None;
+    for candidate in &mut iter {
+        let harness_allowed = match harnesses.is_harness_allowed(store, &candidate.harness) {
+            Ok(allowed) => allowed,
+            Err(err) => return LiveFallbackSelection::StoreFailed(err),
+        };
+        if !harness_allowed {
+            warn!(
+                subagent_id = subagent_id.as_i64(),
+                harness = candidate.harness.as_str(),
+                model = candidate.model_id.as_str(),
+                "skipping subagent fallback candidate because harness consent is revoked"
+            );
+            continue;
+        }
+        if is_model_disabled_for_harness(
+            harnesses,
+            &aliases,
+            &data.curation,
+            &candidate.harness,
+            &candidate.model_id,
+        ) {
+            warn!(
+                subagent_id = subagent_id.as_i64(),
+                harness = candidate.harness.as_str(),
+                model = candidate.model_id.as_str(),
+                "skipping subagent fallback candidate because model is disabled"
+            );
+            continue;
+        }
+        if data.curation.enforce_allowlist
+            && !data
+                .effective
+                .iter()
+                .any(|model| model.harness == candidate.harness && model.id == candidate.model_id)
+        {
+            warn!(
+                subagent_id = subagent_id.as_i64(),
+                harness = candidate.harness.as_str(),
+                model = candidate.model_id.as_str(),
+                "skipping subagent fallback candidate because model is not in active allowlist"
+            );
+            continue;
+        }
+        selected = Some(candidate);
+        break;
+    }
+    let Some(target) = selected else {
+        return LiveFallbackSelection::Exhausted;
+    };
+    match store.update_subagent_execution_model(
+        subagent_id,
+        &target.harness,
+        &target.model_id,
+        target.reasoning_effort,
+    ) {
+        Ok(_) => LiveFallbackSelection::Selected {
+            target,
+            remaining: iter.collect(),
+        },
+        Err(StoreError::Subagent(
+            SubagentStoreError::AlreadyTerminal { .. } | SubagentStoreError::NotFound { .. },
+        )) => LiveFallbackSelection::AlreadyTerminal,
+        Err(err) => LiveFallbackSelection::StoreFailed(err),
+    }
+}
+
+impl InitialAttemptRunner<'_> {
+    fn is_stopped_or_detaching(&self) -> bool {
+        self.cancel.is_cancelled()
+            || self.manager.detach_signal.is_cancelled()
+            || self.manager.shutdown.is_cancelled()
+    }
+
+    async fn run(
+        mut self,
+        steering_rx: &mut mpsc::UnboundedReceiver<String>,
+        nudge_count: &mut u32,
+    ) -> InitialTurnOutcome {
+        loop {
+            if self.is_stopped_or_detaching() {
+                return InitialTurnOutcome::Stop;
+            }
+            self.attempt_index = self.attempt_index.saturating_add(1);
+
+            match self.start_session_step(steering_rx).await {
+                StartSessionStep::Ready => {}
+                StartSessionStep::RetryNextCandidate => continue,
+                StartSessionStep::Stop => return InitialTurnOutcome::Stop,
+            }
+
+            let turn_outcome = {
+                let ctx = self.turn_context();
+                execute_subagent_turn(self.manager, &ctx, self.task_prompt.clone()).await
+            };
+            match turn_outcome {
+                SubagentTurnExecution::Aborted => return InitialTurnOutcome::Stop,
+                SubagentTurnExecution::StartFailed(err) => {
+                    if self.is_stopped_or_detaching() {
+                        return InitialTurnOutcome::Stop;
+                    }
+                    let failure_class = classify_agentd_failure(&err);
+                    match self
+                        .try_fallback_after_turn_failure(
+                            steering_rx,
+                            failure_class,
+                            &err.to_string(),
+                            None,
+                        )
+                        .await
+                    {
+                        AdvanceOutcome::Advanced => continue,
+                        AdvanceOutcome::SubagentNotRunning => return InitialTurnOutcome::Stop,
+                        AdvanceOutcome::NoLiveCandidate => {}
+                    }
+                    self.manager
+                        .fail_from_runner(
+                            self.subagent_id,
+                            format!("Subagent turn failed to start: {err}"),
+                        )
+                        .await;
+                    return InitialTurnOutcome::Stop;
+                }
+                SubagentTurnExecution::Completed { turn_id, state } => {
+                    match self
+                        .finish_completed_initial_turn(turn_id, *state, steering_rx, nudge_count)
+                        .await
+                    {
+                        InitialCompletedStep::RetryNextCandidate => {}
+                        InitialCompletedStep::Finished(outcome) => return outcome,
+                    }
+                }
+            }
+        }
+    }
+
+    fn turn_context(&self) -> SubagentTurnContext<'_> {
+        SubagentTurnContext {
+            subagent_id: self.subagent_id,
+            ledger_conv_id: self.ledger_conv_id,
+            peer_id: self.peer_id,
+            session_key: self.session_key,
+            model: &self.model,
+            effort: effort_to_wire(self.reasoning_effort),
+            cancel: self.cancel,
+        }
+    }
+
+    async fn finish_completed_initial_turn(
+        &mut self,
+        turn_id: TurnId,
+        state: SubagentTurnStreamState,
+        steering_rx: &mut mpsc::UnboundedReceiver<String>,
+        nudge_count: &mut u32,
+    ) -> InitialCompletedStep {
+        if self.is_stopped_or_detaching() {
+            return InitialCompletedStep::Finished(InitialTurnOutcome::Stop);
+        }
+        if let Some(failure_class) = state.failure_class
+            && let Some(failure_msg) = state.failure_message.as_deref()
+        {
+            let can_retry = failure_class == FallbackFailureClass::UnrecoverableFallbackable
+                && !state.has_partial_side_effects()
+                && !self.manager.has_active_children(self.subagent_id)
+                && steering_rx.is_empty()
+                && !self.fallback_candidates.as_slice().is_empty()
+                && is_subagent_still_running(self.manager, self.subagent_id).await;
+            if can_retry {
+                match self
+                    .try_fallback_after_turn_failure(
+                        steering_rx,
+                        failure_class,
+                        failure_msg,
+                        Some((&turn_id, state.last_event_seq, state.terminal_event_seq)),
+                    )
+                    .await
+                {
+                    AdvanceOutcome::Advanced => return InitialCompletedStep::RetryNextCandidate,
+                    AdvanceOutcome::SubagentNotRunning => {
+                        let ctx = self.turn_context();
+                        ack_subagent_terminal_turn(
+                            self.manager,
+                            &ctx,
+                            Some(&turn_id),
+                            state.last_event_seq,
+                            state.terminal_event_seq,
+                        )
+                        .await;
+                        return InitialCompletedStep::Finished(InitialTurnOutcome::Stop);
+                    }
+                    AdvanceOutcome::NoLiveCandidate => {}
+                }
+            }
+        }
+        let next_step = {
+            let ctx = self.turn_context();
+            decide_next_turn(
+                self.manager,
+                &ctx,
+                Some(&turn_id),
+                state,
+                steering_rx,
+                nudge_count,
+            )
+            .await
+        };
+        let outcome = match next_step {
+            TurnLoopControl::Continue(next_prompt) => InitialTurnOutcome::Continue {
+                model: self.model.clone(),
+                effort: effort_to_wire(self.reasoning_effort),
+                next_prompt,
+            },
+            TurnLoopControl::Stop => InitialTurnOutcome::Stop,
+        };
+        InitialCompletedStep::Finished(outcome)
+    }
+
+    async fn start_session_step(
+        &mut self,
+        steering_rx: &mpsc::UnboundedReceiver<String>,
+    ) -> StartSessionStep {
+        let start_result = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return StartSessionStep::Stop,
+            () = self.manager.detach_signal.cancelled() => return StartSessionStep::Stop,
+            () = self.manager.shutdown.cancelled() => return StartSessionStep::Stop,
+            outcome = self.manager.agentd.start_session(
+                self.peer_id,
+                self.session_key,
+                self.start_spec.clone(),
+                self.cancel,
+            ) => outcome,
+        };
+        let Err(err) = start_result else {
+            return StartSessionStep::Ready;
+        };
+        if self.is_stopped_or_detaching() || matches!(err, AgentdBridgeError::Cancelled) {
+            return StartSessionStep::Stop;
+        }
+        let failure_class = classify_agentd_failure(&err);
+        if failure_class == FallbackFailureClass::UnrecoverableFallbackable
+            && steering_rx.is_empty()
+            && is_subagent_still_running(self.manager, self.subagent_id).await
+        {
+            match self
+                .advance_to_candidate(
+                    FallbackSessionAction::StartFresh,
+                    "session_start",
+                    &err.to_string(),
+                    None,
+                )
+                .await
+            {
+                AdvanceOutcome::Advanced => return StartSessionStep::RetryNextCandidate,
+                AdvanceOutcome::SubagentNotRunning => return StartSessionStep::Stop,
+                AdvanceOutcome::NoLiveCandidate => {}
+            }
+        }
+        self.manager
+            .fail_from_runner(
+                self.subagent_id,
+                format!("Failed to start subagent session: {err}"),
+            )
+            .await;
+        StartSessionStep::Stop
+    }
+
+    async fn try_fallback_after_turn_failure(
+        &mut self,
+        steering_rx: &mpsc::UnboundedReceiver<String>,
+        failure_class: FallbackFailureClass,
+        error_message: &str,
+        completed_turn: Option<(&TurnId, u64, Option<u64>)>,
+    ) -> AdvanceOutcome {
+        if self.is_stopped_or_detaching()
+            || failure_class != FallbackFailureClass::UnrecoverableFallbackable
+            || !steering_rx.is_empty()
+            || !is_subagent_still_running(self.manager, self.subagent_id).await
+        {
+            return AdvanceOutcome::NoLiveCandidate;
+        }
+        self.advance_to_candidate(
+            FallbackSessionAction::ClosePrevious,
+            "initial_turn",
+            error_message,
+            completed_turn,
+        )
+        .await
+    }
+
+    async fn advance_to_candidate(
+        &mut self,
+        session_action: FallbackSessionAction,
+        failure_context: &'static str,
+        error_message: &str,
+        completed_turn: Option<(&TurnId, u64, Option<u64>)>,
+    ) -> AdvanceOutcome {
+        let remaining: Vec<ResolvedRoleTarget> = self.fallback_candidates.by_ref().collect();
+        if remaining.is_empty() {
+            return AdvanceOutcome::NoLiveCandidate;
+        }
+        let store = Arc::clone(&self.manager.store);
+        let harnesses = Arc::clone(&self.manager.harnesses);
+        let subagent_id = self.subagent_id;
+        let selection = task::spawn_blocking(move || {
+            select_and_persist_live_fallback_candidate(&store, &harnesses, subagent_id, remaining)
+        })
+        .await;
+        let (next_target, unconsumed) = match selection {
+            Ok(LiveFallbackSelection::Selected { target, remaining }) => (target, remaining),
+            Ok(LiveFallbackSelection::Exhausted) => return AdvanceOutcome::NoLiveCandidate,
+            Ok(LiveFallbackSelection::AlreadyTerminal) => {
+                return AdvanceOutcome::SubagentNotRunning;
+            }
+            Ok(LiveFallbackSelection::StoreFailed(err)) => {
+                warn!(
+                    subagent_id = self.subagent_id.as_i64(),
+                    error = &err as &dyn Error,
+                    "failed to re-validate or persist subagent fallback candidate"
+                );
+                return AdvanceOutcome::NoLiveCandidate;
+            }
+            Err(err) => {
+                warn!(
+                    subagent_id = self.subagent_id.as_i64(),
+                    %err,
+                    "subagent fallback candidate validation task failed"
+                );
+                return AdvanceOutcome::NoLiveCandidate;
+            }
+        };
+        self.fallback_candidates = unconsumed.into_iter();
+        self.apply_selected_candidate(
+            next_target,
+            session_action,
+            failure_context,
+            error_message,
+            completed_turn,
+        )
+        .await;
+        AdvanceOutcome::Advanced
+    }
+
+    async fn apply_selected_candidate(
+        &mut self,
+        next_target: ResolvedRoleTarget,
+        session_action: FallbackSessionAction,
+        failure_context: &'static str,
+        error_message: &str,
+        completed_turn: Option<(&TurnId, u64, Option<u64>)>,
+    ) {
+        if let Some((turn_id, last_event_seq, terminal_event_seq)) = completed_turn {
+            let ctx = self.turn_context();
+            ack_subagent_terminal_turn(
+                self.manager,
+                &ctx,
+                Some(turn_id),
+                last_event_seq,
+                terminal_event_seq,
+            )
+            .await;
+        }
+        if session_action == FallbackSessionAction::ClosePrevious
+            && let Err(close_err) = self
+                .manager
+                .agentd
+                .send_close_session_nowait(self.peer_id, self.session_key)
+        {
+            debug!(
+                subagent_id = self.subagent_id.as_i64(),
+                peer_id = %self.peer_id,
+                session_key = %self.session_key,
+                error = &close_err as &dyn Error,
+                "failed to close subagent session before role model fallback"
+            );
+        }
+        warn!(
+            subagent_id = self.subagent_id.as_i64(),
+            role = self.model_role.map_or("unassigned", ModelRole::as_str),
+            failed_harness = self.harness.as_str(),
+            failed_model = self.model.as_str(),
+            next_harness = next_target.harness.as_str(),
+            next_model = next_target.model_id.as_str(),
+            attempt = self.attempt_index,
+            context = failure_context,
+            error = error_message,
+            "subagent attempt failed with unrecoverable error; falling back to next role model"
+        );
+        let next_effort = effort_to_wire(next_target.reasoning_effort);
+        self.start_spec.harness = next_target.harness.clone();
+        self.start_spec.model.clone_from(&next_target.model_id);
+        self.start_spec.reasoning_effort = next_effort;
+        self.harness = next_target.harness.clone();
+        self.model.clone_from(&next_target.model_id);
+        self.reasoning_effort = next_target.reasoning_effort;
+        append_ledger_blocks(
+            self.manager,
+            self.ledger_conv_id,
+            vec![config_block(ConversationConfig {
+                harness: next_target.harness,
+                model: next_target.model_id,
+                reasoning_effort: next_target.reasoning_effort,
+            })],
+        )
+        .await;
+    }
+}
+
+async fn run_steady_state_turns(
+    manager: &Arc<SubagentManager>,
+    ctx: &SubagentTurnContext<'_>,
+    mut next_prompt: String,
+    steering_rx: &mut mpsc::UnboundedReceiver<String>,
+    nudge_count: &mut u32,
+) {
+    loop {
+        if ctx.cancel.is_cancelled()
+            || manager.detach_signal.is_cancelled()
+            || manager.shutdown.is_cancelled()
+        {
+            break;
+        }
+        let (turn_id, turn_state) = match execute_subagent_turn(manager, ctx, next_prompt).await {
+            SubagentTurnExecution::Completed { turn_id, state } => (turn_id, *state),
+            SubagentTurnExecution::StartFailed(err) => {
+                manager
+                    .fail_from_runner(
+                        ctx.subagent_id,
+                        format!("Subagent turn failed to start: {err}"),
+                    )
+                    .await;
+                break;
+            }
+            SubagentTurnExecution::Aborted => break,
+        };
+        match decide_next_turn(
+            manager,
+            ctx,
+            Some(&turn_id),
+            turn_state,
+            steering_rx,
+            nudge_count,
+        )
+        .await
+        {
+            TurnLoopControl::Continue(prompt) => next_prompt = prompt,
+            TurnLoopControl::Stop => break,
+        }
+    }
+}
+
 pub(super) async fn run_subagent_lifecycle(manager: Arc<SubagentManager>, launch: SubagentLaunch) {
     let SubagentLaunch {
         run,
         peer_id,
         session_key,
         start_spec,
-        effort,
+        fallback_candidates,
+        model_role,
         cancel,
         mut steering_rx,
         done_tx,
@@ -279,67 +878,46 @@ pub(super) async fn run_subagent_lifecycle(manager: Arc<SubagentManager>, launch
         finished: false,
     };
 
-    let start_result = tokio::select! {
-        biased;
-        () = cancel.cancelled() => {
-            done_guard.finish();
-            return;
-        }
-        () = manager.shutdown.cancelled() => {
-            done_guard.finish();
-            return;
-        }
-        outcome = manager.agentd.start_session(peer_id, &session_key, start_spec, &cancel) => outcome,
-    };
-    if let Err(err) = start_result {
-        if !cancel.is_cancelled()
-            && !manager.shutdown.is_cancelled()
-            && !matches!(err, AgentdBridgeError::Cancelled)
-        {
-            manager
-                .fail_from_runner(
-                    subagent_id,
-                    format!("Failed to start subagent session: {err}"),
-                )
-                .await;
-        }
-        done_guard.finish();
-        return;
-    }
-
-    let ctx = SubagentTurnContext {
+    let mut nudge_count = run.nudge_count;
+    let initial = InitialAttemptRunner {
+        manager: &manager,
         subagent_id,
         ledger_conv_id: run.ledger_conversation_id,
         peer_id,
         session_key: &session_key,
-        model: &run.model,
-        effort,
+        start_spec,
+        harness: run.harness,
+        model: run.model,
+        reasoning_effort: run.reasoning_effort,
+        task_prompt: run.task_prompt,
+        fallback_candidates: fallback_candidates.into_iter(),
+        model_role,
         cancel: &cancel,
+        attempt_index: 0,
     };
-    let mut next_prompt = run.task_prompt;
-    let mut nudge_count = run.nudge_count;
-
-    loop {
-        if cancel.is_cancelled() || manager.shutdown.is_cancelled() {
-            break;
-        }
-        let Some((turn_id, turn_state)) = execute_subagent_turn(&manager, &ctx, next_prompt).await
-        else {
-            break;
+    if let InitialTurnOutcome::Continue {
+        model,
+        effort,
+        next_prompt,
+    } = initial.run(&mut steering_rx, &mut nudge_count).await
+    {
+        let ctx = SubagentTurnContext {
+            subagent_id,
+            ledger_conv_id: run.ledger_conversation_id,
+            peer_id,
+            session_key: &session_key,
+            model: &model,
+            effort,
+            cancel: &cancel,
         };
-        match decide_next_turn(
+        run_steady_state_turns(
             &manager,
             &ctx,
-            Some(&turn_id),
-            turn_state,
+            next_prompt,
             &mut steering_rx,
             &mut nudge_count,
         )
-        .await
-        {
-            TurnLoopControl::Continue(prompt) => next_prompt = prompt,
-            TurnLoopControl::Stop => break,
-        }
+        .await;
     }
     done_guard.finish();
 }
@@ -387,7 +965,7 @@ pub(super) async fn run_reattached_subagent_lifecycle(
         return;
     };
 
-    let mut next_prompt = match decide_next_turn(
+    let next_prompt = match decide_next_turn(
         &manager,
         &ctx,
         initial_turn_id.as_ref(),
@@ -404,28 +982,14 @@ pub(super) async fn run_reattached_subagent_lifecycle(
         }
     };
 
-    loop {
-        if cancel.is_cancelled() || manager.shutdown.is_cancelled() {
-            break;
-        }
-        let Some((turn_id, turn_state)) = execute_subagent_turn(&manager, &ctx, next_prompt).await
-        else {
-            break;
-        };
-        match decide_next_turn(
-            &manager,
-            &ctx,
-            Some(&turn_id),
-            turn_state,
-            &mut steering_rx,
-            &mut nudge_count,
-        )
-        .await
-        {
-            TurnLoopControl::Continue(prompt) => next_prompt = prompt,
-            TurnLoopControl::Stop => break,
-        }
-    }
+    run_steady_state_turns(
+        &manager,
+        &ctx,
+        next_prompt,
+        &mut steering_rx,
+        &mut nudge_count,
+    )
+    .await;
     done_guard.finish();
 }
 
@@ -714,18 +1278,18 @@ async fn execute_subagent_turn(
     manager: &Arc<SubagentManager>,
     ctx: &SubagentTurnContext<'_>,
     prompt: String,
-) -> Option<(TurnId, SubagentTurnStreamState)> {
+) -> SubagentTurnExecution {
     let turn_id = TurnId::new(Uuid::new_v4().to_string());
     manager.set_active_turn_id(ctx.subagent_id, Some(turn_id.clone()));
     let run_outcome = tokio::select! {
         biased;
         () = ctx.cancel.cancelled() => {
             manager.set_active_turn_id(ctx.subagent_id, None);
-            return None;
+            return SubagentTurnExecution::Aborted;
         }
         () = manager.detach_signal.cancelled() => {
             manager.set_active_turn_id(ctx.subagent_id, None);
-            return None;
+            return SubagentTurnExecution::Aborted;
         }
         outcome = manager.agentd.run_turn(
             ctx.peer_id,
@@ -744,18 +1308,13 @@ async fn execute_subagent_turn(
         Ok(rx) => rx,
         Err(err) => {
             manager.set_active_turn_id(ctx.subagent_id, None);
-            if !ctx.cancel.is_cancelled()
-                && !manager.detach_signal.is_cancelled()
-                && !matches!(err, AgentdBridgeError::Cancelled)
+            if ctx.cancel.is_cancelled()
+                || manager.detach_signal.is_cancelled()
+                || matches!(err, AgentdBridgeError::Cancelled)
             {
-                manager
-                    .fail_from_runner(
-                        ctx.subagent_id,
-                        format!("Subagent turn failed to start: {err}"),
-                    )
-                    .await;
+                return SubagentTurnExecution::Aborted;
             }
-            return None;
+            return SubagentTurnExecution::StartFailed(err);
         }
     };
 
@@ -769,16 +1328,19 @@ async fn execute_subagent_turn(
     .await;
     manager.set_active_turn_id(ctx.subagent_id, None);
     if turn_state.detached_for_shutdown && !ctx.cancel.is_cancelled() {
-        return None;
+        return SubagentTurnExecution::Aborted;
     }
     manager
         .clear_subagent_streaming_tails(ctx.ledger_conv_id)
         .await;
     if ctx.cancel.is_cancelled() {
         complete_cancelled_subagent_turn(manager, ctx, &turn_id, turn_state.last_event_seq).await;
-        return None;
+        return SubagentTurnExecution::Aborted;
     }
-    Some((turn_id, turn_state))
+    SubagentTurnExecution::Completed {
+        turn_id,
+        state: Box::new(turn_state),
+    }
 }
 
 async fn ack_subagent_terminal_turn(
@@ -1132,6 +1694,9 @@ async fn stream_subagent_turn_events_with_state(
                 state.detached_for_shutdown = true;
             } else if !ctx.cancel.is_cancelled() {
                 state.failure_message = Some(String::from(CONNECTION_CLOSED_ERROR));
+                state.failure_class = Some(classify_role_execution_failure(
+                    RoleExecutionFailureKind::ConnectionClosed,
+                ));
             }
             break;
         };
@@ -1150,6 +1715,7 @@ async fn stream_subagent_turn_events_with_state(
                 } else {
                     message
                 };
+                state.failure_class = Some(classify_provider_error_message(&normalized));
                 state.failure_message = Some(normalized);
                 if let Some(seq) = event_seq {
                     state.last_event_seq = state.last_event_seq.max(seq);
@@ -1225,6 +1791,8 @@ async fn apply_subagent_turn_event(
                 .await
                 .is_some()
             {
+                state.committed_assistant_blocks =
+                    state.committed_assistant_blocks.saturating_add(1);
                 true
             } else {
                 debug!(
@@ -1311,6 +1879,8 @@ async fn apply_subagent_thinking_end(
                 .await
                 .is_some()
             {
+                state.committed_assistant_blocks =
+                    state.committed_assistant_blocks.saturating_add(1);
                 true
             } else {
                 debug!(

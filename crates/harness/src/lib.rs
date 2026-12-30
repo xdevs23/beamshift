@@ -14,6 +14,7 @@ mod model_identity;
 mod process;
 #[cfg(feature = "terminal-session-import")]
 mod terminal_sessions;
+mod tool_policy;
 
 pub use attachments::{
     EncodedImageAttachment, LocalImageAttachment, MAX_INLINE_IMAGE_BYTES,
@@ -54,10 +55,11 @@ pub use model_identity::{
     strip_provider_prefix,
 };
 pub use process::{
-    BEAMSHIFT_MCP_CONFIG_ENV_VAR, apply_beamshift_mcp_config_env, inject_beamshift_mcp_config_env,
-    is_beamshift_mcp_server_entry, is_beamshift_mcp_server_name, is_descriptor_available,
-    is_executable_available, is_scoped_beamshift_mcp_server_name, resolve_harness_program,
-    resolve_mcp_config_path, scoped_beamshift_mcp_server_name, validate_beamshift_mcp_config_path,
+    BEAMSHIFT_MCP_BINARY_NAME, BEAMSHIFT_MCP_CONFIG_ENV_VAR, BEAMSHIFT_MCP_SERVER_NAME,
+    apply_beamshift_mcp_config_env, inject_beamshift_mcp_config_env, is_beamshift_mcp_server_entry,
+    is_beamshift_mcp_server_name, is_descriptor_available, is_executable_available,
+    is_scoped_beamshift_mcp_server_name, resolve_harness_program, resolve_mcp_config_path,
+    scoped_beamshift_mcp_server_name, validate_beamshift_mcp_config_path,
 };
 #[cfg(feature = "terminal-session-import")]
 pub use terminal_sessions::{
@@ -75,3 +77,4 @@ pub use terminal_sessions::{
     read_bounded_head_and_tail_lines, resolve_confined_dir, resolve_confined_regular_file,
     sanitize_preview_text, serialize_bounded_tool_input,
 };
+pub use tool_policy::SessionToolPolicy;

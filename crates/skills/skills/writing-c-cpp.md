@@ -4,7 +4,7 @@ title = "Writing C & C++"
 description = "Explicit memory ownership, RAII, const/constexpr, structured cleanup, typed enums, and zero-overhead debug output."
 delivery = "auto"
 tier = "language"
-roles = ["coding", "implementer", "reviewer"]
+roles = ["coding", "implementer", "quick_mechanical", "reviewer"]
 extensions = [".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"]
 +++
 

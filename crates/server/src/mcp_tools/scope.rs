@@ -10,7 +10,7 @@ use beamshift_core::project::ProjectId;
 use beamshift_store::{SqliteStore, StoreError};
 
 #[derive(Clone, Copy)]
-pub(super) struct TaskScopeInfo {
+pub(crate) struct TaskScopeInfo {
     pub(super) id: TaskId,
     pub(super) parent_task_id: Option<TaskId>,
     pub(super) milestone_id: Option<MilestoneId>,
@@ -19,7 +19,7 @@ pub(super) struct TaskScopeInfo {
 }
 
 impl TaskScopeInfo {
-    pub(super) fn from_task(task: &Task, expected_project: &ProjectId) -> Self {
+    pub(crate) fn from_task(task: &Task, expected_project: &ProjectId) -> Self {
         Self {
             id: task.id,
             parent_task_id: task.parent_task_id,
@@ -30,7 +30,7 @@ impl TaskScopeInfo {
     }
 }
 
-pub(super) fn index_task_scopes(
+pub(crate) fn index_task_scopes(
     tasks: &[Task],
     expected_project: &ProjectId,
 ) -> HashMap<TaskId, TaskScopeInfo> {
@@ -147,7 +147,7 @@ pub(super) fn is_draft_authorized_in_store(
     })
 }
 
-pub(super) fn is_task_authorized_in_snapshot(
+pub(crate) fn is_task_authorized_in_snapshot(
     task: TaskScopeInfo,
     principal: &McpPrincipal,
     tasks_by_id: &HashMap<TaskId, TaskScopeInfo>,

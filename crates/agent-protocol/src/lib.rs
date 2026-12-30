@@ -382,6 +382,16 @@ pub enum HarnessTurnEvent {
     },
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtocolToolPolicy {
+    #[serde(default)]
+    pub disable_subagents: bool,
+    #[serde(default)]
+    pub disable_tools: bool,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartSessionSpec {
     pub harness: HarnessId,
@@ -399,10 +409,8 @@ pub struct StartSessionSpec {
     pub mcp_config_path: Option<String>,
     #[serde(default)]
     pub beamshift_mcp_config_path: Option<String>,
-    #[serde(default)]
-    pub disable_subagents: bool,
-    #[serde(default)]
-    pub disable_tools: bool,
+    #[serde(flatten)]
+    pub tool_policy: ProtocolToolPolicy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -659,8 +667,8 @@ mod tests {
     use super::{
         AgentCapability, AgentErrorCode, AgentdToHost, DiscoveredHarness, DiscoveredModelAlias,
         HarnessTurnEvent, HostToAgentd, InvalidSessionKey, LiveSessionSnapshot, LiveTurnSnapshot,
-        SessionKey, StartSessionSpec, TurnAttachment, TurnOrigin, UnknownAgentCapability,
-        extract_request_id,
+        ProtocolToolPolicy, SessionKey, StartSessionSpec, TurnAttachment, TurnOrigin,
+        UnknownAgentCapability, extract_request_id,
     };
 
     #[derive(Debug)]
@@ -778,8 +786,11 @@ mod tests {
             system_prompt_append: Some(String::from("subagent instructions")),
             mcp_config_path: Some(String::from("/run/mcp-sub.json")),
             beamshift_mcp_config_path: Some(String::from("/run/subagent-42.json")),
-            disable_subagents: true,
-            disable_tools: false,
+            tool_policy: ProtocolToolPolicy {
+                disable_subagents: true,
+                disable_tools: false,
+                read_only: false,
+            },
         };
 
         let host_messages = vec![
@@ -1322,6 +1333,41 @@ mod tests {
         let decoded_wrapped: AgentdToHost =
             serde_json::from_str(&serde_json::to_string(&wrapped)?)?;
         assert_eq!(decoded_wrapped, wrapped);
+        Ok(())
+    }
+
+    #[test]
+    fn start_session_spec_round_trips_read_only_and_defaults_false_when_omitted()
+    -> Result<(), ProtocolTestError> {
+        let harness = HarnessId::parse("cc")?;
+        for read_only in [true, false] {
+            let spec = StartSessionSpec {
+                harness: harness.clone(),
+                cwd: String::from("/workspace"),
+                session_dir: String::from("/sessions"),
+                resume_session_id: None,
+                fork_on_resume: false,
+                model: String::from("claude-sonnet"),
+                reasoning_effort: ReasoningEffortLevel::Medium,
+                system_prompt_append: None,
+                mcp_config_path: None,
+                beamshift_mcp_config_path: None,
+                tool_policy: ProtocolToolPolicy {
+                    disable_subagents: false,
+                    disable_tools: false,
+                    read_only,
+                },
+            };
+            let encoded = serde_json::to_string(&spec)?;
+            let decoded: StartSessionSpec = serde_json::from_str(&encoded)?;
+            assert_eq!(decoded, spec);
+            assert_eq!(decoded.tool_policy.read_only, read_only);
+        }
+
+        let omitted: StartSessionSpec = serde_json::from_str(
+            r#"{"harness":"cc","cwd":"/workspace","session_dir":"/sessions","model":"claude-sonnet","reasoning_effort":"medium"}"#,
+        )?;
+        assert!(!omitted.tool_policy.read_only);
         Ok(())
     }
 }

@@ -1084,8 +1084,11 @@ fn build_start_session_spec(
         system_prompt_append: Some(paths.system_prompt.clone()),
         mcp_config_path: None,
         beamshift_mcp_config_path: None,
-        disable_subagents: true,
-        disable_tools: false,
+        tool_policy: beamshift_agent_protocol::ProtocolToolPolicy {
+            disable_subagents: true,
+            disable_tools: false,
+            read_only: false,
+        },
     }
 }
 
@@ -2164,8 +2167,8 @@ mod tests {
         assert_eq!(spec.harness, harness);
         assert_eq!(spec.cwd, "/work/wt-1");
         assert_eq!(spec.session_dir, "/data/sessions/conv-7");
-        assert!(spec.disable_subagents);
-        assert!(!spec.disable_tools);
+        assert!(spec.tool_policy.disable_subagents);
+        assert!(!spec.tool_policy.disable_tools);
         assert_eq!(spec.mcp_config_path, None);
         assert_eq!(spec.beamshift_mcp_config_path, None);
         assert_eq!(spec.system_prompt_append, Some(coding_paths.system_prompt));

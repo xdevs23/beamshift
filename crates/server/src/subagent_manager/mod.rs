@@ -21,20 +21,23 @@ use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
 use beamshift_core::board::MAX_AUTHOR_LABEL_CHARS;
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{
-    BlockPayload, ConversationId, ConversationKind, LedgerStore, NewBlock, Role,
+    BlockPayload, ConversationId, ConversationKind, LedgerStore, NewBlock, ReasoningEffort, Role,
 };
 use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_core::manager_session::TurnId;
 use beamshift_core::mcp_auth::{
     McpPermission, McpPrincipal, McpSubject, SubagentMcpBroker, SubagentTokenRequest,
 };
+use beamshift_core::model_curation::ModelCurationConfig;
+use beamshift_core::model_roles::{ModelRole, ModelRolesStore, RoleModelEntry};
 use beamshift_core::project::ProjectId;
 use beamshift_core::subagent::{
     MAX_SUBAGENT_DEPTH, NewSubagentRun, ParentNotification, SubagentAttenuation, SubagentId,
-    SubagentRun, SubagentStatus, SubagentStore, normalize_workspace_subdir,
-    validate_result_submission,
+    SubagentRun, SubagentStatus, SubagentStore, SubagentValidationError,
+    normalize_workspace_subdir, validate_result_submission,
 };
 use beamshift_harness::CanonicalModelSlug;
+use beamshift_skills::SkillRole;
 use beamshift_store::{
     SqliteStore, StoreError, SubagentStoreError, format_terminal_notification_summary,
 };
@@ -52,20 +55,27 @@ use crate::harness_policy::HarnessPolicy;
 use crate::manager_catalog::{
     CatalogCurationData, CatalogSelectionContext, CatalogSelectionError, ConversationConfig,
     config_block, effort_to_wire, filter_allowed_models, load_catalog_curation_data,
-    resolve_config,
+    resolve_config, wire_to_effort,
 };
 use crate::manager_records::active_conversation_config;
 use crate::manager_runner::{
     BackgroundWorkController, BackgroundWorkFuture, ManagerRunner, WakeEligibility,
     format_subagent_notification,
 };
-use crate::manager_vm::{ConversationWorkspaceKind, ManagerVmLeaseError, ManagerVmPool};
+use crate::manager_vm::{
+    ActiveConversationVmPaths, ConversationWorkspaceKind, ManagerVmLeaseError, ManagerVmPool,
+};
 use crate::mcp_auth::McpTokenBroker;
 use crate::model_identity::{CanonicalCatalogModel, ModelAliasIndex, ModelIdentityGraph};
+use crate::model_roles::{
+    ResolvedRoleChain, ResolvedRoleTarget, RoleResolutionContext, RoleSkipReason,
+    effective_role_entries, filter_disabled_canonical_models, is_model_disabled_for_harness,
+    resolve_role_chain,
+};
 
 pub use error::SubagentRuntimeError;
 
-use prompt::{SubagentPromptMounts, build_subagent_system_prompt};
+use prompt::{SubagentPromptMounts, SubagentSystemPromptInput, build_subagent_system_prompt};
 use runner::{
     SubagentLaunch, SubagentReattachLaunch, run_reattached_subagent_lifecycle,
     run_subagent_lifecycle,
@@ -120,6 +130,9 @@ pub struct SpawnSubagentRequest {
     pub reasoning_effort: Option<ReasoningEffortLevel>,
     pub workspace_subdir: String,
     pub attenuation: SubagentAttenuation,
+    pub read_only: bool,
+    pub skip_default_skills: bool,
+    pub extra_system_prompt: Option<String>,
 }
 
 pub struct SubagentManagerConfig {
@@ -868,7 +881,12 @@ impl SubagentManager {
                 let data =
                     load_catalog_curation_data(&store).map_err(SubagentRuntimeError::Store)?;
                 let aliases = ModelAliasIndex::load(&store).map_err(SubagentRuntimeError::Store)?;
-                let models = filter_allowed_models(&harnesses, data.effective, &allowed);
+                let models = filter_disabled_canonical_models(
+                    &harnesses,
+                    filter_allowed_models(&harnesses, data.effective, &allowed),
+                    &data.curation,
+                    &aliases,
+                );
                 Ok(
                     ModelIdentityGraph::from_allowed_models(&harnesses, &models, &aliases)
                         .into_models(),
@@ -942,14 +960,12 @@ impl SubagentManager {
             .map_err(|_| SubagentRuntimeError::ShuttingDown)?
     }
 
-    async fn execute_spawn_plan(
-        self: &Arc<Self>,
-        principal: &McpPrincipal,
-        validated: ValidatedSpawnPlan,
-    ) -> Result<SubagentRun, SubagentRuntimeError> {
-        let vm_paths = self
-            .manager_vms
-            .conversation_vm_paths(validated.new_run.parent_conversation_id)
+    async fn resolve_spawn_vm_paths(
+        &self,
+        parent_conversation_id: ConversationId,
+    ) -> Result<crate::manager_vm::ActiveConversationVmPaths, SubagentRuntimeError> {
+        self.manager_vms
+            .conversation_vm_paths(parent_conversation_id)
             .await
             .map_err(|source| match source {
                 ManagerVmLeaseError::Store { source } => SubagentRuntimeError::Store(source),
@@ -959,14 +975,28 @@ impl SubagentManager {
                 other => SubagentRuntimeError::ResolveVmPaths {
                     source: Box::new(other),
                 },
-            })?;
+            })
+    }
+
+    async fn execute_spawn_plan(
+        self: &Arc<Self>,
+        principal: &McpPrincipal,
+        validated: ValidatedSpawnPlan,
+    ) -> Result<SubagentRun, SubagentRuntimeError> {
+        let vm_paths = self
+            .resolve_spawn_vm_paths(validated.new_run.parent_conversation_id)
+            .await?;
 
         let prompt_mounts = resolve_subagent_prompt_mounts(
             validated.new_run.parent_conversation_id,
             validated.parent_conversation_kind,
             &vm_paths.kind,
         )?;
-        let skills_section = render_subagent_skills_section(&validated, &vm_paths.kind).await;
+        let skills_section = if validated.skip_default_skills {
+            String::new()
+        } else {
+            render_subagent_skills_section(&validated, &vm_paths.kind).await
+        };
 
         let (run, mut spawn_guard) = self
             .create_subagent_record(validated.new_run, validated.config.clone())
@@ -980,10 +1010,9 @@ impl SubagentManager {
             .prepare_subagent_environment(
                 principal,
                 &run,
-                &vm_paths.workspace_dir,
-                &vm_paths.session_dir,
-                vm_paths.kind,
+                vm_paths,
                 validated.attenuation,
+                validated.read_only,
             )
             .await
         {
@@ -1001,14 +1030,19 @@ impl SubagentManager {
                 return Err(err);
             }
         };
-        let start_spec = build_subagent_start_spec(
-            &run,
-            &validated.config,
+        let include_review_protocol =
+            !validated.skip_default_skills && validated.skill_role == SkillRole::Reviewer;
+        let start_spec = build_subagent_start_spec(SubagentStartSpecInput {
+            run: &run,
+            config: &validated.config,
             prepared,
             prompt_mounts,
-            validated.can_spawn_nested,
-            &skills_section,
-        );
+            can_spawn_nested: validated.can_spawn_nested,
+            read_only: validated.read_only,
+            include_review_protocol,
+            skills_section: &skills_section,
+            extra_system_prompt: validated.extra_system_prompt.as_deref(),
+        });
 
         let (cancel, steering_rx, done_tx) =
             match self.register_active_subagent(&run, validated.peer_id, &session_key) {
@@ -1028,7 +1062,8 @@ impl SubagentManager {
             peer_id: validated.peer_id,
             session_key,
             start_spec,
-            effort: effort_to_wire(validated.config.reasoning_effort),
+            fallback_candidates: validated.fallback_candidates,
+            model_role: validated.model_role,
             cancel,
             steering_rx,
             done_tx,
@@ -1075,11 +1110,21 @@ impl SubagentManager {
         }
         let normalized_subdir = normalize_workspace_subdir(&request.workspace_subdir)
             .map_err(SubagentRuntimeError::Validation)?;
-        let config = self
+        let resolved_skill_role = request
+            .skill_role
+            .unwrap_or_else(|| SkillRole::from_subagent_role(&request.role));
+        let effective_read_only = resolved_skill_role == SkillRole::Reviewer || request.read_only;
+        let mut attenuation = request.attenuation;
+        if effective_read_only {
+            enforce_read_only_attenuation(principal, &mut attenuation);
+        }
+        let target_model_role = skill_role_to_model_role(resolved_skill_role);
+        let model_plan = self
             .resolve_subagent_config(
                 caller.parent_conversation_id,
                 request.model.as_deref(),
                 request.reasoning_effort,
+                target_model_role,
             )
             .await?;
 
@@ -1090,9 +1135,9 @@ impl SubagentManager {
             role: request.role,
             task_prompt: request.prompt,
             workspace_subdir: normalized_subdir,
-            harness: config.harness.clone(),
-            model: config.model.clone(),
-            reasoning_effort: config.reasoning_effort,
+            harness: model_plan.config.harness.clone(),
+            model: model_plan.config.model.clone(),
+            reasoning_effort: model_plan.config.reasoning_effort,
             depth: caller.child_depth,
         };
         let validated = new_run
@@ -1104,7 +1149,7 @@ impl SubagentManager {
                 String::from("preview"),
                 SubagentId::new(0),
                 &preview_label,
-                &request.attenuation,
+                &attenuation,
             )
             .map_err(SubagentRuntimeError::Attenuation)?;
         let can_spawn_nested = preview_principal.has_permission(McpPermission::SubagentsManage);
@@ -1120,13 +1165,18 @@ impl SubagentManager {
 
         Ok(ValidatedSpawnPlan {
             new_run,
-            skill_role: request.skill_role,
+            skill_role: resolved_skill_role,
             actions: request.actions,
             parent_conversation_kind: caller.parent_conversation_kind,
-            config,
-            attenuation: request.attenuation,
+            config: model_plan.config,
+            fallback_candidates: model_plan.fallback_candidates,
+            model_role: model_plan.model_role,
+            attenuation,
             peer_id,
             can_spawn_nested,
+            read_only: effective_read_only,
+            skip_default_skills: request.skip_default_skills,
+            extra_system_prompt: request.extra_system_prompt,
         })
     }
 
@@ -2008,70 +2058,68 @@ impl SubagentManager {
         parent_conv_id: ConversationId,
         model: Option<&str>,
         reasoning_effort: Option<ReasoningEffortLevel>,
-    ) -> Result<ConversationConfig, SubagentRuntimeError> {
+        model_role: Option<ModelRole>,
+    ) -> Result<ResolvedSubagentModelPlan, SubagentRuntimeError> {
         let store = Arc::clone(&self.store);
         let harnesses = Arc::clone(&self.harnesses);
         let req_model = model.map(str::to_owned);
         task::spawn_blocking(
-            move || -> Result<ConversationConfig, SubagentRuntimeError> {
+            move || -> Result<ResolvedSubagentModelPlan, SubagentRuntimeError> {
                 let allowed = harnesses
                     .allowed_harnesses(&store)
                     .map_err(SubagentRuntimeError::Store)?;
                 let data =
                     load_catalog_curation_data(&store).map_err(SubagentRuntimeError::Store)?;
                 let aliases = ModelAliasIndex::load(&store).map_err(SubagentRuntimeError::Store)?;
-                let allowed_models =
-                    filter_allowed_models(&harnesses, data.effective.clone(), &allowed);
+                let allowed_models = filter_disabled_canonical_models(
+                    &harnesses,
+                    filter_allowed_models(&harnesses, data.effective.clone(), &allowed),
+                    &data.curation,
+                    &aliases,
+                );
                 let parent_blocks = store
                     .list_blocks(parent_conv_id)
                     .map_err(SubagentRuntimeError::Store)?;
                 let parent_config = active_conversation_config(&parent_blocks);
+                let model_ctx = CanonicalSubagentModelContext {
+                    harnesses: &harnesses,
+                    allowed: &allowed,
+                    allowed_models: &allowed_models,
+                    aliases: &aliases,
+                    data: &data,
+                    parent_config: parent_config.as_ref(),
+                };
 
                 if let Some(raw_model) = req_model.as_deref() {
-                    let ctx = CanonicalSubagentModelContext {
+                    let config =
+                        resolve_canonical_subagent_model(&model_ctx, raw_model, reasoning_effort)?;
+                    return Ok(ResolvedSubagentModelPlan {
+                        config,
+                        fallback_candidates: Vec::new(),
+                        model_role: None,
+                    });
+                }
+
+                if let Some(role) = model_role {
+                    let role_ctx = RoleResolutionContext {
                         harnesses: &harnesses,
                         allowed: &allowed,
                         allowed_models: &allowed_models,
                         aliases: &aliases,
-                        data: &data,
-                        parent_config: parent_config.as_ref(),
+                        curation: &data.curation,
                     };
-                    return resolve_canonical_subagent_model(&ctx, raw_model, reasoning_effort);
+                    if let Some(plan) = resolve_role_subagent_plan(
+                        &store,
+                        role,
+                        &role_ctx,
+                        parent_config.as_ref(),
+                        reasoning_effort,
+                    )? {
+                        return Ok(plan);
+                    }
                 }
 
-                if let Some(ref parent) = parent_config {
-                    ensure_harness_usable(&harnesses, &allowed, &parent.harness)?;
-                }
-                let selection_ctx = CatalogSelectionContext {
-                    harnesses: &harnesses,
-                    models: &allowed_models,
-                    uncurated_models: &data.discovered,
-                    curation: &data.curation,
-                };
-                let resolved = match resolve_config(
-                    &selection_ctx,
-                    parent_config.as_ref(),
-                    None,
-                    None,
-                    reasoning_effort,
-                ) {
-                    Ok(config) => config,
-                    Err(CatalogSelectionError::ModelNotAllowed)
-                        if let Some(ref parent) = parent_config =>
-                    {
-                        resolve_config(
-                            &selection_ctx,
-                            None,
-                            Some(&parent.harness),
-                            None,
-                            reasoning_effort,
-                        )
-                        .map_err(|source| SubagentRuntimeError::ConfigSelection { source })?
-                    }
-                    Err(source) => return Err(SubagentRuntimeError::ConfigSelection { source }),
-                };
-                ensure_harness_usable(&harnesses, &allowed, &resolved.harness)?;
-                Ok(resolved)
+                resolve_default_subagent_config(&model_ctx, reasoning_effort, model_role)
             },
         )
         .await
@@ -2142,25 +2190,25 @@ impl SubagentManager {
         &self,
         principal: &McpPrincipal,
         run: &SubagentRun,
-        workspace_dir: &Path,
-        session_dir: &Path,
-        workspace_kind: ConversationWorkspaceKind,
+        vm_paths: ActiveConversationVmPaths,
         attenuation: SubagentAttenuation,
+        read_only: bool,
     ) -> Result<PreparedSubagentEnvStrings, SubagentRuntimeError> {
         let workspaces_root = self.manager_vms.workspaces_root();
         let sessions_root = self.manager_vms.sessions_root();
-        let Some(conv_dir_name) = session_dir.file_name().map(OsStr::to_os_string) else {
+        let Some(conv_dir_name) = vm_paths.session_dir.file_name().map(OsStr::to_os_string) else {
             return Err(SubagentRuntimeError::PrepareDirectory {
-                path: session_dir.to_path_buf(),
+                path: vm_paths.session_dir,
                 source: ConfinedPathError::OutsideRoot,
             });
         };
-        if workspace_dir.file_name() != Some(conv_dir_name.as_os_str()) {
+        if vm_paths.workspace_dir.file_name() != Some(conv_dir_name.as_os_str()) {
             return Err(SubagentRuntimeError::PrepareDirectory {
-                path: workspace_dir.to_path_buf(),
+                path: vm_paths.workspace_dir,
                 source: ConfinedPathError::OutsideRoot,
             });
         }
+        let workspace_kind = vm_paths.kind;
         let workspace_subdir = run.workspace_subdir.clone();
         let subagent_id = run.id;
         let dirs = task::spawn_blocking(move || {
@@ -2171,6 +2219,7 @@ impl SubagentManager {
                 &workspace_kind,
                 &workspace_subdir,
                 subagent_id,
+                read_only,
             )
         })
         .await
@@ -2756,15 +2805,26 @@ struct ReconnectSubagentPartition {
     to_fail: Vec<FailedReconnectSubagent>,
 }
 
+struct ResolvedSubagentModelPlan {
+    config: ConversationConfig,
+    fallback_candidates: Vec<ResolvedRoleTarget>,
+    model_role: Option<ModelRole>,
+}
+
 struct ValidatedSpawnPlan {
     new_run: NewSubagentRun,
-    skill_role: Option<beamshift_skills::SkillRole>,
+    skill_role: SkillRole,
     actions: BTreeSet<beamshift_skills::SkillAction>,
     parent_conversation_kind: ConversationKind,
     config: ConversationConfig,
+    fallback_candidates: Vec<ResolvedRoleTarget>,
+    model_role: Option<ModelRole>,
     attenuation: SubagentAttenuation,
     peer_id: Uuid,
     can_spawn_nested: bool,
+    read_only: bool,
+    skip_default_skills: bool,
+    extra_system_prompt: Option<String>,
 }
 
 struct PreparedSubagentEnvStrings {
@@ -2773,14 +2833,252 @@ struct PreparedSubagentEnvStrings {
     mcp_config_path: String,
 }
 
+struct SubagentStartSpecInput<'a> {
+    run: &'a SubagentRun,
+    config: &'a ConversationConfig,
+    prepared: PreparedSubagentEnvStrings,
+    prompt_mounts: SubagentPromptMounts,
+    can_spawn_nested: bool,
+    read_only: bool,
+    include_review_protocol: bool,
+    skills_section: &'a str,
+    extra_system_prompt: Option<&'a str>,
+}
+
+const fn skill_role_to_model_role(role: SkillRole) -> Option<ModelRole> {
+    match role {
+        SkillRole::Implementer => Some(ModelRole::Implementer),
+        SkillRole::Reviewer => Some(ModelRole::CodeReviewer),
+        SkillRole::Designer => Some(ModelRole::Designer),
+        SkillRole::Copywriter => Some(ModelRole::Copywriter),
+        SkillRole::QuickMechanical => Some(ModelRole::QuickMechanical),
+        SkillRole::Coding | SkillRole::ProjectManager | SkillRole::Scratch => None,
+    }
+}
+
+fn enforce_read_only_attenuation(principal: &McpPrincipal, attenuation: &mut SubagentAttenuation) {
+    attenuation.allow_nested_subagents = false;
+    let read_only_permissions = match attenuation.allowed_permissions.take() {
+        Some(mut requested) => {
+            requested.retain(|permission| permission.is_read_only_for_subagent());
+            requested
+        }
+        None => principal
+            .permissions
+            .iter()
+            .copied()
+            .filter(|permission| permission.is_read_only_for_subagent())
+            .collect(),
+    };
+    attenuation.allowed_permissions = Some(read_only_permissions);
+}
+
+fn resolve_default_subagent_config(
+    ctx: &CanonicalSubagentModelContext<'_>,
+    reasoning_effort: Option<ReasoningEffortLevel>,
+    model_role: Option<ModelRole>,
+) -> Result<ResolvedSubagentModelPlan, SubagentRuntimeError> {
+    if let Some(parent) = ctx.parent_config {
+        ensure_harness_usable(ctx.harnesses, ctx.allowed, &parent.harness)?;
+    }
+    let selection_ctx = CatalogSelectionContext {
+        harnesses: ctx.harnesses,
+        models: ctx.allowed_models,
+        uncurated_models: &ctx.data.discovered,
+        curation: &ctx.data.curation,
+    };
+    let parent_disabled = ctx.parent_config.is_some_and(|parent| {
+        is_model_disabled_for_harness(
+            ctx.harnesses,
+            ctx.aliases,
+            &ctx.data.curation,
+            &parent.harness,
+            &parent.model,
+        )
+    });
+    let resolved = if parent_disabled {
+        let Some(parent) = ctx.parent_config else {
+            return Err(SubagentRuntimeError::ConfigSelection {
+                source: CatalogSelectionError::ModelNotAllowed,
+            });
+        };
+        resolve_config(
+            &selection_ctx,
+            None,
+            Some(&parent.harness),
+            None,
+            reasoning_effort,
+        )
+        .map_err(|source| {
+            let mapped = if source == CatalogSelectionError::CatalogUnavailable {
+                CatalogSelectionError::ModelNotAllowed
+            } else {
+                source
+            };
+            SubagentRuntimeError::ConfigSelection { source: mapped }
+        })?
+    } else {
+        match resolve_config(
+            &selection_ctx,
+            ctx.parent_config,
+            None,
+            None,
+            reasoning_effort,
+        ) {
+            Ok(config) => config,
+            Err(CatalogSelectionError::ModelNotAllowed) if let Some(parent) = ctx.parent_config => {
+                resolve_config(
+                    &selection_ctx,
+                    None,
+                    Some(&parent.harness),
+                    None,
+                    reasoning_effort,
+                )
+                .map_err(|source| SubagentRuntimeError::ConfigSelection { source })?
+            }
+            Err(source) => return Err(SubagentRuntimeError::ConfigSelection { source }),
+        }
+    };
+    if is_model_disabled_for_harness(
+        ctx.harnesses,
+        ctx.aliases,
+        &ctx.data.curation,
+        &resolved.harness,
+        &resolved.model,
+    ) {
+        return Err(SubagentRuntimeError::ConfigSelection {
+            source: CatalogSelectionError::ModelNotAllowed,
+        });
+    }
+    ensure_harness_usable(ctx.harnesses, ctx.allowed, &resolved.harness)?;
+    Ok(ResolvedSubagentModelPlan {
+        config: resolved,
+        fallback_candidates: Vec::new(),
+        model_role,
+    })
+}
+
+fn resolve_role_subagent_plan(
+    store: &SqliteStore,
+    role: ModelRole,
+    role_ctx: &RoleResolutionContext<'_>,
+    parent_config: Option<&ConversationConfig>,
+    reasoning_effort: Option<ReasoningEffortLevel>,
+) -> Result<Option<ResolvedSubagentModelPlan>, SubagentRuntimeError> {
+    let defaults = store
+        .list_model_role_defaults()
+        .map_err(SubagentRuntimeError::Store)?;
+    let stored_entries = defaults
+        .iter()
+        .find(|item| item.role == role)
+        .map(|item| item.entries.as_slice());
+    let override_effort = reasoning_effort
+        .map(wire_to_effort)
+        .transpose()
+        .map_err(|source| SubagentRuntimeError::ConfigSelection { source })?;
+
+    let has_stored_entries = stored_entries.is_some_and(|entries| !entries.is_empty());
+    if !has_stored_entries && parent_config.is_none() && role.allows_same_as_conversation() {
+        return Ok(None);
+    }
+
+    let raw_entries = effective_role_entries(role, stored_entries, role_ctx.allowed_models);
+    let entries = apply_effort_override_to_entries(&raw_entries, override_effort);
+    let parent_target = parent_config.map(|parent| ResolvedRoleTarget {
+        harness: parent.harness.clone(),
+        model_id: parent.model.clone(),
+        reasoning_effort: override_effort.unwrap_or(parent.reasoning_effort),
+    });
+    let chain = resolve_role_chain(role, role_ctx, &entries, parent_target.as_ref());
+    build_plan_from_role_chain(role, chain, role_ctx.curation, role_ctx.allowed_models).map(Some)
+}
+
+fn apply_effort_override_to_entries(
+    entries: &[RoleModelEntry],
+    override_effort: Option<ReasoningEffort>,
+) -> Vec<RoleModelEntry> {
+    let Some(effort) = override_effort else {
+        return entries.to_vec();
+    };
+    entries
+        .iter()
+        .map(|entry| match entry {
+            RoleModelEntry::SameAsConversation => RoleModelEntry::SameAsConversation,
+            RoleModelEntry::Specific {
+                harness, model_id, ..
+            } => RoleModelEntry::Specific {
+                harness: harness.clone(),
+                model_id: model_id.clone(),
+                reasoning_effort: effort,
+            },
+        })
+        .collect()
+}
+
+fn build_plan_from_role_chain(
+    role: ModelRole,
+    chain: ResolvedRoleChain,
+    curation: &ModelCurationConfig,
+    allowed_models: &[CatalogModel],
+) -> Result<ResolvedSubagentModelPlan, SubagentRuntimeError> {
+    let mut candidates = chain.candidates.into_iter();
+    let Some(first) = candidates.next() else {
+        return Err(map_skipped_role_chain_error(
+            &chain.skipped,
+            curation,
+            allowed_models,
+        ));
+    };
+    Ok(ResolvedSubagentModelPlan {
+        config: ConversationConfig {
+            harness: first.harness,
+            model: first.model_id,
+            reasoning_effort: first.reasoning_effort,
+        },
+        fallback_candidates: candidates.collect(),
+        model_role: Some(role),
+    })
+}
+
+fn map_skipped_role_chain_error(
+    skipped: &[RoleSkipReason],
+    curation: &ModelCurationConfig,
+    allowed_models: &[CatalogModel],
+) -> SubagentRuntimeError {
+    for reason in skipped {
+        match reason {
+            RoleSkipReason::HarnessConsentRequired { .. } => {
+                return SubagentRuntimeError::HarnessConsentRequired;
+            }
+            RoleSkipReason::UnknownHarness { .. } => {
+                return SubagentRuntimeError::UnknownHarness;
+            }
+            RoleSkipReason::ModelNotAllowed { .. } => {
+                let source = if curation.enforce_allowlist && allowed_models.is_empty() {
+                    CatalogSelectionError::AllowlistEmpty
+                } else {
+                    CatalogSelectionError::ModelNotAllowed
+                };
+                return SubagentRuntimeError::ConfigSelection { source };
+            }
+            RoleSkipReason::NoConversationTarget => {}
+        }
+    }
+    let source = if curation.enforce_allowlist && allowed_models.is_empty() {
+        CatalogSelectionError::AllowlistEmpty
+    } else if allowed_models.is_empty() {
+        CatalogSelectionError::CatalogUnavailable
+    } else {
+        CatalogSelectionError::ModelNotAllowed
+    };
+    SubagentRuntimeError::ConfigSelection { source }
+}
+
 async fn render_subagent_skills_section(
     validated: &ValidatedSpawnPlan,
     workspace_kind: &ConversationWorkspaceKind,
 ) -> String {
-    let raw_role = validated.new_run.role.clone();
-    let skill_role = validated
-        .skill_role
-        .unwrap_or_else(|| beamshift_skills::SkillRole::from_subagent_role(&raw_role));
+    let skill_role = validated.skill_role;
     let needs_scan = beamshift_skills::role_uses_language_skills(skill_role)
         || beamshift_skills::role_uses_context_triggers(skill_role);
     let scan_root = match workspace_kind {
@@ -2824,37 +3122,34 @@ async fn render_subagent_skills_section(
     }
 }
 
-fn build_subagent_start_spec(
-    run: &SubagentRun,
-    config: &ConversationConfig,
-    prepared: PreparedSubagentEnvStrings,
-    prompt_mounts: SubagentPromptMounts,
-    can_spawn_nested: bool,
-    skills_section: &str,
-) -> StartSessionSpec {
+fn build_subagent_start_spec(input: SubagentStartSpecInput<'_>) -> StartSessionSpec {
     StartSessionSpec {
-        harness: config.harness.clone(),
-        cwd: prepared.cwd,
-        session_dir: prepared.session_dir,
+        harness: input.config.harness.clone(),
+        cwd: input.prepared.cwd,
+        session_dir: input.prepared.session_dir,
         resume_session_id: None,
         fork_on_resume: false,
-        model: config.model.clone(),
-        reasoning_effort: effort_to_wire(config.reasoning_effort),
-        system_prompt_append: Some(build_subagent_system_prompt(
-            &run.role,
-            &run.workspace_subdir,
-            prompt_mounts,
-            can_spawn_nested,
-            skills_section,
-        )),
+        model: input.config.model.clone(),
+        reasoning_effort: effort_to_wire(input.config.reasoning_effort),
+        system_prompt_append: Some(build_subagent_system_prompt(&SubagentSystemPromptInput {
+            role: &input.run.role,
+            workspace_subdir: &input.run.workspace_subdir,
+            mounts: input.prompt_mounts,
+            can_spawn_nested: input.can_spawn_nested,
+            read_only: input.read_only,
+            include_review_protocol: input.include_review_protocol,
+            skills_section: input.skills_section,
+            extra_system_prompt: input.extra_system_prompt,
+        })),
         mcp_config_path: None,
-        beamshift_mcp_config_path: Some(prepared.mcp_config_path),
-        disable_subagents: true,
-        disable_tools: false,
+        beamshift_mcp_config_path: Some(input.prepared.mcp_config_path),
+        tool_policy: beamshift_agent_protocol::ProtocolToolPolicy {
+            disable_subagents: true,
+            disable_tools: false,
+            read_only: input.read_only,
+        },
     }
 }
-
-type EnsureSubdirFn = fn(&ConfinedDir, &OsStr) -> Result<ConfinedDir, ConfinedPathError>;
 
 fn resolve_subagent_prompt_mounts(
     parent_conversation_id: ConversationId,
@@ -2885,27 +3180,54 @@ fn resolve_subagent_prompt_mounts(
     }
 }
 
-fn prepare_confined_subagent_dirs(
+fn prepare_confined_cwd_dir(
     workspaces_root: &Path,
-    sessions_root: &Path,
     conv_dir_name: &OsStr,
     workspace_kind: &ConversationWorkspaceKind,
     normalized_subdir: &str,
-    subagent_id: SubagentId,
-) -> Result<PreparedSubagentDirs, SubagentRuntimeError> {
-    let (mut cwd_dir, ensure_child_dir): (ConfinedDir, EnsureSubdirFn) = match workspace_kind {
+    read_only: bool,
+) -> Result<ConfinedDir, SubagentRuntimeError> {
+    match workspace_kind {
         ConversationWorkspaceKind::Coding { project_dir }
         | ConversationWorkspaceKind::Scratch {
             scratch_dir: project_dir,
-        } => (
-            ConfinedDir::open_nofollow(project_dir).map_err(|source| {
+        } => {
+            let mut dir = ConfinedDir::open_nofollow(project_dir).map_err(|source| {
                 SubagentRuntimeError::PrepareDirectory {
                     path: project_dir.clone(),
                     source,
                 }
-            })?,
-            ConfinedDir::ensure_subdir,
-        ),
+            })?;
+            for segment in normalized_subdir
+                .split('/')
+                .filter(|segment| !segment.is_empty())
+            {
+                let next_path = dir.as_path().join(segment);
+                dir = if read_only {
+                    dir.open_subdir_nofollow(OsStr::new(segment)).map_err(
+                        |source| match source {
+                            ConfinedPathError::NotFound => SubagentRuntimeError::Validation(
+                                SubagentValidationError::InvalidWorkspaceSubdir {
+                                    raw: normalized_subdir.to_owned(),
+                                },
+                            ),
+                            other => SubagentRuntimeError::PrepareDirectory {
+                                path: next_path,
+                                source: other,
+                            },
+                        },
+                    )?
+                } else {
+                    dir.ensure_subdir(OsStr::new(segment)).map_err(|source| {
+                        SubagentRuntimeError::PrepareDirectory {
+                            path: next_path,
+                            source,
+                        }
+                    })?
+                };
+            }
+            Ok(dir)
+        }
         ConversationWorkspaceKind::Manager { .. } => {
             let workspaces_dir =
                 ConfinedDir::ensure_private(workspaces_root).map_err(|source| {
@@ -2915,27 +3237,47 @@ fn prepare_confined_subagent_dirs(
                     }
                 })?;
             let conv_workspace_path = workspaces_dir.as_path().join(conv_dir_name);
-            let conv_workspace_dir = workspaces_dir
+            let mut dir = workspaces_dir
                 .ensure_private_subdir(conv_dir_name)
                 .map_err(|source| SubagentRuntimeError::PrepareDirectory {
                     path: conv_workspace_path,
                     source,
                 })?;
-            (conv_workspace_dir, ConfinedDir::ensure_private_subdir)
-        }
-    };
-    for segment in normalized_subdir
-        .split('/')
-        .filter(|segment| !segment.is_empty())
-    {
-        let next_path = cwd_dir.as_path().join(segment);
-        cwd_dir = ensure_child_dir(&cwd_dir, OsStr::new(segment)).map_err(|source| {
-            SubagentRuntimeError::PrepareDirectory {
-                path: next_path,
-                source,
+            if !read_only {
+                for segment in normalized_subdir
+                    .split('/')
+                    .filter(|segment| !segment.is_empty())
+                {
+                    let next_path = dir.as_path().join(segment);
+                    dir = dir
+                        .ensure_private_subdir(OsStr::new(segment))
+                        .map_err(|source| SubagentRuntimeError::PrepareDirectory {
+                            path: next_path,
+                            source,
+                        })?;
+                }
             }
-        })?;
+            Ok(dir)
+        }
     }
+}
+
+fn prepare_confined_subagent_dirs(
+    workspaces_root: &Path,
+    sessions_root: &Path,
+    conv_dir_name: &OsStr,
+    workspace_kind: &ConversationWorkspaceKind,
+    normalized_subdir: &str,
+    subagent_id: SubagentId,
+    read_only: bool,
+) -> Result<PreparedSubagentDirs, SubagentRuntimeError> {
+    let cwd_dir = prepare_confined_cwd_dir(
+        workspaces_root,
+        conv_dir_name,
+        workspace_kind,
+        normalized_subdir,
+        read_only,
+    )?;
 
     let sessions_dir = ConfinedDir::ensure_private(sessions_root).map_err(|source| {
         SubagentRuntimeError::PrepareDirectory {
@@ -3093,11 +3435,18 @@ fn resolve_canonical_subagent_model(
 
     let explicitly_disabled = ctx.data.curation.entries.iter().any(|entry| {
         entry.enabled == Some(false)
-            && ctx
+            && (ctx
                 .aliases
                 .resolve_canonical_slug(ctx.harnesses, &entry.harness, &entry.model_id)
                 .as_str()
                 == trimmed
+                || is_model_disabled_for_harness(
+                    ctx.harnesses,
+                    ctx.aliases,
+                    &ctx.data.curation,
+                    &entry.harness,
+                    trimmed,
+                ))
     });
     let curated_out_discovered = ctx.data.discovered.iter().any(|model| {
         ctx.allowed.contains(&model.harness)
@@ -3131,15 +3480,10 @@ fn ensure_harness_usable(
     harness: &HarnessId,
 ) -> Result<(), SubagentRuntimeError> {
     if !harnesses.is_registered(harness) {
-        return Err(SubagentRuntimeError::UnknownHarness {
-            harness: harness.clone(),
-        });
+        return Err(SubagentRuntimeError::UnknownHarness);
     }
     if !allowed.contains(harness) {
-        return Err(SubagentRuntimeError::HarnessConsentRequired {
-            harness: harness.clone(),
-            display_name: harnesses.display_name(harness).to_owned(),
-        });
+        return Err(SubagentRuntimeError::HarnessConsentRequired);
     }
     Ok(())
 }

@@ -15,13 +15,13 @@ use crate::driver::DriverError;
 use crate::manifest::HarnessManifest;
 
 pub const BEAMSHIFT_MCP_CONFIG_ENV_VAR: &str = MCP_CONFIG_ENV_VAR;
-const BEAMSHIFT_MCP_SERVER_NAME: &str = "beamshift";
+pub const BEAMSHIFT_MCP_SERVER_NAME: &str = "beamshift";
 const BEAMSHIFT_MCP_PLUGIN_SERVER_NAME: &str = "beamshift_beamshift";
 const SCOPED_MCP_SERVER_INFIX: &str = "_scoped_";
 const SCOPED_MCP_HASH_HEX_LEN: usize = 16;
 const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_64_PRIME: u64 = 0x0100_0000_01b3;
-const BEAMSHIFT_MCP_BINARY_NAME: &str = "beamshift-mcp-stdio";
+pub const BEAMSHIFT_MCP_BINARY_NAME: &str = "beamshift-mcp-stdio";
 const DEFAULT_PATH: &str = "/usr/bin:/bin";
 
 #[must_use]

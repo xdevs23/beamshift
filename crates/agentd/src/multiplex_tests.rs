@@ -757,8 +757,11 @@ fn test_spec(
         system_prompt_append: None,
         mcp_config_path: mcp_config_path.map(str::to_owned),
         beamshift_mcp_config_path: None,
-        disable_subagents,
-        disable_tools: false,
+        tool_policy: beamshift_agent_protocol::ProtocolToolPolicy {
+            disable_subagents,
+            disable_tools: false,
+            read_only: false,
+        },
     })
 }
 
@@ -1139,7 +1142,7 @@ async fn restarting_primary_with_new_spec_keeps_sibling_running() -> Result<(), 
         restarted.1.mcp_config_path.as_deref(),
         Some("/run/mcp-p2.json")
     );
-    assert!(!restarted.1.disable_subagents);
+    assert!(!restarted.1.tool_policy.disable_subagents);
 
     harness.driver_state.release_turn("turn-s")?;
     let finished = recv_turn_finish_events(&mut harness, &sub1, "turn-s").await?;

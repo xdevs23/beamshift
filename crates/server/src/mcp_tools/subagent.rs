@@ -146,11 +146,6 @@ impl fmt::Display for SubagentToolError {
                 formatter,
                 "Subagent #{id} does not have a submitted result (status: '{status}')."
             ),
-            Self::Runtime(SubagentRuntimeError::HarnessConsentRequired { .. }) => formatter
-                .write_str("Requested model is not enabled for use in Beamshift settings."),
-            Self::Runtime(SubagentRuntimeError::UnknownHarness { .. }) => {
-                formatter.write_str("Requested model is not available in Beamshift.")
-            }
             Self::Runtime(err) => err.fmt(formatter),
         }
     }
@@ -241,6 +236,9 @@ pub(super) async fn handle_subagent_spawn(
             allowed_subtask_target_statuses,
             scoped_task_id: args.scoped_task_id.map(TaskId::new),
         },
+        read_only: false,
+        skip_default_skills: false,
+        extra_system_prompt: None,
     };
     let run = ctx
         .subagents

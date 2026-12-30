@@ -78,6 +78,19 @@ impl ModelAliasIndex {
         }
     }
 
+    #[must_use]
+    pub fn matching_harnesses(&self, wire_alias: &str) -> Vec<HarnessId> {
+        let normalized = normalize_wire_model_id(wire_alias);
+        if normalized.is_empty() {
+            return Vec::new();
+        }
+        self.edges
+            .keys()
+            .filter(|(_, alias)| alias == &normalized)
+            .map(|(harness, _)| harness.clone())
+            .collect()
+    }
+
     fn follow_edges(
         &self,
         harness: &HarnessId,
@@ -430,6 +443,12 @@ mod tests {
         assert_eq!(resolve(&agy, "MODEL_PLACEHOLDER_M37"), "gemini-4-neon");
         assert_eq!(resolve(&codex, "codex-default"), "gpt-6.1-sol");
         assert_eq!(resolve(&pi, "~google/gemini-neon-latest"), "gemini-4-neon");
+        assert_eq!(aliases.matching_harnesses("OPUS"), vec![cc.clone()]);
+        assert_eq!(
+            aliases.matching_harnesses("MODEL_PLACEHOLDER_M37"),
+            vec![agy.clone()]
+        );
+        assert!(aliases.matching_harnesses("unknown-alias").is_empty());
 
         let allowed = vec![
             model(&cc, "opus", "Opus", None),

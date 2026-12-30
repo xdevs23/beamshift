@@ -919,8 +919,8 @@ async fn isolated_deriver_spec_disables_tools_and_collect_turn_text_aborts_on_to
         spec.session_dir,
         format!("/tmp/beamshift-title-gen/{run_uuid}/session")
     );
-    assert!(spec.disable_tools);
-    assert!(spec.disable_subagents);
+    assert!(spec.tool_policy.disable_tools);
+    assert!(spec.tool_policy.disable_subagents);
     assert_eq!(spec.mcp_config_path, None);
     assert_eq!(
         spec.system_prompt_append.as_deref(),

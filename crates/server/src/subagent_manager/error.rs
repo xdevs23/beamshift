@@ -6,7 +6,6 @@ use std::path::PathBuf;
 
 use beamshift_agent_protocol::InvalidSessionKey;
 use beamshift_confined_fs::ConfinedPathError;
-use beamshift_contracts::HarnessId;
 use beamshift_core::ledger::ConversationId;
 use beamshift_core::mcp_auth::McpPermission;
 use beamshift_core::subagent::{
@@ -51,13 +50,8 @@ pub enum SubagentRuntimeError {
     },
     Validation(SubagentValidationError),
     Attenuation(SubagentAttenuationError),
-    UnknownHarness {
-        harness: HarnessId,
-    },
-    HarnessConsentRequired {
-        harness: HarnessId,
-        display_name: String,
-    },
+    UnknownHarness,
+    HarnessConsentRequired,
     ConfigSelection {
         source: CatalogSelectionError,
     },
@@ -132,16 +126,12 @@ impl fmt::Display for SubagentRuntimeError {
             ),
             Self::Validation(err) => err.fmt(formatter),
             Self::Attenuation(err) => err.fmt(formatter),
-            Self::UnknownHarness { harness } => {
-                write!(formatter, "Unknown manager harness '{harness}'.")
+            Self::UnknownHarness => {
+                formatter.write_str("Requested model is not available in Beamshift.")
             }
-            Self::HarnessConsentRequired {
-                harness,
-                display_name,
-            } => write!(
-                formatter,
-                "Harness '{display_name}' ({harness}) is not enabled for use."
-            ),
+            Self::HarnessConsentRequired => {
+                formatter.write_str("Requested model is not enabled for use in Beamshift settings.")
+            }
             Self::ConfigSelection { source } => formatter.write_str(source.user_message()),
             Self::PrepareDirectory { path, source } => write!(
                 formatter,
@@ -201,8 +191,8 @@ impl Error for SubagentRuntimeError {
             | Self::ConversationStopping { .. }
             | Self::ParentVmUnavailable { .. }
             | Self::CodingProjectDirUnavailable { .. }
-            | Self::UnknownHarness { .. }
-            | Self::HarnessConsentRequired { .. }
+            | Self::UnknownHarness
+            | Self::HarnessConsentRequired
             | Self::InvalidPathEncoding { .. }
             | Self::NotFound { .. }
             | Self::AlreadyTerminal { .. }

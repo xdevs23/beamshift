@@ -16,7 +16,8 @@ use beamshift_harness::HarnessManifest;
 
 use super::{
     ResolvedRoleTarget, RoleResolutionContext, RoleSkipReason, build_role_default_dtos,
-    execute_role_chain, resolve_role_chain, wire_to_entry,
+    execute_role_chain, filter_disabled_canonical_models, is_model_permitted_by_curation,
+    resolve_role_chain, wire_to_entry,
 };
 use crate::harness_policy::HarnessPolicy;
 use crate::model_identity::ModelAliasIndex;
@@ -303,5 +304,82 @@ async fn execute_role_chain_falls_back_only_on_unrecoverable_and_handles_exhaust
             FallbackFailureClass::TransientNoFallback
         );
     }
+    Ok(())
+}
+
+#[test]
+fn filter_and_curation_check_block_disabled_models_across_aliases_and_variants()
+-> Result<(), Box<dyn std::error::Error>> {
+    let harnesses = real_harness_policy()?;
+    let cc = HarnessId::parse("cc")?;
+    let pi = HarnessId::parse("pi")?;
+    let models = vec![
+        model(&cc, "opus", vec![ReasoningEffort::High]),
+        model(&cc, "claude-opus-5-6[1m]", vec![ReasoningEffort::High]),
+        model(&cc, "claude-sonnet-5-6", vec![ReasoningEffort::High]),
+        model(
+            &pi,
+            "openrouter/anthropic/claude-opus-5.6",
+            vec![ReasoningEffort::High],
+        ),
+    ];
+    let curation = ModelCurationConfig {
+        enforce_allowlist: false,
+        entries: vec![ModelCurationEntry {
+            harness: cc.clone(),
+            model_id: String::from("claude-opus-5-6"),
+            source: ModelCurationSource::DiscoveredOverride,
+            enabled: Some(false),
+            display_name: None,
+            provider: None,
+            context: None,
+            default_effort: None,
+            supported_efforts: Vec::new(),
+            updated_at: 1,
+        }],
+    };
+    let mut aliases = ModelAliasIndex::default();
+    aliases.insert(cc.clone(), "opus", "claude-opus-5-6");
+
+    let filtered =
+        filter_disabled_canonical_models(&harnesses, models.clone(), &curation, &aliases);
+    let ids: Vec<(&str, &str)> = filtered
+        .iter()
+        .map(|entry| (entry.harness.as_str(), entry.id.as_str()))
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            ("cc", "claude-sonnet-5-6"),
+            ("pi", "openrouter/anthropic/claude-opus-5.6"),
+        ]
+    );
+    assert!(!is_model_permitted_by_curation(
+        &harnesses, &models, &curation, &aliases, &cc, "opus",
+    ));
+    assert!(!is_model_permitted_by_curation(
+        &harnesses,
+        &models,
+        &curation,
+        &aliases,
+        &cc,
+        "claude-opus-5-6[1m]",
+    ));
+    assert!(is_model_permitted_by_curation(
+        &harnesses,
+        &models,
+        &curation,
+        &aliases,
+        &cc,
+        "claude-sonnet-5-6",
+    ));
+    assert!(is_model_permitted_by_curation(
+        &harnesses,
+        &models,
+        &curation,
+        &aliases,
+        &pi,
+        "openrouter/anthropic/claude-opus-5.6",
+    ));
     Ok(())
 }

@@ -4,7 +4,7 @@ title = "Writing TypeScript"
 description = "Strict TypeScript typing, closed enums, discriminated unions, boundary narrowing, and typed error handling."
 delivery = "auto"
 tier = "language"
-roles = ["coding", "implementer", "reviewer"]
+roles = ["coding", "implementer", "quick_mechanical", "reviewer"]
 extensions = [".ts", ".tsx", ".mts", ".cts"]
 +++
 

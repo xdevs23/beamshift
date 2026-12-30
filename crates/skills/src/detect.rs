@@ -135,7 +135,18 @@ fn record_known_extension(
     }
 }
 
-fn extract_ascii_extension_from_bytes(path: &[u8]) -> Option<String> {
+#[must_use]
+pub fn extract_extensions_from_paths<S: AsRef<str>>(paths: &[S]) -> BTreeSet<String> {
+    let mut extensions = BTreeSet::new();
+    for path in paths {
+        if let Some(ext) = extract_ascii_extension_from_bytes(path.as_ref().as_bytes()) {
+            extensions.extend([ext]);
+        }
+    }
+    extensions
+}
+
+pub(crate) fn extract_ascii_extension_from_bytes(path: &[u8]) -> Option<String> {
     let file_name = path
         .rsplit(|&byte| byte == b'/' || byte == b'\\')
         .next()

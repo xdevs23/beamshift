@@ -1,11 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::{
-    ParsedGuidanceDoc, ParsedSkillDoc, RawModelGuidanceFrontmatter, RawSkillFrontmatter,
-    SkillAction, SkillDelivery, SkillRole, SkillTier, SkillsBuildError,
+    ParsedGuidanceDoc, ParsedReviewLensContext, ParsedReviewLensDoc, ParsedSkillDoc,
+    RawModelGuidanceFrontmatter, RawReviewLensFrontmatter, RawSkillFrontmatter, SkillAction,
+    SkillDelivery, SkillRole, SkillTier, SkillsBuildError,
 };
+
+pub(crate) fn collect_language_extensions(skills: &[ParsedSkillDoc]) -> BTreeSet<String> {
+    skills
+        .iter()
+        .filter(|skill| skill.tier == SkillTier::Language)
+        .flat_map(|skill| skill.extensions.iter().cloned())
+        .collect()
+}
 
 fn validate_id_charset(path: &Path, id: &str) -> Result<(), SkillsBuildError> {
     let trimmed = id.trim();
@@ -75,6 +85,47 @@ fn parse_unique_enum_list<T: Copy + PartialEq>(
     Ok(parsed)
 }
 
+fn validate_extensions(path: &Path, extensions: &[String]) -> Result<(), SkillsBuildError> {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for ext in extensions {
+        if !ext.starts_with('.')
+            || ext.len() < 2
+            || !ext[1..]
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        {
+            return Err(SkillsBuildError::Validation {
+                path: path.to_path_buf(),
+                message: format!("extension '{ext}' must be lowercase ASCII starting with '.'"),
+            });
+        }
+        if !seen.insert(ext.as_str()) {
+            return Err(SkillsBuildError::Validation {
+                path: path.to_path_buf(),
+                message: format!("duplicate extension '{ext}'"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_unique_strings(
+    path: &Path,
+    field: &str,
+    values: &[String],
+) -> Result<(), SkillsBuildError> {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for value in values {
+        if !seen.insert(value.as_str()) {
+            return Err(SkillsBuildError::Validation {
+                path: path.to_path_buf(),
+                message: format!("duplicate entry '{value}' in {field}"),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn validate_patterns(
     path: &Path,
     field: &str,
@@ -136,19 +187,7 @@ pub(crate) fn validate_skill(
             });
         }
     }
-    for ext in &raw.extensions {
-        if !ext.starts_with('.')
-            || ext.len() < 2
-            || !ext[1..]
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        {
-            return Err(SkillsBuildError::Validation {
-                path: path.to_path_buf(),
-                message: format!("extension '{ext}' must be lowercase ASCII starting with '.'"),
-            });
-        }
-    }
+    validate_extensions(path, &raw.extensions)?;
     validate_patterns(path, "repo_path_patterns", &raw.repo_path_patterns)?;
     validate_patterns(path, "touched_path_patterns", &raw.touched_path_patterns)?;
     validate_patterns(path, "signal_terms", &raw.signal_terms)?;
@@ -316,6 +355,108 @@ pub(crate) fn validate_unique_guidance_models(
                     message: format!("model slug '{slug}' is already declared in '{prev}.md'"),
                 });
             }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_review_lens(
+    path: &Path,
+    raw: RawReviewLensFrontmatter,
+    body: &str,
+    language_extensions: &BTreeSet<String>,
+) -> Result<ParsedReviewLensDoc, SkillsBuildError> {
+    validate_id_matches_stem(path, &raw.id)?;
+    validate_non_empty(path, "title", &raw.title)?;
+    validate_non_empty(path, "description", &raw.description)?;
+    validate_extensions(path, &raw.extensions)?;
+    validate_patterns(path, "path_patterns", &raw.path_patterns)?;
+    validate_patterns(path, "signal_terms", &raw.signal_terms)?;
+    validate_unique_strings(path, "path_patterns", &raw.path_patterns)?;
+    validate_unique_strings(path, "signal_terms", &raw.signal_terms)?;
+
+    let always = raw.always.unwrap_or(false);
+    let require_touched_surface = raw.require_touched_surface.unwrap_or(false);
+    let inherit_language_extensions = raw.inherit_language_extensions.unwrap_or(false);
+    if always && (require_touched_surface || inherit_language_extensions) {
+        return Err(SkillsBuildError::Validation {
+            path: path.to_path_buf(),
+            message: String::from(
+                "always-active review lenses must not set require_touched_surface or inherit_language_extensions",
+            ),
+        });
+    }
+
+    let extensions = if inherit_language_extensions {
+        let mut merged = language_extensions.clone();
+        merged.extend(raw.extensions);
+        merged.into_iter().collect()
+    } else {
+        raw.extensions
+    };
+
+    let has_triggers =
+        !extensions.is_empty() || !raw.path_patterns.is_empty() || !raw.signal_terms.is_empty();
+    if always && has_triggers {
+        return Err(SkillsBuildError::Validation {
+            path: path.to_path_buf(),
+            message: String::from(
+                "always-active review lenses must not declare extensions, path_patterns, or signal_terms",
+            ),
+        });
+    }
+    if !always && !has_triggers {
+        return Err(SkillsBuildError::Validation {
+            path: path.to_path_buf(),
+            message: String::from(
+                "conditional review lenses must declare at least one of extensions, path_patterns, signal_terms, or inherit_language_extensions",
+            ),
+        });
+    }
+    if require_touched_surface && extensions.is_empty() && raw.path_patterns.is_empty() {
+        return Err(SkillsBuildError::Validation {
+            path: path.to_path_buf(),
+            message: String::from(
+                "review lenses with require_touched_surface must declare extensions or path_patterns",
+            ),
+        });
+    }
+
+    Ok(ParsedReviewLensDoc {
+        id: raw.id,
+        title: raw.title,
+        description: raw.description,
+        always,
+        require_touched_surface,
+        context: ParsedReviewLensContext {
+            include_language_skills: raw.include_language_skills,
+            include_board_context: raw.include_board_context,
+            include_agents_md: raw.include_agents_md,
+        },
+        extensions,
+        path_patterns: raw.path_patterns,
+        signal_terms: raw.signal_terms,
+        body: body.to_owned(),
+    })
+}
+
+pub(crate) fn validate_review_lens_set(
+    dir: &Path,
+    docs: &[ParsedReviewLensDoc],
+) -> Result<(), SkillsBuildError> {
+    if docs.is_empty() {
+        return Err(SkillsBuildError::Validation {
+            path: dir.to_path_buf(),
+            message: String::from("review-lenses directory must contain at least one lens"),
+        });
+    }
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for doc in docs {
+        if !seen.insert(doc.id.as_str()) {
+            return Err(SkillsBuildError::Validation {
+                path: dir.join(format!("{}.md", doc.id)),
+                message: format!("duplicate review lens id '{}'", doc.id),
+            });
         }
     }
     Ok(())

@@ -14,7 +14,8 @@ use beamshift_core::manager_session::{TurnId, TurnReplayCursor};
 use beamshift_core::project::ProjectId;
 use beamshift_core::subagent::{
     NewSubagentRun, ParentNotification, SubagentId, SubagentResult, SubagentRun, SubagentStatus,
-    SubagentStore, ValidatedNewSubagentRun, validate_error_message, validate_result_submission,
+    SubagentStore, ValidatedNewSubagentRun, validate_error_message, validate_model,
+    validate_result_submission,
 };
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
@@ -143,6 +144,47 @@ impl SubagentStore for SqliteStore {
                 })?;
             if updated == 0 {
                 return Err(diagnose_non_running_or_overflow(tx, id)?);
+            }
+            require_subagent_row(tx, id)
+        })
+    }
+
+    fn update_subagent_execution_model(
+        &self,
+        id: SubagentId,
+        harness: &HarnessId,
+        model: &str,
+        reasoning_effort: ReasoningEffort,
+    ) -> Result<SubagentRun, Self::Error> {
+        let model = validate_model(model)
+            .map_err(SubagentStoreError::from)?
+            .to_owned();
+        let harness = harness.clone();
+        let now = unix_millis_now()?;
+        self.transact(move |tx| {
+            let updated = tx
+                .execute(
+                    "UPDATE subagents
+                     SET harness = ?2,
+                         model = ?3,
+                         reasoning_effort = ?4,
+                         updated_at = ?5
+                     WHERE id = ?1 AND status = ?6;",
+                    params![
+                        id.as_i64(),
+                        harness.as_str(),
+                        model,
+                        reasoning_effort.spelling(),
+                        now,
+                        SubagentStatus::Running.as_str()
+                    ],
+                )
+                .map_err(|source| StoreError::Query {
+                    operation: "update subagent execution model",
+                    source,
+                })?;
+            if updated == 0 {
+                return Err(diagnose_non_running(tx, id)?);
             }
             require_subagent_row(tx, id)
         })
@@ -1052,5 +1094,133 @@ fn verify_single_row(operation: &'static str, affected: usize) -> Result<(), Sto
             expected: 1,
             actual: affected,
         })
+    }
+}
+
+#[cfg(test)]
+mod execution_model_tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use beamshift_core::HarnessId;
+    use beamshift_core::ledger::{LedgerStore, ReasoningEffort};
+    use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+    use beamshift_core::subagent::{
+        NewSubagentRun, ParentNotification, SubagentId, SubagentStatus, SubagentStore,
+        SubagentValidationError,
+    };
+    use uuid::Uuid;
+
+    use crate::{SqliteStore, StoreError, SubagentStoreError};
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Result<Self, std::io::Error> {
+            let path = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+            fs::create_dir_all(&path)?;
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            if let Err(err) = fs::remove_dir_all(&self.path) {
+                tracing::warn!(path = %self.path.display(), %err, "failed to remove temp dir");
+            }
+        }
+    }
+
+    #[test]
+    fn update_subagent_execution_model_persists_running_and_rejects_terminal_or_blank()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDirGuard::new("beamshift-subagent-exec-model")?;
+        let store = SqliteStore::open(&dir.path)?;
+        let project_id = ProjectId::new("proj-exec-model");
+        let created_project = store.create_project(&NewProject {
+            id: project_id.clone(),
+            name: String::from("Exec Model"),
+            root_path: dir.path.to_string_lossy().into_owned(),
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+        })?;
+        assert_eq!(created_project.id, project_id);
+        let conv = store.create_conversation(&project_id)?;
+        let pi = HarnessId::parse("pi")?;
+        let cc = HarnessId::parse("cc")?;
+
+        let run = store.create_subagent(&NewSubagentRun {
+            parent_conversation_id: conv.id,
+            parent_subagent_id: None,
+            project_id,
+            role: String::from("implementer"),
+            task_prompt: String::from("Switch execution model"),
+            workspace_subdir: String::new(),
+            harness: pi.clone(),
+            model: String::from("pi-primary"),
+            reasoning_effort: ReasoningEffort::High,
+            depth: 1,
+        })?;
+
+        let blank_err =
+            store.update_subagent_execution_model(run.id, &cc, "   ", ReasoningEffort::Medium);
+        assert!(matches!(
+            blank_err,
+            Err(StoreError::Subagent(SubagentStoreError::Validation(
+                SubagentValidationError::BlankModel
+            )))
+        ));
+
+        let updated = store.update_subagent_execution_model(
+            run.id,
+            &cc,
+            "  claude-opus-5-6  ",
+            ReasoningEffort::Low,
+        )?;
+        assert_eq!(updated.harness, cc);
+        assert_eq!(updated.model, "claude-opus-5-6");
+        assert_eq!(updated.reasoning_effort, ReasoningEffort::Low);
+        assert!(updated.updated_at >= run.updated_at);
+
+        let reloaded = store
+            .get_subagent(run.id)?
+            .ok_or("missing updated subagent")?;
+        assert_eq!(reloaded.harness, cc);
+        assert_eq!(reloaded.model, "claude-opus-5-6");
+        assert_eq!(reloaded.reasoning_effort, ReasoningEffort::Low);
+
+        let missing_err = store.update_subagent_execution_model(
+            SubagentId::new(999_999),
+            &pi,
+            "pi-backup",
+            ReasoningEffort::Medium,
+        );
+        assert!(matches!(
+            missing_err,
+            Err(StoreError::Subagent(SubagentStoreError::NotFound { .. }))
+        ));
+
+        let stopped = store.stop_subagent(run.id, ParentNotification::Silent)?;
+        assert_eq!(stopped.status, SubagentStatus::Stopped);
+
+        let terminal_err =
+            store.update_subagent_execution_model(run.id, &pi, "pi-backup", ReasoningEffort::High);
+        assert!(matches!(
+            terminal_err,
+            Err(StoreError::Subagent(SubagentStoreError::AlreadyTerminal {
+                status: SubagentStatus::Stopped,
+                ..
+            }))
+        ));
+
+        let unchanged = store
+            .get_subagent(run.id)?
+            .ok_or("missing stopped subagent")?;
+        assert_eq!(unchanged.harness, cc);
+        assert_eq!(unchanged.model, "claude-opus-5-6");
+        assert_eq!(unchanged.reasoning_effort, ReasoningEffort::Low);
+        Ok(())
     }
 }

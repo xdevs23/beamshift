@@ -4,13 +4,14 @@ mod attach_draft;
 #[cfg(test)]
 mod claim_tests;
 mod claims;
+mod code_review;
 #[cfg(test)]
 mod draft_read_tests;
 mod drafts;
 mod get_attachment;
 mod media;
 mod schedule;
-mod scope;
+pub(crate) mod scope;
 mod skills;
 #[cfg(test)]
 mod snippet_tests;
@@ -136,6 +137,7 @@ pub(crate) enum BoardTool {
     ReleaseClaim,
     ForceUnclaimTask,
     SkillLoad,
+    CodeReview,
 }
 
 struct BoardToolSpec {
@@ -353,6 +355,12 @@ impl BoardTool {
             description: "Load an optional on-demand built-in Beamshift skill by ID.",
             reply_only_description: None,
         },
+        BoardToolSpec {
+            tool: Self::CodeReview,
+            name: "code_review",
+            description: "Launch parallel, read-only, lens-focused adversarial code review subagents against the current workspace diff.",
+            reply_only_description: None,
+        },
     ];
 
     fn spec(self) -> &'static BoardToolSpec {
@@ -391,6 +399,7 @@ impl BoardTool {
             Self::ReleaseClaim => &Self::SPECS[31],
             Self::ForceUnclaimTask => &Self::SPECS[32],
             Self::SkillLoad => &Self::SPECS[33],
+            Self::CodeReview => &Self::SPECS[34],
         }
     }
 
@@ -451,7 +460,7 @@ impl BoardTool {
                 principal.has_permission(McpPermission::SubagentsManage)
                     && principal.sub.can_manage_subagents()
             }
-            Self::SubagentSpawn => {
+            Self::SubagentSpawn | Self::CodeReview => {
                 principal.has_permission(McpPermission::SubagentsManage)
                     && principal.subagent_depth < MAX_SUBAGENT_DEPTH
                     && principal.sub.can_manage_subagents()
@@ -525,6 +534,7 @@ impl BoardTool {
             Self::ReleaseClaim => schema_release_claim(),
             Self::ForceUnclaimTask => schema_force_unclaim_task(),
             Self::SkillLoad => skills::schema_skill_load(principal),
+            Self::CodeReview => code_review::schema_code_review(),
         };
         ToolDefinition {
             name: spec.name,
@@ -597,6 +607,7 @@ enum ToolCallError {
     InvalidSkillId(String),
     Schedule(schedule::ScheduleToolError),
     Subagent(subagent::SubagentToolError),
+    CodeReview(crate::code_review::CodeReviewError),
     NoFieldsToUpdate,
     ReplyRequiresParentComment,
     TrackNotAllowedForCreate(TaskTrack),
@@ -755,6 +766,7 @@ impl fmt::Display for ToolCallError {
             Self::DraftReadIo(_) => formatter.write_str("Failed to read draft file."),
             Self::Schedule(err) => err.fmt(formatter),
             Self::Subagent(err) => err.fmt(formatter),
+            Self::CodeReview(err) => err.fmt(formatter),
             Self::DraftRequiresManagerSession
             | Self::SkillLoadUnavailable
             | Self::InvalidSkillId(_)
@@ -949,6 +961,7 @@ impl Error for ToolCallError {
             Self::DraftReadIo(err) | Self::AttachmentIo(err) => Some(err),
             Self::Schedule(err) => Some(err),
             Self::Subagent(err) => Some(err),
+            Self::CodeReview(err) => Some(err),
             Self::Store(err) => Some(err),
             Self::StorageJoin(err) => Some(err),
             Self::ToolNotAllowed(_)
@@ -1180,6 +1193,7 @@ async fn dispatch_board_tool(
             claims::handle_force_unclaim_task(ctx, principal, arguments).await
         }
         BoardTool::SkillLoad => skills::handle_skill_load(principal, arguments),
+        BoardTool::CodeReview => code_review::handle_code_review(ctx, principal, arguments).await,
     }
 }
 

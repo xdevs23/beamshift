@@ -148,6 +148,33 @@ impl McpPermission {
             Self::SubagentSubmitResult => "subagents:submit_result",
         }
     }
+
+    #[must_use]
+    pub const fn is_read_only_for_subagent(self) -> bool {
+        match self {
+            Self::BoardTasksRead
+            | Self::BoardMilestonesRead
+            | Self::BoardCommentsRead
+            | Self::BoardEvidenceRead
+            | Self::BoardRequestsRead
+            | Self::BoardDraftsRead
+            | Self::SubagentSubmitResult => true,
+            Self::BoardTasksCreate
+            | Self::BoardTasksEditFields
+            | Self::BoardTasksMoveStatus
+            | Self::BoardTasksSetTrack
+            | Self::BoardTasksClaim
+            | Self::BoardMilestonesWrite
+            | Self::BoardCommentsCreate
+            | Self::BoardCommentsReply
+            | Self::BoardEvidenceWrite
+            | Self::BoardRequestsCreate
+            | Self::BoardDraftsWrite
+            | Self::BoardSnippetsWrite
+            | Self::SchedulesManageOwn
+            | Self::SubagentsManage => false,
+        }
+    }
 }
 
 impl Ord for McpPermission {

@@ -748,10 +748,15 @@ async fn discover_pi(program: OsString) -> Result<HarnessDiscovery, DriverError>
 }
 
 fn build_pi_session_args(spec: &SessionStartSpec) -> Vec<String> {
+    let approval_flag = if spec.tool_policy.read_only && !spec.tool_policy.disable_tools {
+        "--no-approve"
+    } else {
+        "--approve"
+    };
     let mut args = vec![
         "--mode".to_owned(),
         "rpc".to_owned(),
-        "--approve".to_owned(),
+        approval_flag.to_owned(),
         "--no-skills".to_owned(),
         "--no-prompt-templates".to_owned(),
         "--no-themes".to_owned(),
@@ -759,6 +764,8 @@ fn build_pi_session_args(spec: &SessionStartSpec) -> Vec<String> {
     if !spec.session_dir.is_empty() {
         args.push("--session-dir".to_owned());
         args.push(spec.session_dir.clone());
+    } else if spec.tool_policy.read_only {
+        args.push("--no-session".to_owned());
     }
     if !spec.model.is_empty() {
         args.push("--model".to_owned());
@@ -770,11 +777,19 @@ fn build_pi_session_args(spec: &SessionStartSpec) -> Vec<String> {
         args.push("--session".to_owned());
         args.push(resume_id.clone());
     }
-    if spec.disable_tools {
+    if spec.tool_policy.disable_tools {
         args.extend([
             "--no-tools".to_owned(),
             "--no-extensions".to_owned(),
             "--no-mcp".to_owned(),
+        ]);
+    } else if spec.tool_policy.read_only {
+        args.extend([
+            "--tools".to_owned(),
+            "read,grep,find,ls,mcp__beamshift__*".to_owned(),
+            "--no-extensions".to_owned(),
+            "-e".to_owned(),
+            "builtin:mcp".to_owned(),
         ]);
     }
     let mut prompt_parts = Vec::new();
@@ -783,10 +798,10 @@ fn build_pi_session_args(spec: &SessionStartSpec) -> Vec<String> {
     {
         prompt_parts.push(append.trim().to_owned());
     }
-    if spec.disable_tools {
+    if spec.tool_policy.disable_tools {
         prompt_parts.push("Do not call any tools or run commands.".to_owned());
     }
-    if spec.disable_subagents {
+    if spec.tool_policy.disable_subagents {
         prompt_parts.push(
             "Do not use native harness subagent, swarm, or workflow tools or extensions (such as `subagent`, `run_workflow`, or `swarm`). When delegating work to subagents, use only the Beamshift MCP `subagent_*` tools if they are available in your session."
                 .to_owned(),
@@ -880,7 +895,7 @@ async fn start_pi_session(
         }
     }
 
-    let commands = if spec.disable_tools {
+    let commands = if spec.tool_policy.disable_tools {
         normalize_slash_commands(Vec::new(), PI_DESCRIPTOR.capabilities.compact)
     } else {
         match query_pi_commands(&mut child, &mut rpc_ids).await {
@@ -2558,8 +2573,7 @@ done
             system_prompt_append: None,
             mcp_config_path: None,
             beamshift_mcp_config_path: None,
-            disable_subagents: false,
-            disable_tools: false,
+            tool_policy: beamshift_harness::SessionToolPolicy::default(),
         };
         let started = super::start_pi_session(spec, script.into_os_string(), sink, false).await?;
         started
@@ -2653,8 +2667,11 @@ done
             system_prompt_append: None,
             mcp_config_path: None,
             beamshift_mcp_config_path: Some(subagent_creds.to_string_lossy().into_owned()),
-            disable_subagents: true,
-            disable_tools: false,
+            tool_policy: beamshift_harness::SessionToolPolicy {
+                disable_subagents: true,
+                disable_tools: false,
+                read_only: false,
+            },
         };
         let started = super::start_pi_session(spec, script.into_os_string(), sink, false).await?;
         started.handle.close().await?;
@@ -2723,8 +2740,7 @@ done
             system_prompt_append: None,
             mcp_config_path: None,
             beamshift_mcp_config_path: None,
-            disable_subagents: false,
-            disable_tools: false,
+            tool_policy: beamshift_harness::SessionToolPolicy::default(),
         };
         let started =
             super::start_pi_session(spec.clone(), ok_script.into_os_string(), sink, false).await?;
@@ -2902,8 +2918,7 @@ done
             system_prompt_append: None,
             mcp_config_path: None,
             beamshift_mcp_config_path: None,
-            disable_subagents: false,
-            disable_tools: false,
+            tool_policy: beamshift_harness::SessionToolPolicy::default(),
         };
         let started = super::start_pi_session(spec, script.into_os_string(), sink, true).await?;
 
@@ -3093,8 +3108,7 @@ done
             system_prompt_append: None,
             mcp_config_path: None,
             beamshift_mcp_config_path: None,
-            disable_subagents: false,
-            disable_tools: false,
+            tool_policy: beamshift_harness::SessionToolPolicy::default(),
         };
         let started = super::start_pi_session(spec, script.into_os_string(), sink, true).await?;
 
@@ -3289,6 +3303,175 @@ done
             Some("gemini-neon-latest"),
         );
         assert!(unresolved_runtime.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn build_pi_session_args_restricts_tools_in_read_only_mode()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use beamshift_contracts::ReasoningEffortLevel;
+        use beamshift_harness::SessionStartSpec;
+
+        let read_only_spec = SessionStartSpec {
+            harness: HarnessId::parse("pi")?,
+            cwd: String::from("/workspace"),
+            session_dir: String::from("/sessions"),
+            resume_session_id: None,
+            fork_on_resume: false,
+            model: String::from("demo/m1"),
+            reasoning_effort: ReasoningEffortLevel::Medium,
+            system_prompt_append: None,
+            mcp_config_path: None,
+            beamshift_mcp_config_path: Some(String::from("/run/subagent-1.json")),
+            tool_policy: beamshift_harness::SessionToolPolicy {
+                disable_subagents: true,
+                disable_tools: false,
+                read_only: true,
+            },
+        };
+        let args = super::build_pi_session_args(&read_only_spec);
+        let tools_idx = args
+            .iter()
+            .position(|arg| arg == "--tools")
+            .ok_or("missing --tools")?;
+        assert_eq!(
+            args.get(tools_idx + 1).map(String::as_str),
+            Some("read,grep,find,ls,mcp__beamshift__*")
+        );
+        assert!(args.iter().any(|arg| arg == "--no-approve"));
+        assert!(!args.iter().any(|arg| arg == "--approve"));
+        assert!(args.iter().any(|arg| arg == "--no-extensions"));
+        let ext_idx = args
+            .iter()
+            .position(|arg| arg == "-e")
+            .ok_or("missing -e builtin:mcp")?;
+        assert_eq!(
+            args.get(ext_idx + 1).map(String::as_str),
+            Some("builtin:mcp")
+        );
+        assert!(!args.iter().any(|arg| arg == "--no-tools"));
+        assert!(!args.iter().any(|arg| arg == "--no-mcp"));
+        assert!(!args.iter().any(|arg| arg == "--no-session"));
+
+        let mut empty_session_dir_spec = read_only_spec.clone();
+        empty_session_dir_spec.session_dir = String::new();
+        let empty_session_args = super::build_pi_session_args(&empty_session_dir_spec);
+        assert!(empty_session_args.iter().any(|arg| arg == "--no-session"));
+        assert!(!empty_session_args.iter().any(|arg| arg == "--session-dir"));
+
+        let mut disabled_spec = read_only_spec;
+        disabled_spec.tool_policy.disable_tools = true;
+        let disabled_args = super::build_pi_session_args(&disabled_spec);
+        assert!(disabled_args.iter().any(|arg| arg == "--no-tools"));
+        assert!(disabled_args.iter().any(|arg| arg == "--no-mcp"));
+        assert!(!disabled_args.iter().any(|arg| arg == "--tools"));
+        assert!(!disabled_args.iter().any(|arg| arg == "builtin:mcp"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn start_pi_session_read_only_hardens_flags_and_preserves_beamshift_mcp_config()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use beamshift_contracts::ReasoningEffortLevel;
+        use beamshift_harness::SessionStartSpec;
+
+        struct TempDirGuard(std::path::PathBuf);
+
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                if let Err(err) = fs::remove_dir_all(&self.0)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!("cleanup failed for {}: {err}", self.0.display());
+                }
+            }
+        }
+
+        let dir =
+            TempDirGuard(std::env::temp_dir().join(format!("beamshift-pi-ro-{}", Uuid::new_v4())));
+        fs::create_dir_all(&dir.0)?;
+        let args_log = dir.0.join("args.log");
+        let env_log = dir.0.join("env.log");
+        let subagent_creds = dir.0.join("subagent-ro.json");
+        fs::write(
+            &subagent_creds,
+            r#"{"url":"http://127.0.0.1/mcp","token":"ro"}"#,
+        )?;
+
+        let script = dir.0.join("fake-pi-ro");
+        write_executable_test_script(
+            &script,
+            &format!(
+                r#"#!/bin/sh
+printf '%s\n' "$@" > '{}'
+printf '%s' "$BEAMSHIFT_MCP_CONFIG" > '{}'
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '%s\n' '{{"type":"response","id":"state-1","success":true,"data":{{"sessionId":"pi-ro-1"}}}}'
+      ;;
+    *'"type":"get_commands"'*)
+      printf '%s\n' '{{"type":"response","id":"commands-2","success":true,"data":{{"commands":[]}}}}'
+      ;;
+  esac
+done
+"#,
+                args_log.display(),
+                env_log.display()
+            ),
+        )?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx));
+        let spec = SessionStartSpec {
+            harness: HarnessId::parse("pi")?,
+            cwd: dir.0.to_string_lossy().into_owned(),
+            session_dir: dir.0.to_string_lossy().into_owned(),
+            resume_session_id: None,
+            fork_on_resume: false,
+            model: String::from("demo/m1"),
+            reasoning_effort: ReasoningEffortLevel::Medium,
+            system_prompt_append: None,
+            mcp_config_path: None,
+            beamshift_mcp_config_path: Some(subagent_creds.to_string_lossy().into_owned()),
+            tool_policy: beamshift_harness::SessionToolPolicy {
+                disable_subagents: true,
+                disable_tools: false,
+                read_only: true,
+            },
+        };
+        let started = super::start_pi_session(spec, script.into_os_string(), sink, false).await?;
+        started.handle.close().await?;
+        assert!(rx.try_recv().is_err());
+
+        let recorded_args: Vec<String> = fs::read_to_string(&args_log)?
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let recorded_env = fs::read_to_string(&env_log)?;
+
+        assert!(recorded_args.iter().any(|arg| arg == "--no-approve"));
+        assert!(!recorded_args.iter().any(|arg| arg == "--approve"));
+        assert!(recorded_args.iter().any(|arg| arg == "--no-extensions"));
+        let ext_idx = recorded_args
+            .iter()
+            .position(|arg| arg == "-e")
+            .ok_or("missing -e builtin:mcp")?;
+        assert_eq!(
+            recorded_args.get(ext_idx + 1).map(String::as_str),
+            Some("builtin:mcp")
+        );
+        let tools_idx = recorded_args
+            .iter()
+            .position(|arg| arg == "--tools")
+            .ok_or("missing --tools")?;
+        assert_eq!(
+            recorded_args.get(tools_idx + 1).map(String::as_str),
+            Some("read,grep,find,ls,mcp__beamshift__*")
+        );
+        assert_eq!(recorded_env.as_str(), subagent_creds.to_string_lossy());
         Ok(())
     }
 }

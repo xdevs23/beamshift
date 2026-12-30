@@ -169,20 +169,37 @@ pub(crate) fn build_role_default_dtos(
 }
 
 #[must_use]
+pub(crate) fn filter_disabled_canonical_models(
+    harnesses: &HarnessPolicy,
+    models: Vec<CatalogModel>,
+    curation: &ModelCurationConfig,
+    aliases: &ModelAliasIndex,
+) -> Vec<CatalogModel> {
+    models
+        .into_iter()
+        .filter(|model| {
+            !is_model_disabled_for_harness(harnesses, aliases, curation, &model.harness, &model.id)
+        })
+        .collect()
+}
+
+#[must_use]
 pub(crate) fn is_model_permitted_by_curation(
+    harnesses: &HarnessPolicy,
     allowed_models: &[CatalogModel],
     curation: &ModelCurationConfig,
+    aliases: &ModelAliasIndex,
     harness: &HarnessId,
     model_id: &str,
 ) -> bool {
+    if is_model_disabled_for_harness(harnesses, aliases, curation, harness, model_id) {
+        return false;
+    }
     if allowed_models
         .iter()
         .any(|candidate| candidate.harness == *harness && candidate.id == model_id)
     {
         return true;
-    }
-    if curation.is_explicitly_disabled(harness, model_id) {
-        return false;
     }
     !curation.enforce_allowlist
 }
@@ -241,6 +258,34 @@ pub(crate) fn resolve_role_chain(
     out
 }
 
+#[must_use]
+pub(crate) fn is_model_disabled_for_harness(
+    harnesses: &HarnessPolicy,
+    aliases: &ModelAliasIndex,
+    curation: &ModelCurationConfig,
+    harness: &HarnessId,
+    model_id: &str,
+) -> bool {
+    if curation.is_explicitly_disabled(harness, model_id) {
+        return true;
+    }
+    let normalized_target = beamshift_harness::normalize_wire_model_id(model_id);
+    let canonical_target = aliases.resolve_canonical_slug(harnesses, harness, model_id);
+    curation.entries.iter().any(|entry| {
+        if entry.harness != *harness || entry.enabled != Some(false) {
+            return false;
+        }
+        if !normalized_target.is_empty()
+            && beamshift_harness::normalize_wire_model_id(&entry.model_id) == normalized_target
+        {
+            return true;
+        }
+        !canonical_target.is_empty()
+            && aliases.resolve_canonical_slug(harnesses, &entry.harness, &entry.model_id)
+                == canonical_target
+    })
+}
+
 fn resolve_concrete_target(
     role: ModelRole,
     ctx: &RoleResolutionContext<'_>,
@@ -260,7 +305,7 @@ fn resolve_concrete_target(
             display_name: ctx.harnesses.display_name(harness).to_owned(),
         });
     }
-    if ctx.curation.is_explicitly_disabled(harness, model_id) {
+    if is_model_disabled_for_harness(ctx.harnesses, ctx.aliases, ctx.curation, harness, model_id) {
         return Err(RoleSkipReason::ModelNotAllowed {
             harness: harness.clone(),
             model_id: model_id.to_owned(),
@@ -381,3 +426,164 @@ where
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod disabled_alias_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use beamshift_contracts::HarnessId;
+    use beamshift_core::ledger::ReasoningEffort;
+    use beamshift_core::manager_catalog::CatalogModel;
+    use beamshift_core::model_curation::{
+        ModelCurationConfig, ModelCurationEntry, ModelCurationSource,
+    };
+    use beamshift_core::model_roles::{ModelRole, RoleModelEntry};
+    use beamshift_harness::HarnessManifest;
+
+    use super::{RoleResolutionContext, RoleSkipReason, resolve_role_chain};
+    use crate::harness_policy::HarnessPolicy;
+    use crate::model_identity::ModelAliasIndex;
+
+    fn test_policy() -> Result<HarnessPolicy, Box<dyn std::error::Error>> {
+        let manifest = HarnessManifest::from_nonfree_flags(BTreeMap::new(), BTreeMap::new());
+        let layer = beamshift_harnesses::load_harness_layer(manifest)?;
+        Ok(HarnessPolicy::new(Arc::new(layer)))
+    }
+
+    fn catalog_model(harness: &HarnessId, id: &str) -> CatalogModel {
+        CatalogModel {
+            harness: harness.clone(),
+            id: id.to_owned(),
+            name: id.to_owned(),
+            provider: None,
+            context: None,
+            default_effort: ReasoningEffort::High,
+            supported_efforts: vec![ReasoningEffort::Medium, ReasoningEffort::High],
+        }
+    }
+
+    fn disabled_entry(harness: &HarnessId, model_id: &str) -> ModelCurationEntry {
+        ModelCurationEntry {
+            harness: harness.clone(),
+            model_id: model_id.to_owned(),
+            source: ModelCurationSource::DiscoveredOverride,
+            enabled: Some(false),
+            display_name: None,
+            provider: None,
+            context: None,
+            default_effort: None,
+            supported_efforts: Vec::new(),
+            updated_at: 1,
+        }
+    }
+
+    #[test]
+    fn resolve_role_chain_blocks_disabled_model_across_aliases_suffixes_and_case()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let harnesses = test_policy()?;
+        let cc = HarnessId::parse("cc")?;
+        let pi = HarnessId::parse("pi")?;
+        let allowed = vec![cc.clone(), pi.clone()];
+        let allowed_models = vec![
+            catalog_model(&cc, "claude-opus-5-6[1m]"),
+            catalog_model(&cc, "opus"),
+            catalog_model(&cc, "claude-sonnet-5-6"),
+            catalog_model(&pi, "openrouter/anthropic/claude-opus-5.6"),
+        ];
+        let curation = ModelCurationConfig {
+            enforce_allowlist: false,
+            entries: vec![disabled_entry(&cc, "claude-opus-5-6")],
+        };
+        let mut aliases = ModelAliasIndex::default();
+        aliases.insert(cc.clone(), "opus", "claude-opus-5-6");
+
+        let ctx = RoleResolutionContext {
+            harnesses: &harnesses,
+            allowed: &allowed,
+            allowed_models: &allowed_models,
+            aliases: &aliases,
+            curation: &curation,
+        };
+        let blocked_ids = [
+            "claude-opus-5-6",
+            "opus",
+            "opus[1m]",
+            "claude-opus-5-6[1m]",
+            "CLAUDE-OPUS-5-6",
+        ];
+        let mut entries: Vec<RoleModelEntry> = blocked_ids
+            .into_iter()
+            .map(|id| RoleModelEntry::Specific {
+                harness: cc.clone(),
+                model_id: id.to_owned(),
+                reasoning_effort: ReasoningEffort::High,
+            })
+            .collect();
+        entries.push(RoleModelEntry::Specific {
+            harness: cc.clone(),
+            model_id: String::from("claude-sonnet-5-6"),
+            reasoning_effort: ReasoningEffort::High,
+        });
+        entries.push(RoleModelEntry::Specific {
+            harness: pi.clone(),
+            model_id: String::from("openrouter/anthropic/claude-opus-5.6"),
+            reasoning_effort: ReasoningEffort::High,
+        });
+
+        let chain = resolve_role_chain(ModelRole::CodeReviewer, &ctx, &entries, None);
+        assert_eq!(chain.skipped.len(), blocked_ids.len());
+        assert!(chain.skipped.iter().all(|reason| matches!(
+            reason,
+            RoleSkipReason::ModelNotAllowed { harness, .. } if *harness == cc
+        )));
+        assert_eq!(chain.candidates.len(), 2);
+        assert_eq!(chain.candidates[0].harness, cc);
+        assert_eq!(chain.candidates[0].model_id, "claude-sonnet-5-6");
+        assert_eq!(chain.candidates[1].harness, pi);
+        assert_eq!(
+            chain.candidates[1].model_id,
+            "openrouter/anthropic/claude-opus-5.6"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn disabling_wire_alias_also_blocks_canonical_target_variants()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let harnesses = test_policy()?;
+        let cc = HarnessId::parse("cc")?;
+        let allowed = vec![cc.clone()];
+        let allowed_models = vec![catalog_model(&cc, "claude-opus-5-6[1m]")];
+        let curation = ModelCurationConfig {
+            enforce_allowlist: false,
+            entries: vec![disabled_entry(&cc, "opus")],
+        };
+        let mut aliases = ModelAliasIndex::default();
+        aliases.insert(cc.clone(), "opus", "claude-opus-5-6");
+        let ctx = RoleResolutionContext {
+            harnesses: &harnesses,
+            allowed: &allowed,
+            allowed_models: &allowed_models,
+            aliases: &aliases,
+            curation: &curation,
+        };
+        let chain = resolve_role_chain(
+            ModelRole::CodeReviewer,
+            &ctx,
+            &[RoleModelEntry::Specific {
+                harness: cc.clone(),
+                model_id: String::from("claude-opus-5-6[1m]"),
+                reasoning_effort: ReasoningEffort::High,
+            }],
+            None,
+        );
+        assert!(chain.candidates.is_empty());
+        assert_eq!(chain.skipped.len(), 1);
+        assert!(matches!(
+            chain.skipped[0],
+            RoleSkipReason::ModelNotAllowed { ref harness, .. } if *harness == cc
+        ));
+        Ok(())
+    }
+}

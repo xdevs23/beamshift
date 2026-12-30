@@ -297,8 +297,11 @@ pub(super) fn build_isolated_title_session_spec(
         system_prompt_append: Some(String::from(TITLE_DERIVE_INSTRUCTION)),
         mcp_config_path: None,
         beamshift_mcp_config_path: None,
-        disable_subagents: true,
-        disable_tools: true,
+        tool_policy: beamshift_agent_protocol::ProtocolToolPolicy {
+            disable_subagents: true,
+            disable_tools: true,
+            read_only: false,
+        },
     }
 }
 

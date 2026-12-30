@@ -2487,7 +2487,7 @@ pub const MIGRATIONS: &[Migration] = &[
             item_order INTEGER NOT NULL CHECK (item_order >= 0),
             item_id TEXT NOT NULL,
             title TEXT NOT NULL,
-            kind TEXT NOT NULL CHECK (kind IN ('skill', 'model_guidance', 'review_protocol', 'review_lens')),
+            kind TEXT NOT NULL CHECK (kind IN ('skill', 'environment', 'model_guidance', 'review_protocol', 'review_lens')),
             content TEXT NOT NULL,
             PRIMARY KEY (block_id, item_order)
         ) STRICT;",

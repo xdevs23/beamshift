@@ -51,19 +51,13 @@ impl DeliveryStopSignals {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum PendingLedgerSteeringOutcome {
-    Claimed {
+pub(super) enum PendingSubagentTurnOutcome {
+    Prepared {
         prompt: String,
+        through_block_id: Option<BlockId>,
         ledger_mutated: bool,
     },
     NonePending,
-    ConversationMissing,
-    Stopped,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum NudgeTurnPersistOutcome {
-    Committed { prompt: String },
     ConversationMissing,
     Stopped,
 }
@@ -114,18 +108,18 @@ pub(super) fn persist_child_notification_to_parent_ledger(
     }
 }
 
-pub(super) fn claim_pending_ledger_steering(
+pub(super) fn prepare_pending_subagent_turn(
     store: &SqliteStore,
     ledger_conv_id: ConversationId,
-    user_messages: &[String],
+    extra_user_message: Option<&str>,
     stop: &DeliveryStopSignals,
-) -> Result<PendingLedgerSteeringOutcome, StoreError> {
+) -> Result<PendingSubagentTurnOutcome, StoreError> {
     loop {
         if stop.is_stopped() {
-            return Ok(PendingLedgerSteeringOutcome::Stopped);
+            return Ok(PendingSubagentTurnOutcome::Stopped);
         }
         let Some(conversation) = store.get_conversation(ledger_conv_id)? else {
-            return Ok(PendingLedgerSteeringOutcome::ConversationMissing);
+            return Ok(PendingSubagentTurnOutcome::ConversationMissing);
         };
         let blocks = store.list_blocks(ledger_conv_id)?;
         let watermark = effective_watermark(conversation.last_processed_block_id, &blocks);
@@ -136,14 +130,13 @@ pub(super) fn claim_pending_ledger_steering(
             })
             .cloned()
             .collect();
-        if undelivered.is_empty() && user_messages.is_empty() {
-            return Ok(PendingLedgerSteeringOutcome::NonePending);
+        if undelivered.is_empty() && extra_user_message.is_none() {
+            return Ok(PendingSubagentTurnOutcome::NonePending);
         }
 
         let missing_start = missing_subagent_start_items(&blocks);
         let mut to_append = Vec::with_capacity(
-            user_messages
-                .len()
+            usize::from(extra_user_message.is_some())
                 .saturating_add(usize::from(!missing_start.is_empty())),
         );
         if !missing_start.is_empty() {
@@ -152,27 +145,20 @@ pub(super) fn claim_pending_ledger_steering(
                 items: missing_start.clone(),
             }));
         }
-        for message in user_messages {
+        if let Some(message) = extra_user_message {
             to_append.push(NewBlock::visible(BlockPayload::Text {
                 role: Role::User,
-                content: message.clone(),
+                content: message.to_owned(),
                 queued_from: None,
             }));
         }
 
         if to_append.is_empty() {
-            if let Some(last_undelivered) = undelivered.last() {
-                let advance = store.advance_cursor(ledger_conv_id, last_undelivered.id)?;
-                debug!(
-                    conversation_id = ledger_conv_id.as_i64(),
-                    watermark = last_undelivered.id.as_i64(),
-                    ?advance,
-                    "advanced subagent ledger cursor through delivered steering blocks"
-                );
-            }
-            let prompt = combine_prompt_parts(&missing_start, &undelivered, user_messages);
-            return Ok(PendingLedgerSteeringOutcome::Claimed {
+            let through_block_id = undelivered.last().map(|block| block.id);
+            let prompt = combine_prompt_parts(&missing_start, &undelivered, extra_user_message);
+            return Ok(PendingSubagentTurnOutcome::Prepared {
                 prompt,
+                through_block_id,
                 ledger_mutated: false,
             });
         }
@@ -180,18 +166,14 @@ pub(super) fn claim_pending_ledger_steering(
         let observed = observed_state(&conversation, &blocks);
         match store.append_blocks_if_unchanged(ledger_conv_id, observed, &to_append)? {
             CasOutcome::Appended(appended_ids) => {
-                if let Some(&last_appended_id) = appended_ids.last() {
-                    let advance = store.advance_cursor(ledger_conv_id, last_appended_id)?;
-                    debug!(
-                        conversation_id = ledger_conv_id.as_i64(),
-                        watermark = last_appended_id.as_i64(),
-                        ?advance,
-                        "advanced subagent ledger cursor through persisted steering turn"
-                    );
-                }
-                let prompt = combine_prompt_parts(&missing_start, &undelivered, user_messages);
-                return Ok(PendingLedgerSteeringOutcome::Claimed {
+                let through_block_id = appended_ids
+                    .last()
+                    .copied()
+                    .or_else(|| undelivered.last().map(|block| block.id));
+                let prompt = combine_prompt_parts(&missing_start, &undelivered, extra_user_message);
+                return Ok(PendingSubagentTurnOutcome::Prepared {
                     prompt,
+                    through_block_id,
                     ledger_mutated: true,
                 });
             }
@@ -202,64 +184,19 @@ pub(super) fn claim_pending_ledger_steering(
     }
 }
 
-pub(super) fn persist_nudge_turn_with_context(
+pub(super) fn advance_subagent_watermark(
     store: &SqliteStore,
     ledger_conv_id: ConversationId,
-    nudge_prompt: &str,
-    stop: &DeliveryStopSignals,
-) -> Result<NudgeTurnPersistOutcome, StoreError> {
-    loop {
-        if stop.is_stopped() {
-            return Ok(NudgeTurnPersistOutcome::Stopped);
-        }
-        let Some(conversation) = store.get_conversation(ledger_conv_id)? else {
-            return Ok(NudgeTurnPersistOutcome::ConversationMissing);
-        };
-        let blocks = store.list_blocks(ledger_conv_id)?;
-        let watermark = effective_watermark(conversation.last_processed_block_id, &blocks);
-        let undelivered: Vec<Block> = blocks
-            .iter()
-            .filter(|block| {
-                block.id.as_i64() > watermark && is_deliverable_steering_payload(&block.payload)
-            })
-            .cloned()
-            .collect();
-        let missing_start = missing_subagent_start_items(&blocks);
-
-        let mut to_append = Vec::with_capacity(2);
-        if !missing_start.is_empty() {
-            to_append.push(NewBlock::visible(BlockPayload::SkillInjection {
-                phase: SkillInjectionPhase::SubagentStart,
-                items: missing_start.clone(),
-            }));
-        }
-        to_append.push(NewBlock::visible(BlockPayload::Text {
-            role: Role::User,
-            content: nudge_prompt.to_owned(),
-            queued_from: None,
-        }));
-
-        let observed = observed_state(&conversation, &blocks);
-        match store.append_blocks_if_unchanged(ledger_conv_id, observed, &to_append)? {
-            CasOutcome::Appended(appended_ids) => {
-                if let Some(&last_appended_id) = appended_ids.last() {
-                    let advance = store.advance_cursor(ledger_conv_id, last_appended_id)?;
-                    debug!(
-                        conversation_id = ledger_conv_id.as_i64(),
-                        watermark = last_appended_id.as_i64(),
-                        ?advance,
-                        "advanced subagent ledger cursor through nudge turn"
-                    );
-                }
-                let prompt =
-                    combine_prompt_parts(&missing_start, &undelivered, &[nudge_prompt.to_owned()]);
-                return Ok(NudgeTurnPersistOutcome::Committed { prompt });
-            }
-            CasOutcome::Stale { .. } => {
-                std::thread::yield_now();
-            }
-        }
-    }
+    through_block_id: BlockId,
+) -> Result<(), StoreError> {
+    let advance = store.advance_cursor(ledger_conv_id, through_block_id)?;
+    debug!(
+        conversation_id = ledger_conv_id.as_i64(),
+        watermark = through_block_id.as_i64(),
+        ?advance,
+        "advanced subagent ledger cursor after turn dispatch"
+    );
+    Ok(())
 }
 
 #[must_use]
@@ -319,7 +256,7 @@ pub(super) fn missing_subagent_start_items(blocks: &[Block]) -> Vec<InjectedCont
 fn combine_prompt_parts(
     start_reinjection_items: &[InjectedContextItem],
     undelivered_blocks: &[Block],
-    user_messages: &[String],
+    extra_user_message: Option<&str>,
 ) -> String {
     let mut parts = Vec::new();
     if !start_reinjection_items.is_empty()
@@ -335,7 +272,7 @@ fn combine_prompt_parts(
     if !trimmed_undelivered.is_empty() {
         parts.push(trimmed_undelivered.to_owned());
     }
-    for message in user_messages {
+    if let Some(message) = extra_user_message {
         let trimmed = message.trim();
         if !trimmed.is_empty() {
             parts.push(trimmed.to_owned());

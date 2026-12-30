@@ -20,9 +20,9 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    ChildNotificationPersist, DeliveryStopSignals, NudgeTurnPersistOutcome,
-    ParentLedgerNotificationOutcome, PendingLedgerSteeringOutcome, claim_pending_ledger_steering,
-    persist_child_notification_to_parent_ledger, persist_nudge_turn_with_context,
+    ChildNotificationPersist, DeliveryStopSignals, ParentLedgerNotificationOutcome,
+    PendingSubagentTurnOutcome, advance_subagent_watermark,
+    persist_child_notification_to_parent_ledger, prepare_pending_subagent_turn,
 };
 
 #[derive(Debug)]
@@ -353,29 +353,43 @@ fn claim_pending_steering_delivers_durable_child_notifications_and_advances_wate
     let highest_committed = *committed_ids.last().unwrap_or(&initial[1]);
 
     let stop = active_stop_signals();
-    let claimed = claim_pending_ledger_steering(&store, conv_id, &[], &stop)?;
-    let PendingLedgerSteeringOutcome::Claimed {
+    let prepared = prepare_pending_subagent_turn(&store, conv_id, None, &stop)?;
+    let PendingSubagentTurnOutcome::Prepared {
         prompt,
+        through_block_id,
         ledger_mutated,
-    } = claimed
+    } = prepared
     else {
         return Err(DeliveryTestError::Unexpected(
-            "expected claimed pending steering prompt",
+            "expected prepared pending steering prompt",
         ));
     };
     assert!(!ledger_mutated);
+    assert_eq!(through_block_id, Some(highest_committed));
     assert!(prompt.contains("Found invariant bug"));
     assert!(prompt.contains("# Model Guidance"));
     assert!(prompt.contains("## claude-opus"));
 
+    let before_dispatch_conv = store.get_conversation(conv_id)?;
+    assert_eq!(
+        before_dispatch_conv.map(|conv| conv.last_processed_block_id),
+        Some(initial[1].as_i64())
+    );
+    let replay_after_detach = prepare_pending_subagent_turn(&store, conv_id, None, &stop)?;
+    assert!(matches!(
+        replay_after_detach,
+        PendingSubagentTurnOutcome::Prepared { .. }
+    ));
+
+    advance_subagent_watermark(&store, conv_id, highest_committed)?;
     let updated_conv = store.get_conversation(conv_id)?;
     assert_eq!(
         updated_conv.map(|conv| conv.last_processed_block_id),
         Some(highest_committed.as_i64())
     );
 
-    let second_claim = claim_pending_ledger_steering(&store, conv_id, &[], &stop)?;
-    assert_eq!(second_claim, PendingLedgerSteeringOutcome::NonePending);
+    let second_claim = prepare_pending_subagent_turn(&store, conv_id, None, &stop)?;
+    assert_eq!(second_claim, PendingSubagentTurnOutcome::NonePending);
     drop(dir);
     Ok(())
 }
@@ -434,14 +448,20 @@ fn compaction_reinjects_verbatim_subagent_start_context_on_nudge_and_steering()
     );
 
     let stop = active_stop_signals();
-    let NudgeTurnPersistOutcome::Committed {
+    let PendingSubagentTurnOutcome::Prepared {
         prompt: nudge_prompt,
-    } = persist_nudge_turn_with_context(store, conv_id, "Nudge 1/2", &stop)?
+        through_block_id: nudge_watermark,
+        ledger_mutated: nudge_mutated,
+    } = prepare_pending_subagent_turn(store, conv_id, Some("Nudge 1/2"), &stop)?
     else {
         return Err(DeliveryTestError::Unexpected(
             "expected committed nudge turn",
         ));
     };
+    assert!(nudge_mutated);
+    if let Some(block_id) = nudge_watermark {
+        advance_subagent_watermark(store, conv_id, block_id)?;
+    }
     for expected in [
         "# Subagent Context & Guidance",
         "Always propagate typed errors.",
@@ -453,16 +473,20 @@ fn compaction_reinjects_verbatim_subagent_start_context_on_nudge_and_steering()
     assert!(nudge_prompt.ends_with("Nudge 1/2"));
     assert_subagent_start_injections(store, conv_id, 2, &original_items)?;
 
-    let PendingLedgerSteeringOutcome::Claimed {
+    let PendingSubagentTurnOutcome::Prepared {
         prompt: plain_steer,
+        through_block_id: plain_watermark,
         ledger_mutated,
-    } = claim_pending_ledger_steering(store, conv_id, &[String::from("Keep going")], &stop)?
+    } = prepare_pending_subagent_turn(store, conv_id, Some("Keep going"), &stop)?
     else {
         return Err(DeliveryTestError::Unexpected(
-            "expected claimed steering turn",
+            "expected prepared steering turn",
         ));
     };
     assert!(ledger_mutated);
+    if let Some(block_id) = plain_watermark {
+        advance_subagent_watermark(store, conv_id, block_id)?;
+    }
     assert_eq!(plain_steer, "Keep going");
 
     let second_compaction = store.append_blocks(
@@ -475,16 +499,20 @@ fn compaction_reinjects_verbatim_subagent_start_context_on_nudge_and_steering()
     )?;
     assert_eq!(second_compaction.len(), 1);
 
-    let PendingLedgerSteeringOutcome::Claimed {
+    let PendingSubagentTurnOutcome::Prepared {
         prompt: steer_prompt,
+        through_block_id: steer_watermark,
         ledger_mutated,
-    } = claim_pending_ledger_steering(store, conv_id, &[String::from("Check error paths")], &stop)?
+    } = prepare_pending_subagent_turn(store, conv_id, Some("Check error paths"), &stop)?
     else {
         return Err(DeliveryTestError::Unexpected(
-            "expected claimed post-compaction steering turn",
+            "expected prepared post-compaction steering turn",
         ));
     };
     assert!(ledger_mutated);
+    if let Some(block_id) = steer_watermark {
+        advance_subagent_watermark(store, conv_id, block_id)?;
+    }
     assert!(steer_prompt.contains("# Subagent Context & Guidance"));
     assert!(steer_prompt.contains("Audit every CAS loop for starvation."));
     assert!(steer_prompt.ends_with("Check error paths"));

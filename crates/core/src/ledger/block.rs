@@ -229,6 +229,7 @@ impl fmt::Display for SkillInjectionPhase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum InjectedItemKind {
     Skill,
+    Environment,
     ModelGuidance,
     ReviewProtocol,
     ReviewLens,
@@ -237,6 +238,7 @@ pub enum InjectedItemKind {
 impl InjectedItemKind {
     pub const ALL: &'static [Self] = &[
         Self::Skill,
+        Self::Environment,
         Self::ModelGuidance,
         Self::ReviewProtocol,
         Self::ReviewLens,
@@ -246,6 +248,7 @@ impl InjectedItemKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Skill => "skill",
+            Self::Environment => "environment",
             Self::ModelGuidance => "model_guidance",
             Self::ReviewProtocol => "review_protocol",
             Self::ReviewLens => "review_lens",

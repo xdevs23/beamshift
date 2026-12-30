@@ -175,7 +175,7 @@ fn unaccepted_failed_dispatch_discards_pending_on_new_trigger() {
     let env_v1 = item(
         "workspace-environment",
         "Workspace Environment",
-        InjectedItemKind::Skill,
+        InjectedItemKind::Environment,
         "dir=/wt-a",
     );
     let rust = item("writing-rust", "Writing Rust", InjectedItemKind::Skill, "r");
@@ -189,17 +189,23 @@ fn unaccepted_failed_dispatch_discards_pending_on_new_trigger() {
         ),
         block(
             3,
+            BlockPayload::Status {
+                kind: StatusKind::ScratchFolderRecreated { detail: None },
+            },
+        ),
+        block(
+            4,
             BlockPayload::TurnError {
                 message: String::from("dispatch failed"),
             },
         ),
-        user_text(4, "second attempt"),
+        user_text(5, "second attempt"),
     ];
     assert!(announced_injection_keys(&failed_then_new_user).is_empty());
     assert_eq!(
         latest_announced_item_content(
             &failed_then_new_user,
-            InjectedItemKind::Skill,
+            InjectedItemKind::Environment,
             "workspace-environment"
         ),
         None

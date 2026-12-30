@@ -78,6 +78,7 @@ pub enum ManagerSkillInjectionPhase {
 #[serde(rename_all = "snake_case")]
 pub enum ManagerInjectedItemKind {
     Skill,
+    Environment,
     ModelGuidance,
     ReviewProtocol,
     ReviewLens,

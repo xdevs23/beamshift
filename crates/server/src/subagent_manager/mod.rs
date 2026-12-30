@@ -146,7 +146,6 @@ pub struct SpawnSubagentRequest {
 }
 
 pub(super) enum SubagentSteering {
-    UserMessage(String),
     LedgerPending,
 }
 
@@ -1287,21 +1286,52 @@ impl SubagentManager {
                 status: run.status,
             });
         }
-        let queued = {
+        let is_active = {
             let state = lock_unpoison(&self.state);
-            state.active.get(&subagent_id).is_some_and(|handle| {
-                handle
-                    .steering_tx
-                    .send(SubagentSteering::UserMessage(trimmed.to_owned()))
-                    .is_ok()
-            })
+            state.active.contains_key(&subagent_id)
         };
-        if !queued {
+        if !is_active {
             let refreshed = self.get_owned_subagent(principal, subagent_id).await?;
             return Err(SubagentRuntimeError::AlreadyTerminal {
                 id: refreshed.id,
                 status: refreshed.status,
             });
+        }
+        let ledger_conv_id = run.ledger_conversation_id;
+        let user_block = NewBlock::visible(BlockPayload::Text {
+            role: Role::User,
+            content: trimmed.to_owned(),
+            queued_from: None,
+        });
+        let store = Arc::clone(&self.store);
+        let appended =
+            task::spawn_blocking(move || store.append_blocks(ledger_conv_id, &[user_block]))
+                .await
+                .map_err(|source| SubagentRuntimeError::BlockingTask { source })?
+                .map_err(SubagentRuntimeError::Store)?;
+        debug!(
+            subagent_id = run.id.as_i64(),
+            blocks_appended = appended.len(),
+            "persisted subagent steering message into ledger"
+        );
+        push_conversation_ledger(&self.store, &self.bus, ledger_conv_id).await;
+        let signaled = {
+            let state = lock_unpoison(&self.state);
+            state.active.get(&subagent_id).is_some_and(|handle| {
+                handle
+                    .steering_tx
+                    .send(SubagentSteering::LedgerPending)
+                    .is_ok()
+            })
+        };
+        if !signaled && !self.detach_signal.is_cancelled() && !self.shutdown.is_cancelled() {
+            let refreshed = self.get_owned_subagent(principal, subagent_id).await?;
+            if refreshed.status.is_terminal() {
+                return Err(SubagentRuntimeError::AlreadyTerminal {
+                    id: refreshed.id,
+                    status: refreshed.status,
+                });
+            }
         }
         Ok(run)
     }
@@ -1974,19 +2004,44 @@ impl SubagentManager {
             return ChildToParentDeliveryOutcome::Aborted;
         }
         let canonical_model = self.canonical_model_slug(&run.harness, &run.model).await;
-        let parent_ledger_conv_id = {
+        let active_ledger_conv_id = {
             let state = lock_unpoison(&self.state);
             state
                 .active
                 .get(&parent_sub_id)
                 .map(|handle| handle.ledger_conversation_id)
         };
+        let parent_ledger_conv_id = if let Some(id) = active_ledger_conv_id {
+            Some(id)
+        } else {
+            let store = Arc::clone(&self.store);
+            match task::spawn_blocking(move || store.get_subagent(parent_sub_id)).await {
+                Ok(Ok(Some(parent))) if !parent.status.is_terminal() => {
+                    Some(parent.ledger_conversation_id)
+                }
+                Ok(Ok(Some(_) | None)) => None,
+                Ok(Err(err)) => {
+                    warn!(
+                        subagent_id = run.id.as_i64(),
+                        parent_subagent_id = parent_sub_id.as_i64(),
+                        error = &err as &dyn Error,
+                        "failed to load parent subagent while delivering child notification"
+                    );
+                    return ChildToParentDeliveryOutcome::Aborted;
+                }
+                Err(err) => {
+                    warn!(
+                        subagent_id = run.id.as_i64(),
+                        parent_subagent_id = parent_sub_id.as_i64(),
+                        %err,
+                        "parent subagent lookup task failed while delivering child notification"
+                    );
+                    return ChildToParentDeliveryOutcome::Aborted;
+                }
+            }
+        };
         let Some(parent_ledger_conv_id) = parent_ledger_conv_id else {
-            return if self.shutdown.is_cancelled() || self.detach_signal.is_cancelled() {
-                ChildToParentDeliveryOutcome::Aborted
-            } else {
-                ChildToParentDeliveryOutcome::ParentNotActive
-            };
+            return ChildToParentDeliveryOutcome::ParentNotActive;
         };
         let (summary, notified_at) =
             match (format_terminal_notification_summary(run), run.finished_at) {

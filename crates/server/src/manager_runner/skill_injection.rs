@@ -107,7 +107,7 @@ pub(super) fn build_workspace_environment_item(
     Ok(InjectedContextItem {
         id: String::from(WORKSPACE_ENVIRONMENT_ITEM_ID),
         title: String::from(WORKSPACE_ENVIRONMENT_ITEM_TITLE),
-        kind: InjectedItemKind::Skill,
+        kind: InjectedItemKind::Environment,
         content,
     })
 }
@@ -212,8 +212,10 @@ impl ManagerRunner {
                 orphan_ids.push(id);
             }
         }
-        if !orphan_ids.is_empty() {
-            models.extend(self.load_subagent_models(&orphan_ids).await);
+        if !orphan_ids.is_empty()
+            && let Some(orphan_models) = self.load_subagent_models(&orphan_ids).await
+        {
+            models.extend(orphan_models);
         }
         filter_unannounced_model_guidance(
             beamshift_skills::resolve_guidance_for_models(
@@ -232,14 +234,17 @@ impl ManagerRunner {
         direct_subagents: &[DirectSubagentStatus],
     ) -> Result<(), ManagerRunnerError> {
         let announced = announced_injection_keys(&dispatch.ctx.blocks);
-        let has_announced_skill = announced
-            .iter()
-            .any(|(kind, _)| *kind == InjectedItemKind::Skill);
+        let has_announced_session_context = announced.iter().any(|(kind, _)| {
+            matches!(
+                *kind,
+                InjectedItemKind::Skill | InjectedItemKind::Environment
+            )
+        });
         let workspace_env_item =
             build_workspace_environment_item(dispatch.ctx.conversation.kind, &dispatch.lease)?;
         let latest_env = latest_announced_item_content(
             &dispatch.ctx.blocks,
-            InjectedItemKind::Skill,
+            InjectedItemKind::Environment,
             WORKSPACE_ENVIRONMENT_ITEM_ID,
         );
         let include_workspace_env = latest_env != Some(workspace_env_item.content.as_str());
@@ -263,7 +268,7 @@ impl ManagerRunner {
 
         let mut new_blocks = Vec::new();
         if !skill_items.is_empty() {
-            let phase = if has_announced_skill {
+            let phase = if has_announced_session_context {
                 SkillInjectionPhase::TurnAddendum
             } else {
                 SkillInjectionPhase::SessionStart
@@ -327,7 +332,9 @@ impl ManagerRunner {
         if notified_subagent_ids.is_empty() {
             return WaitingGuidancePersistOutcome::NotNeeded;
         }
-        let models = self.load_subagent_models(notified_subagent_ids).await;
+        let Some(models) = self.load_subagent_models(notified_subagent_ids).await else {
+            return WaitingGuidancePersistOutcome::Aborted;
+        };
         let all_guidance = beamshift_skills::resolve_guidance_for_models(
             models
                 .iter()
@@ -418,7 +425,7 @@ impl ManagerRunner {
     async fn load_subagent_models(
         &self,
         ids: &[SubagentId],
-    ) -> Vec<beamshift_harness::CanonicalModelSlug> {
+    ) -> Option<Vec<beamshift_harness::CanonicalModelSlug>> {
         let store = Arc::clone(&self.store);
         let harnesses = Arc::clone(&self.harnesses);
         let owned_ids = ids.to_vec();
@@ -427,7 +434,7 @@ impl ManagerRunner {
                 Ok(aliases) => aliases,
                 Err(err) => {
                     warn!(%err, "failed to load model aliases for subagent guidance");
-                    ModelAliasIndex::default()
+                    return None;
                 }
             };
             let mut models = Vec::new();
@@ -447,17 +454,18 @@ impl ManagerRunner {
                             %err,
                             "failed to load subagent record for model guidance"
                         );
+                        return None;
                     }
                 }
             }
-            models
+            Some(models)
         })
         .await
         {
             Ok(models) => models,
             Err(err) => {
                 warn!(%err, "failed to load subagent models for guidance injection");
-                Vec::new()
+                None
             }
         }
     }

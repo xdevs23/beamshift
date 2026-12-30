@@ -594,6 +594,7 @@ const fn skill_injection_phase_to_dto(phase: SkillInjectionPhase) -> ManagerSkil
 const fn injected_item_kind_to_dto(kind: InjectedItemKind) -> ManagerInjectedItemKind {
     match kind {
         InjectedItemKind::Skill => ManagerInjectedItemKind::Skill,
+        InjectedItemKind::Environment => ManagerInjectedItemKind::Environment,
         InjectedItemKind::ModelGuidance => ManagerInjectedItemKind::ModelGuidance,
         InjectedItemKind::ReviewProtocol => ManagerInjectedItemKind::ReviewProtocol,
         InjectedItemKind::ReviewLens => ManagerInjectedItemKind::ReviewLens,

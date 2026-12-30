@@ -75,23 +75,11 @@ fn is_model_progress_payload(payload: &BlockPayload) -> bool {
             | BlockPayload::ToolError { .. }
     ) || matches!(
         payload,
-        BlockPayload::Status { kind } if !matches!(kind, StatusKind::Interrupted { .. })
-    )
-}
-
-fn is_new_turn_trigger_payload(payload: &BlockPayload) -> bool {
-    matches!(
-        payload,
-        BlockPayload::Text {
-            role: Role::User,
-            ..
-        } | BlockPayload::Attachment {
-            role: Role::User,
-            ..
-        } | BlockPayload::ScheduledWake { .. }
-            | BlockPayload::BoardNotification { .. }
-            | BlockPayload::SubagentNotification { .. }
-            | BlockPayload::SlashCommand { .. }
+        BlockPayload::Status { kind }
+            if !matches!(
+                kind,
+                StatusKind::Interrupted { .. } | StatusKind::ScratchFolderRecreated { .. }
+            )
     )
 }
 
@@ -106,7 +94,7 @@ fn effective_announced_items(blocks: &[Block]) -> Vec<&InjectedContextItem> {
                 BlockPayload::TurnRetry { .. } => {
                     failed_attempt_open = false;
                 }
-                payload if is_new_turn_trigger_payload(payload) => {
+                payload if payload.is_turn_trigger() => {
                     pending.clear();
                     failed_attempt_open = false;
                 }
@@ -223,7 +211,9 @@ fn append_injected_item_section(out: &mut String, item: &InjectedContextItem) {
         InjectedItemKind::ModelGuidance if item.title.is_empty() || item.title == item.id => {
             out.push_str(&item.id);
         }
-        InjectedItemKind::Skill | InjectedItemKind::ModelGuidance => {
+        InjectedItemKind::Skill
+        | InjectedItemKind::Environment
+        | InjectedItemKind::ModelGuidance => {
             append_titled_id(out, &item.title, &item.id);
         }
         InjectedItemKind::ReviewProtocol

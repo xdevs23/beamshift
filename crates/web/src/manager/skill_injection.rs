@@ -31,6 +31,7 @@ pub(crate) enum InjectionIconKind {
 pub(crate) const fn item_kind_label(kind: ManagerInjectedItemKind) -> &'static str {
     match kind {
         ManagerInjectedItemKind::Skill => "Skill",
+        ManagerInjectedItemKind::Environment => "Environment",
         ManagerInjectedItemKind::ModelGuidance => "Model guidance",
         ManagerInjectedItemKind::ReviewProtocol => "Review protocol",
         ManagerInjectedItemKind::ReviewLens => "Review lens",
@@ -99,10 +100,12 @@ pub(crate) fn format_injection_summary(
             ManagerSkillInjectionPhase::Unknown => "Injected context",
         });
     }
-    let (mut skills, mut guidance, mut protocols, mut lenses, mut other) = (0, 0, 0, 0, 0);
+    let (mut skills, mut envs, mut guidance, mut protocols, mut lenses, mut other) =
+        (0, 0, 0, 0, 0, 0);
     for item in items {
         match item.kind {
             ManagerInjectedItemKind::Skill => skills += 1,
+            ManagerInjectedItemKind::Environment => envs += 1,
             ManagerInjectedItemKind::ModelGuidance => guidance += 1,
             ManagerInjectedItemKind::ReviewProtocol => protocols += 1,
             ManagerInjectedItemKind::ReviewLens => lenses += 1,
@@ -110,6 +113,11 @@ pub(crate) fn format_injection_summary(
         }
     }
     let mut parts = Vec::new();
+    match envs {
+        0 => {}
+        1 => parts.push(String::from("workspace environment")),
+        n => parts.push(format!("{n} environment items")),
+    }
     if skills > 0 {
         parts.push(plural(skills, "skill", "skills"));
     }
@@ -378,6 +386,14 @@ mod tests {
         }
         assert_eq!(format_items_preview(&[]), None);
 
+        assert_eq!(
+            summary_for(P::TurnAddendum, &[K::Environment]),
+            "Injected workspace environment"
+        );
+        assert_eq!(
+            summary_for(P::SessionStart, &[K::Environment, K::Skill, K::Skill]),
+            "Injected workspace environment & 2 skills"
+        );
         let (s, g, r, l, u) = (
             K::Skill,
             K::ModelGuidance,

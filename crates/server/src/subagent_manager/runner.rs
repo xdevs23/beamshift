@@ -41,8 +41,8 @@ use crate::model_identity::ModelAliasIndex;
 use crate::model_roles::{ResolvedRoleTarget, is_model_disabled_for_harness};
 
 use super::ledger_delivery::{
-    DeliveryStopSignals, NudgeTurnPersistOutcome, PendingLedgerSteeringOutcome,
-    claim_pending_ledger_steering, persist_nudge_turn_with_context,
+    DeliveryStopSignals, PendingSubagentTurnOutcome, advance_subagent_watermark,
+    prepare_pending_subagent_turn,
 };
 use super::prompt::{
     MAX_SUBAGENT_NUDGES, build_nudge_prompt, project_subagent_initial_turn_prompt,
@@ -306,8 +306,13 @@ struct SubagentTurnContext<'a> {
     cancel: &'a CancellationToken,
 }
 
+struct DispatchedSubagentPrompt {
+    prompt: String,
+    through_block_id: Option<BlockId>,
+}
+
 enum TurnLoopControl {
-    Continue(String),
+    Continue(DispatchedSubagentPrompt),
     Stop,
 }
 
@@ -324,7 +329,7 @@ enum InitialTurnOutcome {
     Continue {
         model: String,
         effort: ReasoningEffortLevel,
-        next_prompt: String,
+        next_prompt: DispatchedSubagentPrompt,
     },
     Stop,
 }
@@ -519,7 +524,10 @@ impl InitialAttemptRunner<'_> {
                 StartSessionStep::Stop => return InitialTurnOutcome::Stop,
             }
 
-            let initial_turn_prompt = project_subagent_initial_turn_prompt(&self.committed_blocks);
+            let initial_turn_prompt = DispatchedSubagentPrompt {
+                prompt: project_subagent_initial_turn_prompt(&self.committed_blocks),
+                through_block_id: None,
+            };
             let turn_outcome = {
                 let ctx = self.turn_context();
                 execute_subagent_turn(self.manager, &ctx, initial_turn_prompt).await
@@ -840,7 +848,7 @@ impl InitialAttemptRunner<'_> {
 async fn run_steady_state_turns(
     manager: &Arc<SubagentManager>,
     ctx: &SubagentTurnContext<'_>,
-    mut next_prompt: String,
+    mut next_prompt: DispatchedSubagentPrompt,
     steering_rx: &mut mpsc::UnboundedReceiver<SubagentSteering>,
     nudge_count: &mut u32,
 ) {
@@ -1306,8 +1314,12 @@ async fn resume_subagent_turn(
 async fn execute_subagent_turn(
     manager: &Arc<SubagentManager>,
     ctx: &SubagentTurnContext<'_>,
-    prompt: String,
+    dispatched: DispatchedSubagentPrompt,
 ) -> SubagentTurnExecution {
+    let DispatchedSubagentPrompt {
+        prompt,
+        through_block_id,
+    } = dispatched;
     let turn_id = TurnId::new(Uuid::new_v4().to_string());
     manager.set_active_turn_id(ctx.subagent_id, Some(turn_id.clone()));
     let run_outcome = tokio::select! {
@@ -1346,6 +1358,33 @@ async fn execute_subagent_turn(
             return SubagentTurnExecution::StartFailed(err);
         }
     };
+    if let Some(block_id) = through_block_id {
+        let store = Arc::clone(&manager.store);
+        let ledger_conv_id = ctx.ledger_conv_id;
+        match task::spawn_blocking(move || {
+            advance_subagent_watermark(&store, ledger_conv_id, block_id)
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                warn!(
+                    subagent_id = ctx.subagent_id.as_i64(),
+                    watermark = block_id.as_i64(),
+                    error = &err as &dyn Error,
+                    "failed to advance subagent watermark after turn dispatch"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    subagent_id = ctx.subagent_id.as_i64(),
+                    watermark = block_id.as_i64(),
+                    %err,
+                    "subagent watermark advance task failed after turn dispatch"
+                );
+            }
+        }
+    }
 
     let turn_state = stream_subagent_turn_events_with_state(
         manager,
@@ -1390,7 +1429,7 @@ async fn ack_subagent_terminal_turn(
 }
 
 enum SteeringWaitResolution {
-    Continue(String),
+    Continue(DispatchedSubagentPrompt),
     Stop,
     ProceedToNudge { acked_terminal: bool },
 }
@@ -1404,7 +1443,6 @@ async fn resolve_steering_or_children(
     steering_rx: &mut mpsc::UnboundedReceiver<SubagentSteering>,
 ) -> SteeringWaitResolution {
     let mut acked_terminal = false;
-    let mut pending_user_messages = Vec::new();
     loop {
         if ctx.cancel.is_cancelled()
             || manager.detach_signal.is_cancelled()
@@ -1412,8 +1450,9 @@ async fn resolve_steering_or_children(
         {
             return SteeringWaitResolution::Stop;
         }
-        drain_steering_channel(steering_rx, &mut pending_user_messages);
-        match claim_pending_steering_turn(manager, ctx, &mut pending_user_messages).await {
+        let active_rx = manager.subscribe_active_changes();
+        drain_steering_channel(steering_rx);
+        match claim_pending_steering_turn(manager, ctx).await {
             PendingSteeringTurn::Prompt(prompt) => {
                 if !acked_terminal {
                     ack_subagent_terminal_turn(
@@ -1444,6 +1483,9 @@ async fn resolve_steering_or_children(
             PendingSteeringTurn::None => {}
         }
         if !manager.has_active_children(ctx.subagent_id) {
+            if !steering_rx.is_empty() || active_rx.has_changed().unwrap_or(false) {
+                continue;
+            }
             return SteeringWaitResolution::ProceedToNudge { acked_terminal };
         }
         if !acked_terminal {
@@ -1457,14 +1499,7 @@ async fn resolve_steering_or_children(
             .await;
             acked_terminal = true;
         }
-        match wait_for_active_children_or_steering(
-            manager,
-            ctx,
-            steering_rx,
-            &mut pending_user_messages,
-        )
-        .await
-        {
+        match wait_for_active_children_or_steering(manager, ctx, steering_rx, active_rx).await {
             ChildWaitOutcome::Wake => {
                 if ctx.cancel.is_cancelled()
                     || manager.detach_signal.is_cancelled()
@@ -1642,12 +1677,18 @@ async fn persist_and_continue_nudge_turn(
         shutdown: manager.shutdown.clone(),
     };
     let outcome = task::spawn_blocking(move || {
-        persist_nudge_turn_with_context(&store, ledger_conv_id, &nudge_prompt, &stop)
+        prepare_pending_subagent_turn(&store, ledger_conv_id, Some(&nudge_prompt), &stop)
     })
     .await;
     match outcome {
-        Ok(Ok(NudgeTurnPersistOutcome::Committed { prompt })) => {
-            push_conversation_ledger(&manager.store, &manager.bus, ctx.ledger_conv_id).await;
+        Ok(Ok(PendingSubagentTurnOutcome::Prepared {
+            prompt,
+            through_block_id,
+            ledger_mutated,
+        })) => {
+            if ledger_mutated {
+                push_conversation_ledger(&manager.store, &manager.bus, ctx.ledger_conv_id).await;
+            }
             ack_subagent_terminal_turn(
                 manager,
                 ctx,
@@ -1656,10 +1697,15 @@ async fn persist_and_continue_nudge_turn(
                 terminal_event_seq,
             )
             .await;
-            TurnLoopControl::Continue(prompt)
+            TurnLoopControl::Continue(DispatchedSubagentPrompt {
+                prompt,
+                through_block_id,
+            })
         }
-        Ok(Ok(NudgeTurnPersistOutcome::Stopped)) => TurnLoopControl::Stop,
-        Ok(Ok(NudgeTurnPersistOutcome::ConversationMissing)) => {
+        Ok(Ok(PendingSubagentTurnOutcome::NonePending | PendingSubagentTurnOutcome::Stopped)) => {
+            TurnLoopControl::Stop
+        }
+        Ok(Ok(PendingSubagentTurnOutcome::ConversationMissing)) => {
             manager
                 .fail_from_runner(
                     ctx.subagent_id,
@@ -1714,30 +1760,20 @@ async fn persist_and_continue_nudge_turn(
 }
 
 enum PendingSteeringTurn {
-    Prompt(String),
+    Prompt(DispatchedSubagentPrompt),
     None,
     Stopped,
     Failed,
 }
 
-fn drain_steering_channel(
-    steering_rx: &mut mpsc::UnboundedReceiver<SubagentSteering>,
-    pending_user_messages: &mut Vec<String>,
-) {
-    while let Ok(steering) = steering_rx.try_recv() {
-        match steering {
-            SubagentSteering::UserMessage(text) => pending_user_messages.push(text),
-            SubagentSteering::LedgerPending => {}
-        }
-    }
+fn drain_steering_channel(steering_rx: &mut mpsc::UnboundedReceiver<SubagentSteering>) {
+    while let Ok(SubagentSteering::LedgerPending) = steering_rx.try_recv() {}
 }
 
 async fn claim_pending_steering_turn(
     manager: &Arc<SubagentManager>,
     ctx: &SubagentTurnContext<'_>,
-    pending_user_messages: &mut Vec<String>,
 ) -> PendingSteeringTurn {
-    let user_messages = std::mem::take(pending_user_messages);
     let store = Arc::clone(&manager.store);
     let ledger_conv_id = ctx.ledger_conv_id;
     let stop = DeliveryStopSignals {
@@ -1746,22 +1782,26 @@ async fn claim_pending_steering_turn(
         shutdown: manager.shutdown.clone(),
     };
     let outcome = task::spawn_blocking(move || {
-        claim_pending_ledger_steering(&store, ledger_conv_id, &user_messages, &stop)
+        prepare_pending_subagent_turn(&store, ledger_conv_id, None, &stop)
     })
     .await;
     match outcome {
-        Ok(Ok(PendingLedgerSteeringOutcome::Claimed {
+        Ok(Ok(PendingSubagentTurnOutcome::Prepared {
             prompt,
+            through_block_id,
             ledger_mutated,
         })) => {
             if ledger_mutated {
                 push_conversation_ledger(&manager.store, &manager.bus, ctx.ledger_conv_id).await;
             }
-            PendingSteeringTurn::Prompt(prompt)
+            PendingSteeringTurn::Prompt(DispatchedSubagentPrompt {
+                prompt,
+                through_block_id,
+            })
         }
-        Ok(Ok(PendingLedgerSteeringOutcome::NonePending)) => PendingSteeringTurn::None,
-        Ok(Ok(PendingLedgerSteeringOutcome::Stopped)) => PendingSteeringTurn::Stopped,
-        Ok(Ok(PendingLedgerSteeringOutcome::ConversationMissing)) => {
+        Ok(Ok(PendingSubagentTurnOutcome::NonePending)) => PendingSteeringTurn::None,
+        Ok(Ok(PendingSubagentTurnOutcome::Stopped)) => PendingSteeringTurn::Stopped,
+        Ok(Ok(PendingSubagentTurnOutcome::ConversationMissing)) => {
             manager
                 .fail_from_runner(
                     ctx.subagent_id,
@@ -1802,10 +1842,12 @@ async fn wait_for_active_children_or_steering(
     manager: &SubagentManager,
     ctx: &SubagentTurnContext<'_>,
     steering_rx: &mut mpsc::UnboundedReceiver<SubagentSteering>,
-    pending_user_messages: &mut Vec<String>,
+    mut active_rx: watch::Receiver<u64>,
 ) -> ChildWaitOutcome {
-    let mut active_rx = manager.subscribe_active_changes();
-    if !steering_rx.is_empty() || !manager.has_active_children(ctx.subagent_id) {
+    if !steering_rx.is_empty()
+        || !manager.has_active_children(ctx.subagent_id)
+        || active_rx.has_changed().unwrap_or(false)
+    {
         return ChildWaitOutcome::Wake;
     }
     tokio::select! {
@@ -1814,10 +1856,6 @@ async fn wait_for_active_children_or_steering(
         () = manager.detach_signal.cancelled() => ChildWaitOutcome::Stop,
         () = manager.shutdown.cancelled() => ChildWaitOutcome::Stop,
         maybe_steering = steering_rx.recv() => match maybe_steering {
-            Some(SubagentSteering::UserMessage(text)) => {
-                pending_user_messages.push(text);
-                ChildWaitOutcome::Wake
-            }
             Some(SubagentSteering::LedgerPending) => ChildWaitOutcome::Wake,
             None => ChildWaitOutcome::Stop,
         },

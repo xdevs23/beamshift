@@ -32,7 +32,7 @@ use crate::icons::{
 use crate::manager::dictate::{DictatePhase, ManagerDictation, format_elapsed};
 use crate::manager::pickers::{
     EffortMeter, EffortPickerPopover, ModelPickerPopover, custom_model_dto, effort_dial_spec,
-    effort_label, effort_short_label,
+    effort_label,
 };
 use crate::manager::slash_commands::{
     SLASH_COMMAND_BUSY_ERROR, SlashCommandPopover, SlashMenuDomIds, active_slash_query,
@@ -512,7 +512,7 @@ pub fn ManagerComposer(
 
     let readiness = derive_composer_readiness(&sig, active_model, updating_worktree);
     let submit_disabled = derive_submit_disabled(&sig, readiness);
-    let show_queue_steer = derive_show_queue_steer(&sig, readiness);
+    let submit_layout = derive_submit_layout(&sig, readiness);
     let focus_guard = ComposerFocusGuard::new(shell_ref, actions.composer_blur);
     let slash_menu = setup_slash_menu(&sig, actions, readiness, textarea_ref);
     let consent = use_context::<HarnessConsentCtx>();
@@ -573,7 +573,7 @@ pub fn ManagerComposer(
                 actions=actions
                 readiness=readiness
                 submit_disabled=submit_disabled
-                show_queue_steer=show_queue_steer
+                submit_layout=submit_layout
                 slash_menu=slash_menu
                 textarea_ref=textarea_ref
                 mirror_sync_tick=mirror_sync_tick
@@ -585,21 +585,24 @@ pub fn ManagerComposer(
                 active_model=active_model
                 readiness=readiness
                 submit_disabled=submit_disabled
-                show_queue_steer=show_queue_steer
+                submit_layout=submit_layout
                 textarea_ref=textarea_ref
             />
         </div>
     }
 }
 
-fn derive_show_queue_steer(signals: &ComposerSignals, readiness: ComposerReadiness) -> Memo<bool> {
+fn derive_submit_layout(
+    signals: &ComposerSignals,
+    readiness: ComposerReadiness,
+) -> Memo<ComposerSubmitLayout> {
     let activity = signals.activity;
     let sending = signals.sending;
     Memo::new(move |_| {
         composer_submit_layout(
             activity.get().turn_running,
             readiness.has_payload.get() || sending.get(),
-        ) == ComposerSubmitLayout::RunningQueueAndSteer
+        )
     })
 }
 
@@ -640,7 +643,7 @@ fn ComposerInputRow(
     actions: ComposerActions,
     readiness: ComposerReadiness,
     submit_disabled: Memo<bool>,
-    show_queue_steer: Memo<bool>,
+    submit_layout: Memo<ComposerSubmitLayout>,
     slash_menu: SlashMenuState,
     textarea_ref: NodeRef<Textarea>,
     mirror_sync_tick: RwSignal<u64>,
@@ -654,7 +657,7 @@ fn ComposerInputRow(
                 textarea_ref=textarea_ref
                 draft_text=sig.draft_text
                 draft_sync=sig.draft_sync
-                show_queue_steer=show_queue_steer
+                submit_layout=submit_layout
                 mirror_sync_tick=mirror_sync_tick
                 command_error=sig.command_error
                 dom_ids=slash_menu.dom_ids
@@ -665,12 +668,11 @@ fn ComposerInputRow(
                 deleting_active=sig.deleting_active
                 on_keydown=on_keydown
             />
-            <RunningQueueSteerButtons
+            <MobileInputActions
                 signals=signals
                 readiness=readiness
                 submit_disabled=submit_disabled
-                show=show_queue_steer
-                stacked=true
+                submit_layout=submit_layout
                 on_send=actions.send
             />
         </div>
@@ -684,11 +686,11 @@ fn ComposerFooterBar(
     active_model: Memo<Option<ManagerModelDto>>,
     readiness: ComposerReadiness,
     submit_disabled: Memo<bool>,
-    show_queue_steer: Memo<bool>,
+    submit_layout: Memo<ComposerSubmitLayout>,
     textarea_ref: NodeRef<Textarea>,
 ) -> impl IntoView {
     view! {
-        <div class="flex items-center justify-between gap-2 max-sm:gap-1.5 px-2.5 pt-1.5 pb-2.5 max-sm:px-2 max-sm:pb-2 min-w-0">
+        <div class="flex items-center justify-between gap-2 max-md:gap-1 px-2.5 pt-1.5 pb-2.5 max-md:px-1.5 max-md:pt-0 max-md:pb-0.5 min-w-0">
             <ComposerLeftBar
                 signals=signals
                 actions=actions
@@ -699,7 +701,7 @@ fn ComposerFooterBar(
                 signals=signals
                 readiness=readiness
                 submit_disabled=submit_disabled
-                show_queue_steer=show_queue_steer
+                submit_layout=submit_layout
                 on_send=actions.send
                 on_stop=actions.stop
             />
@@ -749,7 +751,7 @@ fn ComposerTextarea(
     textarea_ref: NodeRef<Textarea>,
     draft_text: RwSignal<String>,
     draft_sync: DraftSyncController,
-    show_queue_steer: Memo<bool>,
+    submit_layout: Memo<ComposerSubmitLayout>,
     mirror_sync_tick: RwSignal<u64>,
     command_error: RwSignal<Option<String>>,
     dom_ids: SlashMenuDomIds,
@@ -769,7 +771,7 @@ fn ComposerTextarea(
         textarea_ref,
         draft_text,
         dictation,
-        show_queue_steer,
+        submit_layout,
         mirror_sync_tick,
     );
 
@@ -794,7 +796,7 @@ fn ComposerTextarea(
                 }
                 class=move || {
                     draft_sync_textarea_class(
-                        "block w-full grow min-h-[46px] max-h-[150px] border-0 outline-none resize-none bg-transparent text-text-strong placeholder:text-text-muted text-[14px] leading-[1.55] px-4 pt-3 pb-2 overflow-y-auto disabled:opacity-55 disabled:cursor-default",
+                        "block w-full grow min-h-[46px] max-h-[150px] border-0 outline-none resize-none bg-transparent text-text-strong placeholder:text-text-muted text-[14px] leading-[1.55] px-4 max-md:pl-3.5 max-md:pr-2 pt-3 pb-2 overflow-y-auto disabled:opacity-55 disabled:cursor-default",
                         mirror_active.get(),
                     )
                 }
@@ -842,7 +844,9 @@ fn ComposerTextarea(
                 synced_text=synced_body
                 local_text=Signal::from(draft_text)
                 is_composing=is_composing
-                mirror_class=String::from("text-[14px] leading-[1.55] px-4 pt-3 pb-2")
+                mirror_class=String::from(
+                    "text-[14px] leading-[1.55] px-4 max-md:pl-3.5 max-md:pr-2 pt-3 pb-2",
+                )
                 sync_tick=Some(mirror_sync_tick.read_only())
             />
         </div>
@@ -1037,7 +1041,7 @@ pub(super) fn insert_newline_in_textarea(el: &HtmlTextAreaElement) -> (String, u
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ComposerSubmitLayout {
+pub(super) enum ComposerSubmitLayout {
     IdleSend,
     RunningStopOnly,
     RunningQueueAndSteer,
@@ -1492,7 +1496,7 @@ fn ComposerLeftBar(
     });
 
     view! {
-        <div class="flex items-center gap-1.5 max-sm:gap-1 min-w-0 flex-1 max-sm:flex-[1_1_auto]">
+        <div class="flex items-center gap-1.5 max-md:gap-0 min-w-0 flex-1">
             <input
                 node_ref=file_picker_ref
                 type="file"
@@ -1508,7 +1512,7 @@ fn ComposerLeftBar(
                 disabled=move || sig.deleting_active.get()
                 aria-label="Attach files"
                 title="Attach files"
-                class="w-8 h-8 rounded-[8px] grid place-items-center bg-hover hover:bg-active hover:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] text-text-muted hover:text-text-strong flex-none cursor-pointer disabled:opacity-45 disabled:cursor-default transition-colors"
+                class="group w-8 h-8 max-md:w-9 max-md:h-11 [@media(pointer:coarse)]:min-h-11 md:[@media(pointer:coarse)]:min-w-11 inline-flex items-center justify-center flex-none cursor-pointer disabled:opacity-45 disabled:cursor-default focus-visible:outline-none"
                 on:mousedown=move |event| event.prevent_default()
                 on:click=move |_| {
                     if sig.deleting_active.get_untracked() {
@@ -1520,7 +1524,9 @@ fn ComposerLeftBar(
                     }
                 }
             >
-                <IconPaperclip class="!w-3.5 !h-3.5" />
+                <span class="w-8 h-8 rounded-[8px] grid place-items-center bg-hover group-[:enabled:hover]:bg-active group-[:enabled:hover]:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] group-focus-visible:outline-2 group-focus-visible:outline-focus group-focus-visible:outline-offset-2 text-text-muted group-[:enabled:hover]:text-text-strong transition-colors">
+                    <IconPaperclip class="!w-3.5 !h-3.5" />
+                </span>
             </button>
 
             <DictateButton
@@ -1529,24 +1535,33 @@ fn ComposerLeftBar(
                 disabled=sig.deleting_active
             />
 
-            <ModelTriggerButton
-                signals=signals
-                active_model=active_model
-                textarea_ref=textarea_ref
-                on_toggle=Callback::new(move |()| toggle_popover(ComposerPopover::Model))
-                on_select=actions.select_model
-                on_refresh=actions.refresh_catalog
-            />
-
-            <Show when=move || has_efforts.get()>
-                <EffortTriggerButton
+            <div class="inline-flex items-center min-w-0 flex-[0_1_auto] max-w-full ml-0.5 md:contents">
+                <ModelTriggerButton
                     signals=signals
                     active_model=active_model
+                    has_efforts=has_efforts
                     textarea_ref=textarea_ref
-                    on_toggle=Callback::new(move |()| toggle_popover(ComposerPopover::Effort))
-                    on_select=actions.select_effort
+                    on_toggle=Callback::new(move |()| toggle_popover(ComposerPopover::Model))
+                    on_select=actions.select_model
+                    on_refresh=actions.refresh_catalog
                 />
-            </Show>
+
+                <Show when=move || has_efforts.get()>
+                    <span
+                        class="flex md:hidden items-center h-8 bg-hover flex-none"
+                        aria-hidden="true"
+                    >
+                        <span class="block w-px h-3 bg-border-strong"></span>
+                    </span>
+                    <EffortTriggerButton
+                        signals=signals
+                        active_model=active_model
+                        textarea_ref=textarea_ref
+                        on_toggle=Callback::new(move |()| toggle_popover(ComposerPopover::Effort))
+                        on_select=actions.select_effort
+                    />
+                </Show>
+            </div>
         </div>
     }
 }
@@ -1580,13 +1595,10 @@ fn DictateButton(
             }
             class=move || match dictation.phase.get() {
                 DictatePhase::Preparing | DictatePhase::Listening | DictatePhase::Finishing => {
-                    "h-8 px-2.5 max-sm:px-2 rounded-[8px] inline-flex items-center justify-center gap-1.5 bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)] flex-none cursor-pointer disabled:opacity-45 disabled:cursor-default transition-colors"
+                    "group h-8 max-md:w-9 max-md:h-11 [@media(pointer:coarse)]:min-h-11 md:[@media(pointer:coarse)]:min-w-11 inline-flex items-center justify-center flex-none cursor-pointer disabled:opacity-45 disabled:cursor-default focus-visible:outline-none"
                 }
-                DictatePhase::PausedForRestart | DictatePhase::ResumePrompt => {
-                    "w-8 h-8 rounded-[8px] inline-flex items-center justify-center bg-info-bg text-info shadow-[inset_0_0_0_1px_var(--info-ring)] flex-none cursor-pointer disabled:opacity-45 disabled:cursor-default transition-colors"
-                }
-                DictatePhase::Idle => {
-                    "w-8 h-8 rounded-[8px] inline-flex items-center justify-center bg-hover hover:bg-active hover:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] text-text-muted hover:text-text-strong flex-none cursor-pointer disabled:opacity-45 disabled:cursor-default transition-colors"
+                DictatePhase::PausedForRestart | DictatePhase::ResumePrompt | DictatePhase::Idle => {
+                    "group w-8 h-8 max-md:w-9 max-md:h-11 [@media(pointer:coarse)]:min-h-11 md:[@media(pointer:coarse)]:min-w-11 inline-flex items-center justify-center flex-none cursor-pointer disabled:opacity-45 disabled:cursor-default focus-visible:outline-none"
                 }
             }
             on:mousedown=move |event| event.prevent_default()
@@ -1607,29 +1619,45 @@ fn DictateButton(
                 }
             }
         >
-            {move || match dictation.phase.get() {
-                DictatePhase::Idle | DictatePhase::ResumePrompt => {
-                    view! { <IconMic class="!w-3.5 !h-3.5" /> }.into_any()
-                }
-                DictatePhase::PausedForRestart => {
-                    view! { <IconPause class="!w-3.5 !h-3.5" /> }.into_any()
-                }
-                DictatePhase::Preparing | DictatePhase::Finishing => {
-                    view! { <Spinner class="!w-3.5 !h-3.5" /> }.into_any()
-                }
-                DictatePhase::Listening => view! {
-                    <span
-                        class="w-[7px] h-[7px] rounded-full bg-danger flex-none motion-safe:animate-live-pulse"
-                        aria-hidden="true"
-                    ></span>
-                    <span class="font-mono text-[11.5px] font-semibold tabular-nums min-w-[30px] text-center">
-                        {move || format_elapsed(dictation.elapsed_secs.get())}
-                    </span>
-                    <IconStop class="!w-3 !h-3 fill-current" />
-                }
-                .into_any(),
-            }}
+            <span class=move || dictate_visual_class(dictation.phase.get())>
+                {move || match dictation.phase.get() {
+                    DictatePhase::Idle | DictatePhase::ResumePrompt => {
+                        view! { <IconMic class="!w-3.5 !h-3.5" /> }.into_any()
+                    }
+                    DictatePhase::PausedForRestart => {
+                        view! { <IconPause class="!w-3.5 !h-3.5" /> }.into_any()
+                    }
+                    DictatePhase::Preparing | DictatePhase::Finishing => {
+                        view! { <Spinner class="!w-3.5 !h-3.5" /> }.into_any()
+                    }
+                    DictatePhase::Listening => view! {
+                        <span
+                            class="w-[7px] h-[7px] rounded-full bg-danger flex-none motion-safe:animate-live-pulse max-md:hidden"
+                            aria-hidden="true"
+                        ></span>
+                        <span class="font-mono text-[11.5px] font-semibold tabular-nums min-w-[30px] text-center max-md:hidden">
+                            {move || format_elapsed(dictation.elapsed_secs.get())}
+                        </span>
+                        <IconStop class="!w-3 !h-3 fill-current" />
+                    }
+                    .into_any(),
+                }}
+            </span>
         </button>
+    }
+}
+
+const fn dictate_visual_class(phase: DictatePhase) -> &'static str {
+    match phase {
+        DictatePhase::Preparing | DictatePhase::Listening | DictatePhase::Finishing => {
+            "h-8 px-2.5 max-md:w-8 max-md:px-0 rounded-[8px] inline-flex items-center justify-center gap-1.5 max-md:gap-0 bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)] group-focus-visible:outline-2 group-focus-visible:outline-focus group-focus-visible:outline-offset-2 transition-colors"
+        }
+        DictatePhase::PausedForRestart | DictatePhase::ResumePrompt => {
+            "w-8 h-8 rounded-[8px] inline-flex items-center justify-center bg-info-bg text-info shadow-[inset_0_0_0_1px_var(--info-ring)] group-focus-visible:outline-2 group-focus-visible:outline-focus group-focus-visible:outline-offset-2 transition-colors"
+        }
+        DictatePhase::Idle => {
+            "w-8 h-8 rounded-[8px] inline-flex items-center justify-center bg-hover group-[:enabled:hover]:bg-active group-[:enabled:hover]:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] group-focus-visible:outline-2 group-focus-visible:outline-focus group-focus-visible:outline-offset-2 text-text-muted group-[:enabled:hover]:text-text-strong transition-colors"
+        }
     }
 }
 
@@ -1675,6 +1703,7 @@ fn model_trigger_title(model: Option<&ManagerModelDto>) -> Option<String> {
 fn ModelTriggerButton(
     signals: StoredValue<ComposerSignals>,
     active_model: Memo<Option<ManagerModelDto>>,
+    has_efforts: Memo<bool>,
     textarea_ref: NodeRef<Textarea>,
     on_toggle: Callback<()>,
     on_select: Callback<ManagerModelDto>,
@@ -1692,7 +1721,7 @@ fn ModelTriggerButton(
     });
 
     view! {
-        <div class="relative max-sm:static inline-flex flex-[0_1_auto] min-w-0 max-sm:min-w-[92px]">
+        <div class="relative max-md:static inline-flex flex-[0_1_auto] min-w-0">
             <button
                 node_ref=trigger_ref
                 type="button"
@@ -1701,45 +1730,55 @@ fn ModelTriggerButton(
                 aria-expanded=move || if signals.open_popover.get() == ComposerPopover::Model { "true" } else { "false" }
                 aria-label=move || active_model.with(|m| model_trigger_aria_label(m.as_ref()))
                 title=move || active_model.with(|m| model_trigger_title(m.as_ref()))
-                class=move || {
-                    format!(
-                        "{} max-sm:min-w-[92px]",
-                        trigger_class(signals.open_popover.get() == ComposerPopover::Model)
-                    )
-                }
+                class="group inline-flex items-center h-8 max-md:h-11 [@media(pointer:coarse)]:min-h-11 min-w-0 max-w-full flex-[0_1_auto] cursor-pointer disabled:opacity-45 disabled:cursor-default focus-visible:outline-none"
                 on:click=move |_| on_toggle.run(())
             >
-                <span class="font-semibold text-text-strong truncate max-w-[210px] max-sm:max-w-[118px] min-w-0">
+                <span class=move || {
+                    model_trigger_visual_class(
+                        signals.open_popover.get() == ComposerPopover::Model,
+                        has_efforts.get(),
+                    )
+                }>
+                    <span class="font-semibold text-text-strong truncate max-w-[210px] max-md:max-w-none min-w-0">
+                        {move || {
+                            active_model.with(|m| {
+                                if let Some(item) = m.as_ref() {
+                                    item.name.clone()
+                                } else if signals
+                                    .catalog
+                                    .with(|cat| cat.as_ref().is_some_and(|c| c.models.is_empty()))
+                                {
+                                    String::from("No models")
+                                } else {
+                                    String::from("Select model")
+                                }
+                            })
+                        }}
+                    </span>
                     {move || {
                         active_model.with(|m| {
-                            if let Some(item) = m.as_ref() {
-                                item.name.clone()
-                            } else if signals
-                                .catalog
-                                .with(|cat| cat.as_ref().is_some_and(|c| c.models.is_empty()))
-                            {
-                                String::from("No models")
-                            } else {
-                                String::from("Select model")
-                            }
+                            let item = m.as_ref()?;
+                            let label = model_trigger_meta(
+                                item.provider.as_deref(),
+                                item.context.as_deref(),
+                            )?;
+                            Some(view! {
+                                <span class="text-[11.5px] text-text-muted whitespace-nowrap flex-none max-md:hidden">
+                                    {label}
+                                </span>
+                            })
                         })
                     }}
+                    <span class=move || {
+                        if has_efforts.get() {
+                            "inline-flex flex-none max-md:hidden"
+                        } else {
+                            "inline-flex flex-none"
+                        }
+                    }>
+                        <IconChevronDown class="!w-[13px] !h-[13px] text-text-muted" />
+                    </span>
                 </span>
-                {move || {
-                    active_model.with(|m| {
-                        let item = m.as_ref()?;
-                        let label = model_trigger_meta(
-                            item.provider.as_deref(),
-                            item.context.as_deref(),
-                        )?;
-                        Some(view! {
-                            <span class="text-[11.5px] text-text-muted whitespace-nowrap flex-none max-sm:hidden">
-                                {label}
-                            </span>
-                        })
-                    })
-                }}
-                <IconChevronDown class="!w-[13px] !h-[13px] text-text-muted flex-none" />
             </button>
             <Show when=move || signals.open_popover.get() == ComposerPopover::Model>
                 <ModelPickerPopover
@@ -1786,26 +1825,30 @@ fn EffortTriggerButton(
                 aria-haspopup="menu"
                 aria-expanded=move || if signals.open_popover.get() == ComposerPopover::Effort { "true" } else { "false" }
                 aria-label=move || format!("Reasoning effort: {}", effort_label(signals.selected_effort.get()))
-                class=move || trigger_class(signals.open_popover.get() == ComposerPopover::Effort)
+                title=move || format!("Reasoning effort: {}", effort_label(signals.selected_effort.get()))
+                class="group inline-flex items-center h-8 max-md:h-11 [@media(pointer:coarse)]:min-h-11 flex-none cursor-pointer disabled:opacity-45 disabled:cursor-default focus-visible:outline-none"
                 on:click=move |_| on_toggle.run(())
             >
-                {move || {
-                    let effort = signals.selected_effort.get();
-                    let spec = active_model.with(|m| {
-                        let supported = m
-                            .as_ref()
-                            .map_or(&[][..], |item| item.supported_efforts.as_slice());
-                        effort_dial_spec(effort, supported)
-                    });
-                    view! { <EffortMeter spec=spec /> }
-                }}
-                <span class="text-[12.5px] font-medium text-text max-sm:hidden">
-                    {move || effort_label(signals.selected_effort.get())}
+                <span class=move || {
+                    effort_trigger_visual_class(
+                        signals.open_popover.get() == ComposerPopover::Effort,
+                    )
+                }>
+                    {move || {
+                        let effort = signals.selected_effort.get();
+                        let spec = active_model.with(|m| {
+                            let supported = m
+                                .as_ref()
+                                .map_or(&[][..], |item| item.supported_efforts.as_slice());
+                            effort_dial_spec(effort, supported)
+                        });
+                        view! { <EffortMeter spec=spec /> }
+                    }}
+                    <span class="text-[12.5px] font-medium text-text max-md:sr-only">
+                        {move || effort_label(signals.selected_effort.get())}
+                    </span>
+                    <IconChevronDown class="!w-[13px] !h-[13px] text-text-muted flex-none" />
                 </span>
-                <span class="hidden max-sm:inline text-[12px] font-medium text-text">
-                    {move || effort_short_label(signals.selected_effort.get())}
-                </span>
-                <IconChevronDown class="!w-[13px] !h-[13px] text-text-muted flex-none" />
             </button>
             <Show when=move || signals.open_popover.get() == ComposerPopover::Effort>
                 {move || {
@@ -1853,6 +1896,38 @@ fn steer_shortcut_label() -> &'static str {
     steer_shortcut_label_for_platform(&platform, &user_agent)
 }
 
+fn send_action_label(readiness: ComposerReadiness) -> &'static str {
+    if readiness.updating_worktree.get() {
+        "Updating worktree…"
+    } else {
+        readiness.send_block.get().unwrap_or("Send message")
+    }
+}
+
+fn queue_action_label(readiness: ComposerReadiness) -> &'static str {
+    if readiness.updating_worktree.get() {
+        "Updating worktree…"
+    } else {
+        readiness
+            .send_block
+            .get()
+            .unwrap_or("Queue message for end of turn (Enter)")
+    }
+}
+
+fn steer_action_label(readiness: ComposerReadiness, shortcut_label: &'static str) -> &'static str {
+    let default_label = if shortcut_label == "⌥M" {
+        "Steer active turn (⌥M)"
+    } else {
+        "Steer active turn (Alt+M)"
+    };
+    if readiness.updating_worktree.get() {
+        "Updating worktree…"
+    } else {
+        readiness.send_block.get().unwrap_or(default_label)
+    }
+}
+
 fn derive_submit_disabled(signals: &ComposerSignals, readiness: ComposerReadiness) -> Memo<bool> {
     let sending = signals.sending;
     let deleting_active = signals.deleting_active;
@@ -1867,53 +1942,108 @@ fn derive_submit_disabled(signals: &ComposerSignals, readiness: ComposerReadines
 }
 
 #[component]
-fn RunningQueueSteerButtons(
+fn MobileInputActions(
     signals: StoredValue<ComposerSignals>,
     readiness: ComposerReadiness,
     submit_disabled: Memo<bool>,
-    show: Memo<bool>,
-    stacked: bool,
+    submit_layout: Memo<ComposerSubmitLayout>,
+    on_send: Callback<MessageDeliveryMode>,
+) -> impl IntoView {
+    let sig = signals.get_value();
+    let sending = sig.sending;
+    let sending_mode = sig.sending_mode;
+    let shortcut_label = steer_shortcut_label();
+
+    view! {
+        <Show when=move || submit_layout.get() != ComposerSubmitLayout::RunningStopOnly>
+            <div class="flex md:hidden items-center self-end flex-none pr-1.5">
+                <Show when=move || submit_layout.get() == ComposerSubmitLayout::IdleSend>
+                    <button
+                        type="button"
+                        disabled=move || submit_disabled.get()
+                        aria-label=move || send_action_label(readiness)
+                        title=move || send_action_label(readiness)
+                        class="group w-9 h-11 inline-flex items-center justify-center flex-none cursor-pointer disabled:cursor-default focus-visible:outline-none"
+                        on:mousedown=move |event| event.prevent_default()
+                        on:click=move |_| on_send.run(MessageDeliveryMode::Queue)
+                    >
+                        <span class="w-8 h-8 rounded-[8px] grid place-items-center bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] group-[:enabled:hover]:bg-surface-hi group-disabled:bg-hover group-disabled:text-text-muted group-disabled:shadow-none group-disabled:opacity-55 group-focus-visible:outline-2 group-focus-visible:outline-focus group-focus-visible:outline-offset-2 transition-all">
+                            <Show
+                                when=move || sending.get()
+                                fallback=|| view! { <IconSendHorizontal class="!w-3.5 !h-3.5" /> }
+                            >
+                                <Spinner class="!w-3.5 !h-3.5" />
+                            </Show>
+                        </span>
+                    </button>
+                </Show>
+                <Show
+                    when=move || {
+                        submit_layout.get() == ComposerSubmitLayout::RunningQueueAndSteer
+                    }
+                >
+                    <button
+                        type="button"
+                        disabled=move || submit_disabled.get()
+                        aria-label=move || queue_action_label(readiness)
+                        title=move || queue_action_label(readiness)
+                        class="group w-9 h-11 inline-flex items-center justify-center flex-none cursor-pointer disabled:cursor-default focus-visible:outline-none"
+                        on:mousedown=move |event| event.prevent_default()
+                        on:click=move |_| on_send.run(MessageDeliveryMode::Queue)
+                    >
+                        <span class="w-8 h-8 rounded-[8px] grid place-items-center bg-hover text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] group-[:enabled:hover]:bg-active group-disabled:bg-hover group-disabled:text-text-muted group-disabled:shadow-none group-disabled:opacity-50 group-focus-visible:outline-2 group-focus-visible:outline-focus group-focus-visible:outline-offset-2 transition-all">
+                            <Show
+                                when=move || sending_mode.get() == Some(MessageDeliveryMode::Queue)
+                                fallback=|| view! { <IconClock class="!w-3.5 !h-3.5" /> }
+                            >
+                                <Spinner class="!w-3.5 !h-3.5" />
+                            </Show>
+                        </span>
+                    </button>
+                    <button
+                        type="button"
+                        disabled=move || submit_disabled.get()
+                        aria-label=move || steer_action_label(readiness, shortcut_label)
+                        title=move || steer_action_label(readiness, shortcut_label)
+                        class="group w-9 h-11 inline-flex items-center justify-center flex-none cursor-pointer disabled:cursor-default focus-visible:outline-none"
+                        on:mousedown=move |event| event.prevent_default()
+                        on:click=move |_| on_send.run(MessageDeliveryMode::Steer)
+                    >
+                        <span class="w-8 h-8 rounded-[8px] grid place-items-center bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] group-[:enabled:hover]:bg-surface-hi group-disabled:bg-hover group-disabled:text-text-muted group-disabled:shadow-none group-disabled:opacity-50 group-focus-visible:outline-2 group-focus-visible:outline-focus group-focus-visible:outline-offset-2 transition-all">
+                            <Show
+                                when=move || sending_mode.get() == Some(MessageDeliveryMode::Steer)
+                                fallback=|| view! { <IconZap class="!w-3.5 !h-3.5" /> }
+                            >
+                                <Spinner class="!w-3.5 !h-3.5" />
+                            </Show>
+                        </span>
+                    </button>
+                </Show>
+            </div>
+        </Show>
+    }
+}
+
+#[component]
+fn DesktopQueueSteerButtons(
+    signals: StoredValue<ComposerSignals>,
+    readiness: ComposerReadiness,
+    submit_disabled: Memo<bool>,
+    submit_layout: Memo<ComposerSubmitLayout>,
     on_send: Callback<MessageDeliveryMode>,
 ) -> impl IntoView {
     let sending_mode = signals.get_value().sending_mode;
     let shortcut_label = steer_shortcut_label();
-    let queue_label = move || {
-        if readiness.updating_worktree.get() {
-            "Updating worktree…"
-        } else {
-            readiness
-                .send_block
-                .get()
-                .unwrap_or("Queue message for end of turn (Enter)")
-        }
-    };
-    let steer_default_label = if shortcut_label == "⌥M" {
-        "Steer active turn (⌥M)"
-    } else {
-        "Steer active turn (Alt+M)"
-    };
-    let steer_label = move || {
-        if readiness.updating_worktree.get() {
-            "Updating worktree…"
-        } else {
-            readiness.send_block.get().unwrap_or(steer_default_label)
-        }
-    };
-    let container_class = if stacked {
-        "hidden max-sm:flex flex-col gap-1.5 flex-none self-start pt-2 pr-2 pb-1"
-    } else {
-        "hidden sm:inline-flex items-center gap-1.5 flex-none"
-    };
 
     view! {
-        <Show when=move || show.get()>
-            <div class=container_class>
+        <Show when=move || submit_layout.get() == ComposerSubmitLayout::RunningQueueAndSteer>
+            <div class="hidden md:inline-flex items-center gap-1.5 flex-none">
                 <button
                     type="button"
                     disabled=move || submit_disabled.get()
-                    aria-label=queue_label
-                    title=queue_label
-                    class="h-8 px-2.5 rounded-[8px] inline-flex items-center gap-1.5 text-[12px] font-medium bg-hover text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] hover:bg-active disabled:bg-hover disabled:text-text-muted disabled:shadow-none disabled:opacity-50 flex-none cursor-pointer disabled:cursor-default transition-all focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                    aria-label=move || queue_action_label(readiness)
+                    title=move || queue_action_label(readiness)
+                    class="h-8 [@media(pointer:coarse)]:min-h-11 px-2.5 rounded-[8px] inline-flex items-center gap-1.5 text-[12px] font-medium bg-hover text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] enabled:hover:bg-active disabled:bg-hover disabled:text-text-muted disabled:shadow-none disabled:opacity-50 flex-none cursor-pointer disabled:cursor-default transition-all focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
                     on:mousedown=move |event| event.prevent_default()
                     on:click=move |_| on_send.run(MessageDeliveryMode::Queue)
                 >
@@ -1928,9 +2058,9 @@ fn RunningQueueSteerButtons(
                 <button
                     type="button"
                     disabled=move || submit_disabled.get()
-                    aria-label=steer_label
-                    title=steer_label
-                    class="h-8 px-2.5 rounded-[8px] inline-flex items-center gap-1.5 text-[12px] font-medium bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] hover:bg-surface-hi disabled:bg-hover disabled:text-text-muted disabled:shadow-none disabled:opacity-50 flex-none cursor-pointer disabled:cursor-default transition-all focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                    aria-label=move || steer_action_label(readiness, shortcut_label)
+                    title=move || steer_action_label(readiness, shortcut_label)
+                    class="h-8 [@media(pointer:coarse)]:min-h-11 px-2.5 rounded-[8px] inline-flex items-center gap-1.5 text-[12px] font-medium bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] enabled:hover:bg-surface-hi disabled:bg-hover disabled:text-text-muted disabled:shadow-none disabled:opacity-50 flex-none cursor-pointer disabled:cursor-default transition-all focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
                     on:mousedown=move |event| event.prevent_default()
                     on:click=move |_| on_send.run(MessageDeliveryMode::Steer)
                 >
@@ -1941,13 +2071,9 @@ fn RunningQueueSteerButtons(
                         <Spinner class="!w-3.5 !h-3.5 flex-none" />
                     </Show>
                     <span>"Steer"</span>
-                    {(!stacked).then(|| {
-                        view! {
-                            <kbd class="font-mono text-[10.5px] text-text-muted font-normal">
-                                {shortcut_label}
-                            </kbd>
-                        }
-                    })}
+                    <kbd class="font-mono text-[10.5px] text-text-muted font-normal">
+                        {shortcut_label}
+                    </kbd>
                 </button>
             </div>
         </Show>
@@ -1959,7 +2085,7 @@ fn ComposerRightBar(
     signals: StoredValue<ComposerSignals>,
     readiness: ComposerReadiness,
     submit_disabled: Memo<bool>,
-    show_queue_steer: Memo<bool>,
+    submit_layout: Memo<ComposerSubmitLayout>,
     on_send: Callback<MessageDeliveryMode>,
     on_stop: Callback<()>,
 ) -> impl IntoView {
@@ -1975,68 +2101,82 @@ fn ComposerRightBar(
             "Stop background work"
         }
     };
-    let send_label = move || {
-        if readiness.updating_worktree.get() {
-            "Updating worktree…"
-        } else {
-            readiness.send_block.get().unwrap_or("Send message")
-        }
-    };
 
     view! {
-        <div class="flex items-center gap-1.5 flex-none">
+        <div class=move || {
+            if activity.get().is_active() {
+                "flex items-center gap-1.5 max-md:gap-0 flex-none"
+            } else {
+                "flex items-center gap-1.5 flex-none max-md:hidden"
+            }
+        }>
             <Show when=move || activity.get().is_active()>
                 <button
                     type="button"
                     disabled=move || stopping.get() || deleting_active.get()
                     aria-label=stop_label
                     title=stop_label
-                    class="w-8 h-8 rounded-[8px] grid place-items-center bg-active text-text-strong shadow-[inset_0_0_0_1px_var(--border-strong)] hover:bg-danger-bg hover:text-danger-text hover:shadow-[inset_0_0_0_1px_var(--danger-ring)] disabled:opacity-50 disabled:cursor-default flex-none cursor-pointer transition-colors"
+                    class="group w-8 h-8 max-md:w-9 max-md:h-11 [@media(pointer:coarse)]:min-h-11 md:[@media(pointer:coarse)]:min-w-11 inline-flex items-center justify-center flex-none cursor-pointer disabled:opacity-50 disabled:cursor-default focus-visible:outline-none"
                     on:click=move |_| on_stop.run(())
                 >
-                    <IconStop class="!w-3 !h-3 fill-current" />
+                    <span class="w-8 h-8 rounded-[8px] grid place-items-center bg-active text-text-strong shadow-[inset_0_0_0_1px_var(--border-strong)] group-[:enabled:hover]:bg-danger-bg group-[:enabled:hover]:text-danger-text group-[:enabled:hover]:shadow-[inset_0_0_0_1px_var(--danger-ring)] group-focus-visible:outline-2 group-focus-visible:outline-focus group-focus-visible:outline-offset-2 transition-colors">
+                        <IconStop class="!w-3 !h-3 fill-current" />
+                    </span>
                 </button>
             </Show>
-            <Show
-                when=move || {
-                    composer_submit_layout(activity.get().turn_running, false)
-                        == ComposerSubmitLayout::IdleSend
-                }
-            >
+            <Show when=move || submit_layout.get() == ComposerSubmitLayout::IdleSend>
                 <button
                     type="button"
                     disabled=move || submit_disabled.get()
-                    aria-label=send_label
-                    title=send_label
-                    class="w-8 h-8 rounded-[8px] grid place-items-center bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] hover:bg-surface-hi disabled:bg-hover disabled:text-text-muted disabled:shadow-none disabled:opacity-55 flex-none cursor-pointer disabled:cursor-default transition-all focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                    aria-label=move || send_action_label(readiness)
+                    title=move || send_action_label(readiness)
+                    class="hidden md:inline-flex items-center justify-center group w-8 h-8 [@media(pointer:coarse)]:min-w-11 [@media(pointer:coarse)]:min-h-11 flex-none cursor-pointer disabled:cursor-default focus-visible:outline-none"
                     on:mousedown=move |event| event.prevent_default()
                     on:click=move |_| on_send.run(MessageDeliveryMode::Queue)
                 >
-                    <Show
-                        when=move || sending.get()
-                        fallback=|| view! { <IconSendHorizontal class="!w-3.5 !h-3.5" /> }
-                    >
-                        <Spinner class="!w-3.5 !h-3.5" />
-                    </Show>
+                    <span class="w-8 h-8 rounded-[8px] grid place-items-center bg-active text-text-strong shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong)] group-[:enabled:hover]:bg-surface-hi group-disabled:bg-hover group-disabled:text-text-muted group-disabled:shadow-none group-disabled:opacity-55 group-focus-visible:outline-2 group-focus-visible:outline-focus group-focus-visible:outline-offset-2 transition-all">
+                        <Show
+                            when=move || sending.get()
+                            fallback=|| view! { <IconSendHorizontal class="!w-3.5 !h-3.5" /> }
+                        >
+                            <Spinner class="!w-3.5 !h-3.5" />
+                        </Show>
+                    </span>
                 </button>
             </Show>
-            <RunningQueueSteerButtons
+            <DesktopQueueSteerButtons
                 signals=signals
                 readiness=readiness
                 submit_disabled=submit_disabled
-                show=show_queue_steer
-                stacked=false
+                submit_layout=submit_layout
                 on_send=on_send
             />
         </div>
     }
 }
 
-const fn trigger_class(expanded: bool) -> &'static str {
+const fn model_trigger_visual_class(expanded: bool, has_efforts: bool) -> &'static str {
+    match (expanded, has_efforts) {
+        (true, true) => {
+            "h-8 px-2.5 max-md:pl-2.5 max-md:pr-2 rounded-[8px] max-md:rounded-r-none inline-flex items-center gap-1.5 max-md:gap-1 text-[12.5px] max-md:text-[12px] font-medium text-text-strong bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] group-focus-visible:outline-2 group-focus-visible:outline-focus group-focus-visible:outline-offset-2 whitespace-nowrap min-w-0 max-w-full transition-colors"
+        }
+        (true, false) => {
+            "h-8 px-2.5 max-md:pl-2.5 max-md:pr-2 rounded-[8px] inline-flex items-center gap-1.5 max-md:gap-1 text-[12.5px] max-md:text-[12px] font-medium text-text-strong bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] group-focus-visible:outline-2 group-focus-visible:outline-focus group-focus-visible:outline-offset-2 whitespace-nowrap min-w-0 max-w-full transition-colors"
+        }
+        (false, true) => {
+            "h-8 px-2.5 max-md:pl-2.5 max-md:pr-2 rounded-[8px] max-md:rounded-r-none inline-flex items-center gap-1.5 max-md:gap-1 text-[12.5px] max-md:text-[12px] font-medium text-text bg-hover group-[:enabled:hover]:bg-active group-[:enabled:hover]:text-text-strong group-[:enabled:hover]:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] group-focus-visible:outline-2 group-focus-visible:outline-focus group-focus-visible:outline-offset-2 whitespace-nowrap min-w-0 max-w-full transition-colors"
+        }
+        (false, false) => {
+            "h-8 px-2.5 max-md:pl-2.5 max-md:pr-2 rounded-[8px] inline-flex items-center gap-1.5 max-md:gap-1 text-[12.5px] max-md:text-[12px] font-medium text-text bg-hover group-[:enabled:hover]:bg-active group-[:enabled:hover]:text-text-strong group-[:enabled:hover]:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] group-focus-visible:outline-2 group-focus-visible:outline-focus group-focus-visible:outline-offset-2 whitespace-nowrap min-w-0 max-w-full transition-colors"
+        }
+    }
+}
+
+const fn effort_trigger_visual_class(expanded: bool) -> &'static str {
     if expanded {
-        "h-8 px-2.5 max-sm:px-2 rounded-[8px] inline-flex items-center gap-1.5 max-sm:gap-1 text-[12.5px] max-sm:text-[12px] font-medium text-text-strong bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] whitespace-nowrap min-w-0 max-w-full cursor-pointer disabled:opacity-45 disabled:cursor-default transition-colors"
+        "h-8 px-2.5 max-md:px-2 rounded-[8px] max-md:rounded-l-none inline-flex items-center gap-1.5 max-md:gap-1 text-[12.5px] max-md:text-[12px] font-medium text-text-strong bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] group-focus-visible:outline-2 group-focus-visible:outline-focus group-focus-visible:outline-offset-2 whitespace-nowrap transition-colors"
     } else {
-        "h-8 px-2.5 max-sm:px-2 rounded-[8px] inline-flex items-center gap-1.5 max-sm:gap-1 text-[12.5px] max-sm:text-[12px] font-medium text-text bg-hover hover:bg-active hover:text-text-strong hover:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] whitespace-nowrap min-w-0 max-w-full cursor-pointer disabled:opacity-45 disabled:cursor-default transition-colors"
+        "h-8 px-2.5 max-md:px-2 rounded-[8px] max-md:rounded-l-none inline-flex items-center gap-1.5 max-md:gap-1 text-[12.5px] max-md:text-[12px] font-medium text-text bg-hover group-[:enabled:hover]:bg-active group-[:enabled:hover]:text-text-strong group-[:enabled:hover]:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] group-focus-visible:outline-2 group-focus-visible:outline-focus group-focus-visible:outline-offset-2 whitespace-nowrap transition-colors"
     }
 }
 

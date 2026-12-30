@@ -1733,9 +1733,10 @@ struct ComposerToolbarAuditPayload {
     stop_button_width: Option<f64>,
     queue_button_width: Option<f64>,
     steer_button_width: Option<f64>,
+    min_button_height_px: Option<f64>,
     footer_top_spread_px: Option<f64>,
     textarea_overflow_px: Option<f64>,
-    stacked_beside_textarea: bool,
+    actions_beside_textarea: bool,
     overlap_pairs: Vec<(String, String)>,
 }
 
@@ -1755,9 +1756,10 @@ async fn eval_composer_toolbar_audit(
                         stopButtonWidth: null,
                         queueButtonWidth: null,
                         steerButtonWidth: null,
+                        minButtonHeightPx: null,
                         footerTopSpreadPx: null,
                         textareaOverflowPx: null,
-                        stackedBesideTextarea: false,
+                        actionsBesideTextarea: false,
                         overlapPairs: [],
                     };
                 }
@@ -1796,14 +1798,20 @@ async fn eval_composer_toolbar_audit(
                 const footerTopSpreadPx = footerBtns.length === 3
                     ? Math.max(...footerBtns.map(b => b.top)) - Math.min(...footerBtns.map(b => b.top))
                     : null;
-                const stackedBesideTextarea = Boolean(
+                const minButtonHeightPx = btns.length > 0
+                    ? Math.min(...btns.map(b => b.height))
+                    : null;
+                const actionsBesideTextarea = Boolean(
                     taRect
                     && queueBtn
                     && steerBtn
-                    && steerBtn.top >= queueBtn.bottom - 1
-                    && Math.abs(queueBtn.left - steerBtn.left) <= 2
+                    && Math.abs(queueBtn.top - steerBtn.top) <= 2
+                    && steerBtn.left >= queueBtn.right - 1
                     && queueBtn.left >= taRect.right - 2
+                    && Math.abs(queueBtn.bottom - taRect.bottom) <= 4
+                    && Math.abs(steerBtn.bottom - taRect.bottom) <= 4
                     && queueBtn.bottom <= (modelBtn ? modelBtn.top + 2 : Infinity)
+                    && queueBtn.bottom <= (stopBtn ? stopBtn.top + 2 : Infinity)
                 );
                 const textareaOverflowPx = textarea
                     ? Math.max(0, textarea.scrollHeight - textarea.clientHeight)
@@ -1815,9 +1823,10 @@ async fn eval_composer_toolbar_audit(
                     stopButtonWidth: stopBtn ? stopBtn.width : null,
                     queueButtonWidth: queueBtn ? queueBtn.width : null,
                     steerButtonWidth: steerBtn ? steerBtn.width : null,
+                    minButtonHeightPx,
                     footerTopSpreadPx,
                     textareaOverflowPx,
-                    stackedBesideTextarea,
+                    actionsBesideTextarea,
                     overlapPairs,
                 };
             })()"#,
@@ -1832,14 +1841,16 @@ async fn check_running_composer_toolbar(ctx: &mut SceneRunContext<'_>) -> Harnes
     let composer = eval_composer_toolbar_audit(ctx).await?;
     let model_readable = composer.model_button_width.is_some_and(|w| w >= 80.0);
     let footer_single_row = composer.footer_top_spread_px.is_some_and(|s| s <= 4.0);
+    let touch_targets_ok = composer.min_button_height_px.is_some_and(|h| h >= 43.5);
     ctx.check(MeasurementRecord {
         predicate: String::from(
-            "sessions-running-chain: empty running composer hides Queue/Steer, keeps footer on one row, has zero overlaps, and keeps model selector >= 80px",
+            "sessions-running-chain: empty running composer hides Queue/Steer, keeps footer on one row with >=44px touch targets, zero overlaps, and model selector >= 80px",
         ),
         passed: composer.found
             && composer.queue_button_width.is_none()
             && composer.steer_button_width.is_none()
             && footer_single_row
+            && touch_targets_ok
             && composer.overlap_pairs.is_empty()
             && model_readable,
         actual: json!(composer),
@@ -1874,13 +1885,13 @@ async fn set_composer_draft_text(ctx: &mut SceneRunContext<'_>, value: &str) -> 
 async fn check_running_composer_typed_stack(ctx: &mut SceneRunContext<'_>) -> HarnessResult<()> {
     set_composer_draft_text(
         ctx,
-        "Also verify the stacked queue and steer actions on mobile.",
+        "Also verify the upper queue and steer icon actions on mobile.",
     )
     .await?;
 
     ctx.page
         .wait_for_condition(
-            "Queue and Steer buttons appeared stacked beside the textarea after typing",
+            "Queue and Steer icon buttons appeared bottom-aligned beside the textarea after typing",
             r#"(() => {
                 const shell = document.querySelector('[data-manager-composer-shell="true"]');
                 if (!shell) return false;
@@ -1900,16 +1911,18 @@ async fn check_running_composer_typed_stack(ctx: &mut SceneRunContext<'_>) -> Ha
     let model_readable = composer.model_button_width.is_some_and(|w| w >= 80.0);
     let footer_single_row = composer.footer_top_spread_px.is_some_and(|s| s <= 4.0);
     let textarea_unclipped = composer.textarea_overflow_px.is_some_and(|o| o <= 2.0);
+    let touch_targets_ok = composer.min_button_height_px.is_some_and(|h| h >= 43.5);
     ctx.check(MeasurementRecord {
         predicate: String::from(
-            "sessions-running-composer-typed: typing reveals Queue/Steer stacked vertically beside unclipped textarea with single-row footer and zero overlaps",
+            "sessions-running-composer-typed: typing reveals Queue/Steer side-by-side bottom-aligned beside unclipped textarea with Stop isolated on single-row footer, >=44px touch targets, and zero overlaps",
         ),
         passed: composer.found
             && composer.queue_button_width.is_some()
             && composer.steer_button_width.is_some()
             && footer_single_row
             && textarea_unclipped
-            && composer.stacked_beside_textarea
+            && touch_targets_ok
+            && composer.actions_beside_textarea
             && composer.overlap_pairs.is_empty()
             && model_readable,
         actual: json!(composer),

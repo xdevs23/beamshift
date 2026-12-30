@@ -5,6 +5,7 @@ use leptos::leptos_dom::helpers::AnimationFrameRequestHandle;
 use leptos::prelude::*;
 use web_sys::{HtmlElement, HtmlTextAreaElement};
 
+use super::composer::ComposerSubmitLayout;
 use super::dictate::ManagerDictation;
 use super::{cancel_animation_frame, schedule_animation_frame};
 use crate::scroll_restore::max_scroll_top;
@@ -91,7 +92,7 @@ pub(super) fn install_textarea_sync(
     textarea_ref: NodeRef<Textarea>,
     draft_text: RwSignal<String>,
     dictation: ManagerDictation,
-    show_queue_steer: Memo<bool>,
+    submit_layout: Memo<ComposerSubmitLayout>,
     mirror_sync_tick: RwSignal<u64>,
 ) {
     let layout_frame = StoredValue::new_local(Option::<AnimationFrameRequestHandle>::None);
@@ -120,7 +121,7 @@ pub(super) fn install_textarea_sync(
         }
     });
     let sync_width = Effect::new(move |_| {
-        show_queue_steer.track();
+        submit_layout.track();
         if textarea_ref.get().is_none() {
             return;
         }

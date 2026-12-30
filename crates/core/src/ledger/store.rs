@@ -37,6 +37,20 @@ pub trait LedgerStore: Send + Sync {
         blocks: &[NewBlock],
     ) -> Result<(Conversation, Vec<BlockId>), Self::Error>;
 
+    fn create_in_tree_coding_conversation_with_settled_blocks(
+        &self,
+        project_id: &ProjectId,
+        blocks: &[NewBlock],
+    ) -> Result<(Conversation, Vec<BlockId>), Self::Error>;
+
+    fn create_in_tree_coding_conversation(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<Conversation, Self::Error> {
+        self.create_in_tree_coding_conversation_with_settled_blocks(project_id, &[])
+            .map(|(conversation, _)| conversation)
+    }
+
     fn create_conversation_for_kind(
         &self,
         project_id: &ProjectId,

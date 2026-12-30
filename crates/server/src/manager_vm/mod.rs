@@ -861,6 +861,11 @@ impl ManagerVmPool {
     }
 
     #[must_use]
+    pub(crate) fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    #[must_use]
     pub fn workspaces_root(&self) -> PathBuf {
         self.data_dir.join(MANAGER_WORKSPACES_DIR)
     }
@@ -1730,6 +1735,7 @@ impl ManagerVmPool {
     ) -> Result<(ConversationWorkspaceKind, PathBuf), ManagerVmLeaseError> {
         let default_session_dir = self.session_dir(conv_id);
         let store = Arc::clone(&self.store);
+        let data_dir = self.data_dir.clone();
         let loaded = task::spawn_blocking(
             move || -> Result<Option<(Option<ProjectId>, VmLaunchMode)>, ManagerVmLeaseError> {
                 let Some(conv) = store
@@ -1751,6 +1757,7 @@ impl ManagerVmPool {
                         };
                         let launch_mode = resolve_vm_launch_mode(
                             &store,
+                            Some(&data_dir),
                             Some(&project),
                             conv.id,
                             conv.kind,
@@ -1764,11 +1771,19 @@ impl ManagerVmPool {
                         Ok(Some((Some(project.id), launch_mode)))
                     }
                     ConversationKind::Scratch => {
-                        let launch_mode =
-                            resolve_vm_launch_mode(&store, None, conv.id, conv.kind, None)
-                                .map_err(|source| ManagerVmLeaseError::ResolveLaunchMode {
-                                    source: Box::new(source),
-                                })?;
+                        let launch_mode = resolve_vm_launch_mode(
+                            &store,
+                            Some(&data_dir),
+                            None,
+                            conv.id,
+                            conv.kind,
+                            None,
+                        )
+                        .map_err(|source| {
+                            ManagerVmLeaseError::ResolveLaunchMode {
+                                source: Box::new(source),
+                            }
+                        })?;
                         Ok(Some((None, launch_mode)))
                     }
                     ConversationKind::Manager | ConversationKind::Subagent => Ok(None),
@@ -2296,6 +2311,7 @@ impl ManagerVmPool {
             running_subagents.sort_by_key(|run| (run.depth, run.id));
             let launch_mode = match resolve_vm_launch_mode(
                 &store,
+                None,
                 project.as_ref(),
                 conv_id,
                 conversation.kind,

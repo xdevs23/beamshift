@@ -1244,6 +1244,7 @@ mod tests {
                     worktree_id: None,
                     branch: None,
                     create_worktree: false,
+                    in_tree: false,
                 },
             )
             .await?;

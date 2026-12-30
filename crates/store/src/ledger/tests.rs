@@ -1087,7 +1087,7 @@ fn migration_22_upgrades_v21_db_and_enforces_attachment_constraints() -> Result<
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(56));
+    assert_eq!(status.schema_version, SchemaVersion::new(57));
     assert!(status.foreign_keys_enabled);
 
     let conv_id = ConversationId::new(7);
@@ -1211,7 +1211,7 @@ fn migration_26_upgrades_v25_db_and_scheduled_wake_preserves_history_on_schedule
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(56));
+    assert_eq!(status.schema_version, SchemaVersion::new(57));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v25");
@@ -1337,7 +1337,7 @@ fn migration_27_upgrades_v26_db_and_board_notification_block_round_trips_and_cas
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(56));
+    assert_eq!(status.schema_version, SchemaVersion::new(57));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v26");
@@ -1805,7 +1805,7 @@ fn migration_29_upgrades_v28_db_and_subagent_notification_round_trips_and_nullif
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(56));
+    assert_eq!(status.schema_version, SchemaVersion::new(57));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v28");
@@ -2364,7 +2364,7 @@ fn title_block_roundtrip_latest_precedence_and_fork_isolation() -> Result<(), Le
 
     let dir = TempDirGuard::new("title-blocks")?;
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(56));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(57));
 
     let project_id = ProjectId::new("proj-titles");
     let project = store.create_project(&NewProject {
@@ -2686,7 +2686,7 @@ fn migration_v34_preserves_conversations_sequence_and_draft_clear_trigger()
     seed_pre_v34_conversation_db(&db_path)?;
 
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(56));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(57));
 
     let manager = store
         .get_conversation(ConversationId::new(5))?
@@ -3753,7 +3753,7 @@ fn migration_v50_upgrades_existing_data_preserves_sequence_and_enforces_scratch_
     seed_pre_v50_database(&db_path)?;
 
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(56));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(57));
 
     assert_v50_preserved_preexisting_rows(&store, &db_path)?;
 
@@ -3887,5 +3887,61 @@ fn assert_v50_preserved_preexisting_rows(
         |row| row.get(0),
     )?;
     assert_eq!(seq, 42);
+    Ok(())
+}
+
+#[test]
+fn in_tree_coding_conversation_persists_forks_and_clears_on_worktree_switch()
+-> Result<(), LedgerTestError> {
+    use beamshift_core::ledger::ConversationKind;
+    use beamshift_core::worktree::{NewProjectWorktree, WorktreeId, WorktreeStore};
+
+    let dir = TempDirGuard::new("beamshift-in-tree-coding")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let project_id = create_project(&store, "proj-in-tree")?;
+
+    let (conv, ids) = store.create_in_tree_coding_conversation_with_settled_blocks(
+        &project_id,
+        &[NewBlock::hidden(BlockPayload::SystemPrompt {
+            content: String::from("Static coding base"),
+        })],
+    )?;
+    assert_eq!(conv.kind, ConversationKind::Coding);
+    assert!(conv.in_tree);
+    assert_eq!(conv.worktree_id, None);
+    assert_eq!(ids.len(), 1);
+    assert_eq!(conv.last_processed_block_id, ids[0].as_i64());
+
+    let loaded = store
+        .get_conversation(conv.id)?
+        .ok_or(LedgerTestError::MissingConversation(conv.id))?;
+    assert!(loaded.in_tree);
+    assert_eq!(loaded.worktree_id, None);
+
+    let forked = store.fork_conversation(conv.id)?;
+    assert!(forked.in_tree);
+    assert_eq!(forked.worktree_id, None);
+
+    let wt_id = WorktreeId::new("wt-isolated-1");
+    let wt_dir = dir.path.join("wt-1");
+    drop(store.create_worktree(&NewProjectWorktree {
+        id: wt_id.clone(),
+        project_id: project_id.clone(),
+        name: String::from("feat/isolated"),
+        branch: Some(String::from("feat/isolated")),
+        path: wt_dir.to_string_lossy().into_owned(),
+        is_primary: false,
+    })?);
+    let switched = store
+        .set_conversation_worktree(&project_id, conv.id, &wt_id)?
+        .ok_or(LedgerTestError::MissingConversation(conv.id))?;
+    assert!(!switched.in_tree);
+    assert_eq!(switched.worktree_id.as_ref(), Some(&wt_id));
+
+    let reloaded = store
+        .get_conversation(conv.id)?
+        .ok_or(LedgerTestError::MissingConversation(conv.id))?;
+    assert!(!reloaded.in_tree);
+    assert_eq!(reloaded.worktree_id.as_ref(), Some(&wt_id));
     Ok(())
 }

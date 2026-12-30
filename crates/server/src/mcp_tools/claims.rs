@@ -6,7 +6,7 @@ use std::sync::Arc;
 use beamshift_core::board::{BoardStore, TaskId, TaskStatus};
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpSubject};
-use beamshift_core::project::{ProjectId, ProjectStore};
+use beamshift_core::project::{Project, ProjectId, ProjectStore};
 use beamshift_core::task_claim::{
     ClaimConflict, ClaimIsolationMode, ClaimRevocationReason, ExpectedClaimHolder, SubjectLiveness,
     TaskClaim, TaskClaimRevocation,
@@ -51,6 +51,26 @@ async fn require_task_in_scope(
     Ok(())
 }
 
+async fn resolve_claim_isolation_mode(
+    requested: Option<ClaimIsolationMode>,
+    project: &Project,
+) -> Result<ClaimIsolationMode, ToolCallError> {
+    if let Some(mode) = requested {
+        return Ok(mode);
+    }
+    let project_for_git = project.clone();
+    let git_backed = task::spawn_blocking(move || {
+        crate::git_repos::resolve_project_git_repo(&project_for_git).is_some()
+    })
+    .await
+    .map_err(ToolCallError::StorageJoin)?;
+    Ok(if git_backed {
+        ClaimIsolationMode::Worktree
+    } else {
+        ClaimIsolationMode::InTree
+    })
+}
+
 pub(super) async fn handle_claim_task(
     ctx: &McpToolContext<'_>,
     principal: &McpPrincipal,
@@ -58,9 +78,11 @@ pub(super) async fn handle_claim_task(
 ) -> Result<CallToolResult, ToolCallError> {
     require_permission(principal, McpPermission::BoardTasksClaim)?;
     let args: ClaimTaskArgs = parse_args(arguments)?;
-    let isolation_mode = args
+    let requested_isolation_mode = args
         .isolation_mode
-        .parse::<ClaimIsolationMode>()
+        .as_deref()
+        .map(str::parse::<ClaimIsolationMode>)
+        .transpose()
         .map_err(ToolCallError::InvalidClaimIsolationMode)?;
     let task_id = TaskId::new(args.task_id);
     let force_takeover = args.force_takeover.unwrap_or(false);
@@ -79,6 +101,8 @@ pub(super) async fn handle_claim_task(
         Ok((project, existing))
     })
     .await?;
+
+    let isolation_mode = resolve_claim_isolation_mode(requested_isolation_mode, &project).await?;
 
     let same_project_existing =
         existing_claim.filter(|claim| claim.project_id == principal.project_id);

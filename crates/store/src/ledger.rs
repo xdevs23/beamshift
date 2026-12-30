@@ -171,7 +171,7 @@ impl LedgerStore for SqliteStore {
         let blocks = blocks.to_vec();
         let now = unix_millis_now()?;
         self.transact(move |tx| {
-            let conversation = insert_conversation(tx, project_id, kind, worktree_id, now)?;
+            let conversation = insert_conversation(tx, project_id, kind, worktree_id, false, now)?;
             let ids = if blocks.is_empty() {
                 Vec::new()
             } else {
@@ -193,7 +193,38 @@ impl LedgerStore for SqliteStore {
         let blocks = blocks.to_vec();
         let now = unix_millis_now()?;
         self.transact(move |tx| {
-            let mut conversation = insert_conversation(tx, project_id, kind, worktree_id, now)?;
+            let mut conversation =
+                insert_conversation(tx, project_id, kind, worktree_id, false, now)?;
+            let ids = if blocks.is_empty() {
+                Vec::new()
+            } else {
+                block_insert::insert_blocks(tx, conversation.id, &blocks, now)?
+            };
+            if let Some(last_id) = ids.last().copied() {
+                let updated = execute(
+                    tx,
+                    "set initial processed cursor",
+                    "UPDATE conversations SET last_processed_block_id = ?2 WHERE id = ?1;",
+                    params![conversation.id.as_i64(), last_id.as_i64()],
+                )?;
+                verify_single_row("set initial processed cursor", updated)?;
+                conversation.last_processed_block_id = last_id.as_i64();
+            }
+            Ok((conversation, ids))
+        })
+    }
+
+    fn create_in_tree_coding_conversation_with_settled_blocks(
+        &self,
+        project_id: &ProjectId,
+        blocks: &[NewBlock],
+    ) -> Result<(Conversation, Vec<BlockId>), Self::Error> {
+        let project_id = project_id.clone();
+        let blocks = blocks.to_vec();
+        let now = unix_millis_now()?;
+        self.transact(move |tx| {
+            let mut conversation =
+                insert_conversation(tx, project_id, ConversationKind::Coding, None, true, now)?;
             let ids = if blocks.is_empty() {
                 Vec::new()
             } else {
@@ -251,7 +282,7 @@ impl LedgerStore for SqliteStore {
                 "SELECT c.id, c.project_id, c.parent_id, c.inherited_block_count,
                         c.last_processed_block_id, c.created_at, c.board_notifications_enabled,
                         c.board_notifications_cursor, c.conversation_kind, c.worktree_id,
-                        c.checkout_pruned, sc.name, sc.dir_path
+                        c.checkout_pruned, c.in_tree, sc.name, sc.dir_path
                  FROM conversations AS c
                  JOIN scratch_conversations AS sc ON sc.conversation_id = c.id
                  WHERE c.conversation_kind = ?1
@@ -260,8 +291,8 @@ impl LedgerStore for SqliteStore {
                 |row| {
                     Ok((
                         read_raw_conversation_row(row)?,
-                        row.get::<_, String>(11)?,
                         row.get::<_, String>(12)?,
+                        row.get::<_, String>(13)?,
                     ))
                 },
             )?;
@@ -365,7 +396,7 @@ impl LedgerStore for SqliteStore {
                 "list conversations",
                 "SELECT id, project_id, parent_id, inherited_block_count, last_processed_block_id,
                         created_at, board_notifications_enabled, board_notifications_cursor,
-                        conversation_kind, worktree_id, checkout_pruned
+                        conversation_kind, worktree_id, checkout_pruned, in_tree
                  FROM conversations
                  WHERE project_id = ?1
                    AND conversation_kind = ?2
@@ -393,7 +424,7 @@ impl LedgerStore for SqliteStore {
                 "list all conversations",
                 "SELECT id, project_id, parent_id, inherited_block_count, last_processed_block_id,
                         created_at, board_notifications_enabled, board_notifications_cursor,
-                        conversation_kind, worktree_id, checkout_pruned
+                        conversation_kind, worktree_id, checkout_pruned, in_tree
                  FROM conversations
                  WHERE conversation_kind IN (?1, ?2, ?3)
                  ORDER BY id ASC;",
@@ -416,7 +447,7 @@ impl LedgerStore for SqliteStore {
                 "SELECT conv.id, conv.project_id, conv.parent_id, conv.inherited_block_count,
                         conv.last_processed_block_id, conv.created_at,
                         conv.board_notifications_enabled, conv.board_notifications_cursor,
-                        conv.conversation_kind, conv.worktree_id, conv.checkout_pruned
+                        conv.conversation_kind, conv.worktree_id, conv.checkout_pruned, conv.in_tree
                  FROM conversations AS conv
                  WHERE conv.conversation_kind IN (?1, ?2, ?3)
                    AND NOT EXISTS (
@@ -603,7 +634,7 @@ impl LedgerStore for SqliteStore {
                 tx,
                 "set conversation worktree",
                 "UPDATE conversations
-                 SET worktree_id = ?2
+                 SET worktree_id = ?2, in_tree = 0
                  WHERE id = ?1 AND project_id = ?3 AND conversation_kind = ?4;",
                 params![
                     id.as_i64(),
@@ -629,6 +660,7 @@ impl LedgerStore for SqliteStore {
                 );
             }
             conversation.worktree_id = Some(worktree_id);
+            conversation.in_tree = false;
             Ok(Some(conversation))
         })
     }
@@ -1138,7 +1170,7 @@ impl LedgerStore for SqliteStore {
                 "list board notification conversations",
                 "SELECT id, project_id, parent_id, inherited_block_count, last_processed_block_id,
                         created_at, board_notifications_enabled, board_notifications_cursor,
-                        conversation_kind, worktree_id, checkout_pruned
+                        conversation_kind, worktree_id, checkout_pruned, in_tree
                  FROM conversations
                  WHERE board_notifications_enabled = 1
                    AND conversation_kind = 'manager'
@@ -1376,8 +1408,8 @@ fn insert_fork(
         "INSERT INTO conversations
             (project_id, parent_id, inherited_block_count, last_processed_block_id, created_at,
              board_notifications_enabled, board_notifications_cursor, conversation_kind, worktree_id,
-             checkout_pruned)
-         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9);",
+             checkout_pruned, in_tree)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, ?10);",
         params![
             parent.project_id.as_ref().map(ProjectId::as_str),
             child_parent_id.map(ConversationId::as_i64),
@@ -1387,7 +1419,8 @@ fn insert_fork(
             latest_cursor,
             parent.kind.spelling(),
             parent.worktree_id.as_ref().map(WorktreeId::as_str),
-            parent.checkout_pruned
+            parent.checkout_pruned,
+            parent.in_tree
         ],
     )?;
     verify_single_row("insert forked conversation", inserted)?;
@@ -1415,6 +1448,7 @@ fn insert_fork(
         kind: parent.kind,
         worktree_id: parent.worktree_id,
         checkout_pruned: parent.checkout_pruned,
+        in_tree: parent.in_tree,
         parent_id: child_parent_id,
         inherited_block_count,
         last_processed_block_id,
@@ -1501,12 +1535,14 @@ pub(crate) fn insert_conversation(
     project_id: ProjectId,
     kind: ConversationKind,
     worktree_id: Option<WorktreeId>,
+    in_tree: bool,
     now: i64,
 ) -> Result<Conversation, StoreError> {
     ensure_project_exists(tx, &project_id)?;
     if let Some(wt_id) = worktree_id.as_ref() {
         ensure_worktree_in_project(tx, &project_id, wt_id)?;
     }
+    let effective_in_tree = in_tree && kind == ConversationKind::Coding && worktree_id.is_none();
     let (board_notifications_enabled, latest_cursor) = if kind == ConversationKind::Manager {
         let latest_cursor = query_latest_board_event_cursor_i64(tx, &project_id)?;
         let has_any_conversation: bool = tx
@@ -1532,15 +1568,17 @@ pub(crate) fn insert_conversation(
         "insert conversation",
         "INSERT INTO conversations
             (project_id, parent_id, inherited_block_count, last_processed_block_id, created_at,
-             board_notifications_enabled, board_notifications_cursor, conversation_kind, worktree_id)
-         VALUES (?1, NULL, 0, 0, ?2, ?3, ?4, ?5, ?6);",
+             board_notifications_enabled, board_notifications_cursor, conversation_kind, worktree_id,
+             in_tree)
+         VALUES (?1, NULL, 0, 0, ?2, ?3, ?4, ?5, ?6, ?7);",
         params![
             project_id.as_str(),
             now,
             board_notifications_enabled,
             latest_cursor,
             kind.spelling(),
-            worktree_id.as_ref().map(WorktreeId::as_str)
+            worktree_id.as_ref().map(WorktreeId::as_str),
+            effective_in_tree
         ],
     )?;
     verify_single_row("insert conversation", inserted)?;
@@ -1550,6 +1588,7 @@ pub(crate) fn insert_conversation(
         kind,
         worktree_id,
         checkout_pruned: false,
+        in_tree: effective_in_tree,
         parent_id: None,
         inherited_block_count: 0,
         last_processed_block_id: 0,
@@ -1589,6 +1628,7 @@ fn insert_scratch_conversation(
         kind: ConversationKind::Scratch,
         worktree_id: None,
         checkout_pruned: false,
+        in_tree: false,
         parent_id: None,
         inherited_block_count: 0,
         last_processed_block_id: 0,
@@ -1855,17 +1895,12 @@ fn move_project_conversation(
     Ok((
         MovedConversation {
             conversation: Conversation {
-                id: conversation.id,
                 project_id: Some(target_project_id.clone()),
-                kind: ConversationKind::Manager,
-                worktree_id: None,
-                checkout_pruned: false,
                 parent_id: None,
                 inherited_block_count,
-                last_processed_block_id: conversation.last_processed_block_id,
-                created_at: conversation.created_at,
                 board_notifications_enabled: false,
                 board_notifications_cursor: target_cursor,
+                ..conversation
             },
             demoted_messages,
         },
@@ -1953,6 +1988,7 @@ fn fork_project_conversation(
         kind: ConversationKind::Manager,
         worktree_id: None,
         checkout_pruned: false,
+        in_tree: false,
         parent_id: None,
         inherited_block_count: tail,
         last_processed_block_id: source.last_processed_block_id,
@@ -2011,7 +2047,7 @@ pub(crate) fn query_conversation(
         .query_row(
             "SELECT id, project_id, parent_id, inherited_block_count, last_processed_block_id,
                     created_at, board_notifications_enabled, board_notifications_cursor,
-                    conversation_kind, worktree_id, checkout_pruned
+                    conversation_kind, worktree_id, checkout_pruned, in_tree
              FROM conversations
              WHERE id = ?1;",
             params![id.as_i64()],
@@ -2087,6 +2123,7 @@ struct RawConversationRow {
     conversation_kind: String,
     worktree_id: Option<String>,
     checkout_pruned: bool,
+    in_tree: bool,
 }
 
 fn read_raw_conversation_row(row: &Row<'_>) -> rusqlite::Result<RawConversationRow> {
@@ -2102,6 +2139,7 @@ fn read_raw_conversation_row(row: &Row<'_>) -> rusqlite::Result<RawConversationR
         conversation_kind: row.get(8)?,
         worktree_id: row.get(9)?,
         checkout_pruned: row.get(10)?,
+        in_tree: row.get(11)?,
     })
 }
 
@@ -2127,6 +2165,7 @@ fn parse_raw_conversation(raw: RawConversationRow) -> Result<Conversation, Store
         kind,
         worktree_id: raw.worktree_id.map(WorktreeId::new),
         checkout_pruned: raw.checkout_pruned,
+        in_tree: raw.in_tree,
         parent_id: raw.parent_id.map(ConversationId::new),
         inherited_block_count: raw.inherited_block_count,
         last_processed_block_id: raw.last_processed_block_id,

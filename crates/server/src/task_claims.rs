@@ -633,7 +633,7 @@ impl fmt::Display for ClaimPathError {
         match self {
             Self::MissingPath { isolation_mode } => write!(
                 formatter,
-                "Isolation mode '{isolation_mode}' requires a working directory path."
+                "Isolation mode '{isolation_mode}' requires an isolated working directory path (or a session running inside an isolated worktree)."
             ),
             Self::UnexpectedPathForReadOnly => formatter
                 .write_str("Isolation mode 'read_only' must not provide a working directory path."),
@@ -910,15 +910,26 @@ fn resolve_and_verify_worktree(
     checkout: &ProjectCheckoutContext,
     reusing_dead_claim_path: Option<&str>,
 ) -> Result<Option<String>, ClaimPathError> {
-    let Some(raw) = raw_path.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Err(ClaimPathError::MissingPath {
-            isolation_mode: ClaimIsolationMode::Worktree,
-        });
-    };
-
     let primary = resolve_primary_repo_identity(&checkout.primary_checkout)?;
-    let candidate = map_guest_or_relative_path(raw, &checkout.caller_host_root);
-    let canonical = fs::canonicalize(&candidate).map_err(|_| ClaimPathError::PathNotAccessible)?;
+    let canonical = if let Some(raw) = raw_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let candidate = map_guest_or_relative_path(raw, &checkout.caller_host_root);
+        fs::canonicalize(&candidate).map_err(|_| ClaimPathError::PathNotAccessible)?
+    } else {
+        let caller_canon = fs::canonicalize(&checkout.caller_host_root).map_err(|_| {
+            ClaimPathError::MissingPath {
+                isolation_mode: ClaimIsolationMode::Worktree,
+            }
+        })?;
+        if !caller_canon.is_dir()
+            || caller_canon == primary.checkout_canon
+            || caller_canon == primary.root
+        {
+            return Err(ClaimPathError::MissingPath {
+                isolation_mode: ClaimIsolationMode::Worktree,
+            });
+        }
+        caller_canon
+    };
     if !canonical.is_dir() {
         return Err(ClaimPathError::PathNotAccessible);
     }
@@ -1523,6 +1534,28 @@ mod tests {
             )?
             .as_deref(),
             Some(canonical_wt.as_str())
+        );
+        assert_eq!(
+            resolve_and_verify_claim_path(ClaimIsolationMode::Worktree, None, &wt_checkout, None)?
+                .as_deref(),
+            Some(canonical_wt.as_str())
+        );
+
+        let primary_only_checkout = ProjectCheckoutContext {
+            primary_checkout: primary.clone(),
+            caller_host_root: primary.clone(),
+            registered_worktrees: vec![wt.clone()],
+        };
+        assert_eq!(
+            resolve_and_verify_claim_path(
+                ClaimIsolationMode::Worktree,
+                None,
+                &primary_only_checkout,
+                None,
+            ),
+            Err(ClaimPathError::MissingPath {
+                isolation_mode: ClaimIsolationMode::Worktree,
+            })
         );
 
         fs::write(wt.join("dirty.txt"), "uncommitted\n")?;

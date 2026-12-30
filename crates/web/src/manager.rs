@@ -1010,13 +1010,10 @@ impl ActionCtx {
                 active_wt.get().or_else(|| {
                     session_props.and_then(|sp| {
                         let git_backed = sp.is_managed_git.get();
-                        let is_local = sp.is_local_project.get();
                         sp.worktrees.with(|list| {
                             pending_wt.with(|choice| {
                                 choice
-                                    .to_create_worktree_fields_for_project(
-                                        git_backed, is_local, list,
-                                    )
+                                    .to_create_worktree_fields_for_project(git_backed, list)
                                     .0
                             })
                         })
@@ -5178,11 +5175,10 @@ fn build_create_conversation_selection(
     let (worktree_id, branch, create_worktree) = match (ctx.role, ctx.session_props) {
         (ChatSurfaceRole::CodingSession, Some(sp)) => {
             let git_backed = sp.is_managed_git.try_get_untracked().unwrap_or(false);
-            let is_local = sp.is_local_project.try_get_untracked().unwrap_or(false);
             let choice = ctx.pending_worktree.try_get_untracked().unwrap_or_default();
             sp.worktrees
                 .try_with_untracked(|list| {
-                    choice.to_create_worktree_fields_for_project(git_backed, is_local, list)
+                    choice.to_create_worktree_fields_for_project(git_backed, list)
                 })
                 .unwrap_or((None, None, false))
         }
@@ -5209,6 +5205,7 @@ fn build_create_conversation_selection(
                 worktree_id,
                 branch,
                 create_worktree,
+                in_tree: false,
             },
             settings,
         ))
@@ -5934,6 +5931,7 @@ async fn ensure_send_conversation(
             worktree_id,
             branch,
             create_worktree,
+            in_tree: false,
         };
         match api::create_conversation(ctx.role, scope.project_id(), &create_req).await {
             Ok(created) => {
@@ -5966,13 +5964,10 @@ fn capture_session_worktree_fields(
     }
     let sp = ctx.session_props?;
     let git_backed = sp.is_managed_git.try_get_untracked().unwrap_or(false);
-    let is_local = sp.is_local_project.try_get_untracked().unwrap_or(false);
     let choice = ctx.pending_worktree.try_get_untracked().unwrap_or_default();
     let (worktree_id, branch, create_worktree) = sp
         .worktrees
-        .try_with_untracked(|list| {
-            choice.to_create_worktree_fields_for_project(git_backed, is_local, list)
-        })
+        .try_with_untracked(|list| choice.to_create_worktree_fields_for_project(git_backed, list))
         .unwrap_or((None, None, false));
     Some(SessionWorktreeCreateArgs {
         choice,
@@ -6355,6 +6350,7 @@ fn dispatch_detached_auth_retry(
                 worktree_id: None,
                 branch: None,
                 create_worktree: false,
+                in_tree: false,
             };
             match api::create_conversation(role, plan.scope.project_id(), &create_req).await {
                 Ok(created) => target_conv_id = Some(created.conversation.id),

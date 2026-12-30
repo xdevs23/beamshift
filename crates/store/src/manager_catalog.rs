@@ -644,7 +644,7 @@ mod tests {
         }
 
         let store = SqliteStore::open(&dir.path)?;
-        assert_eq!(store.status()?.schema_version, SchemaVersion::new(56));
+        assert_eq!(store.status()?.schema_version, SchemaVersion::new(57));
 
         let models = store.list_catalog_models()?;
         let by_key = |harness: &str, id: &str| {

@@ -342,7 +342,7 @@ impl BoardTool {
         BoardToolSpec {
             tool: Self::ClaimTask,
             name: "board_claim_task",
-            description: "Atomically claim a manual-track task with an explicit isolation mode (worktree, in_tree, or read_only).",
+            description: "Atomically claim a manual-track task (defaults to `worktree` on Git-backed projects using the session worktree when `path` is omitted; `in_tree` is explicit opt-in, or `read_only` for inspection).",
             reply_only_description: None,
         },
         BoardToolSpec {

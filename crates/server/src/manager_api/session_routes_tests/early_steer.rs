@@ -43,6 +43,7 @@ impl StartingTurn {
                 .create_conversation_for_kind(&project.id, ConversationKind::Manager, None)?;
         let launch_mode = resolve_vm_launch_mode(
             &fx.store,
+            Some(&fx.dir.path),
             Some(&project),
             conv.id,
             ConversationKind::Manager,

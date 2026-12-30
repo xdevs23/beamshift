@@ -4529,6 +4529,7 @@ impl ManagerRunner {
     ) -> Result<Option<TurnContext>, ManagerRunnerError> {
         let store = Arc::clone(&self.store);
         let harnesses = Arc::clone(&self.harnesses);
+        let data_dir = self.manager_vms.data_dir().to_path_buf();
         task::spawn_blocking(move || {
             let Some(conversation) = store
                 .get_conversation(conv_id)
@@ -4557,6 +4558,7 @@ impl ManagerRunner {
             };
             let vm_launch_mode = resolve_vm_launch_mode(
                 &store,
+                Some(&data_dir),
                 project.as_ref(),
                 conv_id,
                 conversation.kind,

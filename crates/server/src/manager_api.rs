@@ -86,8 +86,8 @@ use crate::manager_catalog::{
 };
 use crate::manager_conversation::{
     self, AllowedCatalog, ConversationServiceError, LoadedAllowedCatalog, MAX_CAS_ATTEMPTS,
-    SelectionOverride, commit_create_conversation_for_kind, commit_create_scratch_conversation,
-    observed_state,
+    SelectionOverride, commit_create_conversation_for_kind,
+    commit_create_in_tree_coding_conversation, commit_create_scratch_conversation, observed_state,
 };
 use crate::manager_records::{
     active_conversation_config, config_to_dto, conversation_to_dto, conversation_to_dto_full,
@@ -1336,6 +1336,7 @@ async fn resolve_session_create_worktree(
     worktree_id: Option<String>,
     branch: Option<String>,
     create_worktree: bool,
+    in_tree: bool,
     lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
 ) -> Result<Option<worktrees_api::SessionWorktree>, ManagerApiError> {
     let has_wt_opt = worktree_id
@@ -1346,8 +1347,21 @@ async fn resolve_session_create_worktree(
             .is_some_and(|value| !value.trim().is_empty())
         || create_worktree;
 
+    if in_tree && has_wt_opt {
+        return Err(ManagerApiError::Worktree(ApiError::bad_request(
+            "conflicting_worktree_options",
+            "Specify either in_tree or worktree options, not both.",
+        )));
+    }
+
     match project.source_kind {
         ProjectSourceKind::ManagedGit => {
+            if in_tree {
+                return Err(ManagerApiError::Worktree(ApiError::bad_request(
+                    "in_tree_not_supported",
+                    "In-tree mode is only supported on local projects.",
+                )));
+            }
             if create_worktree
                 || branch
                     .as_deref()
@@ -1384,7 +1398,7 @@ async fn resolve_session_create_worktree(
             Ok(Some(session_wt))
         }
         ProjectSourceKind::Local => {
-            if !has_wt_opt {
+            if in_tree {
                 session_mutex::enforce_session_mutex(context, project, SessionLaunchKind::Manual)
                     .await
                     .map_err(ManagerApiError::Worktree)?;
@@ -1397,10 +1411,16 @@ async fn resolve_session_create_worktree(
             .await
             .map_err(|_| ManagerApiError::Storage)?;
             if !git_backed {
-                return Err(ManagerApiError::Worktree(ApiError::bad_request(
-                    "worktrees_not_supported",
-                    "Worktrees require a Git-backed project.",
-                )));
+                if has_wt_opt {
+                    return Err(ManagerApiError::Worktree(ApiError::bad_request(
+                        "worktrees_not_supported",
+                        "Worktrees require a Git-backed project.",
+                    )));
+                }
+                session_mutex::enforce_session_mutex(context, project, SessionLaunchKind::Manual)
+                    .await
+                    .map_err(ManagerApiError::Worktree)?;
+                return Ok(None);
             }
             session_mutex::enforce_session_mutex(context, project, SessionLaunchKind::Managed)
                 .await
@@ -1450,10 +1470,14 @@ pub async fn create_session_conversation(
         payload.worktree_id,
         payload.branch,
         payload.create_worktree,
+        payload.in_tree,
         &lifecycle_guard,
     )
     .await?;
 
+    let created_new_worktree = resolved_worktree
+        .as_ref()
+        .is_some_and(|resolved| resolved.rollback.is_some());
     let worktree_id = resolved_worktree
         .as_ref()
         .map(|resolved| resolved.worktree.id.clone());
@@ -1461,19 +1485,25 @@ pub async fn create_session_conversation(
         .as_ref()
         .and_then(|resolved| resolved.worktree.branch.clone());
     let rollback = resolved_worktree.and_then(|resolved| resolved.rollback);
+    let explicit_in_tree = payload.in_tree && worktree_id.is_none();
 
     let harnesses = Arc::clone(&context.harnesses);
     let bus_project_id = project_id.clone();
     let create_outcome = run_storage(&context.store, move |store| {
-        commit_create_conversation_for_kind(
-            store,
-            &harnesses,
-            &project_id,
-            ConversationKind::Coding,
-            worktree_id.as_ref(),
-            &selection,
-        )
-        .map_err(ManagerApiError::from_service)
+        if explicit_in_tree {
+            commit_create_in_tree_coding_conversation(store, &harnesses, &project_id, &selection)
+                .map_err(ManagerApiError::from_service)
+        } else {
+            commit_create_conversation_for_kind(
+                store,
+                &harnesses,
+                &project_id,
+                ConversationKind::Coding,
+                worktree_id.as_ref(),
+                &selection,
+            )
+            .map_err(ManagerApiError::from_service)
+        }
     })
     .await;
 
@@ -1498,6 +1528,12 @@ pub async fn create_session_conversation(
             Some(session.session.link_id),
         )
         .await;
+    if created_new_worktree {
+        context.bus.push(ChangeSignal::for_project(
+            ChangeTopic::Projects,
+            bus_project_id.clone(),
+        ));
+    }
     context.bus.push(ChangeSignal::for_project(
         ChangeTopic::Ledger,
         bus_project_id,
@@ -8897,7 +8933,7 @@ mod session_routes_tests {
         UpdateSessionWorktreeResponse,
     };
     use beamshift_core::auth::{AuthStore, SESSION_TTL_SECS};
-    use beamshift_core::ledger::ReasoningEffort;
+    use beamshift_core::ledger::{ConversationId, LedgerStore, ReasoningEffort};
     use beamshift_core::manager_catalog::{CatalogModel, CatalogWriteGate, ManagerCatalogStore};
     use beamshift_core::manager_session::{HarnessSessionId, ManagerSessionStore};
     use beamshift_core::project::{
@@ -9469,6 +9505,39 @@ mod session_routes_tests {
             })?)
         }
 
+        fn create_local_git_project(&self, id: &str) -> Result<Project, SessionRouteTestError> {
+            let root = self.dir.path.join(id);
+            fs::create_dir_all(&root)?;
+            for args in [
+                &["init", "-b", "main"][..],
+                &["config", "user.name", "Test"][..],
+                &["config", "user.email", "test@example.com"][..],
+            ] {
+                let status = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&root)
+                    .args(args)
+                    .status()?;
+                assert!(status.success());
+            }
+            fs::write(root.join("README.md"), "local git\n")?;
+            for args in [&["add", "README.md"][..], &["commit", "-m", "initial"][..]] {
+                let status = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&root)
+                    .args(args)
+                    .status()?;
+                assert!(status.success());
+            }
+            Ok(self.store.create_project(&NewProject {
+                id: ProjectId::new(id),
+                name: String::from("Local Git"),
+                root_path: root.to_string_lossy().into_owned(),
+                source_kind: ProjectSourceKind::Local,
+                remote_url: None,
+            })?)
+        }
+
         fn create_managed_project(
             &self,
             id: &str,
@@ -9567,6 +9636,7 @@ mod session_routes_tests {
             worktree_id: None,
             branch: None,
             create_worktree: false,
+            in_tree: false,
         }
     }
 
@@ -9665,6 +9735,85 @@ mod session_routes_tests {
         assert_eq!(
             on_explicit.conversation.worktree_id.as_deref(),
             Some(primary_id.as_str())
+        );
+
+        let mut invalid_in_tree = bare_create_request();
+        invalid_in_tree.in_tree = true;
+        let (in_tree_status, in_tree_body) = fx
+            .post_create_session(&project.id, &invalid_in_tree)
+            .await?;
+        assert_eq!(in_tree_status, StatusCode::BAD_REQUEST);
+        let in_tree_err: ApiErrorResponse = serde_json::from_str(&in_tree_body)?;
+        assert_eq!(in_tree_err.code, "in_tree_not_supported");
+
+        fx.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_coding_session_on_local_git_defaults_to_isolated_worktree_and_allows_in_tree()
+    -> Result<(), SessionRouteTestError> {
+        let fx = SessionRouteFixture::new("beamshift-http-session-local-git").await?;
+        let project = fx.create_local_git_project("proj-local-git")?;
+
+        let (default_status, default_body) = fx
+            .post_create_session(&project.id, &bare_create_request())
+            .await?;
+        assert_eq!(default_status, StatusCode::CREATED);
+        let created_default: CreateManagerConversationResponse =
+            serde_json::from_str(&default_body)?;
+        let default_wt_id = created_default
+            .conversation
+            .worktree_id
+            .clone()
+            .ok_or(SessionRouteTestError::MissingActiveConversation)?;
+        assert!(
+            created_default
+                .conversation
+                .worktree_branch
+                .as_deref()
+                .is_some_and(|branch| branch.starts_with("session/"))
+        );
+        let stored_default = fx
+            .store
+            .get_conversation(ConversationId::new(created_default.conversation.id))?
+            .ok_or(SessionRouteTestError::MissingActiveConversation)?;
+        assert!(!stored_default.in_tree);
+        assert_eq!(
+            stored_default.worktree_id.as_ref().map(WorktreeId::as_str),
+            Some(default_wt_id.as_str())
+        );
+        let default_blocks = fx.store.list_blocks(stored_default.id)?;
+        assert!(
+            crate::ledger_projection::SealedSystemPrefix::from_ledger(&default_blocks).is_some()
+        );
+
+        let mut conflicting = bare_create_request();
+        conflicting.in_tree = true;
+        conflicting.create_worktree = true;
+        let (conflict_status, conflict_body) =
+            fx.post_create_session(&project.id, &conflicting).await?;
+        assert_eq!(conflict_status, StatusCode::BAD_REQUEST);
+        let conflict_err: ApiErrorResponse = serde_json::from_str(&conflict_body)?;
+        assert_eq!(conflict_err.code, "conflicting_worktree_options");
+
+        let mut opt_in = bare_create_request();
+        opt_in.in_tree = true;
+        let (opt_in_status, opt_in_body) = fx.post_create_session(&project.id, &opt_in).await?;
+        assert_eq!(opt_in_status, StatusCode::CREATED);
+        let created_in_tree: CreateManagerConversationResponse =
+            serde_json::from_str(&opt_in_body)?;
+        assert_eq!(created_in_tree.conversation.worktree_id, None);
+        assert_eq!(created_in_tree.conversation.worktree_branch, None);
+        let stored_in_tree = fx
+            .store
+            .get_conversation(ConversationId::new(created_in_tree.conversation.id))?
+            .ok_or(SessionRouteTestError::MissingActiveConversation)?;
+        assert!(stored_in_tree.in_tree);
+        assert_eq!(stored_in_tree.worktree_id, None);
+        let in_tree_blocks = fx.store.list_blocks(stored_in_tree.id)?;
+        assert!(
+            crate::ledger_projection::SealedSystemPrefix::from_ledger(&in_tree_blocks).is_some()
         );
 
         fx.finish().await;

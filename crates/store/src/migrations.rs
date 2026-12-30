@@ -2493,4 +2493,11 @@ pub const MIGRATIONS: &[Migration] = &[
         ) STRICT;",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(57),
+        name: "add_conversation_in_tree",
+        sql: "ALTER TABLE conversations
+            ADD COLUMN in_tree INTEGER NOT NULL DEFAULT 0 CHECK (in_tree IN (0, 1));",
+        disables_foreign_keys: false,
+    },
 ];

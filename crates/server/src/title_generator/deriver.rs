@@ -160,6 +160,7 @@ impl AgentdTitleDeriver {
         project_id: Option<&ProjectId>,
     ) -> Result<VmLaunchMode, TitleDeriveError> {
         let store = Arc::clone(&self.store);
+        let data_dir = self.manager_vms.data_dir().to_path_buf();
         let project_id = project_id.cloned();
         task::spawn_blocking(move || {
             let project = match project_id.as_ref() {
@@ -177,6 +178,7 @@ impl AgentdTitleDeriver {
                 .ok_or(TitleDeriveError::ConversationNotFound)?;
             resolve_vm_launch_mode(
                 &store,
+                Some(&data_dir),
                 project.as_ref(),
                 conv_id,
                 conversation.kind,

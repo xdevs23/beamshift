@@ -313,6 +313,7 @@ fn resolve_project_dir(
 
 pub(crate) fn resolve_vm_launch_mode(
     store: &SqliteStore,
+    data_dir: Option<&Path>,
     project: Option<&Project>,
     conv_id: ConversationId,
     kind: ConversationKind,
@@ -336,7 +337,7 @@ pub(crate) fn resolve_vm_launch_mode(
         }
         ConversationKind::Coding => {
             let project = project.ok_or(ManagerRunnerError::ProjectNotFound)?;
-            resolve_coding_vm_launch_mode(store, project, conv_id, worktree_id)
+            resolve_coding_vm_launch_mode(store, data_dir, project, conv_id, worktree_id)
         }
         ConversationKind::Scratch => {
             let session = store
@@ -350,101 +351,310 @@ pub(crate) fn resolve_vm_launch_mode(
     }
 }
 
-fn resolve_coding_vm_launch_mode(
+fn cleanup_created_local_git_worktree(
+    data_dir: &Path,
+    git_repo: &Path,
+    project_id: &beamshift_core::project::ProjectId,
+    worktree_id: &WorktreeId,
+    wt_path: &Path,
+    created_branch: Option<&str>,
+) {
+    if let Err(err) = crate::git_repos::remove_worktree(
+        data_dir,
+        git_repo,
+        project_id,
+        worktree_id,
+        wt_path,
+        true,
+    ) {
+        warn!(
+            worktree_id = %worktree_id,
+            path = %wt_path.display(),
+            %err,
+            "failed to remove auto-created local git worktree during rollback"
+        );
+        return;
+    }
+    if let Some(branch) = created_branch
+        && let Err(err) = crate::git_repos::delete_branch(git_repo, branch)
+    {
+        warn!(
+            worktree_id = %worktree_id,
+            branch,
+            %err,
+            "failed to delete auto-created local git branch during rollback"
+        );
+    }
+}
+
+fn rollback_persisted_local_git_worktree(
+    store: &SqliteStore,
+    data_dir: &Path,
+    git_repo: &Path,
+    project_id: &beamshift_core::project::ProjectId,
+    worktree: &ProjectWorktree,
+    created_branch: Option<&str>,
+) {
+    cleanup_created_local_git_worktree(
+        data_dir,
+        git_repo,
+        project_id,
+        &worktree.id,
+        Path::new(&worktree.path),
+        created_branch,
+    );
+    if !Path::new(&worktree.path).exists()
+        && let Err(err) = store.delete_worktree(&worktree.id)
+    {
+        warn!(
+            worktree_id = %worktree.id,
+            %err,
+            "failed to delete auto-created local git worktree record during rollback"
+        );
+    }
+}
+
+fn resolve_or_create_local_git_default_worktree(
+    store: &SqliteStore,
+    data_dir: Option<&Path>,
+    project: &Project,
+    conv_id: ConversationId,
+    git_repo: &Path,
+    has_conversation: bool,
+) -> Result<ProjectWorktree, ManagerRunnerError> {
+    let existing_worktrees: Vec<ProjectWorktree> = store
+        .list_worktrees(&project.id)
+        .map_err(|source| ManagerRunnerError::LoadWorktrees { source })?
+        .into_iter()
+        .filter(|wt| !wt.path.trim().is_empty() && Path::new(&wt.path).is_dir())
+        .collect();
+    let task_checkout_wt_ids: std::collections::HashSet<WorktreeId> = store
+        .list_project_task_checkouts(&project.id)
+        .map_err(|source| ManagerRunnerError::LoadWorktrees { source })?
+        .into_iter()
+        .map(|tc| tc.worktree_id)
+        .collect();
+    if let Some(selected) =
+        select_default_session_worktree(&existing_worktrees, &task_checkout_wt_ids).cloned()
+    {
+        let updated = store
+            .set_conversation_worktree(&project.id, conv_id, &selected.id)
+            .map_err(|source| ManagerRunnerError::PersistWorktree { source })?;
+        if updated.is_none() {
+            return Err(ManagerRunnerError::ConversationNotFound);
+        }
+        return Ok(selected);
+    }
+
+    let Some(data_dir) = data_dir else {
+        return Err(ManagerRunnerError::CodingWorktreeMissing);
+    };
+    if !has_conversation {
+        return Err(ManagerRunnerError::ConversationNotFound);
+    }
+
+    let branch = crate::git_repos::generate_session_branch();
+    let worktree_id = WorktreeId::new(uuid::Uuid::new_v4().to_string());
+    let created_git =
+        crate::git_repos::create_worktree(data_dir, git_repo, &project.id, &worktree_id, &branch)
+            .map_err(|source| ManagerRunnerError::CreateWorktree { source })?;
+    let wt_path_str = crate::git_repos::path_to_utf8(&created_git.path)
+        .map_err(|source| ManagerRunnerError::CreateWorktree { source })?;
+    let created_branch = created_git.branch_created.then_some(branch.as_str());
+    let input = beamshift_core::worktree::NewProjectWorktree {
+        id: worktree_id.clone(),
+        project_id: project.id.clone(),
+        name: branch.clone(),
+        branch: Some(branch.clone()),
+        path: wt_path_str,
+        is_primary: false,
+    };
+    let created = match store.create_worktree(&input) {
+        Ok(worktree) => worktree,
+        Err(source) => {
+            cleanup_created_local_git_worktree(
+                data_dir,
+                git_repo,
+                &project.id,
+                &worktree_id,
+                &created_git.path,
+                created_branch,
+            );
+            return Err(ManagerRunnerError::PersistWorktree { source });
+        }
+    };
+    match store.set_conversation_worktree(&project.id, conv_id, &created.id) {
+        Ok(Some(_)) => Ok(created),
+        Ok(None) => {
+            rollback_persisted_local_git_worktree(
+                store,
+                data_dir,
+                git_repo,
+                &project.id,
+                &created,
+                created_branch,
+            );
+            Err(ManagerRunnerError::ConversationNotFound)
+        }
+        Err(source) => {
+            rollback_persisted_local_git_worktree(
+                store,
+                data_dir,
+                git_repo,
+                &project.id,
+                &created,
+                created_branch,
+            );
+            Err(ManagerRunnerError::PersistWorktree { source })
+        }
+    }
+}
+
+fn resolve_local_coding_vm_launch_mode(
+    store: &SqliteStore,
+    data_dir: Option<&Path>,
+    project: &Project,
+    conv_id: ConversationId,
+    worktree_id: Option<&WorktreeId>,
+    explicit_in_tree: bool,
+    has_conversation: bool,
+) -> Result<VmLaunchMode, ManagerRunnerError> {
+    if let Some(wt_id) = worktree_id {
+        let git_repo = crate::git_repos::resolve_project_git_repo(project)
+            .filter(|path| path.is_dir())
+            .ok_or(ManagerRunnerError::CodingWorktreeMissing)?;
+        let target = store
+            .get_worktree(wt_id)
+            .map_err(|source| ManagerRunnerError::LoadWorktrees { source })?
+            .filter(|wt| {
+                wt.project_id == project.id
+                    && !wt.path.trim().is_empty()
+                    && Path::new(&wt.path).is_dir()
+            })
+            .ok_or(ManagerRunnerError::CodingWorktreeMissing)?;
+        return Ok(VmLaunchMode::Coding {
+            project_dir: ProjectMountDir::ManagedWorktree {
+                worktree_id: target.id,
+                path: PathBuf::from(target.path),
+            },
+            git_dir: Some(git_repo),
+        });
+    }
+    if !explicit_in_tree
+        && let Some(git_repo) =
+            crate::git_repos::resolve_project_git_repo(project).filter(|path| path.is_dir())
+    {
+        let target = resolve_or_create_local_git_default_worktree(
+            store,
+            data_dir,
+            project,
+            conv_id,
+            &git_repo,
+            has_conversation,
+        )?;
+        return Ok(VmLaunchMode::Coding {
+            project_dir: ProjectMountDir::ManagedWorktree {
+                worktree_id: target.id,
+                path: PathBuf::from(target.path),
+            },
+            git_dir: Some(git_repo),
+        });
+    }
+    let path = PathBuf::from(project.root_path.trim());
+    if path.as_os_str().is_empty() || !path.is_dir() {
+        return Err(ManagerRunnerError::CodingProjectDirMissing { path });
+    }
+    Ok(VmLaunchMode::Coding {
+        project_dir: ProjectMountDir::Local(path),
+        git_dir: None,
+    })
+}
+
+fn resolve_managed_git_coding_vm_launch_mode(
     store: &SqliteStore,
     project: &Project,
     conv_id: ConversationId,
     worktree_id: Option<&WorktreeId>,
 ) -> Result<VmLaunchMode, ManagerRunnerError> {
-    if store
+    let bare_repo = project
+        .managed_git_dir()
+        .filter(|path| path.is_dir())
+        .map(Path::to_path_buf)
+        .ok_or_else(|| ManagerRunnerError::CodingProjectDirMissing {
+            path: PathBuf::from(&project.root_path),
+        })?;
+    let target = if let Some(wt_id) = worktree_id {
+        store
+            .get_worktree(wt_id)
+            .map_err(|source| ManagerRunnerError::LoadWorktrees { source })?
+            .filter(|wt| {
+                wt.project_id == project.id
+                    && !wt.path.trim().is_empty()
+                    && Path::new(&wt.path).is_dir()
+            })
+            .ok_or(ManagerRunnerError::CodingWorktreeMissing)?
+    } else {
+        let existing_worktrees: Vec<ProjectWorktree> = store
+            .list_worktrees(&project.id)
+            .map_err(|source| ManagerRunnerError::LoadWorktrees { source })?
+            .into_iter()
+            .filter(|wt| !wt.path.trim().is_empty() && Path::new(&wt.path).is_dir())
+            .collect();
+        let task_checkout_wt_ids: std::collections::HashSet<WorktreeId> = store
+            .list_project_task_checkouts(&project.id)
+            .map_err(|source| ManagerRunnerError::LoadWorktrees { source })?
+            .into_iter()
+            .map(|tc| tc.worktree_id)
+            .collect();
+        let selected = select_default_session_worktree(&existing_worktrees, &task_checkout_wt_ids)
+            .cloned()
+            .ok_or(ManagerRunnerError::CodingWorktreeMissing)?;
+        let updated = store
+            .set_conversation_worktree(&project.id, conv_id, &selected.id)
+            .map_err(|source| ManagerRunnerError::PersistWorktree { source })?;
+        if updated.is_none() {
+            return Err(ManagerRunnerError::ConversationNotFound);
+        }
+        selected
+    };
+    Ok(VmLaunchMode::Coding {
+        project_dir: ProjectMountDir::ManagedWorktree {
+            worktree_id: target.id,
+            path: PathBuf::from(target.path),
+        },
+        git_dir: Some(bare_repo),
+    })
+}
+
+fn resolve_coding_vm_launch_mode(
+    store: &SqliteStore,
+    data_dir: Option<&Path>,
+    project: &Project,
+    conv_id: ConversationId,
+    worktree_id: Option<&WorktreeId>,
+) -> Result<VmLaunchMode, ManagerRunnerError> {
+    let conversation = store
         .get_conversation(conv_id)
-        .map_err(|source| ManagerRunnerError::LoadConversation { source })?
+        .map_err(|source| ManagerRunnerError::LoadConversation { source })?;
+    if conversation
+        .as_ref()
         .is_some_and(|conv| conv.checkout_pruned)
     {
         return Err(ManagerRunnerError::CodingWorktreeMissing);
     }
+    let explicit_in_tree = conversation.as_ref().is_some_and(|conv| conv.in_tree);
     match project.source_kind {
-        ProjectSourceKind::Local => {
-            if let Some(wt_id) = worktree_id {
-                let git_repo = crate::git_repos::resolve_project_git_repo(project)
-                    .filter(|path| path.is_dir())
-                    .ok_or(ManagerRunnerError::CodingWorktreeMissing)?;
-                let target = store
-                    .get_worktree(wt_id)
-                    .map_err(|source| ManagerRunnerError::LoadWorktrees { source })?
-                    .filter(|wt| {
-                        wt.project_id == project.id
-                            && !wt.path.trim().is_empty()
-                            && Path::new(&wt.path).is_dir()
-                    })
-                    .ok_or(ManagerRunnerError::CodingWorktreeMissing)?;
-                return Ok(VmLaunchMode::Coding {
-                    project_dir: ProjectMountDir::ManagedWorktree {
-                        worktree_id: target.id,
-                        path: PathBuf::from(target.path),
-                    },
-                    git_dir: Some(git_repo),
-                });
-            }
-            let path = PathBuf::from(project.root_path.trim());
-            if path.as_os_str().is_empty() || !path.is_dir() {
-                return Err(ManagerRunnerError::CodingProjectDirMissing { path });
-            }
-            Ok(VmLaunchMode::Coding {
-                project_dir: ProjectMountDir::Local(path),
-                git_dir: None,
-            })
-        }
+        ProjectSourceKind::Local => resolve_local_coding_vm_launch_mode(
+            store,
+            data_dir,
+            project,
+            conv_id,
+            worktree_id,
+            explicit_in_tree,
+            conversation.is_some(),
+        ),
         ProjectSourceKind::ManagedGit => {
-            let bare_repo = project
-                .managed_git_dir()
-                .filter(|path| path.is_dir())
-                .map(Path::to_path_buf)
-                .ok_or_else(|| ManagerRunnerError::CodingProjectDirMissing {
-                    path: PathBuf::from(&project.root_path),
-                })?;
-            let target = if let Some(wt_id) = worktree_id {
-                store
-                    .get_worktree(wt_id)
-                    .map_err(|source| ManagerRunnerError::LoadWorktrees { source })?
-                    .filter(|wt| {
-                        wt.project_id == project.id
-                            && !wt.path.trim().is_empty()
-                            && Path::new(&wt.path).is_dir()
-                    })
-                    .ok_or(ManagerRunnerError::CodingWorktreeMissing)?
-            } else {
-                let existing_worktrees: Vec<ProjectWorktree> = store
-                    .list_worktrees(&project.id)
-                    .map_err(|source| ManagerRunnerError::LoadWorktrees { source })?
-                    .into_iter()
-                    .filter(|wt| !wt.path.trim().is_empty() && Path::new(&wt.path).is_dir())
-                    .collect();
-                let task_checkout_wt_ids: std::collections::HashSet<WorktreeId> = store
-                    .list_project_task_checkouts(&project.id)
-                    .map_err(|source| ManagerRunnerError::LoadWorktrees { source })?
-                    .into_iter()
-                    .map(|tc| tc.worktree_id)
-                    .collect();
-                let selected =
-                    select_default_session_worktree(&existing_worktrees, &task_checkout_wt_ids)
-                        .cloned()
-                        .ok_or(ManagerRunnerError::CodingWorktreeMissing)?;
-                let updated = store
-                    .set_conversation_worktree(&project.id, conv_id, &selected.id)
-                    .map_err(|source| ManagerRunnerError::PersistWorktree { source })?;
-                if updated.is_none() {
-                    return Err(ManagerRunnerError::ConversationNotFound);
-                }
-                selected
-            };
-            Ok(VmLaunchMode::Coding {
-                project_dir: ProjectMountDir::ManagedWorktree {
-                    worktree_id: target.id,
-                    path: PathBuf::from(target.path),
-                },
-                git_dir: Some(bare_repo),
-            })
+            resolve_managed_git_coding_vm_launch_mode(store, project, conv_id, worktree_id)
         }
     }
 }
@@ -1927,6 +2137,7 @@ mod tests {
                 kind: ConversationKind::Manager,
                 worktree_id: None,
                 checkout_pruned: false,
+                in_tree: false,
                 parent_id: None,
                 inherited_block_count: 0,
                 last_processed_block_id: 0,
@@ -2626,6 +2837,7 @@ mod tests {
                 kind: ConversationKind::Manager,
                 worktree_id: None,
                 checkout_pruned: false,
+                in_tree: false,
                 parent_id: None,
                 inherited_block_count: 0,
                 last_processed_block_id: 0,
@@ -3244,6 +3456,7 @@ mod tests {
         })?;
         let local_mode = resolve_vm_launch_mode(
             &store,
+            Some(&root),
             Some(&local_project),
             ConversationId::new(1),
             ConversationKind::Coding,
@@ -3264,6 +3477,7 @@ mod tests {
         assert!(matches!(
             resolve_vm_launch_mode(
                 &store,
+                Some(&root),
                 Some(&missing_local),
                 ConversationId::new(1),
                 ConversationKind::Coding,
@@ -3348,7 +3562,14 @@ mod tests {
             Some(&feat.id),
         )?;
         let resolve = |cid, wt_id| {
-            resolve_vm_launch_mode(&store, Some(&managed), cid, ConversationKind::Coding, wt_id)
+            resolve_vm_launch_mode(
+                &store,
+                Some(&root),
+                Some(&managed),
+                cid,
+                ConversationKind::Coding,
+                wt_id,
+            )
         };
 
         assert_eq!(
@@ -3405,6 +3626,206 @@ mod tests {
         if let Err(err) = fs::remove_dir_all(&root) {
             tracing::warn!(path = %root.display(), %err, "cleanup failed");
         }
+        Ok(())
+    }
+
+    struct LocalGitLaunchModeFixture {
+        root: std::path::PathBuf,
+        data_dir: std::path::PathBuf,
+        repo_dir: std::path::PathBuf,
+        store: beamshift_store::SqliteStore,
+        project: beamshift_core::project::Project,
+    }
+
+    impl Drop for LocalGitLaunchModeFixture {
+        fn drop(&mut self) {
+            if let Err(err) = std::fs::remove_dir_all(&self.root) {
+                tracing::warn!(path = %self.root.display(), %err, "cleanup failed");
+            }
+        }
+    }
+
+    fn setup_local_git_launch_mode_fixture()
+    -> Result<LocalGitLaunchModeFixture, Box<dyn std::error::Error>> {
+        use std::fs;
+        use std::path::Path;
+        use std::process::Command;
+
+        use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+        use beamshift_store::SqliteStore;
+        use uuid::Uuid;
+
+        let run_git = |dir: &Path, args: &[&str]| -> Result<(), Box<dyn std::error::Error>> {
+            let out = Command::new("git").arg("-C").arg(dir).args(args).output()?;
+            if !out.status.success() {
+                return Err(format!(
+                    "git {:?} failed: {}",
+                    args,
+                    String::from_utf8_lossy(&out.stderr)
+                )
+                .into());
+            }
+            Ok(())
+        };
+
+        let root =
+            std::env::temp_dir().join(format!("beamshift-coding-local-git-{}", Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let repo_dir = root.join("local-repo");
+        fs::create_dir_all(&data_dir)?;
+        fs::create_dir_all(&repo_dir)?;
+        run_git(&repo_dir, &["init", "-b", "main"])?;
+        run_git(&repo_dir, &["config", "user.name", "Test"])?;
+        run_git(&repo_dir, &["config", "user.email", "test@example.com"])?;
+        fs::write(repo_dir.join("README.md"), "local git\n")?;
+        run_git(&repo_dir, &["add", "README.md"])?;
+        run_git(&repo_dir, &["commit", "-m", "initial"])?;
+
+        let store = SqliteStore::open(&data_dir)?;
+        let project = store.create_project(&NewProject {
+            id: ProjectId::new("proj-local-git"),
+            name: String::from("Local Git"),
+            root_path: repo_dir.to_string_lossy().into_owned(),
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+        })?;
+        Ok(LocalGitLaunchModeFixture {
+            root,
+            data_dir,
+            repo_dir,
+            store,
+            project,
+        })
+    }
+
+    #[test]
+    fn resolve_vm_launch_mode_for_local_git_defaults_to_isolated_worktree()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::fs;
+
+        use beamshift_core::ledger::{ConversationKind, LedgerStore};
+        use beamshift_core::worktree::WorktreeStore;
+
+        use super::resolve_vm_launch_mode;
+        use crate::manager_runner::error::ManagerRunnerError;
+        use crate::manager_vm::ProjectMountDir;
+
+        let fx = setup_local_git_launch_mode_fixture()?;
+        let expected_git_dir = fs::canonicalize(fx.repo_dir.join(".git"))?;
+
+        let default_conv = fx.store.create_conversation_for_kind(
+            &fx.project.id,
+            ConversationKind::Coding,
+            None,
+        )?;
+        assert!(!default_conv.in_tree);
+        assert!(matches!(
+            resolve_vm_launch_mode(
+                &fx.store,
+                None,
+                Some(&fx.project),
+                default_conv.id,
+                ConversationKind::Coding,
+                None,
+            ),
+            Err(ManagerRunnerError::CodingWorktreeMissing)
+        ));
+        assert!(fx.store.list_worktrees(&fx.project.id)?.is_empty());
+
+        let launch_mode = resolve_vm_launch_mode(
+            &fx.store,
+            Some(&fx.data_dir),
+            Some(&fx.project),
+            default_conv.id,
+            ConversationKind::Coding,
+            None,
+        )?;
+        let VmLaunchMode::Coding {
+            project_dir:
+                ProjectMountDir::ManagedWorktree {
+                    worktree_id: created_wt_id,
+                    path: created_wt_path,
+                },
+            git_dir,
+        } = launch_mode
+        else {
+            return Err("expected isolated ManagedWorktree launch".into());
+        };
+        assert_eq!(git_dir, Some(expected_git_dir.clone()));
+        assert!(created_wt_path.is_dir());
+        assert_ne!(
+            fs::canonicalize(&created_wt_path)?,
+            fs::canonicalize(&fx.repo_dir)?
+        );
+        let persisted_default = fx
+            .store
+            .get_conversation(default_conv.id)?
+            .ok_or("missing default conversation")?;
+        assert_eq!(persisted_default.worktree_id, Some(created_wt_id.clone()));
+
+        let second_default = fx.store.create_conversation_for_kind(
+            &fx.project.id,
+            ConversationKind::Coding,
+            None,
+        )?;
+        let reused_mode = resolve_vm_launch_mode(
+            &fx.store,
+            Some(&fx.data_dir),
+            Some(&fx.project),
+            second_default.id,
+            ConversationKind::Coding,
+            None,
+        )?;
+        assert_eq!(
+            reused_mode,
+            VmLaunchMode::Coding {
+                project_dir: ProjectMountDir::ManagedWorktree {
+                    worktree_id: created_wt_id.clone(),
+                    path: created_wt_path,
+                },
+                git_dir: Some(expected_git_dir),
+            }
+        );
+        let persisted_second = fx
+            .store
+            .get_conversation(second_default.id)?
+            .ok_or("missing second conversation")?;
+        assert_eq!(persisted_second.worktree_id, Some(created_wt_id));
+        assert_eq!(fx.store.list_worktrees(&fx.project.id)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_vm_launch_mode_for_local_git_honors_explicit_in_tree()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use beamshift_core::ledger::{ConversationKind, LedgerStore};
+        use beamshift_core::worktree::WorktreeStore;
+
+        use super::resolve_vm_launch_mode;
+        use crate::manager_vm::ProjectMountDir;
+
+        let fx = setup_local_git_launch_mode_fixture()?;
+        let in_tree_conv = fx
+            .store
+            .create_in_tree_coding_conversation(&fx.project.id)?;
+        assert!(in_tree_conv.in_tree);
+        assert_eq!(in_tree_conv.worktree_id, None);
+        let in_tree_mode = resolve_vm_launch_mode(
+            &fx.store,
+            Some(&fx.data_dir),
+            Some(&fx.project),
+            in_tree_conv.id,
+            ConversationKind::Coding,
+            None,
+        )?;
+        assert_eq!(
+            in_tree_mode,
+            VmLaunchMode::Coding {
+                project_dir: ProjectMountDir::Local(fx.repo_dir.clone()),
+                git_dir: None,
+            }
+        );
+        assert!(fx.store.list_worktrees(&fx.project.id)?.is_empty());
         Ok(())
     }
 

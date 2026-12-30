@@ -530,6 +530,27 @@ pub(crate) fn commit_create_conversation_for_kind(
     Ok(conversation)
 }
 
+pub(crate) fn commit_create_in_tree_coding_conversation(
+    store: &SqliteStore,
+    harnesses: &HarnessPolicy,
+    project_id: &ProjectId,
+    selection: &SelectionOverride,
+) -> Result<Conversation, ConversationServiceError> {
+    let cfg_block = resolve_project_conversation_config_for_kind(
+        store,
+        harnesses,
+        project_id,
+        ConversationKind::Coding,
+        selection,
+    )
+    .map(config_block)?;
+    let sys_block = static_system_prompt_block_for_kind(ConversationKind::Coding);
+    let (conversation, _) = store
+        .create_in_tree_coding_conversation_with_settled_blocks(project_id, &[cfg_block, sys_block])
+        .map_err(ConversationServiceError::Store)?;
+    Ok(conversation)
+}
+
 pub(crate) async fn create_conversation_with_initial_wake(
     store: &Arc<SqliteStore>,
     harnesses: &Arc<HarnessPolicy>,
@@ -618,7 +639,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        SelectionOverride, commit_create_conversation_for_kind, commit_create_scratch_conversation,
+        SelectionOverride, commit_create_conversation_for_kind,
+        commit_create_in_tree_coding_conversation, commit_create_scratch_conversation,
     };
     use crate::harness_policy::test_support::test_harness_policy;
     use crate::ledger_projection::SealedSystemPrefix;
@@ -749,6 +771,18 @@ mod tests {
             &store,
             coding_conv.id,
             Some(coding_conv.last_processed_block_id),
+            &["subagent_spawn"],
+            &[&repo_root_str, "attachments"],
+        )?;
+
+        let in_tree_coding_conv =
+            commit_create_in_tree_coding_conversation(&store, &harnesses, &project_id, &empty_sel)?;
+        assert!(in_tree_coding_conv.in_tree);
+        assert_eq!(in_tree_coding_conv.worktree_id, None);
+        assert_sealed_static_prefix(
+            &store,
+            in_tree_coding_conv.id,
+            Some(in_tree_coding_conv.last_processed_block_id),
             &["subagent_spawn"],
             &[&repo_root_str, "attachments"],
         )?;

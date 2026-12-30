@@ -33,7 +33,6 @@ impl WorktreeChoice {
     pub fn to_create_worktree_fields_for_project(
         &self,
         git_backed: bool,
-        is_local: bool,
         worktrees: &[ProjectWorktreeRecord],
     ) -> (Option<String>, Option<String>, bool) {
         if !git_backed {
@@ -42,7 +41,6 @@ impl WorktreeChoice {
         match self {
             Self::Existing(id) => (Some(id.clone()), None, false),
             Self::CreateNew { branch } => (None, branch.clone(), true),
-            Self::Default if is_local => (None, None, false),
             Self::Default => (
                 default_project_worktree(worktrees).map(|wt| wt.id.clone()),
                 None,
@@ -274,17 +272,18 @@ fn resolve_worktree_badge(
             is_primary: false,
             selected_id: None,
         },
-        WorktreeChoice::Default if is_local_project => WorktreeBadgeDisplay {
-            label: String::from("Local checkout"),
-            is_primary: false,
-            selected_id: None,
-        },
         WorktreeChoice::Default => {
             if let Some(default_wt) = default_project_worktree(worktrees) {
                 WorktreeBadgeDisplay {
                     label: worktree_branch_label(default_wt).to_owned(),
                     is_primary: default_wt.is_primary,
                     selected_id: Some(default_wt.id.clone()),
+                }
+            } else if is_local_project {
+                WorktreeBadgeDisplay {
+                    label: String::from("New worktree"),
+                    is_primary: false,
+                    selected_id: None,
                 }
             } else {
                 WorktreeBadgeDisplay {
@@ -541,23 +540,27 @@ mod tests {
         let list = [primary, feature];
 
         assert_eq!(
-            WorktreeChoice::Default.to_create_worktree_fields_for_project(false, true, &list),
+            WorktreeChoice::Default.to_create_worktree_fields_for_project(false, &list),
             (None, None, false)
         );
         assert_eq!(
-            WorktreeChoice::Default.to_create_worktree_fields_for_project(true, false, &list),
+            WorktreeChoice::Default.to_create_worktree_fields_for_project(true, &list),
             (Some(String::from("wt-2")), None, false)
         );
         assert_eq!(
+            WorktreeChoice::Default.to_create_worktree_fields_for_project(true, &[]),
+            (None, None, false)
+        );
+        assert_eq!(
             WorktreeChoice::Existing(String::from("wt-1"))
-                .to_create_worktree_fields_for_project(true, false, &list),
+                .to_create_worktree_fields_for_project(true, &list),
             (Some(String::from("wt-1")), None, false)
         );
         assert_eq!(
             WorktreeChoice::CreateNew {
                 branch: Some(String::from("feat/new"))
             }
-            .to_create_worktree_fields_for_project(true, false, &list),
+            .to_create_worktree_fields_for_project(true, &list),
             (None, Some(String::from("feat/new")), true)
         );
     }
@@ -573,11 +576,20 @@ mod tests {
         assert!(!default_badge.is_primary);
         assert_eq!(default_badge.selected_id.as_deref(), Some("wt-2"));
 
-        let local_default_badge =
+        let local_git_existing_badge =
             resolve_worktree_badge(None, &WorktreeChoice::Default, &list, true);
-        assert_eq!(local_default_badge.label, "Local checkout");
-        assert!(!local_default_badge.is_primary);
-        assert_eq!(local_default_badge.selected_id, None);
+        assert_eq!(local_git_existing_badge.label, "feat/chat");
+        assert!(!local_git_existing_badge.is_primary);
+        assert_eq!(
+            local_git_existing_badge.selected_id.as_deref(),
+            Some("wt-2")
+        );
+
+        let local_git_empty_badge =
+            resolve_worktree_badge(None, &WorktreeChoice::Default, &[], true);
+        assert_eq!(local_git_empty_badge.label, "New worktree");
+        assert!(!local_git_empty_badge.is_primary);
+        assert_eq!(local_git_empty_badge.selected_id, None);
 
         let existing_badge = resolve_worktree_badge(
             None,

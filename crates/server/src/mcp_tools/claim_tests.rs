@@ -1113,3 +1113,141 @@ async fn nested_linked_worktrees_coexist_with_in_tree_and_reject_overlaps_and_su
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn claim_task_defaults_to_isolated_worktree_on_git_repos() -> Result<(), Box<dyn Error>> {
+    use beamshift_core::worktree::{NewProjectWorktree, WorktreeId, WorktreeStore};
+
+    let dir = TempDir::new("beamshift-claim-default-worktree")?;
+    let WorktreeFixture {
+        store,
+        project_id,
+        wt1,
+        task_id,
+    } = setup_worktree_project(&dir.path)?;
+    let canonical_wt1 = fs::canonicalize(&wt1)?.to_string_lossy().into_owned();
+
+    let wt_id = WorktreeId::new("wt-session-1");
+    drop(store.create_worktree(&NewProjectWorktree {
+        id: wt_id.clone(),
+        project_id: project_id.clone(),
+        name: String::from("branch-1"),
+        branch: Some(String::from("branch-1")),
+        path: wt1.to_string_lossy().into_owned(),
+        is_primary: false,
+    })?);
+    let wt_conv =
+        store.create_conversation_for_kind(&project_id, ConversationKind::Coding, Some(&wt_id))?;
+    let wt_session = manual_principal(&project_id, wt_conv.id.as_i64());
+
+    let implicit_claim = invoke_with_liveness(
+        &store,
+        &dir.path,
+        &wt_session,
+        BoardTool::ClaimTask,
+        json!({ "task_id": task_id }),
+        SubjectLiveness::Alive,
+    )
+    .await?;
+    assert!(
+        implicit_claim.is_error.is_none(),
+        "unexpected error: {}",
+        extract_text(&implicit_claim)?
+    );
+    let implicit_json: Value = serde_json::from_str(extract_text(&implicit_claim)?)?;
+    assert_eq!(implicit_json["claim"]["isolation_mode"], "worktree");
+    assert_eq!(implicit_json["claim"]["canonical_path"], canonical_wt1);
+
+    let released = invoke_with_liveness(
+        &store,
+        &dir.path,
+        &wt_session,
+        BoardTool::ReleaseClaim,
+        json!({ "task_id": task_id, "return_to_ready": true }),
+        SubjectLiveness::Alive,
+    )
+    .await?;
+    assert!(released.is_error.is_none());
+
+    let explicit_wt_no_path = invoke_with_liveness(
+        &store,
+        &dir.path,
+        &wt_session,
+        BoardTool::ClaimTask,
+        json!({ "task_id": task_id, "isolation_mode": "worktree" }),
+        SubjectLiveness::Alive,
+    )
+    .await?;
+    assert!(explicit_wt_no_path.is_error.is_none());
+    let explicit_wt_json: Value = serde_json::from_str(extract_text(&explicit_wt_no_path)?)?;
+    assert_eq!(explicit_wt_json["claim"]["isolation_mode"], "worktree");
+    assert_eq!(explicit_wt_json["claim"]["canonical_path"], canonical_wt1);
+
+    let second_task = create_ready_task(&store, &project_id, None, "Primary checkout task")?;
+    let in_tree_conv = store.create_in_tree_coding_conversation(&project_id)?;
+    let in_tree_session = manual_principal(&project_id, in_tree_conv.id.as_i64());
+
+    let missing_wt_on_primary = invoke_with_liveness(
+        &store,
+        &dir.path,
+        &in_tree_session,
+        BoardTool::ClaimTask,
+        json!({ "task_id": second_task.id.as_i64() }),
+        SubjectLiveness::Alive,
+    )
+    .await?;
+    assert_eq!(missing_wt_on_primary.is_error, Some(true));
+    assert!(
+        extract_text(&missing_wt_on_primary)?
+            .contains("requires an isolated working directory path")
+    );
+
+    let explicit_in_tree = invoke_with_liveness(
+        &store,
+        &dir.path,
+        &in_tree_session,
+        BoardTool::ClaimTask,
+        json!({ "task_id": second_task.id.as_i64(), "isolation_mode": "in_tree" }),
+        SubjectLiveness::Alive,
+    )
+    .await?;
+    assert!(explicit_in_tree.is_error.is_none());
+    let in_tree_json: Value = serde_json::from_str(extract_text(&explicit_in_tree)?)?;
+    assert_eq!(in_tree_json["claim"]["isolation_mode"], "in_tree");
+    Ok(())
+}
+
+#[tokio::test]
+async fn claim_task_defaults_to_in_tree_on_non_git_local_project() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new("beamshift-claim-default-non-git")?;
+    let store = Arc::new(SqliteStore::open(&dir.path)?);
+    let non_git_dir = dir.path.join("plain-local");
+    fs::create_dir_all(&non_git_dir)?;
+    let non_git_pid = ProjectId::new(Uuid::new_v4().to_string());
+    drop(store.create_project(&NewProject {
+        id: non_git_pid.clone(),
+        name: String::from("Plain Local"),
+        root_path: non_git_dir.to_string_lossy().into_owned(),
+        source_kind: ProjectSourceKind::Local,
+        remote_url: None,
+    })?);
+    let non_git_task = create_ready_task(&store, &non_git_pid, None, "Plain local task")?;
+    let non_git_session = manual_principal(&non_git_pid, 99);
+    let non_git_claim = invoke_with_liveness(
+        &store,
+        &dir.path,
+        &non_git_session,
+        BoardTool::ClaimTask,
+        json!({ "task_id": non_git_task.id.as_i64() }),
+        SubjectLiveness::Alive,
+    )
+    .await?;
+    assert!(non_git_claim.is_error.is_none());
+    let non_git_json: Value = serde_json::from_str(extract_text(&non_git_claim)?)?;
+    assert_eq!(non_git_json["claim"]["isolation_mode"], "in_tree");
+    assert_eq!(
+        non_git_json["claim"]["canonical_path"],
+        fs::canonicalize(&non_git_dir)?.to_string_lossy().as_ref()
+    );
+    Ok(())
+}

@@ -1813,6 +1813,7 @@ mod tests {
                 kind: beamshift_core::ledger::ConversationKind::Manager,
                 worktree_id: None,
                 checkout_pruned: false,
+                in_tree: false,
                 parent_id: Some(ConversationId::new(1)),
                 inherited_block_count: 2,
                 last_processed_block_id: 2,

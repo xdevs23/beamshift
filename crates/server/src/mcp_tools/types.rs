@@ -275,7 +275,7 @@ pub(crate) struct DeleteSnippetArgs {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ClaimTaskArgs {
     pub task_id: i64,
-    pub isolation_mode: String,
+    pub isolation_mode: Option<String>,
     pub path: Option<String>,
     pub force_takeover: Option<bool>,
 }
@@ -1124,7 +1124,7 @@ pub(crate) fn schema_claim_task() -> Value {
             "path": { "type": "string" },
             "force_takeover": { "type": "boolean" }
         },
-        "required": ["task_id", "isolation_mode"],
+        "required": ["task_id"],
         "additionalProperties": false
     })
 }

@@ -145,6 +145,7 @@ impl ImportedTerminalSessionStore for SqliteStore {
                 input.project_id.clone(),
                 ConversationKind::Coding,
                 input.worktree_id.clone(),
+                false,
                 now,
             )?;
             if !input.initial_blocks.is_empty() {
@@ -545,7 +546,7 @@ mod tests {
     > {
         let dir = TempDir::new(prefix)?;
         let store = SqliteStore::open(&dir.path)?;
-        assert_eq!(store.status()?.schema_version.as_u32(), 56);
+        assert_eq!(store.status()?.schema_version.as_u32(), 57);
 
         let project_id = ProjectId::new("proj-import");
         let project = store.create_project(&NewProject {

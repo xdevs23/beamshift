@@ -1001,6 +1001,8 @@ pub struct CreateManagerConversationRequest {
     pub branch: Option<String>,
     #[serde(default)]
     pub create_worktree: bool,
+    #[serde(default)]
+    pub in_tree: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

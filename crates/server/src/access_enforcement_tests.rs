@@ -1297,6 +1297,7 @@ async fn worktree_creation_routes_require_worktrees_write() -> Result<(), Box<dy
         worktree_id: None,
         branch: Some(String::from("feat/session")),
         create_worktree: true,
+        in_tree: false,
     })?;
     let wt_session_denied = http_request(
         server.addr,

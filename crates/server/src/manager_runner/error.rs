@@ -36,6 +36,9 @@ pub enum ManagerRunnerError {
     PersistWorktree {
         source: StoreError,
     },
+    CreateWorktree {
+        source: crate::git_repos::GitRepoError,
+    },
     CodingProjectDirMissing {
         path: PathBuf,
     },
@@ -147,6 +150,12 @@ impl fmt::Display for ManagerRunnerError {
                     path.display()
                 )
             }
+            Self::CreateWorktree { source } => {
+                write!(
+                    formatter,
+                    "Failed to create isolated session worktree: {source}"
+                )
+            }
             Self::CodingWorktreeMissing => formatter
                 .write_str("No existing worktree directory is available on disk for this session."),
             Self::ScratchSessionMissing => {
@@ -237,6 +246,7 @@ impl Error for ManagerRunnerError {
             | Self::AppendBlocks { source } => Some(source),
             Self::BlockingTask { source, .. } => Some(source),
             Self::ConfigSelection { source } => Some(source),
+            Self::CreateWorktree { source } => Some(source),
             Self::AcquireVm { source } => Some(source),
             Self::Agentd { source, .. } => Some(source),
             Self::ProjectNotFound

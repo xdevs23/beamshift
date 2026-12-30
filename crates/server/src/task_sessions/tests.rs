@@ -797,6 +797,7 @@ async fn assert_managed_blocks_manual_routes(
         worktree_id: None,
         branch: None,
         create_worktree: false,
+        in_tree: true,
     })?;
     let (chat_status, chat_body) = send_authed_json(
         addr,
@@ -808,6 +809,28 @@ async fn assert_managed_blocks_manual_routes(
     .await?;
     assert_eq!(chat_status, StatusCode::CONFLICT);
     assert!(chat_body.contains("session_mutex_blocked"));
+
+    let default_isolated_chat_payload = serde_json::to_string(&CreateManagerConversationRequest {
+        harness: None,
+        model: None,
+        reasoning_effort: None,
+        worktree_id: None,
+        branch: None,
+        create_worktree: false,
+        in_tree: false,
+    })?;
+    let (isolated_status, isolated_body) = send_authed_json(
+        addr,
+        "POST",
+        "/api/projects/proj-mutex/sessions/conversations",
+        cookie,
+        Some(&default_isolated_chat_payload),
+    )
+    .await?;
+    assert_eq!(isolated_status, StatusCode::CREATED, "{isolated_body}");
+    let isolated_created: beamshift_contracts::CreateManagerConversationResponse =
+        serde_json::from_str(&isolated_body)?;
+    assert!(isolated_created.conversation.worktree_id.is_some());
     Ok(())
 }
 
@@ -903,6 +926,7 @@ async fn session_mutex_blocks_cross_mode_and_allows_parallel_managed() -> Result
 {
     let (fixture, defer_signal) = StopVmRouteFixture::new("beamshift-session-mutex").await?;
     drop(defer_signal);
+    seed_test_pi_model(&fixture.context.store)?;
 
     let repo_dir = fixture.dir.path.join("repo-mutex");
     init_local_git_repo(&repo_dir)?;
@@ -1322,6 +1346,7 @@ async fn task_checkout_exclusivity_enforced_across_tabs_sessions_switches_forks_
         worktree_id: Some(task_wt_id.clone()),
         branch: None,
         create_worktree: false,
+        in_tree: false,
     })?;
     assert_conflict_json(
         server.addr,
@@ -1587,6 +1612,7 @@ async fn managed_git_default_session_excludes_task_checkouts_and_sets_is_task_ch
         worktree_id: None,
         branch: None,
         create_worktree: false,
+        in_tree: false,
     })?;
     let (create_status, create_resp) = send_authed_json(
         server.addr,

@@ -9,7 +9,7 @@ fn is_dark_prefix_boundary(byte: u8) -> bool {
 }
 
 fn is_tailwind_utility_start(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'!' | b'[' | b'@' | b'_')
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'!' | b'[' | b'@' | b'_' | b'*')
 }
 
 fn is_token_delimiter(byte: u8) -> bool {
@@ -26,15 +26,30 @@ pub(super) fn scan_dark_tokens_in_text(
     let mut offset = 0;
     while let Some(rel) = text.get(offset..).and_then(|slice| slice.find("dark:")) {
         let idx = offset + rel;
-        let boundary_ok = idx == 0
+        let after_idx = idx + "dark:".len();
+        let token_start = if idx >= "not-".len()
+            && text.get(idx - "not-".len()..idx) == Some("not-")
+            && (idx == "not-".len()
+                || bytes
+                    .get(idx - "not-".len() - 1)
+                    .is_some_and(|&before| is_dark_prefix_boundary(before)))
+        {
+            Some(idx - "not-".len())
+        } else if idx == 0
             || bytes
                 .get(idx - 1)
-                .is_some_and(|&before| is_dark_prefix_boundary(before));
-        let after_idx = idx + "dark:".len();
+                .is_some_and(|&before| is_dark_prefix_boundary(before))
+        {
+            Some(idx)
+        } else {
+            None
+        };
         let utility_ok = bytes
             .get(after_idx)
             .is_some_and(|&after| is_tailwind_utility_start(after));
-        if boundary_ok && utility_ok {
+        if let Some(start) = token_start
+            && utility_ok
+        {
             let mut end = after_idx;
             while let Some(&byte) = bytes.get(end) {
                 if is_token_delimiter(byte) {
@@ -42,9 +57,9 @@ pub(super) fn scan_dark_tokens_in_text(
                 }
                 end += 1;
             }
-            if let Some(token) = text.get(idx..end) {
+            if let Some(token) = text.get(start..end) {
                 let newlines = text
-                    .get(..idx)
+                    .get(..start)
                     .map_or(0, |prefix| prefix.bytes().filter(|&b| b == b'\n').count());
                 violations.push(Violation {
                     kind: ViolationKind::DarkTailwindVariant {

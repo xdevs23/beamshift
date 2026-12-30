@@ -422,6 +422,7 @@ struct ActionCtx {
     loading_older_blocks: RwSignal<bool>,
     older_blocks_error: RwSignal<Option<String>>,
     older_blocks_generation: StoredValue<u64>,
+    older_blocks_reset_seq: RwSignal<u64>,
     prefetch_estimator: StoredValue<ScrollPrefetchEstimator>,
     retry_load_seq: RwSignal<u64>,
     thread_target: RwSignal<ThreadTarget>,
@@ -877,6 +878,7 @@ impl ActionCtx {
             loading_older_blocks: RwSignal::new(false),
             older_blocks_error: RwSignal::new(None),
             older_blocks_generation: StoredValue::new(0_u64),
+            older_blocks_reset_seq: RwSignal::new(0_u64),
             prefetch_estimator: StoredValue::new(ScrollPrefetchEstimator::new()),
             retry_load_seq: parts.retry_load_seq,
             thread_target: parts.thread_target,
@@ -926,6 +928,7 @@ impl ActionCtx {
             loading_older_blocks: self.loading_older_blocks,
             older_blocks_error: self.older_blocks_error,
             older_blocks_generation: self.older_blocks_generation,
+            older_blocks_reset_seq: self.older_blocks_reset_seq,
             prefetch_estimator: self.prefetch_estimator,
         }
     }
@@ -1629,7 +1632,11 @@ impl ActionCtx {
         }
     }
 
-    fn handle_thread_scroll(&self, scroll_ref: NodeRef<Div>) {
+    fn run_prefetch_decision(
+        &self,
+        scroll_ref: NodeRef<Div>,
+        decide: impl FnOnce(&mut ScrollPrefetchEstimator, ScrollViewport, f64, bool) -> PrefetchDecision,
+    ) {
         let Some(el) = scroll_ref.try_get_untracked().flatten() else {
             return;
         };
@@ -1639,64 +1646,35 @@ impl ActionCtx {
         let now_ms = monotonic_now_ms();
         let decision = self
             .prefetch_estimator
-            .try_update_value(|est| est.record_scroll(viewport, now_ms, has_more_before))
+            .try_update_value(|est| decide(est, viewport, now_ms, has_more_before))
             .unwrap_or(PrefetchDecision::Idle);
         if let PrefetchDecision::Fetch { limit } = decision {
             self.start_older_blocks_fetch(scroll_ref, limit);
         }
+    }
+
+    fn handle_thread_scroll(&self, scroll_ref: NodeRef<Div>) {
+        self.run_prefetch_decision(scroll_ref, |est, viewport, now_ms, has_more| {
+            est.record_scroll(viewport, now_ms, has_more)
+        });
     }
 
     fn handle_thread_resize(&self, scroll_ref: NodeRef<Div>) {
-        let Some(el) = scroll_ref.try_get_untracked().flatten() else {
-            return;
-        };
-        let viewport =
-            ScrollViewport::from_dom(el.scroll_top(), el.scroll_height(), el.client_height());
-        let has_more_before = self.thread.has_more_before.get_untracked();
-        let now_ms = monotonic_now_ms();
-        let decision = self
-            .prefetch_estimator
-            .try_update_value(|est| est.record_resize(viewport, now_ms, has_more_before))
-            .unwrap_or(PrefetchDecision::Idle);
-        if let PrefetchDecision::Fetch { limit } = decision {
-            self.start_older_blocks_fetch(scroll_ref, limit);
-        }
+        self.run_prefetch_decision(scroll_ref, |est, viewport, now_ms, has_more| {
+            est.record_resize(viewport, now_ms, has_more)
+        });
     }
 
     fn handle_seed_restored_viewport(&self, scroll_ref: NodeRef<Div>) {
-        let Some(el) = scroll_ref.try_get_untracked().flatten() else {
-            return;
-        };
-        let viewport =
-            ScrollViewport::from_dom(el.scroll_top(), el.scroll_height(), el.client_height());
-        let has_more_before = self.thread.has_more_before.get_untracked();
-        let now_ms = monotonic_now_ms();
-        let decision = self
-            .prefetch_estimator
-            .try_update_value(|est| est.seed_viewport(viewport, now_ms, has_more_before))
-            .unwrap_or(PrefetchDecision::Idle);
-        if let PrefetchDecision::Fetch { limit } = decision {
-            self.start_older_blocks_fetch(scroll_ref, limit);
-        }
+        self.run_prefetch_decision(scroll_ref, |est, viewport, now_ms, has_more| {
+            est.seed_viewport(viewport, now_ms, has_more)
+        });
     }
 
     fn handle_thread_wheel(&self, scroll_ref: NodeRef<Div>, delta_y: f64) {
-        let Some(el) = scroll_ref.try_get_untracked().flatten() else {
-            return;
-        };
-        let viewport =
-            ScrollViewport::from_dom(el.scroll_top(), el.scroll_height(), el.client_height());
-        let has_more_before = self.thread.has_more_before.get_untracked();
-        let now_ms = monotonic_now_ms();
-        let decision = self
-            .prefetch_estimator
-            .try_update_value(|est| {
-                est.record_upward_wheel_short_thread(viewport, delta_y, now_ms, has_more_before)
-            })
-            .unwrap_or(PrefetchDecision::Idle);
-        if let PrefetchDecision::Fetch { limit } = decision {
-            self.start_older_blocks_fetch(scroll_ref, limit);
-        }
+        self.run_prefetch_decision(scroll_ref, |est, viewport, now_ms, has_more| {
+            est.record_upward_wheel_short_thread(viewport, delta_y, now_ms, has_more)
+        });
     }
 
     fn load_older_blocks_manual(&self, scroll_ref: NodeRef<Div>) {
@@ -1863,6 +1841,7 @@ impl ActionCtx {
         OlderBlocksPaneProps {
             loading: self.loading_older_blocks,
             error: self.older_blocks_error,
+            reset_seq: self.older_blocks_reset_seq,
             on_load_manual: Callback::new(move |()| {
                 ctx.load_older_blocks_manual(scroll_ref);
             }),
@@ -3439,6 +3418,7 @@ struct OlderBlocksPrependFinish {
 struct OlderBlocksPaneProps {
     loading: RwSignal<bool>,
     error: RwSignal<Option<String>>,
+    reset_seq: RwSignal<u64>,
     on_load_manual: Callback<()>,
     on_scroll: Callback<()>,
     on_resize: Callback<()>,
@@ -3453,6 +3433,7 @@ struct OlderBlocksReset {
     loading_older_blocks: RwSignal<bool>,
     older_blocks_error: RwSignal<Option<String>>,
     older_blocks_generation: StoredValue<u64>,
+    older_blocks_reset_seq: RwSignal<u64>,
     prefetch_estimator: StoredValue<ScrollPrefetchEstimator>,
 }
 
@@ -3467,6 +3448,10 @@ impl OlderBlocksReset {
         if !self.prefetch_estimator.is_disposed() {
             self.prefetch_estimator
                 .update_value(ScrollPrefetchEstimator::reset_for_thread);
+        }
+        if !self.older_blocks_reset_seq.is_disposed() {
+            self.older_blocks_reset_seq
+                .update(|seq| *seq = seq.wrapping_add(1));
         }
     }
 }
@@ -7247,9 +7232,12 @@ fn ScrollableThreadPane(
         }
     });
 
+    let autofill_nudge = RwSignal::new(0_u64);
     let autofill_on_history_available = Effect::new(move |_| {
         let ready = scroll_ready.get();
         let has_more = thread.has_more_before.get();
+        older_blocks.reset_seq.track();
+        autofill_nudge.track();
         if !ready || !has_more || scroll_restore.is_restoring() {
             return;
         }
@@ -7289,10 +7277,14 @@ fn ScrollableThreadPane(
     });
 
     let on_direct_scroll_input = move || {
-        if scroll_restore.is_restoring() {
+        let was_restoring = scroll_restore.is_restoring();
+        if was_restoring {
             sync_follow_to_position.run(());
         }
         scroll_restore.on_user_interact();
+        if was_restoring && !autofill_nudge.is_disposed() {
+            autofill_nudge.update(|seq| *seq = seq.wrapping_add(1));
+        }
         direct_scroll_seq.update_value(|seq| *seq = seq.wrapping_add(1));
         if sent_message_reveal.get_untracked() != SentMessageReveal::Idle {
             sent_message_reveal.set(SentMessageReveal::Idle);
@@ -7452,7 +7444,7 @@ fn ScrollableThreadPane(
                                                     </div>
                                                     <button
                                                         type="button"
-                                                        class=format!("{BTN} h-7 min-h-7 px-2.5 rounded-full text-[12px] flex-none")
+                                                        class=format!("{BTN} h-7 min-h-7 max-md:min-h-11 [@media(pointer:coarse)]:min-h-11 px-2.5 text-[12px] flex-none")
                                                         on:click=move |event| {
                                                             event.stop_propagation();
                                                             older_blocks.on_load_manual.run(());

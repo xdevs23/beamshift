@@ -497,7 +497,7 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
                                         imported_tooltip.get().map(|tooltip| {
                                             view! {
                                                 <span
-                                                    class="inline-flex items-center text-text-faint flex-none"
+                                                    class="inline-flex items-center text-text-muted flex-none"
                                                     role="img"
                                                     title=tooltip.clone()
                                                     aria-label=tooltip

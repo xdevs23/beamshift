@@ -77,11 +77,8 @@ fn accepts_minimal_tokens_keyframes_and_allowed_primitives() -> Result<(), Box<d
 @layer components {
   .bs-rim-card { opacity: 0.28; }
   :is(.bs-rim-row, .bs-rim-left, .bs-rim-hover)[data-file="a.b"]::before { content: ""; }
-  .bs-scroll-well { position: relative; }
   .bs-shimmer-live { color: transparent; }
   .css-spinner { @apply inline-block rounded-full; }
-  .markdown-body { line-height: 1.6; }
-  .shiki { overflow-x: auto; }
 }
 "#,
     )?;
@@ -143,7 +140,7 @@ fn rejects_disallowed_raw_css_classes_including_nested_and_is_selectors()
     let fixture = TempFixtureDir::create("disallowed-class")?;
     fixture.write(
         "style.css",
-        "@layer components {
+        r"@layer components {
   .board-task-card { padding: 8px; }
   :is(.bs-rim-card, .custom-panel):hover { opacity: 1; }
   .bs-rim-card {
@@ -153,6 +150,14 @@ fn rejects_disallowed_raw_css_classes_including_nested_and_is_selectors()
 @media (max-width: 767px) {
   .mobile-override { display: none; }
 }
+@utility custom-utility {
+  padding: 4px;
+}
+@scope (.scoped-panel) to (.scoped-inner) {
+  p { margin: 0; }
+}
+.\66 oo { color: red; }
+.bs-rim-custom { opacity: 0.5; }
 ",
     )?;
 
@@ -171,6 +176,11 @@ fn rejects_disallowed_raw_css_classes_including_nested_and_is_selectors()
             "custom-panel",
             "nested-feature-box",
             "mobile-override",
+            "custom-utility",
+            "scoped-panel",
+            "scoped-inner",
+            "foo",
+            "bs-rim-custom",
         ]
     );
     Ok(())
@@ -184,6 +194,9 @@ fn rejects_dark_tailwind_variants_in_rust_html_and_apply() -> Result<(), Box<dyn
         "@layer components {
   .bs-rim-card {
     @apply bg-surface dark:bg-canvas;
+    @variant dark {
+      opacity: 0.5;
+    }
   }
 }
 ",
@@ -193,8 +206,8 @@ fn rejects_dark_tailwind_variants_in_rust_html_and_apply() -> Result<(), Box<dyn
         r##"struct State { dark: bool }
 fn view() -> (&'static str, &'static str) {
     let state = State { dark: false };
-    let a = if state.dark { "px-2 dark:text-white hover:dark:bg-surface" } else { "px-2" };
-    let b = r#"dark:[color:red]"#;
+    let a = if state.dark { "px-2 dark:text-white hover:dark:bg-surface not-dark:bg-white" } else { "px-2" };
+    let b = r#"dark:[color:red] dark:*:text-text dark:**:text-muted"#;
     (a, b)
 }
 "##,
@@ -218,8 +231,12 @@ fn view() -> (&'static str, &'static str) {
             "dark:bg-black",
             "dark:text-white",
             "dark:bg-surface",
+            "not-dark:bg-white",
             "dark:[color:red]",
+            "dark:*:text-text",
+            "dark:**:text-muted",
             "dark:bg-canvas",
+            "@variant dark",
         ]
     );
     Ok(())

@@ -5,8 +5,14 @@ use std::path::Path;
 use super::dark_variant_scanner::scan_dark_tokens_in_text;
 use super::{Violation, ViolationKind};
 
-const ALLOWED_CLASS_PREFIXES: &[&str] = &["bs-rim-", "bs-scroll-", "bs-shimmer-"];
-const ALLOWED_EXACT_CLASSES: &[&str] = &["css-spinner", "markdown-body", "shiki"];
+const ALLOWED_EXACT_CLASSES: &[&str] = &[
+    "bs-rim-card",
+    "bs-rim-row",
+    "bs-rim-left",
+    "bs-rim-hover",
+    "bs-shimmer-live",
+    "css-spinner",
+];
 const SKIPPED_AT_RULES: &[&str] = &[
     "font-face",
     "keyframes",
@@ -17,9 +23,6 @@ const SKIPPED_AT_RULES: &[&str] = &[
 
 fn is_allowed_css_class(class_name: &str) -> bool {
     ALLOWED_EXACT_CLASSES.contains(&class_name)
-        || ALLOWED_CLASS_PREFIXES
-            .iter()
-            .any(|prefix| class_name.starts_with(prefix) && class_name.len() > prefix.len())
 }
 
 fn is_css_ident_start(byte: u8) -> bool {
@@ -130,17 +133,180 @@ impl<'a> CssCursor<'a> {
         }
     }
 
-    fn read_ident(&mut self) -> Option<String> {
-        let start = self.pos;
-        let first = self.peek()?;
-        if !is_css_ident_start(first) {
+    fn read_escaped_char(&mut self) -> Option<char> {
+        if self.peek() != Some(b'\\') {
             return None;
         }
         self.advance();
-        while self.peek().is_some_and(is_css_ident_continue) {
-            self.advance();
+        let first = self.peek()?;
+        if first == b'\n' || first == b'\r' {
+            return None;
         }
-        self.source.get(start..self.pos).map(str::to_owned)
+        if first.is_ascii_hexdigit() {
+            let mut value: u32 = 0;
+            let mut digits = 0;
+            while digits < 6
+                && let Some(hex) = self.peek().and_then(|b| (b as char).to_digit(16))
+            {
+                value = value * 16 + hex;
+                self.advance();
+                digits += 1;
+            }
+            if self.peek() == Some(b'\r') && self.peek_at(1) == Some(b'\n') {
+                self.advance();
+                self.advance();
+            } else if self.peek().is_some_and(|b| b.is_ascii_whitespace()) {
+                self.advance();
+            }
+            Some(char::from_u32(value).unwrap_or('\u{FFFD}'))
+        } else {
+            let rest = self.source.get(self.pos..)?;
+            let ch = rest.chars().next()?;
+            for _ in 0..ch.len_utf8() {
+                self.advance();
+            }
+            Some(ch)
+        }
+    }
+
+    fn read_ident(&mut self) -> Option<String> {
+        let mut out = String::new();
+        let first = self.peek()?;
+        if first == b'\\' {
+            let ch = self.read_escaped_char()?;
+            out.push(ch);
+        } else if is_css_ident_start(first) {
+            let start = self.pos;
+            self.advance();
+            while self.peek().is_some_and(is_css_ident_continue) {
+                self.advance();
+            }
+            out.push_str(self.source.get(start..self.pos)?);
+        } else {
+            return None;
+        }
+
+        while let Some(byte) = self.peek() {
+            if byte == b'\\' {
+                if let Some(ch) = self.read_escaped_char() {
+                    out.push(ch);
+                } else {
+                    break;
+                }
+            } else if is_css_ident_continue(byte) {
+                let start = self.pos;
+                self.advance();
+                while self.peek().is_some_and(is_css_ident_continue) {
+                    self.advance();
+                }
+                if let Some(chunk) = self.source.get(start..self.pos) {
+                    out.push_str(chunk);
+                }
+            } else {
+                break;
+            }
+        }
+        Some(out)
+    }
+
+    fn scan_class_selectors_in_prelude(
+        prelude: &str,
+        start_line: usize,
+        path: &Path,
+        violations: &mut Vec<Violation>,
+    ) {
+        let mut sub = CssCursor {
+            source: prelude,
+            bytes: prelude.as_bytes(),
+            pos: 0,
+            line: start_line,
+        };
+        let mut bracket_depth: usize = 0;
+        while let Some(byte) = sub.peek() {
+            match byte {
+                b'/' if sub.peek_at(1) == Some(b'*') => sub.skip_ws_and_comments(),
+                b'"' | b'\'' => sub.skip_string(byte),
+                b'[' => {
+                    sub.advance();
+                    bracket_depth += 1;
+                }
+                b']' => {
+                    sub.advance();
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                }
+                b'u' | b'U' if bracket_depth == 0 && sub.starts_with_url_fn() => {
+                    sub.skip_url_fn();
+                }
+                b'.' if bracket_depth == 0 => {
+                    let line = sub.line;
+                    sub.advance();
+                    if let Some(class_name) = sub.read_ident()
+                        && !is_allowed_css_class(&class_name)
+                    {
+                        violations.push(Violation {
+                            kind: ViolationKind::DisallowedCssClass { class_name },
+                            path: path.to_owned(),
+                            line: Some(line),
+                        });
+                    }
+                }
+                _ => sub.advance(),
+            }
+        }
+    }
+
+    fn check_utility_at_rule_prelude(
+        prelude: &str,
+        start_line: usize,
+        path: &Path,
+        violations: &mut Vec<Violation>,
+    ) {
+        let mut sub = CssCursor {
+            source: prelude,
+            bytes: prelude.as_bytes(),
+            pos: 0,
+            line: start_line,
+        };
+        sub.skip_ws_and_comments();
+        let line = sub.line;
+        if let Some(class_name) = sub.read_ident()
+            && !is_allowed_css_class(&class_name)
+        {
+            violations.push(Violation {
+                kind: ViolationKind::DisallowedCssClass { class_name },
+                path: path.to_owned(),
+                line: Some(line),
+            });
+        }
+    }
+
+    fn check_dark_variant_at_rule_prelude(
+        at_name: &str,
+        prelude: &str,
+        start_line: usize,
+        path: &Path,
+        violations: &mut Vec<Violation>,
+    ) {
+        let mut sub = CssCursor {
+            source: prelude,
+            bytes: prelude.as_bytes(),
+            pos: 0,
+            line: start_line,
+        };
+        sub.skip_ws_and_comments();
+        let line = sub.line;
+        if let Some(variant) = sub.read_ident() {
+            let lower = variant.to_ascii_lowercase();
+            if lower == "dark" || lower == "not-dark" {
+                violations.push(Violation {
+                    kind: ViolationKind::DarkTailwindVariant {
+                        token: format!("@{at_name} {variant}"),
+                    },
+                    path: path.to_owned(),
+                    line: Some(line),
+                });
+            }
+        }
     }
 
     fn skip_balanced_braces(&mut self) {
@@ -179,10 +345,26 @@ impl<'a> CssCursor<'a> {
             }
         }
         let prelude_end = self.pos;
-        if name == "apply"
-            && let Some(prelude) = self.source.get(prelude_start..prelude_end)
-        {
-            scan_dark_tokens_in_text(prelude, prelude_line, path, violations);
+        if let Some(prelude) = self.source.get(prelude_start..prelude_end) {
+            match name.as_str() {
+                "apply" => scan_dark_tokens_in_text(prelude, prelude_line, path, violations),
+                "utility" => {
+                    Self::check_utility_at_rule_prelude(prelude, prelude_line, path, violations);
+                }
+                "scope" => {
+                    Self::scan_class_selectors_in_prelude(prelude, prelude_line, path, violations);
+                }
+                "variant" | "custom-variant" => {
+                    Self::check_dark_variant_at_rule_prelude(
+                        &name,
+                        prelude,
+                        prelude_line,
+                        path,
+                        violations,
+                    );
+                }
+                _ => {}
+            }
         }
         match self.peek() {
             Some(b'{') => {

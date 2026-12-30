@@ -372,22 +372,15 @@ impl ScrollPrefetchEstimator {
         timestamp_ms: f64,
         has_more_before: bool,
     ) -> PrefetchDecision {
-        if !has_more_before
-            || !timestamp_ms.is_finite()
+        if !timestamp_ms.is_finite()
             || !wheel_delta_y.is_finite()
             || wheel_delta_y >= 0.0
             || viewport.is_scrollable()
-            || !viewport.is_measured()
-            || self.phase != FetchPhase::Idle
-            || self.is_in_backoff(timestamp_ms)
         {
             return PrefetchDecision::Idle;
         }
         self.direction = ScrollDirection::Upward;
-        self.phase = FetchPhase::InFlight;
-        PrefetchDecision::Fetch {
-            limit: DEFAULT_PREFETCH_LIMIT,
-        }
+        self.evaluate_prefetch(viewport, timestamp_ms, has_more_before)
     }
 
     #[must_use]

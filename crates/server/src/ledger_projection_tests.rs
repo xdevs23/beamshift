@@ -46,17 +46,25 @@ fn item(id: &str, title: &str, kind: InjectedItemKind, content: &str) -> Injecte
 #[test]
 fn sealed_system_prefix_concatenates_leading_blocks_and_seals_at_first_non_prefix_block() {
     let blocks = vec![
-        sys(1, "Role: Manager"),
-        sys(2, "Workspace: /project"),
         block(
-            3,
+            1,
             BlockPayload::ConversationConfig {
                 harness: String::from("pi"),
                 model: String::from("pi-default"),
                 reasoning_effort: ReasoningEffort::Medium,
             },
         ),
-        sys(4, "Late prompt ignored"),
+        sys(2, "Role: Manager"),
+        sys(3, "Workspace: /project"),
+        block(
+            4,
+            BlockPayload::Text {
+                role: Role::User,
+                content: String::from("start"),
+                queued_from: None,
+            },
+        ),
+        sys(5, "Late prompt ignored"),
     ];
     let prefix = SealedSystemPrefix::from_ledger(&blocks);
     assert_eq!(

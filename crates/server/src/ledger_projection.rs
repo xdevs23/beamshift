@@ -25,6 +25,7 @@ impl SealedSystemPrefix {
                         parts.push(content.as_str());
                     }
                 }
+                BlockPayload::ConversationConfig { .. } | BlockPayload::Title { .. } => {}
                 _ => break,
             }
         }

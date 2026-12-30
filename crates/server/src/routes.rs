@@ -47,6 +47,8 @@ use crate::drafts_api;
 use crate::favicon_api::{self, FaviconCache};
 use crate::file_share::{self, FileShareBroker};
 use crate::files_api;
+use crate::git_prompt::GitPromptBroker;
+use crate::git_prompt_api;
 use crate::guest_credentials::GuestCredentials;
 use crate::harness_auth_api;
 use crate::harness_consent_api;
@@ -93,6 +95,7 @@ pub struct ServerContext {
     pub vm_attach_lock: Arc<Mutex<()>>,
     pub project_lifecycle_lock: Arc<Mutex<()>>,
     pub git_sync_locks: Arc<SessionGitSyncLocks>,
+    pub git_prompts: Arc<GitPromptBroker>,
     pub host_command_conclusions: Arc<Mutex<()>>,
     pub host_command_tasks: TaskTracker,
     pub scratch_cleanup: Arc<ScratchCleanup>,
@@ -175,6 +178,7 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
             get(task_sessions_api::list_project_branches),
         )
         .merge(session_git_api::routes())
+        .merge(git_prompt_api::routes())
         .route("/api/projects/{id}/tabs", post(api::open_tab))
         .route("/api/scratch/tabs", post(api::open_scratch_tab))
         .route(

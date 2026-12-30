@@ -1418,10 +1418,12 @@ fn ws_access_signal_scoping_separates_roles_and_links() -> Result<(), Box<dyn Er
     )?;
 
     let subject_a = SocketSubject {
+        auth_session: beamshift_core::access::AuthSessionId::new(1)?,
         role_id: role_a,
         link_id: link_a,
     };
     let subject_b = SocketSubject {
+        auth_session: beamshift_core::access::AuthSessionId::new(2)?,
         role_id: role_b,
         link_id: link_b,
     };
@@ -1493,6 +1495,7 @@ fn ws_access_signal_scoping_separates_roles_and_links() -> Result<(), Box<dyn Er
 fn ws_drafts_signal_scoping_enforces_per_scope_read_permissions() -> Result<(), Box<dyn Error>> {
     let registry = PermissionRegistry::build_builtin()?;
     let subject = SocketSubject {
+        auth_session: beamshift_core::access::AuthSessionId::new(1)?,
         role_id: RoleId::new(1)?,
         link_id: AccessLinkId::new(1)?,
     };

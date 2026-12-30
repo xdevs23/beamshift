@@ -41,6 +41,8 @@ mod file_share;
 mod files_api;
 mod fs_browse;
 mod git_hardening;
+mod git_prompt;
+mod git_prompt_api;
 mod git_repos;
 mod guest_credentials;
 mod handoff_coordinator;
@@ -163,6 +165,7 @@ use daemon_events::{DaemonEventHandler, DaemonEventHandlerConfig};
 use dashboard::DashboardHub;
 use error::ServerError;
 use file_share::FileShareBroker;
+use git_prompt::GitPromptBroker;
 use guest_credentials::GuestCredentials;
 use handoff_coordinator::{ServerHandoffCoordinator, ServerHandoffCoordinatorConfig};
 use harness_policy::HarnessPolicy;
@@ -248,8 +251,23 @@ impl Args {
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    if git_prompt::is_askpass_invocation() {
+        return git_prompt::run_askpass_cli();
+    }
+    match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime.block_on(async_main()),
+        Err(err) => {
+            eprintln!("beamshift-server: failed to initialize async runtime: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn async_main() -> ExitCode {
     let args = Args::parse();
     let launch_mode = args.launch_mode();
     if matches!(
@@ -1492,6 +1510,10 @@ fn build_server_context(
     let host_tls = Arc::new(tls::TailscaleTlsState::new(
         Arc::clone(&inputs.bus) as Arc<dyn ChangeBus>
     ));
+    let git_prompts = Arc::new(GitPromptBroker::new(
+        inputs.data_dir.clone(),
+        Arc::clone(&inputs.bus) as Arc<dyn ChangeBus>,
+    ));
     let manager_tasks = inputs.manager_runtime.tasks;
     let vm_bridge_listener = inputs.brokers.listener;
     let context = Arc::new(ServerContext {
@@ -1503,6 +1525,7 @@ fn build_server_context(
         vm_attach_lock: Arc::new(Mutex::new(())),
         project_lifecycle_lock: inputs.project_lifecycle_lock,
         git_sync_locks: Arc::new(session_git::SessionGitSyncLocks::default()),
+        git_prompts,
         host_command_conclusions: inputs.connected.host_command_conclusions,
         host_command_tasks: inputs.host_command_tasks,
         scratch_cleanup: inputs.connected.scratch_cleanup,

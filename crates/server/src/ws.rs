@@ -48,11 +48,12 @@ pub async fn upgrade(
         Ok(guard) => guard,
         Err(rejection) => return rejection.into_response(),
     };
+    let session_id = session.session.session_id;
     let subject = SocketSubject {
+        auth_session: session_id,
         role_id: session.session.role_id,
         link_id: session.session.link_id,
     };
-    let session_id = session.session.session_id;
     let expires_at = session.session.effective_expires_at();
     upgrade.on_upgrade(move |socket| {
         serve_socket(
@@ -68,6 +69,7 @@ pub async fn upgrade(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SocketSubject {
+    pub auth_session: AuthSessionId,
     pub role_id: RoleId,
     pub link_id: AccessLinkId,
 }
@@ -264,6 +266,7 @@ pub(crate) fn signal_allowed_for_permissions(
             ChangeTopic::CodingDrafts => {
                 perms.accessible_project_ids(Permission::ProjectVmRead) == AccessibleProjects::All
             }
+            ChangeTopic::GitPrompts => false,
         },
         ChangeScope::Projects => perms.allows_untargeted(Permission::ProjectsRead),
         ChangeScope::Project(project_id) => match signal.topic {
@@ -293,7 +296,8 @@ pub(crate) fn signal_allowed_for_permissions(
             | ChangeTopic::HostTls
             | ChangeTopic::Catalog
             | ChangeTopic::Voice
-            | ChangeTopic::Access => false,
+            | ChangeTopic::Access
+            | ChangeTopic::GitPrompts => false,
         },
         ChangeScope::Scratch => perms.allows_untargeted(Permission::HostScratchUse),
         ChangeScope::HostHarnesses => perms.allows_untargeted(Permission::HostHarnessesManage),
@@ -313,6 +317,7 @@ pub(crate) fn signal_allowed_for_permissions(
             subject.link_id == *target_link_id
                 || perms.allows_untargeted(Permission::AccessLinksRead)
         }
+        ChangeScope::AuthSession(target_session_id) => subject.auth_session == *target_session_id,
     }
 }
 
@@ -456,5 +461,6 @@ const fn map_topic(topic: ChangeTopic) -> WireTopic {
         ChangeTopic::ManagerDrafts => WireTopic::ManagerDrafts,
         ChangeTopic::CodingDrafts => WireTopic::CodingDrafts,
         ChangeTopic::BoardDrafts => WireTopic::BoardDrafts,
+        ChangeTopic::GitPrompts => WireTopic::GitPrompts,
     }
 }

@@ -8,6 +8,7 @@ mod dashboard;
 mod dictation;
 mod drafts;
 mod git;
+mod git_prompt;
 mod harness;
 mod harness_auth;
 mod harness_consent;
@@ -59,6 +60,10 @@ pub use git::{
     GitFileChangeKindWire, GitFileDiffResponse, GitFileGroupWire, GitHeadState, GitRepoSnapshot,
     GitRepoStatus, GitStatusQuery, GitStatusResponse, GitSyncAction, GitSyncActionWire,
     GitSyncRequest, GitSyncResponse,
+};
+pub use git_prompt::{
+    GitPromptKind, GitPromptListResponse, GitPromptOperationWire, GitPromptRecord,
+    GitPromptRespondActionWire, GitPromptRespondRequest, GitPromptRespondResponse,
 };
 pub use harness::{HarnessId, InvalidHarnessId, MAX_HARNESS_ID_LEN};
 pub use harness_auth::{
@@ -159,6 +164,7 @@ pub enum ChangeTopic {
     ManagerDrafts,
     CodingDrafts,
     BoardDrafts,
+    GitPrompts,
     #[serde(other)]
     Unknown,
 }

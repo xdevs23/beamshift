@@ -15,10 +15,12 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::git_hardening::{
-    CapturedGitOutput, ConfigInspectTarget, GitExecLimits, HardenedGitExecError, HardeningProfile,
-    MAX_REPO_STDOUT_BYTES, MAX_STDERR_BYTES, NETWORK_GIT_TIMEOUT, OFFLINE_GIT_TIMEOUT,
-    run_hardened_git_command,
+    CapturedGitOutput, ConfigInspectTarget, GitExecLimits, GitExecWait, GitOutputBounds,
+    HardenedGitExecError, HardeningProfile, MAX_REPO_STDOUT_BYTES, MAX_STDERR_BYTES,
+    NETWORK_GIT_TIMEOUT, OFFLINE_GIT_TIMEOUT, run_hardened_git_command,
+    run_hardened_git_command_cancellable,
 };
+use crate::git_prompt::GitPromptExecContext;
 use crate::private_files::{self, PreviousAccess};
 
 const REPOS_DIR_NAME: &str = "repos";
@@ -163,6 +165,9 @@ pub enum GitRepoError {
         operation: GitOperation,
         timeout: Duration,
     },
+    Cancelled {
+        operation: GitOperation,
+    },
     OutputTooLarge {
         operation: GitOperation,
     },
@@ -245,6 +250,9 @@ impl fmt::Display for GitRepoError {
             Self::TimedOut { operation, timeout } => {
                 fmt_git_timeout(formatter, *operation, *timeout)
             }
+            Self::Cancelled { operation } => {
+                write!(formatter, "git {operation} was cancelled.")
+            }
             Self::OutputTooLarge { operation } => {
                 write!(formatter, "git {operation} exceeded output size limit.")
             }
@@ -311,6 +319,7 @@ impl Error for GitRepoError {
             | Self::InvalidIdentifier { .. }
             | Self::NonUtf8Path { .. }
             | Self::TimedOut { .. }
+            | Self::Cancelled { .. }
             | Self::OutputTooLarge { .. }
             | Self::GitCommandFailed { .. } => None,
         }
@@ -457,28 +466,18 @@ fn init_and_seed_bare_repo(bare_path: &Path, branch: &str) -> Result<(), GitRepo
     )
 }
 
-pub fn clone_bare_repo(
+pub(crate) fn clone_bare_repo(
     data_dir: &Path,
     project_id: &ProjectId,
     remote_url: &str,
+    prompt_ctx: Option<&GitPromptExecContext>,
 ) -> Result<PathBuf, GitRepoError> {
     validate_single_segment(project_id.as_str(), "project identifier")?;
     let remote = validate_remote_url(remote_url)?;
     let repos_dir = prepare_private_subdir(data_dir, REPOS_DIR_NAME)?;
     let bare_path = repos_dir.join(format!("{}.git", project_id.as_str()));
 
-    let clone_outcome = run_git_checked(
-        GitOperation::Clone,
-        ConfigInspectTarget::None,
-        GitNetwork::CloneRemote,
-        |cmd| {
-            cmd.arg("clone")
-                .arg("--bare")
-                .arg("--")
-                .arg(&remote)
-                .arg(&bare_path)
-        },
-    );
+    let clone_outcome = run_git_clone_checked(&remote, &bare_path, prompt_ctx);
     if let Err(err) = clone_outcome {
         cleanup_dir_best_effort(&bare_path);
         return Err(err);
@@ -502,6 +501,62 @@ pub fn clone_bare_repo(
     }
 
     Ok(resolve_or_keep(bare_path))
+}
+
+fn run_git_clone_checked(
+    remote: &str,
+    bare_path: &Path,
+    prompt_ctx: Option<&GitPromptExecContext>,
+) -> Result<(), GitRepoError> {
+    let Some(prompt_ctx) = prompt_ctx else {
+        return run_git_checked(
+            GitOperation::Clone,
+            ConfigInspectTarget::None,
+            GitNetwork::CloneRemote,
+            |cmd| {
+                cmd.arg("clone")
+                    .arg("--bare")
+                    .arg("--")
+                    .arg(remote)
+                    .arg(bare_path)
+            },
+        );
+    };
+
+    let output = run_hardened_git_command_cancellable(
+        ConfigInspectTarget::None,
+        HardeningProfile::Network {
+            allow_protocols: "https:ssh",
+            inherit_global_config: false,
+        },
+        &[("credential.interactive", "auto")],
+        GitOutputBounds {
+            max_stdout_bytes: MAX_REPO_STDOUT_BYTES,
+            max_stderr_bytes: MAX_STDERR_BYTES,
+            allow_stdout_truncation: false,
+        },
+        GitExecWait::Cancellable(prompt_ctx.cancel_token()),
+        move |cmd| {
+            prompt_ctx
+                .apply_to_command(cmd)
+                .arg("clone")
+                .arg("--bare")
+                .arg("--")
+                .arg(remote)
+                .arg(bare_path)
+        },
+    )
+    .map_err(|err| map_hardened_exec_error(GitOperation::Clone, err))?;
+
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    Err(GitRepoError::GitCommandFailed {
+        operation: GitOperation::Clone,
+        status: output.status.code(),
+        stderr,
+    })
 }
 
 pub fn read_default_branch(bare_repo: &Path) -> Result<String, GitRepoError> {
@@ -1372,6 +1427,7 @@ fn map_hardened_exec_error(operation: GitOperation, err: HardenedGitExecError) -
         },
         HardenedGitExecError::OutputTooLarge => GitRepoError::OutputTooLarge { operation },
         HardenedGitExecError::TimedOut { timeout } => GitRepoError::TimedOut { operation, timeout },
+        HardenedGitExecError::Cancelled => GitRepoError::Cancelled { operation },
         HardenedGitExecError::Spawn(source) => GitRepoError::SpawnGit { operation, source },
         HardenedGitExecError::ReadOutput(source) => {
             GitRepoError::ReadGitOutput { operation, source }

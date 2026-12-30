@@ -21,6 +21,7 @@ use tracing::{error, warn};
 
 use crate::api::ApiError;
 use crate::auth::AuthenticatedSession;
+use crate::git_prompt::{GitPromptOperation, GitPromptOwner};
 use crate::git_repos;
 use crate::routes::ServerContext;
 use crate::session_git::{self, SessionGitError, SessionGitOperation};
@@ -145,7 +146,23 @@ async fn run_sync_endpoint(
     let sync_locks = Arc::clone(&context.git_sync_locks);
     let data_dir = context.data_dir.clone();
 
-    let response = task::spawn_blocking(move || -> Result<GitSyncResponse, ApiError> {
+    let owner = GitPromptOwner {
+        session_id: session.session.session_id,
+        role_id: session.session.role_id,
+        operation: GitPromptOperation::from_sync_action(action),
+        project_id: Some(pid.clone()),
+        target: None,
+    };
+    let prompt_guard = context
+        .git_prompts
+        .begin_operation(owner, &context.shutdown)
+        .map_err(|err| {
+            error!(%err, "failed to prepare interactive git askpass session for sync");
+            ApiError::internal("Failed to initialize interactive Git prompt session.")
+        })?;
+    let prompt_ctx = prompt_guard.exec_context();
+
+    let outcome = task::spawn_blocking(move || -> Result<GitSyncResponse, ApiError> {
         let target = resolve_target_repo_dir(
             &data_dir,
             store.as_ref(),
@@ -154,7 +171,12 @@ async fn run_sync_endpoint(
         )?;
         sync_locks
             .with_lock(&target.repo_dir, || {
-                session_git::run_sync(&target.repo_dir, action, target.is_primary_worktree)
+                session_git::run_sync(
+                    &target.repo_dir,
+                    action,
+                    target.is_primary_worktree,
+                    Some(&prompt_ctx),
+                )
             })
             .map_err(|err| map_session_git_error(&err))
     })
@@ -162,9 +184,18 @@ async fn run_sync_endpoint(
     .map_err(|err| {
         error!(%err, "git sync blocking task failed");
         ApiError::internal("Git sync task failed on the server.")
-    })??;
+    })?;
+    let cancelled = prompt_guard.was_cancelled_by_user();
+    drop(prompt_guard);
 
-    Ok(Json(response))
+    match outcome {
+        Ok(response) => Ok(Json(response)),
+        Err(_) if cancelled => Err(ApiError::conflict(
+            "git_operation_cancelled",
+            format!("Git {} was cancelled.", action.as_str()),
+        )),
+        Err(err) => Err(err),
+    }
 }
 
 pub(crate) fn resolve_target_repo_dir(
@@ -324,6 +355,9 @@ pub(crate) fn map_session_git_error(err: &SessionGitError) -> ApiError {
                 "session git command timed out"
             );
             ApiError::gateway_timeout("git_command_timed_out", err.to_string())
+        }
+        SessionGitError::Cancelled { .. } => {
+            ApiError::conflict("git_operation_cancelled", err.to_string())
         }
         SessionGitError::GitCommandFailed {
             operation,

@@ -133,7 +133,13 @@ pub async fn fetch_projects() -> Result<Vec<ProjectRecord>, ClientApiError> {
 pub async fn create_project(
     payload: &CreateProjectRequest,
 ) -> Result<ProjectRecord, ClientApiError> {
-    receive_json_within(RequestTimeout::Long, "POST", "/api/projects", payload).await
+    let timeout = match payload {
+        CreateProjectRequest::CloneGit { .. } => RequestTimeout::Interactive,
+        CreateProjectRequest::Local { .. } | CreateProjectRequest::InitGit { .. } => {
+            RequestTimeout::Long
+        }
+    };
+    receive_json_within(timeout, "POST", "/api/projects", payload).await
 }
 
 pub async fn update_project(
@@ -1205,12 +1211,26 @@ pub async fn run_project_git_sync(
 ) -> Result<GitSyncResponse, ClientApiError> {
     let url = project_git_sync_url(project_id, action);
     receive_json_within(
-        RequestTimeout::Long,
+        RequestTimeout::Interactive,
         "POST",
         &url,
         &GitSyncRequest { worktree_id },
     )
     .await
+}
+
+pub async fn fetch_git_prompts()
+-> Result<beamshift_contracts::GitPromptListResponse, ClientApiError> {
+    get_json("/api/git/prompts").await
+}
+
+pub async fn respond_git_prompt(
+    prompt_id: &str,
+    request: &beamshift_contracts::GitPromptRespondRequest,
+) -> Result<beamshift_contracts::GitPromptRespondResponse, ClientApiError> {
+    let encoded_id = encode_path_segment(prompt_id);
+    let url = format!("/api/git/prompts/{encoded_id}/respond");
+    receive_json("POST", &url, request).await
 }
 
 async fn receive_json<B: Serialize, R: DeserializeOwned>(

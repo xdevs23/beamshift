@@ -9,6 +9,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 pub(crate) const OFFLINE_GIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -69,6 +70,7 @@ pub(crate) enum HardenedGitExecError {
     DubiousOwnership,
     OutputTooLarge,
     TimedOut { timeout: Duration },
+    Cancelled,
     Spawn(io::Error),
     ReadOutput(io::Error),
 }
@@ -87,6 +89,19 @@ struct StderrCapture {
 enum PipeEvent {
     Stdout(io::Result<StdoutCapture>),
     Stderr(io::Result<StderrCapture>),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum GitExecWait {
+    Timeout(Duration),
+    Cancellable(CancellationToken),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GitOutputBounds {
+    pub(crate) max_stdout_bytes: usize,
+    pub(crate) max_stderr_bytes: usize,
+    pub(crate) allow_stdout_truncation: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -111,6 +126,17 @@ pub(crate) fn run_hardened_git_command(
     run_hardened_git_command_window(target, profile, extra_overrides, 0, limits, configure)
 }
 
+pub(crate) fn run_hardened_git_command_cancellable(
+    target: ConfigInspectTarget<'_>,
+    profile: HardeningProfile<'_>,
+    extra_overrides: &[(&str, &str)],
+    bounds: GitOutputBounds,
+    wait: GitExecWait,
+    configure: impl FnOnce(&mut Command) -> &mut Command,
+) -> Result<CapturedGitOutput, HardenedGitExecError> {
+    run_hardened_git_command_inner(target, profile, extra_overrides, 0, bounds, wait, configure)
+}
+
 pub(crate) fn run_hardened_git_command_window(
     target: ConfigInspectTarget<'_>,
     profile: HardeningProfile<'_>,
@@ -119,7 +145,40 @@ pub(crate) fn run_hardened_git_command_window(
     limits: GitExecLimits,
     configure: impl FnOnce(&mut Command) -> &mut Command,
 ) -> Result<CapturedGitOutput, HardenedGitExecError> {
-    let inspect_timeout = limits.timeout.min(CONFIG_INSPECT_TIMEOUT);
+    let bounds = GitOutputBounds {
+        max_stdout_bytes: limits.max_stdout_bytes,
+        max_stderr_bytes: limits.max_stderr_bytes,
+        allow_stdout_truncation: limits.allow_stdout_truncation,
+    };
+    run_hardened_git_command_inner(
+        target,
+        profile,
+        extra_overrides,
+        skip_stdout_bytes,
+        bounds,
+        GitExecWait::Timeout(limits.timeout),
+        configure,
+    )
+}
+
+fn run_hardened_git_command_inner(
+    target: ConfigInspectTarget<'_>,
+    profile: HardeningProfile<'_>,
+    extra_overrides: &[(&str, &str)],
+    skip_stdout_bytes: usize,
+    bounds: GitOutputBounds,
+    wait: GitExecWait,
+    configure: impl FnOnce(&mut Command) -> &mut Command,
+) -> Result<CapturedGitOutput, HardenedGitExecError> {
+    let inspect_timeout = match &wait {
+        GitExecWait::Timeout(timeout) => (*timeout).min(CONFIG_INSPECT_TIMEOUT),
+        GitExecWait::Cancellable(cancel) => {
+            if cancel.is_cancelled() {
+                return Err(HardenedGitExecError::Cancelled);
+            }
+            CONFIG_INSPECT_TIMEOUT
+        }
+    };
     let dynamic_overrides = inspect_neutralization_overrides(target, inspect_timeout)?;
 
     let mut overrides: Vec<(String, String)> = Vec::with_capacity(
@@ -192,14 +251,7 @@ pub(crate) fn run_hardened_git_command_window(
     );
 
     let prepared = configure(prepared);
-    run_command_with_timeout_window(
-        prepared,
-        skip_stdout_bytes,
-        limits.max_stdout_bytes,
-        limits.max_stderr_bytes,
-        limits.allow_stdout_truncation,
-        limits.timeout,
-    )
+    run_command_with_wait_window(prepared, skip_stdout_bytes, bounds, wait)
 }
 
 fn inspect_neutralization_overrides(
@@ -535,22 +587,68 @@ fn collect_stderr_after_kill(rx: &Receiver<PipeEvent>, existing: Option<StderrCa
     }
 }
 
-fn wait_child_with_deadline(
+enum WaitDeadline {
+    Timed {
+        deadline: Instant,
+        timeout: Duration,
+    },
+    Cancellable(CancellationToken),
+}
+
+impl WaitDeadline {
+    fn from_wait(wait: GitExecWait) -> Self {
+        match wait {
+            GitExecWait::Timeout(timeout) => Self::Timed {
+                deadline: Instant::now() + timeout,
+                timeout,
+            },
+            GitExecWait::Cancellable(cancel) => Self::Cancellable(cancel),
+        }
+    }
+
+    fn next_step(&self) -> Result<Duration, HardenedGitExecError> {
+        match self {
+            Self::Timed { deadline, timeout } => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    Err(HardenedGitExecError::TimedOut { timeout: *timeout })
+                } else {
+                    Ok(remaining)
+                }
+            }
+            Self::Cancellable(cancel) => {
+                if cancel.is_cancelled() {
+                    Err(HardenedGitExecError::Cancelled)
+                } else {
+                    Ok(CHILD_WAIT_POLL_STEP)
+                }
+            }
+        }
+    }
+
+    fn check_ready(&self) -> Result<(), HardenedGitExecError> {
+        self.next_step().map(|_| ())
+    }
+
+    fn is_cancelled_mode(&self) -> bool {
+        matches!(self, Self::Cancellable(_))
+    }
+}
+
+fn wait_child_with_wait(
     child: &mut Child,
-    deadline: Instant,
-    timeout: Duration,
+    wait: &WaitDeadline,
 ) -> Result<ExitStatus, HardenedGitExecError> {
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Ok(status),
-            Ok(None) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
+            Ok(None) => match wait.next_step() {
+                Ok(remaining) => thread::sleep(remaining.min(CHILD_WAIT_POLL_STEP)),
+                Err(err) => {
                     kill_and_reap_best_effort(child);
-                    return Err(HardenedGitExecError::TimedOut { timeout });
+                    return Err(err);
                 }
-                thread::sleep(remaining.min(CHILD_WAIT_POLL_STEP));
-            }
+            },
             Err(source) => {
                 kill_and_reap_best_effort(child);
                 return Err(HardenedGitExecError::ReadOutput(source));
@@ -566,13 +664,15 @@ pub(crate) fn run_command_with_timeout_raw(
     allow_stdout_truncation: bool,
     timeout: Duration,
 ) -> Result<CapturedGitOutput, HardenedGitExecError> {
-    run_command_with_timeout_window(
+    run_command_with_wait_window(
         cmd,
         0,
-        max_stdout_bytes,
-        max_stderr_bytes,
-        allow_stdout_truncation,
-        timeout,
+        GitOutputBounds {
+            max_stdout_bytes,
+            max_stderr_bytes,
+            allow_stdout_truncation,
+        },
+        GitExecWait::Timeout(timeout),
     )
 }
 
@@ -613,26 +713,26 @@ fn join_pipe_reader(handle: Option<thread::JoinHandle<()>>, label: &str) {
     }
 }
 
-fn run_command_with_timeout_window(
+fn run_command_with_wait_window(
     cmd: &mut Command,
     skip_stdout_bytes: usize,
-    max_stdout_bytes: usize,
-    max_stderr_bytes: usize,
-    allow_stdout_truncation: bool,
-    timeout: Duration,
+    bounds: GitOutputBounds,
+    wait: GitExecWait,
 ) -> Result<CapturedGitOutput, HardenedGitExecError> {
+    let wait_deadline = WaitDeadline::from_wait(wait);
+    wait_deadline.check_ready()?;
+
     let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(HardenedGitExecError::Spawn)?;
 
-    let deadline = Instant::now() + timeout;
     let (rx, stdout_handle, stderr_handle) = spawn_pipe_readers(
         &mut child,
         skip_stdout_bytes,
-        max_stdout_bytes,
-        max_stderr_bytes,
+        bounds.max_stdout_bytes,
+        bounds.max_stderr_bytes,
     );
 
     let mut stdout_capture = stdout_handle.is_none().then_some(StdoutCapture {
@@ -646,19 +746,21 @@ fn run_command_with_timeout_window(
     });
 
     while stdout_capture.is_none() || stderr_capture.is_none() {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            kill_and_reap_best_effort(&mut child);
-            return Err(HardenedGitExecError::TimedOut { timeout });
-        }
-        match rx.recv_timeout(remaining) {
+        let step = match wait_deadline.next_step() {
+            Ok(step) => step,
+            Err(err) => {
+                kill_and_reap_best_effort(&mut child);
+                return Err(err);
+            }
+        };
+        match rx.recv_timeout(step) {
             Ok(PipeEvent::Stdout(Ok(capture))) => {
                 let truncated = capture.truncated;
                 stdout_capture = Some(capture);
                 if truncated {
                     let status =
                         kill_and_reap(&mut child).map_err(HardenedGitExecError::ReadOutput)?;
-                    if !allow_stdout_truncation {
+                    if !bounds.allow_stdout_truncation {
                         return Err(HardenedGitExecError::OutputTooLarge);
                     }
                     let stderr_bytes = collect_stderr_after_kill(&rx, stderr_capture);
@@ -684,8 +786,13 @@ fn run_command_with_timeout_window(
                 stderr_capture = Some(capture);
             }
             Err(RecvTimeoutError::Timeout) => {
-                kill_and_reap_best_effort(&mut child);
-                return Err(HardenedGitExecError::TimedOut { timeout });
+                if wait_deadline.is_cancelled_mode() {
+                    continue;
+                }
+                if let Err(err) = wait_deadline.next_step() {
+                    kill_and_reap_best_effort(&mut child);
+                    return Err(err);
+                }
             }
             Err(RecvTimeoutError::Disconnected) => {
                 kill_and_reap_best_effort(&mut child);
@@ -696,7 +803,7 @@ fn run_command_with_timeout_window(
         }
     }
 
-    let status = wait_child_with_deadline(&mut child, deadline, timeout)?;
+    let status = wait_child_with_wait(&mut child, &wait_deadline)?;
     join_pipe_reader(stdout_handle, "stdout");
     join_pipe_reader(stderr_handle, "stderr");
 

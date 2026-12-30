@@ -202,7 +202,7 @@ fn non_git_directory_returns_non_git_status_and_rejects_sync() -> Result<(), Tes
     let decoded: GitStatusResponse = serde_json::from_str(&encoded)?;
     assert_eq!(decoded, status);
 
-    let fetch_err = run_sync(&dir.path, GitSyncAction::Fetch, false);
+    let fetch_err = run_sync(&dir.path, GitSyncAction::Fetch, false, None);
     assert!(matches!(fetch_err, Err(SessionGitError::NotAGitRepo)));
     Ok(())
 }
@@ -269,13 +269,13 @@ fn detached_head_reports_oid_and_blocks_pull_and_push() -> Result<(), TestError>
     assert!(repo.has_remote);
 
     assert!(matches!(
-        run_sync(&dir.path, GitSyncAction::Pull, false),
+        run_sync(&dir.path, GitSyncAction::Pull, false, None),
         Err(SessionGitError::DetachedHead {
             action: GitSyncAction::Pull
         })
     ));
     assert!(matches!(
-        run_sync(&dir.path, GitSyncAction::Push, false),
+        run_sync(&dir.path, GitSyncAction::Push, false, None),
         Err(SessionGitError::DetachedHead {
             action: GitSyncAction::Push
         })
@@ -624,7 +624,7 @@ fn setup_synced_clone_pair() -> Result<SyncedClonePair, TestError> {
     run_git(&clone_a.path, &["add", "app.txt"])?;
     run_git(&clone_a.path, &["commit", "-m", "v1"])?;
 
-    let no_upstream_push = run_sync(&clone_a.path, GitSyncAction::Push, false);
+    let no_upstream_push = run_sync(&clone_a.path, GitSyncAction::Push, false, None);
     assert!(matches!(
         no_upstream_push,
         Err(SessionGitError::NoUpstream {
@@ -659,7 +659,7 @@ fn real_bare_remote_fetch_pull_push_and_non_ff_failure() -> Result<(), TestError
     assert_eq!(repo_before_push.head.ahead(), 1);
     assert_eq!(repo_before_push.head.behind(), 0);
 
-    let push_res = run_sync(&clone_a.path, GitSyncAction::Push, false)?;
+    let push_res = run_sync(&clone_a.path, GitSyncAction::Push, false, None)?;
     assert_eq!(push_res.action, GitSyncActionWire::Push);
     assert_eq!(push_res.message, "Pushed 1 commit to origin/main");
     assert!(push_res.detail.is_some());
@@ -673,7 +673,7 @@ fn real_bare_remote_fetch_pull_push_and_non_ff_failure() -> Result<(), TestError
         0
     );
 
-    let fetch_res = run_sync(&clone_b.path, GitSyncAction::Fetch, false)?;
+    let fetch_res = run_sync(&clone_b.path, GitSyncAction::Fetch, false, None)?;
     assert_eq!(fetch_res.action, GitSyncActionWire::Fetch);
     assert_eq!(fetch_res.message, "Fetched origin/main");
     let after_fetch_repo = fetch_res
@@ -683,7 +683,7 @@ fn real_bare_remote_fetch_pull_push_and_non_ff_failure() -> Result<(), TestError
     assert_eq!(after_fetch_repo.head.behind(), 1);
     assert_eq!(after_fetch_repo.head.ahead(), 0);
 
-    let pull_res = run_sync(&clone_b.path, GitSyncAction::Pull, false)?;
+    let pull_res = run_sync(&clone_b.path, GitSyncAction::Pull, false, None)?;
     assert_eq!(pull_res.action, GitSyncActionWire::Pull);
     assert_eq!(pull_res.message, "Pulled 1 commit from origin/main");
     assert_eq!(
@@ -697,7 +697,7 @@ fn real_bare_remote_fetch_pull_push_and_non_ff_failure() -> Result<(), TestError
     );
     assert_eq!(fs::read_to_string(clone_b.path.join("app.txt"))?, "v2\n");
 
-    let noop_pull = run_sync(&clone_b.path, GitSyncAction::Pull, false)?;
+    let noop_pull = run_sync(&clone_b.path, GitSyncAction::Pull, false, None)?;
     assert_eq!(noop_pull.message, "Already up to date");
     assert_eq!(
         noop_pull.detail.as_deref(),
@@ -716,14 +716,14 @@ fn real_bare_remote_rejects_non_fast_forward_pull() -> Result<(), TestError> {
     fs::write(clone_a.path.join("a.txt"), "from a\n")?;
     run_git(&clone_a.path, &["add", "a.txt"])?;
     run_git(&clone_a.path, &["commit", "-m", "diverge a"])?;
-    let diverge_push = run_sync(&clone_a.path, GitSyncAction::Push, false)?;
+    let diverge_push = run_sync(&clone_a.path, GitSyncAction::Push, false, None)?;
     assert_eq!(diverge_push.message, "Pushed 1 commit to origin/main");
 
     fs::write(clone_b.path.join("b.txt"), "from b\n")?;
     run_git(&clone_b.path, &["add", "b.txt"])?;
     run_git(&clone_b.path, &["commit", "-m", "diverge b"])?;
 
-    let non_ff_pull = run_sync(&clone_b.path, GitSyncAction::Pull, false);
+    let non_ff_pull = run_sync(&clone_b.path, GitSyncAction::Pull, false, None);
     assert!(matches!(
         non_ff_pull,
         Err(SessionGitError::GitCommandFailed {
@@ -1187,7 +1187,7 @@ fn isolates_diff_suppress_blank_empty_and_uses_explicit_push_refspec() -> Result
     run_git(&repo.path, &["commit", "-am", "other 2"])?;
 
     run_git(&repo.path, &["checkout", "main"])?;
-    let push_res = run_sync(&repo.path, GitSyncAction::Push, false)?;
+    let push_res = run_sync(&repo.path, GitSyncAction::Push, false, None)?;
     assert_eq!(push_res.action, GitSyncActionWire::Push);
     assert_eq!(
         push_res

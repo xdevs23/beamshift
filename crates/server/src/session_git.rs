@@ -22,6 +22,7 @@ use beamshift_contracts::{
 use tracing::warn;
 
 use crate::files_api::{self, RelativeFilePathError};
+use crate::git_prompt::GitPromptExecContext;
 
 use parse::{
     NumstatEntry, build_untracked_diff_response, decode_text_or_binary, parse_numstat_z,
@@ -29,7 +30,7 @@ use parse::{
 };
 pub(crate) use process::{
     CappedGitOutput, MAX_SMALL_OUTPUT_BYTES, MAX_STATUS_BYTES, extract_concise_git_error,
-    run_git_readonly_raw, summarize_git_error_text,
+    redact_url_credentials, run_git_readonly_raw, summarize_git_error_text,
 };
 use process::{
     MAX_DIFF_BYTES, is_dubious_ownership_error, run_git_network_checked, run_git_readonly_checked,
@@ -99,6 +100,9 @@ pub enum SessionGitError {
     TimedOut {
         operation: SessionGitOperation,
         timeout: Duration,
+    },
+    Cancelled {
+        operation: SessionGitOperation,
     },
     ReadFile(io::Error),
     SpawnGit {
@@ -178,6 +182,9 @@ impl fmt::Display for SessionGitError {
                     )
                 }
             }
+            Self::Cancelled { operation } => {
+                write!(formatter, "Git {operation} was cancelled.")
+            }
             Self::ReadFile(source) => write!(formatter, "Failed to read repository file: {source}"),
             Self::SpawnGit { operation, .. } => {
                 write!(formatter, "Failed to invoke git {operation}.")
@@ -226,6 +233,7 @@ impl Error for SessionGitError {
             | Self::NotRegularFile
             | Self::OutputTooLarge { .. }
             | Self::TimedOut { .. }
+            | Self::Cancelled { .. }
             | Self::GitCommandFailed { .. } => None,
         }
     }
@@ -429,10 +437,11 @@ pub fn read_file_diff(
     }
 }
 
-pub fn run_sync(
+pub(crate) fn run_sync(
     repo_dir: &Path,
     action: GitSyncAction,
     is_primary_worktree: bool,
+    prompt_ctx: Option<&GitPromptExecContext>,
 ) -> Result<GitSyncResponse, SessionGitError> {
     let before_repo = read_repo_status(repo_dir)?;
     let Some(before) = before_repo.as_repo() else {
@@ -449,7 +458,7 @@ pub fn run_sync(
 
     let output = match action {
         GitSyncAction::Fetch => {
-            run_git_network_checked(repo_dir, SessionGitOperation::Fetch, |cmd| {
+            run_git_network_checked(repo_dir, SessionGitOperation::Fetch, prompt_ctx, |cmd| {
                 cmd.args(["fetch", "--prune"])
             })?
         }
@@ -467,7 +476,7 @@ pub fn run_sync(
                     upstream: Some(_), ..
                 } => {}
             }
-            run_git_network_checked(repo_dir, SessionGitOperation::Pull, |cmd| {
+            run_git_network_checked(repo_dir, SessionGitOperation::Pull, prompt_ctx, |cmd| {
                 cmd.args(["pull", "--ff-only"])
             })?
         }
@@ -489,7 +498,7 @@ pub fn run_sync(
                 } => name.as_str(),
             };
             let (remote, refspec) = resolve_push_target(repo_dir, branch_name)?;
-            run_git_network_checked(repo_dir, SessionGitOperation::Push, |cmd| {
+            run_git_network_checked(repo_dir, SessionGitOperation::Push, prompt_ctx, |cmd| {
                 cmd.args(["push", "--"]).arg(&remote).arg(&refspec)
             })?
         }

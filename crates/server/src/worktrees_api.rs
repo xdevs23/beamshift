@@ -870,6 +870,10 @@ pub fn map_git_repo_error(err: &GitRepoError) -> ApiError {
             );
             ApiError::gateway_timeout("git_command_timed_out", err.to_string())
         }
+        GitRepoError::Cancelled { operation } => ApiError::conflict(
+            "git_operation_cancelled",
+            format!("Git {operation} was cancelled."),
+        ),
         GitRepoError::OutputTooLarge { operation } => {
             warn!(%operation, "git command exceeded output cap");
             ApiError::conflict("git_output_too_large", err.to_string())

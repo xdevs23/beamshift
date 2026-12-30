@@ -5,12 +5,13 @@ use std::process::{Command, ExitStatus};
 use std::time::Duration;
 
 use crate::git_hardening::{
-    CapturedGitOutput, ConfigInspectTarget, GitExecLimits, HardenedGitExecError, HardeningProfile,
-    MAX_STDERR_BYTES as HARDENING_MAX_STDERR_BYTES,
+    CapturedGitOutput, ConfigInspectTarget, GitExecLimits, GitExecWait, GitOutputBounds,
+    HardenedGitExecError, HardeningProfile, MAX_STDERR_BYTES as HARDENING_MAX_STDERR_BYTES,
     NETWORK_GIT_TIMEOUT as HARDENING_NETWORK_TIMEOUT,
     OFFLINE_GIT_TIMEOUT as HARDENING_OFFLINE_TIMEOUT, is_dubious_ownership_stderr,
-    run_hardened_git_command,
+    run_hardened_git_command, run_hardened_git_command_cancellable,
 };
+use crate::git_prompt::GitPromptExecContext;
 
 use super::{SessionGitError, SessionGitOperation};
 
@@ -75,6 +76,7 @@ pub(super) fn map_hardened_error(
         HardenedGitExecError::TimedOut { timeout } => {
             SessionGitError::TimedOut { operation, timeout }
         }
+        HardenedGitExecError::Cancelled => SessionGitError::Cancelled { operation },
         HardenedGitExecError::Spawn(source) => SessionGitError::SpawnGit { operation, source },
         HardenedGitExecError::ReadOutput(source) => {
             SessionGitError::ReadGitOutput { operation, source }
@@ -183,30 +185,49 @@ pub(super) fn run_git_readonly_stdout_capped(
 pub(super) fn run_git_network_checked(
     repo_dir: &Path,
     operation: SessionGitOperation,
+    prompt_ctx: Option<&GitPromptExecContext>,
     configure: impl FnOnce(&mut Command) -> &mut Command,
 ) -> Result<CappedGitOutput, SessionGitError> {
-    let inherited_ssh = std::env::var("GIT_SSH_COMMAND").ok();
-    let ssh_command = build_batch_ssh_command(inherited_ssh.as_deref());
-    let output = run_hardened_git_command(
-        ConfigInspectTarget::WorkTreeDir(repo_dir),
-        HardeningProfile::Network {
-            allow_protocols: protocol_policy::ALLOWED_NETWORK_PROTOCOLS,
-            inherit_global_config: true,
-        },
-        &[],
-        GitExecLimits {
-            max_stdout_bytes: MAX_SYNC_OUTPUT_BYTES,
-            max_stderr_bytes: MAX_STDERR_BYTES,
-            allow_stdout_truncation: true,
-            timeout: NETWORK_GIT_TIMEOUT,
-        },
-        move |cmd| {
-            configure(
-                cmd.current_dir(repo_dir)
-                    .env("GIT_SSH_COMMAND", &ssh_command),
-            )
-        },
-    )
+    let output = if let Some(prompt_ctx) = prompt_ctx {
+        run_hardened_git_command_cancellable(
+            ConfigInspectTarget::WorkTreeDir(repo_dir),
+            HardeningProfile::Network {
+                allow_protocols: protocol_policy::ALLOWED_NETWORK_PROTOCOLS,
+                inherit_global_config: true,
+            },
+            &[("credential.interactive", "auto")],
+            GitOutputBounds {
+                max_stdout_bytes: MAX_SYNC_OUTPUT_BYTES,
+                max_stderr_bytes: MAX_STDERR_BYTES,
+                allow_stdout_truncation: true,
+            },
+            GitExecWait::Cancellable(prompt_ctx.cancel_token()),
+            move |cmd| configure(prompt_ctx.apply_to_command(cmd.current_dir(repo_dir))),
+        )
+    } else {
+        let inherited_ssh = std::env::var("GIT_SSH_COMMAND").ok();
+        let ssh_command = build_batch_ssh_command(inherited_ssh.as_deref());
+        run_hardened_git_command(
+            ConfigInspectTarget::WorkTreeDir(repo_dir),
+            HardeningProfile::Network {
+                allow_protocols: protocol_policy::ALLOWED_NETWORK_PROTOCOLS,
+                inherit_global_config: true,
+            },
+            &[],
+            GitExecLimits {
+                max_stdout_bytes: MAX_SYNC_OUTPUT_BYTES,
+                max_stderr_bytes: MAX_STDERR_BYTES,
+                allow_stdout_truncation: true,
+                timeout: NETWORK_GIT_TIMEOUT,
+            },
+            move |cmd| {
+                configure(
+                    cmd.current_dir(repo_dir)
+                        .env("GIT_SSH_COMMAND", &ssh_command),
+                )
+            },
+        )
+    }
     .map(CappedGitOutput::from)
     .map_err(|err| map_hardened_error(operation, err))?;
     if output.status.success() {

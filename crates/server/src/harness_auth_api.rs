@@ -603,12 +603,6 @@ mod tests {
             fs::create_dir_all(&project_dir)?;
             let bundle =
                 build_stub_harnesses(&dir.path, nonfree, cc_status, pi_status, install_cc_binary)?;
-            let harnesses = bundle.policy;
-            let auth_checks = bundle.cc_checks;
-            let pi_checks = bundle.pi_checks;
-            let cc_invocations = bundle.cc_invocations;
-            let fake_cc_bin = bundle.fake_cc_bin;
-
             let store = Arc::new(SqliteStore::open(&dir.path)?);
             let shutdown = CancellationToken::new();
             let opened_specs = Arc::new(StdMutex::new(Vec::<LaunchSpecWire>::new()));
@@ -617,40 +611,30 @@ mod tests {
                     .await?;
             let (bus, _defer) = ChangeHub::new();
             let bus = Arc::new(bus);
-            let guest_credentials =
-                Arc::new(GuestCredentials::start(dir.path.join("guest-creds")).await?);
-            let cred_handle = guest_credentials.handle();
-            let clipboard = Arc::new(ClipboardBroker::new(
-                String::from("http://127.0.0.1:0/clipboard"),
-                cred_handle.clone(),
-            ));
-            let signing_key = load_or_create_signing_key(&dir.path)?;
-            let mcp_auth = Arc::new(
-                McpTokenBroker::new(
-                    String::from("http://127.0.0.1:0/mcp"),
-                    signing_key,
-                    cred_handle.clone(),
-                )
-                .with_store(Arc::clone(&store)),
-            );
-            let agentd = Arc::new(AgentdBroker::new(
-                String::from("ws://127.0.0.1:0/agentd"),
-                cred_handle,
-            ));
+            let (guest_credentials, clipboard, mcp_auth, agentd) =
+                build_test_brokers(&dir.path, &store).await?;
             let stack = build_auth_manager_stack(
-                &dir.path, &store, &harnesses, &bus, &agentd, &mcp_auth, &shutdown,
+                &dir.path,
+                &store,
+                &bundle.policy,
+                &bus,
+                &agentd,
+                &mcp_auth,
+                &shutdown,
             );
-            let host_tls = Arc::new(crate::tls::TailscaleTlsState::new(
-                Arc::clone(&bus) as Arc<dyn beamshift_core::change::ChangeBus>
-            ));
+            let change_bus = Arc::clone(&bus) as Arc<dyn beamshift_core::change::ChangeBus>;
             let context = Arc::new(ServerContext {
                 data_dir: dir.path.clone(),
                 store: Arc::clone(&store),
-                harnesses,
+                harnesses: bundle.policy,
                 daemon,
                 vm_attach_lock: Arc::new(Mutex::new(())),
                 project_lifecycle_lock: Arc::new(Mutex::new(())),
                 git_sync_locks: Arc::new(SessionGitSyncLocks::default()),
+                git_prompts: Arc::new(crate::git_prompt::GitPromptBroker::new(
+                    dir.path.clone(),
+                    Arc::clone(&change_bus),
+                )),
                 host_command_conclusions: Arc::new(Mutex::new(())),
                 host_command_tasks: TaskTracker::new(),
                 scratch_cleanup: Arc::new(ScratchCleanup::new(Arc::clone(&store))),
@@ -678,7 +662,7 @@ mod tests {
                 session_sockets: Arc::new(ActiveSessionSockets::new()),
                 fonts: crate::assets::FontAssetCache::new(None),
                 favicon_cache: Arc::new(crate::favicon_api::FaviconCache::new()?),
-                host_tls,
+                host_tls: Arc::new(crate::tls::TailscaleTlsState::new(change_bus)),
                 tls_enabled: false,
                 boot_id: String::from("test-boot"),
                 handoff_notice: CancellationToken::new(),
@@ -687,11 +671,11 @@ mod tests {
             Ok(Self {
                 _dir: dir,
                 project_dir,
-                fake_cc_bin,
+                fake_cc_bin: bundle.fake_cc_bin,
                 context,
-                auth_checks,
-                pi_checks,
-                cc_invocations,
+                auth_checks: bundle.cc_checks,
+                pi_checks: bundle.pi_checks,
+                cc_invocations: bundle.cc_invocations,
                 opened_specs,
                 _mem_tx: stack.mem_tx,
                 _wake_rx: stack.wake_rx,
@@ -704,6 +688,38 @@ mod tests {
             self.daemon_task.abort();
             drop(self.daemon_task.await);
         }
+    }
+
+    type TestBrokers = (
+        Arc<GuestCredentials>,
+        Arc<ClipboardBroker>,
+        Arc<McpTokenBroker>,
+        Arc<AgentdBroker>,
+    );
+
+    async fn build_test_brokers(
+        dir: &Path,
+        store: &Arc<SqliteStore>,
+    ) -> Result<TestBrokers, Box<dyn Error>> {
+        let guest_credentials = Arc::new(GuestCredentials::start(dir.join("guest-creds")).await?);
+        let cred_handle = guest_credentials.handle();
+        let clipboard = Arc::new(ClipboardBroker::new(
+            String::from("http://127.0.0.1:0/clipboard"),
+            cred_handle.clone(),
+        ));
+        let mcp_auth = Arc::new(
+            McpTokenBroker::new(
+                String::from("http://127.0.0.1:0/mcp"),
+                load_or_create_signing_key(dir)?,
+                cred_handle.clone(),
+            )
+            .with_store(Arc::clone(store)),
+        );
+        let agentd = Arc::new(AgentdBroker::new(
+            String::from("ws://127.0.0.1:0/agentd"),
+            cred_handle,
+        ));
+        Ok((guest_credentials, clipboard, mcp_auth, agentd))
     }
 
     fn handle_recording_daemon_request(

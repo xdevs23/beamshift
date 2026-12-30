@@ -447,7 +447,8 @@ fn scope_covers(changed: &ChangeScope, project_id: Option<&ProjectId>) -> bool {
         | ChangeScope::Voice
         | ChangeScope::Access
         | ChangeScope::AccessRole(_)
-        | ChangeScope::AccessLink(_) => false,
+        | ChangeScope::AccessLink(_)
+        | ChangeScope::AuthSession(_) => false,
     }
 }
 

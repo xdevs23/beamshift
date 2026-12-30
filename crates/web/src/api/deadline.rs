@@ -17,13 +17,15 @@ const LONG_REQUEST_TIMEOUT_MS: i32 = 130_000;
 pub(super) enum RequestTimeout {
     Default,
     Long,
+    Interactive,
 }
 
 impl RequestTimeout {
-    const fn as_millis(self) -> i32 {
+    const fn as_millis(self) -> Option<i32> {
         match self {
-            Self::Default => DEFAULT_REQUEST_TIMEOUT_MS,
-            Self::Long => LONG_REQUEST_TIMEOUT_MS,
+            Self::Default => Some(DEFAULT_REQUEST_TIMEOUT_MS),
+            Self::Long => Some(LONG_REQUEST_TIMEOUT_MS),
+            Self::Interactive => None,
         }
     }
 }
@@ -53,11 +55,13 @@ impl RequestDeadline {
                 ),
             })
         });
-        deadline
-            .borrow_mut()
-            .timer
-            .arm(timeout.as_millis())
-            .map_err(|_| ClientApiError::RequestBuild)?;
+        if let Some(millis) = timeout.as_millis() {
+            deadline
+                .borrow_mut()
+                .timer
+                .arm(millis)
+                .map_err(|_| ClientApiError::RequestBuild)?;
+        }
         Ok(deadline)
     }
 

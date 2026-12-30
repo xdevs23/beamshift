@@ -135,6 +135,9 @@ pub(crate) fn map_hardened_error(
         HardenedGitExecError::TimedOut { timeout } => {
             DiffInspectError::GitTimedOut { operation, timeout }
         }
+        HardenedGitExecError::Cancelled => {
+            git_failed_err(operation, None, "Git operation was cancelled.")
+        }
         HardenedGitExecError::Spawn(source) | HardenedGitExecError::ReadOutput(source) => {
             DiffInspectError::GitIo { operation, source }
         }

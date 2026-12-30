@@ -41,6 +41,7 @@ use crate::auth::AuthenticatedSession;
 use crate::bus::ChangeHub;
 use crate::draft_storage;
 use crate::fs_browse::{self, FsBrowseError};
+use crate::git_prompt::{GitPromptExecContext, GitPromptOperation, GitPromptOwner};
 use crate::git_repos;
 use crate::harness_consent_api::ensure_entrypoint_allowed_async;
 use crate::harness_policy::{HarnessPolicy, InvalidEntrypoint};
@@ -383,17 +384,45 @@ pub async fn create_project(
             let valid_name = validate_project_name(&name)?;
             let valid_remote = git_repos::validate_remote_url(&remote_url)
                 .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
-            task::spawn_blocking(move || -> Result<ProjectRecord, ApiError> {
+            let owner = GitPromptOwner {
+                session_id: session.session.session_id,
+                role_id: session.session.role_id,
+                operation: GitPromptOperation::Clone,
+                project_id: None,
+                target: Some(crate::session_git::redact_url_credentials(&valid_remote)),
+            };
+            let prompt_guard = context
+                .git_prompts
+                .begin_operation(owner, &context.shutdown)
+                .map_err(|err| {
+                    error!(%err, "failed to prepare interactive git askpass session for clone");
+                    ApiError::internal("Failed to initialize interactive Git prompt session.")
+                })?;
+            let prompt_ctx = prompt_guard.exec_context();
+            let outcome = task::spawn_blocking(move || -> Result<ProjectRecord, ApiError> {
                 let project = create_clone_git_project_blocking(
                     &scratch_cleanup,
                     &data_dir,
                     valid_name,
                     valid_remote,
+                    Some(&prompt_ctx),
                 )?;
                 Ok(project_to_record(project))
             })
             .await
-            .map_err(|_| ApiError::internal("git project clone task failed"))??
+            .map_err(|_| ApiError::internal("git project clone task failed"))?;
+            let cancelled = prompt_guard.was_cancelled_by_user();
+            drop(prompt_guard);
+            match outcome {
+                Ok(record) => record,
+                Err(_) if cancelled => {
+                    return Err(ApiError::conflict(
+                        "git_operation_cancelled",
+                        "Git clone was cancelled.",
+                    ));
+                }
+                Err(err) => return Err(err),
+            }
         }
     };
 
@@ -442,9 +471,10 @@ fn create_clone_git_project_blocking(
     data_dir: &FsPath,
     valid_name: String,
     valid_remote: String,
+    prompt_ctx: Option<&GitPromptExecContext>,
 ) -> Result<Project, ApiError> {
     let project_id = ProjectId::new(Uuid::new_v4().to_string());
-    let bare_path = git_repos::clone_bare_repo(data_dir, &project_id, &valid_remote)
+    let bare_path = git_repos::clone_bare_repo(data_dir, &project_id, &valid_remote, prompt_ctx)
         .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
     let branch = match git_repos::read_default_branch(&bare_path) {
         Ok(branch) => branch,

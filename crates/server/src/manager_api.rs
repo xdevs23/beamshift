@@ -9405,6 +9405,10 @@ mod session_routes_tests {
         let host_tls = Arc::new(crate::tls::TailscaleTlsState::new(
             Arc::clone(&bus) as Arc<dyn beamshift_core::change::ChangeBus>
         ));
+        let git_prompts = Arc::new(crate::git_prompt::GitPromptBroker::new(
+            data_dir.to_path_buf(),
+            Arc::clone(&bus) as Arc<dyn beamshift_core::change::ChangeBus>,
+        ));
         let context = Arc::new(ServerContext {
             data_dir: data_dir.to_path_buf(),
             store: Arc::clone(&store),
@@ -9413,6 +9417,7 @@ mod session_routes_tests {
             vm_attach_lock: Arc::new(Mutex::new(())),
             project_lifecycle_lock: Arc::new(Mutex::new(())),
             git_sync_locks: Arc::new(crate::session_git::SessionGitSyncLocks::default()),
+            git_prompts,
             host_command_conclusions: Arc::new(Mutex::new(())),
             host_command_tasks: TaskTracker::new(),
             scratch_cleanup: Arc::new(ScratchCleanup::new(store)),

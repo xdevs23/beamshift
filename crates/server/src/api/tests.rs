@@ -587,6 +587,10 @@ impl StopVmRouteFixture {
         let host_tls = Arc::new(crate::tls::TailscaleTlsState::new(
             Arc::clone(&bus) as Arc<dyn beamshift_core::change::ChangeBus>
         ));
+        let git_prompts = Arc::new(crate::git_prompt::GitPromptBroker::new(
+            dir.path.clone(),
+            Arc::clone(&bus) as Arc<dyn beamshift_core::change::ChangeBus>,
+        ));
         let context = Arc::new(ServerContext {
             data_dir: dir.path.clone(),
             store: Arc::clone(&store),
@@ -595,6 +599,7 @@ impl StopVmRouteFixture {
             vm_attach_lock: Arc::new(Mutex::new(())),
             project_lifecycle_lock: Arc::new(Mutex::new(())),
             git_sync_locks: Arc::new(crate::session_git::SessionGitSyncLocks::default()),
+            git_prompts,
             host_command_conclusions: Arc::new(Mutex::new(())),
             host_command_tasks: TaskTracker::new(),
             scratch_cleanup: Arc::new(ScratchCleanup::new(Arc::clone(&store))),

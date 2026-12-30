@@ -43,6 +43,7 @@ mod draft_sync;
 mod drawer_shell;
 mod float_convert;
 mod git_panel;
+mod git_prompt_dialog;
 mod harness_auth;
 mod harness_consent;
 mod horizontal_pill_strip;
@@ -113,6 +114,7 @@ use browser::ProjectFormSheet;
 use client_state::{SessionsMode, setup_project_ui_tracking};
 use dashboard::{DashboardDeps, DashboardStage};
 use git_panel::{GitDrawer, GitPanelDeps, setup_git_panel};
+use git_prompt_dialog::{GitPromptCtx, GitPromptDialog, setup_git_prompts_loader};
 use harness_auth::{HarnessAuthCtx, HarnessAuthDialog};
 use harness_consent::{HarnessConsentCtx, HarnessUnlockDialog, setup_harness_consent_loader};
 use host_commands::{HostCommandsCtx, setup_host_commands_loader};
@@ -194,6 +196,7 @@ fn App() -> impl IntoView {
     let (manager_drafts_rev, set_manager_drafts_rev) = signal(1_u64);
     let (coding_drafts_rev, set_coding_drafts_rev) = signal(1_u64);
     let (board_drafts_rev, set_board_drafts_rev) = signal(1_u64);
+    let (git_prompts_rev, set_git_prompts_rev) = signal(1_u64);
     let (terminal_sync_rev, set_terminal_sync_rev) = signal(0_u64);
     let (server_restarting_rev, set_server_restarting_rev) = signal(0_u64);
     let (server_reconnected_rev, set_server_reconnected_rev) = signal(0_u64);
@@ -234,6 +237,7 @@ fn App() -> impl IntoView {
             manager_drafts: set_manager_drafts_rev,
             coding_drafts: set_coding_drafts_rev,
             board_drafts: set_board_drafts_rev,
+            git_prompts: set_git_prompts_rev,
             terminal_sync: set_terminal_sync_rev,
             server_restarting: set_server_restarting_rev,
             server_reconnected: set_server_reconnected_rev,
@@ -283,6 +287,8 @@ fn App() -> impl IntoView {
     setup_host_commands_loader(hostdo_rev, host_commands, access);
     let host_tls = HostTlsCtx::new();
     setup_host_tls_loader(host_tls_rev, host_tls, access);
+    let git_prompts = GitPromptCtx::new(show_toast);
+    setup_git_prompts_loader(git_prompts_rev, git_prompts, access);
 
     let _url_sync = Effect::new(move |_| url_state.get().write_replace());
     let _theme_sync = Effect::new(move |_| theme.get().persist_and_apply());
@@ -1019,6 +1025,8 @@ fn App() -> impl IntoView {
         <HarnessAuthDialog ctx=harness_auth />
 
         <SettingsModal ctx=settings />
+
+        <GitPromptDialog ctx=git_prompts />
 
         <HotbarDragGhost ctx=hotbar />
 

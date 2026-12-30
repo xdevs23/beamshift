@@ -2411,17 +2411,52 @@ fn commit_send_command(
                 input.name,
                 input.args,
             )?;
-            let batch = [
-                config_block(initial_config.clone()),
-                NewBlock::visible(BlockPayload::SlashCommand {
-                    name: input.name.to_owned(),
-                    args: input.args.to_owned(),
-                    harness: initial_config.harness.as_str().to_owned(),
-                }),
-            ];
-            let (conversation, ids) = store
-                .create_conversation_with_blocks_for_kind(project_id, input.kind, None, &batch)
-                .map_err(|err| ManagerApiError::from_store(&err))?;
+            let cmd_block = NewBlock::visible(BlockPayload::SlashCommand {
+                name: input.name.to_owned(),
+                args: input.args.to_owned(),
+                harness: initial_config.harness.as_str().to_owned(),
+            });
+            let (conversation, ids) = if input.kind == ConversationKind::Coding {
+                let conversation = store
+                    .create_conversation_for_kind(project_id, input.kind, None)
+                    .map_err(|err| ManagerApiError::from_store(&err))?;
+                let mut batch = vec![config_block(initial_config)];
+                if let Some(data_dir) = store.path().parent() {
+                    let workspace_dir =
+                        crate::manager_vm::workspace_dir_for(data_dir, conversation.id);
+                    match manager_conversation::build_coding_system_prompt_block(
+                        store,
+                        project_id,
+                        conversation.id,
+                        None,
+                        &workspace_dir,
+                    ) {
+                        Ok(Some(sys_block)) => batch.push(sys_block),
+                        Ok(None) => {}
+                        Err(err) => {
+                            cleanup_empty_conversation(store, input.kind, conversation.id);
+                            return Err(ManagerApiError::from_service(err));
+                        }
+                    }
+                }
+                batch.push(cmd_block);
+                let ids = match store.append_blocks(conversation.id, &batch) {
+                    Ok(ids) => ids,
+                    Err(err) => {
+                        cleanup_empty_conversation(store, input.kind, conversation.id);
+                        return Err(ManagerApiError::from_store(&err));
+                    }
+                };
+                (conversation, ids)
+            } else {
+                let sys_block =
+                    manager_conversation::build_manager_system_prompt_block(store, project_id)
+                        .map_err(ManagerApiError::from_service)?;
+                let batch = [config_block(initial_config), sys_block, cmd_block];
+                store
+                    .create_conversation_with_blocks_for_kind(project_id, input.kind, None, &batch)
+                    .map_err(|err| ManagerApiError::from_store(&err))?
+            };
             let command_block_id = ids.last().copied().ok_or(ManagerApiError::Storage)?;
             Ok(SendSlashCommandResponse {
                 conversation: conversation_to_dto(conversation),
@@ -2801,6 +2836,88 @@ fn commit_send_message(
     }
 }
 
+fn build_initial_system_prompt_for_send(
+    store: &SqliteStore,
+    project_id: &ProjectId,
+    conv_id: ConversationId,
+    kind: ConversationKind,
+    workspace_dir: &std::path::Path,
+) -> Result<Option<NewBlock>, ManagerApiError> {
+    if kind == ConversationKind::Coding {
+        manager_conversation::build_coding_system_prompt_block(
+            store,
+            project_id,
+            conv_id,
+            None,
+            workspace_dir,
+        )
+        .map_err(ManagerApiError::from_service)
+    } else {
+        manager_conversation::build_manager_system_prompt_block(store, project_id)
+            .map(Some)
+            .map_err(ManagerApiError::from_service)
+    }
+}
+
+fn commit_new_conversation_without_attachments(
+    store: &SqliteStore,
+    project_id: &ProjectId,
+    kind: ConversationKind,
+    workspace_dir_for: impl Fn(ConversationId) -> PathBuf,
+    cfg_block: NewBlock,
+    trimmed: &str,
+) -> Result<SendManagerMessageResponse, ManagerApiError> {
+    let user_block = NewBlock::visible(BlockPayload::Text {
+        role: Role::User,
+        content: trimmed.to_owned(),
+        queued_from: None,
+    });
+    let (conversation, ids) = if kind == ConversationKind::Coding {
+        let conversation = store
+            .create_conversation_for_kind(project_id, kind, None)
+            .map_err(|err| ManagerApiError::from_store(&err))?;
+        let workspace_dir = workspace_dir_for(conversation.id);
+        let mut batch = vec![cfg_block];
+        match build_initial_system_prompt_for_send(
+            store,
+            project_id,
+            conversation.id,
+            kind,
+            &workspace_dir,
+        ) {
+            Ok(Some(sys_block)) => batch.push(sys_block),
+            Ok(None) => {}
+            Err(err) => {
+                cleanup_empty_conversation(store, kind, conversation.id);
+                return Err(err);
+            }
+        }
+        batch.push(user_block);
+        let ids = match store.append_blocks(conversation.id, &batch) {
+            Ok(ids) => ids,
+            Err(err) => {
+                cleanup_empty_conversation(store, kind, conversation.id);
+                return Err(ManagerApiError::from_store(&err));
+            }
+        };
+        (conversation, ids)
+    } else {
+        let sys_block = manager_conversation::build_manager_system_prompt_block(store, project_id)
+            .map_err(ManagerApiError::from_service)?;
+        let batch = [cfg_block, sys_block, user_block];
+        store
+            .create_conversation_with_blocks_for_kind(project_id, kind, None, &batch)
+            .map_err(|err| ManagerApiError::from_store(&err))?
+    };
+    let block_id = ids.last().copied().ok_or(ManagerApiError::Storage)?;
+    Ok(SendManagerMessageResponse {
+        conversation_id: conversation.id.as_i64(),
+        block_id: block_id.as_i64(),
+        queued: false,
+        cleared_draft_revision: None,
+    })
+}
+
 fn commit_new_conversation_send(
     store: &SqliteStore,
     catalog: &AllowedCatalog<'_>,
@@ -2815,24 +2932,14 @@ fn commit_new_conversation_send(
     let cfg_block =
         resolve_initial_config_block(store, catalog, project_id, input.kind, input.selection)?;
     if claimed.is_empty() {
-        let batch = [
+        return commit_new_conversation_without_attachments(
+            store,
+            project_id,
+            input.kind,
+            workspace_dir_for,
             cfg_block,
-            NewBlock::visible(BlockPayload::Text {
-                role: Role::User,
-                content: trimmed.to_owned(),
-                queued_from: None,
-            }),
-        ];
-        let (conversation, ids) = store
-            .create_conversation_with_blocks_for_kind(project_id, input.kind, None, &batch)
-            .map_err(|err| ManagerApiError::from_store(&err))?;
-        let block_id = ids.last().copied().ok_or(ManagerApiError::Storage)?;
-        return Ok(SendManagerMessageResponse {
-            conversation_id: conversation.id.as_i64(),
-            block_id: block_id.as_i64(),
-            queued: false,
-            cleared_draft_revision: None,
-        });
+            trimmed,
+        );
     }
 
     let conversation = store
@@ -2846,7 +2953,24 @@ fn commit_new_conversation_send(
             return Err(ManagerApiError::from_attachment_materialize(&err));
         }
     };
+    let sys_block = match build_initial_system_prompt_for_send(
+        store,
+        project_id,
+        conversation.id,
+        input.kind,
+        &workspace_dir,
+    ) {
+        Ok(block) => block,
+        Err(err) => {
+            materialized.rollback();
+            cleanup_empty_conversation(store, input.kind, conversation.id);
+            return Err(err);
+        }
+    };
     let mut batch = vec![cfg_block];
+    if let Some(sys_block) = sys_block {
+        batch.push(sys_block);
+    }
     batch.extend(build_user_turn_blocks(trimmed, &materialized.attachments()));
     match store.append_blocks(conversation.id, &batch) {
         Ok(ids) => {
@@ -7127,10 +7251,13 @@ mod create_conversation_tests {
         let conv_id = ConversationId::new(created.id);
         let initial_blocks = fixture.store.list_blocks(conv_id)?;
         assert_eq!(created.project_id.as_deref(), Some(project_id.as_str()));
-        assert_eq!(initial_blocks.len(), 1);
+        assert_eq!(initial_blocks.len(), 2);
         assert_eq!(
             created.last_processed_block_id,
-            initial_blocks[0].id.as_i64()
+            initial_blocks[1].id.as_i64()
+        );
+        assert!(
+            crate::ledger_projection::SealedSystemPrefix::from_ledger(&initial_blocks).is_some()
         );
         assert!(blocks_to_dtos(initial_blocks.clone(), &[], &[], false).is_empty());
         let cfg = active_conversation_config(&initial_blocks);
@@ -7214,10 +7341,13 @@ mod create_conversation_tests {
 
         let conv_id = ConversationId::new(created.id);
         let initial_blocks = fixture.store.list_blocks(conv_id)?;
-        assert_eq!(initial_blocks.len(), 1);
+        assert_eq!(initial_blocks.len(), 2);
         assert_eq!(
             created.last_processed_block_id,
-            initial_blocks[0].id.as_i64()
+            initial_blocks[1].id.as_i64()
+        );
+        assert!(
+            crate::ledger_projection::SealedSystemPrefix::from_ledger(&initial_blocks).is_some()
         );
         assert!(blocks_to_dtos(initial_blocks.clone(), &[], &[], false).is_empty());
         let cfg = active_conversation_config(&initial_blocks);

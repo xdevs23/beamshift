@@ -12,7 +12,10 @@ pub(crate) use error::ManagerRunnerError;
 pub use events::SteerCommitLease;
 pub(crate) use liveness::BackgroundWorkFuture;
 pub use liveness::{BackgroundWorkController, WakeEligibility, WakeEligibilityError};
-pub(crate) use prompt::{format_subagent_notification, resolve_vm_launch_mode};
+pub(crate) use prompt::{
+    coding_system_prompt, format_subagent_notification, manager_system_prompt, resolve_project_dir,
+    resolve_project_git_dir, resolve_vm_launch_mode, scratch_system_prompt,
+};
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::error::Error;
@@ -38,8 +41,8 @@ use beamshift_core::imported_terminal_session::{
 };
 use beamshift_core::ledger::{
     Block, BlockId, BlockPayload, CasOutcome, CompactionCause, Conversation, ConversationId,
-    ConversationKind, LedgerStore, NewBlock, ObservedState, Role, StatusKind, StreamId,
-    StreamableBlockKind, StreamingDelta,
+    ConversationKind, InjectedItemKind, LedgerStore, NewBlock, ObservedState, Role,
+    SkillInjectionPhase, StatusKind, StreamId, StreamableBlockKind, StreamingDelta,
 };
 use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_core::manager_session::{
@@ -71,6 +74,10 @@ use crate::bus::{ChangeHub, push_conversation_ledger, spawn_push_conversation_le
 use crate::clock::current_unix_millis;
 use crate::harness_auth::{HarnessAuthCheckOutcome, check_harness_auth, resolve_model_provider};
 use crate::harness_policy::HarnessPolicy;
+use crate::ledger_projection::{
+    announced_injection_keys, build_model_guidance_items, build_skill_injection_items,
+    project_skill_injection_block,
+};
 use crate::manager_catalog::{
     ConversationConfig, filter_allowed_models, load_catalog_curation_data, wire_to_effort,
 };
@@ -154,8 +161,6 @@ impl ActiveTurnHandle {
 struct StartedPeerSession {
     conv_id: ConversationId,
     harness: HarnessId,
-    system_skill_ids: std::collections::BTreeSet<&'static str>,
-    turn_skill_ids: std::collections::BTreeSet<&'static str>,
 }
 
 struct StartedTurn {
@@ -2662,7 +2667,6 @@ impl ManagerRunner {
         let harness = primary.harness.clone();
         {
             let mut guard = lock_unpoison(&self.peer_sessions);
-            let preserved_skills = session::reconnect_preserved_skills(&guard, conv_id, &harness);
             guard.retain(|_, existing| existing.conv_id != conv_id);
             if guard
                 .insert(
@@ -2670,8 +2674,6 @@ impl ManagerRunner {
                     StartedPeerSession {
                         conv_id,
                         harness: harness.clone(),
-                        system_skill_ids: preserved_skills.system,
-                        turn_skill_ids: preserved_skills.turn,
                     },
                 )
                 .is_some()
@@ -3272,7 +3274,7 @@ impl ManagerRunner {
         let Some(snapshot) = self.waiting_turn_steer_snapshot(conv_id) else {
             return;
         };
-        let Some((conversation, blocks)) = self
+        let Some((conversation, mut blocks)) = self
             .run_store_op(
                 conv_id,
                 "load conversation state for waiting-turn wakeup delivery",
@@ -3294,22 +3296,16 @@ impl ManagerRunner {
         if pending.is_empty() {
             return;
         }
-        if !pending.notified_subagent_ids.is_empty() {
-            let models = self
-                .load_subagent_models(&pending.notified_subagent_ids)
-                .await;
-            let model_refs: Vec<&str> = models
-                .iter()
-                .map(beamshift_harness::CanonicalModelSlug::as_str)
-                .collect();
-            pending.prompt = crate::skill_detect::append_model_guidance_section(
-                pending.prompt,
-                model_refs.iter().copied(),
-            );
-            pending.notification_prompt = crate::skill_detect::append_model_guidance_section(
-                pending.notification_prompt,
-                model_refs,
-            );
+        if let Some(refreshed_blocks) = self
+            .persist_waiting_turn_model_guidance(
+                &conversation,
+                &blocks,
+                &pending.notified_subagent_ids,
+            )
+            .await
+        {
+            blocks = refreshed_blocks;
+            pending = collect_pending_waiting_work(&conversation, &blocks, &snapshot);
         }
 
         let mut queued_guards = Vec::with_capacity(pending.queued_record_ids.len());
@@ -3365,6 +3361,60 @@ impl ManagerRunner {
                 drop(queued_guards);
             }
         }
+    }
+
+    async fn persist_waiting_turn_model_guidance(
+        &self,
+        conversation: &Conversation,
+        blocks: &[Block],
+        notified_subagent_ids: &[beamshift_core::subagent::SubagentId],
+    ) -> Option<Vec<Block>> {
+        if notified_subagent_ids.is_empty() {
+            return None;
+        }
+        let announced = announced_injection_keys(blocks);
+        let models = self.load_subagent_models(notified_subagent_ids).await;
+        let unannounced_guidance: Vec<&beamshift_skills::ModelGuidanceEntry> =
+            beamshift_skills::resolve_guidance_for_models(
+                models
+                    .iter()
+                    .map(beamshift_harness::CanonicalModelSlug::as_str),
+            )
+            .into_iter()
+            .filter(|entry| {
+                !announced.contains(&(InjectedItemKind::ModelGuidance, entry.id.to_owned()))
+            })
+            .collect();
+        if unannounced_guidance.is_empty() {
+            return None;
+        }
+        let conv_id = conversation.id;
+        let guidance_block = NewBlock::visible(BlockPayload::SkillInjection {
+            phase: SkillInjectionPhase::ModelGuidance,
+            items: build_model_guidance_items(&unannounced_guidance),
+        });
+        let refreshed_blocks = self
+            .run_store_op(
+                conv_id,
+                "persist waiting-turn model guidance skill injection",
+                move |store| {
+                    let ids = store.append_blocks(conv_id, &[guidance_block])?;
+                    debug!(
+                        conversation_id = conv_id.as_i64(),
+                        blocks_appended = ids.len(),
+                        "persisted waiting-turn model guidance block"
+                    );
+                    store.list_blocks(conv_id)
+                },
+            )
+            .await?;
+        let scope = conversation
+            .project_id
+            .clone()
+            .map_or(ChangeScope::Scratch, ChangeScope::Project);
+        self.bus
+            .push(ChangeSignal::scoped(ChangeTopic::Ledger, scope));
+        Some(refreshed_blocks)
     }
 
     async fn commit_steered_waiting_work(
@@ -3926,10 +3976,6 @@ impl ManagerRunner {
                 lease,
                 session_id,
                 prepared.discovered_commands,
-                Some(session::RecordedPeerSkills {
-                    system: prepared.initial_skill_ids,
-                    turn: std::collections::BTreeSet::new(),
-                }),
             )
             .await;
         }
@@ -4175,7 +4221,6 @@ impl ManagerRunner {
             Ok(_) => {
                 self.commit_prepared_session(conv_id, &config, &lease, prepared)
                     .await;
-                self.clear_turn_injected_skills(conv_id);
                 let recorded = self
                     .record_context_compacted(conv_id, CompactionCause::Manual)
                     .await?;
@@ -4200,27 +4245,63 @@ impl ManagerRunner {
         }
     }
 
-    async fn append_orphan_subagent_guidance(
+    async fn reload_blocks_after_handoff_compaction(
         &self,
-        prompt: String,
-        notified_ids: &[beamshift_core::subagent::SubagentId],
-        direct_subagents: &[DirectSubagentStatus],
-    ) -> String {
-        let orphan_ids: Vec<beamshift_core::subagent::SubagentId> = notified_ids
-            .iter()
-            .copied()
-            .filter(|id| !direct_subagents.iter().any(|sub| sub.id == *id))
-            .collect();
-        if orphan_ids.is_empty() {
-            return prompt;
+        conv_id: ConversationId,
+        dispatch: &mut PreparedTurnDispatch,
+    ) -> Result<(), ManagerRunnerError> {
+        let store = Arc::clone(&self.store);
+        let blocks = task::spawn_blocking(move || store.list_blocks(conv_id))
+            .await
+            .map_err(|source| ManagerRunnerError::BlockingTask {
+                operation: "reload blocks after handoff compaction",
+                source,
+            })?
+            .map_err(|source| ManagerRunnerError::LoadBlocks { source })?;
+        dispatch.ctx.blocks = blocks;
+        if let Some(updated_trailing) = extract_trailing_user_prompt(&dispatch.ctx.blocks) {
+            dispatch.trailing_prompt = updated_trailing;
         }
-        let orphan_models = self.load_subagent_models(&orphan_ids).await;
-        crate::skill_detect::append_model_guidance_section(
-            prompt,
-            orphan_models
-                .iter()
-                .map(beamshift_harness::CanonicalModelSlug::as_str),
+        Ok(())
+    }
+
+    async fn prepare_turn_ledger_before_dispatch(
+        &self,
+        conv_id: ConversationId,
+        dispatch: &mut PreparedTurnDispatch,
+        turn_cancel: &CancellationToken,
+    ) -> Result<Vec<DirectSubagentStatus>, ManagerRunnerError> {
+        self.flush_board_notifications_before_prompt(
+            conv_id,
+            &mut dispatch.ctx,
+            &mut dispatch.trailing_prompt,
+            turn_cancel,
         )
+        .await?;
+        if dispatch.prepared.compacted_history {
+            self.reload_blocks_after_handoff_compaction(conv_id, dispatch)
+                .await?;
+        }
+        if turn_cancel.is_cancelled() {
+            self.abort_uncommitted_session(
+                conv_id,
+                dispatch.lease.peer_id,
+                dispatch.prepared.commit_session_id.is_some(),
+            );
+            return Err(ManagerRunnerError::Cancelled);
+        }
+        let direct_subagents = self.load_direct_subagents_for_prompt(conv_id).await?;
+        self.persist_turn_skill_injections(conv_id, dispatch, &direct_subagents)
+            .await?;
+        if turn_cancel.is_cancelled() {
+            self.abort_uncommitted_session(
+                conv_id,
+                dispatch.lease.peer_id,
+                dispatch.prepared.commit_session_id.is_some(),
+            );
+            return Err(ManagerRunnerError::Cancelled);
+        }
+        Ok(direct_subagents)
     }
 
     async fn dispatch_prepared_turn(
@@ -4230,38 +4311,16 @@ impl ManagerRunner {
         mut dispatch: PreparedTurnDispatch,
         turn_cancel: &CancellationToken,
     ) -> Result<Option<StartedTurn>, ManagerRunnerError> {
-        self.flush_board_notifications_before_prompt(
-            conv_id,
-            &mut dispatch.ctx,
-            &mut dispatch.trailing_prompt,
-            turn_cancel,
-        )
-        .await?;
-        if turn_cancel.is_cancelled() {
-            if dispatch.prepared.commit_session_id.is_some() {
-                self.abort_cancelled_peer_session(dispatch.lease.peer_id);
-            }
-            return Err(ManagerRunnerError::Cancelled);
-        }
-
-        let direct_subagents = self.load_direct_subagents_for_prompt(conv_id).await?;
-        let base_prompt = build_turn_prompt_for_mode(
+        let direct_subagents = self
+            .prepare_turn_ledger_before_dispatch(conv_id, &mut dispatch, turn_cancel)
+            .await?;
+        let prompt = build_turn_prompt_for_mode(
             &dispatch.ctx.blocks,
             &dispatch.trailing_prompt,
             &dispatch.prepared.seed,
             dispatch.recovery_mode,
             &direct_subagents,
         );
-        let mut prompt = self
-            .append_orphan_subagent_guidance(
-                base_prompt,
-                dispatch.trailing_prompt.notified_subagent_ids(),
-                &direct_subagents,
-            )
-            .await;
-        let newly_injected_skill_ids = self
-            .append_turn_skill_addendum(&dispatch, &mut prompt)
-            .await?;
         let turn_attachments = if should_use_resume_continuation(
             &dispatch.trailing_prompt,
             &dispatch.prepared.seed,
@@ -4312,12 +4371,11 @@ impl ManagerRunner {
                 )
             })?;
 
-        self.commit_turn_session_skills(
+        self.commit_prepared_session(
             conv_id,
-            &dispatch.config.harness,
+            &dispatch.config,
             &dispatch.lease,
             dispatch.prepared,
-            newly_injected_skill_ids,
         )
         .await;
 
@@ -4330,42 +4388,167 @@ impl ManagerRunner {
         }))
     }
 
-    async fn commit_turn_session_skills(
+    async fn resolve_unannounced_turn_skills(
         &self,
-        conv_id: ConversationId,
-        harness: &HarnessId,
-        lease: &ManagerVmLease,
-        prepared: PreparedPeerSession,
-        newly_injected_skill_ids: Vec<&'static str>,
-    ) {
-        if let Some(session_id) = prepared.commit_session_id {
-            self.record_peer_session(
-                conv_id,
-                harness,
-                lease,
-                session_id,
-                prepared.discovered_commands,
-                Some(session::RecordedPeerSkills {
-                    system: prepared.initial_skill_ids,
-                    turn: newly_injected_skill_ids.into_iter().collect(),
-                }),
-            )
-            .await;
-        } else if !newly_injected_skill_ids.is_empty() {
-            let mut guard = lock_unpoison(&self.peer_sessions);
-            if let Some(started) = guard.get_mut(&lease.peer_id) {
-                started.turn_skill_ids.extend(newly_injected_skill_ids);
+        dispatch: &PreparedTurnDispatch,
+        announced: &BTreeSet<(InjectedItemKind, String)>,
+    ) -> Result<Vec<&'static beamshift_skills::SkillEntry>, ManagerRunnerError> {
+        let resolved = match dispatch.ctx.conversation.kind {
+            ConversationKind::Coding => {
+                let Some(project_dir) = dispatch.lease.mounted_project_dir.clone() else {
+                    return Ok(Vec::new());
+                };
+                let context_text =
+                    collect_skill_context_text(&dispatch.ctx.blocks, &dispatch.trailing_prompt);
+                let store = Arc::clone(&self.store);
+                let project_id = dispatch.ctx.conversation.project_id.clone();
+                let conv_id = dispatch.ctx.conversation.id;
+                task::spawn_blocking(move || {
+                    crate::skill_detect::resolve_coding_skills_sync(
+                        &project_dir,
+                        Some(&store),
+                        project_id.as_ref(),
+                        Some(conv_id),
+                        &context_text,
+                    )
+                })
+                .await
+                .map_err(|source| ManagerRunnerError::BlockingTask {
+                    operation: "resolve coding skills",
+                    source,
+                })?
             }
-        }
+            ConversationKind::Scratch => beamshift_skills::resolve_skills(
+                &beamshift_skills::SkillResolutionRequest::for_role(
+                    beamshift_skills::SkillRole::Scratch,
+                ),
+            ),
+            ConversationKind::Manager | ConversationKind::Subagent => {
+                beamshift_skills::resolve_skills(
+                    &beamshift_skills::SkillResolutionRequest::for_role(
+                        beamshift_skills::SkillRole::ProjectManager,
+                    ),
+                )
+            }
+        };
+        Ok(resolved
+            .active
+            .into_iter()
+            .filter(|skill| !announced.contains(&(InjectedItemKind::Skill, skill.id.to_owned())))
+            .collect())
     }
 
-    pub(super) fn clear_turn_injected_skills(&self, conv_id: ConversationId) {
-        let mut guard = lock_unpoison(&self.peer_sessions);
-        for started in guard.values_mut() {
-            if started.conv_id == conv_id {
-                started.turn_skill_ids.clear();
+    async fn resolve_unannounced_subagent_guidance(
+        &self,
+        notified_ids: &[beamshift_core::subagent::SubagentId],
+        direct_subagents: &[DirectSubagentStatus],
+        announced: &BTreeSet<(InjectedItemKind, String)>,
+    ) -> Vec<&'static beamshift_skills::ModelGuidanceEntry> {
+        if notified_ids.is_empty() {
+            return Vec::new();
+        }
+        let mut models = Vec::new();
+        let mut orphan_ids = Vec::new();
+        for &id in notified_ids {
+            if let Some(sub) = direct_subagents.iter().find(|sub| sub.id == id) {
+                if sub.status != beamshift_core::subagent::SubagentStatus::Running {
+                    models.push(sub.model.clone());
+                }
+            } else {
+                orphan_ids.push(id);
             }
         }
+        if !orphan_ids.is_empty() {
+            models.extend(self.load_subagent_models(&orphan_ids).await);
+        }
+        beamshift_skills::resolve_guidance_for_models(
+            models
+                .iter()
+                .map(beamshift_harness::CanonicalModelSlug::as_str),
+        )
+        .into_iter()
+        .filter(|entry| {
+            !announced.contains(&(InjectedItemKind::ModelGuidance, entry.id.to_owned()))
+        })
+        .collect()
+    }
+
+    async fn persist_turn_skill_injections(
+        &self,
+        conv_id: ConversationId,
+        dispatch: &mut PreparedTurnDispatch,
+        direct_subagents: &[DirectSubagentStatus],
+    ) -> Result<(), ManagerRunnerError> {
+        let announced = announced_injection_keys(&dispatch.ctx.blocks);
+        let has_announced_skill = announced
+            .iter()
+            .any(|(kind, _)| *kind == InjectedItemKind::Skill);
+        let unannounced_skills = self
+            .resolve_unannounced_turn_skills(dispatch, &announced)
+            .await?;
+        let unannounced_guidance = self
+            .resolve_unannounced_subagent_guidance(
+                dispatch.trailing_prompt.notified_subagent_ids(),
+                direct_subagents,
+                &announced,
+            )
+            .await;
+
+        let mut new_blocks = Vec::new();
+        if !unannounced_skills.is_empty() {
+            let phase = if has_announced_skill {
+                SkillInjectionPhase::TurnAddendum
+            } else {
+                SkillInjectionPhase::SessionStart
+            };
+            new_blocks.push(NewBlock::visible(BlockPayload::SkillInjection {
+                phase,
+                items: build_skill_injection_items(&unannounced_skills),
+            }));
+        }
+        if !unannounced_guidance.is_empty() {
+            new_blocks.push(NewBlock::visible(BlockPayload::SkillInjection {
+                phase: SkillInjectionPhase::ModelGuidance,
+                items: build_model_guidance_items(&unannounced_guidance),
+            }));
+        }
+        if new_blocks.is_empty() {
+            return Ok(());
+        }
+
+        let store = Arc::clone(&self.store);
+        let reloaded_blocks = task::spawn_blocking(move || {
+            let ids = store
+                .append_blocks(conv_id, &new_blocks)
+                .map_err(|source| ManagerRunnerError::AppendBlocks { source })?;
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                blocks_appended = ids.len(),
+                "persisted skill injection blocks before turn dispatch"
+            );
+            store
+                .list_blocks(conv_id)
+                .map_err(|source| ManagerRunnerError::LoadBlocks { source })
+        })
+        .await
+        .map_err(|source| ManagerRunnerError::BlockingTask {
+            operation: "persist turn skill injections",
+            source,
+        })??;
+
+        dispatch.ctx.blocks = reloaded_blocks;
+        if let Some(updated_trailing) = extract_trailing_user_prompt(&dispatch.ctx.blocks) {
+            dispatch.trailing_prompt = updated_trailing;
+        }
+        let scope = dispatch
+            .ctx
+            .conversation
+            .project_id
+            .clone()
+            .map_or(ChangeScope::Scratch, ChangeScope::Project);
+        self.bus
+            .push(ChangeSignal::scoped(ChangeTopic::Ledger, scope));
+        Ok(())
     }
 
     async fn load_subagent_models(
@@ -4405,64 +4588,6 @@ impl ManagerRunner {
                 Vec::new()
             }
         }
-    }
-
-    async fn append_turn_skill_addendum(
-        &self,
-        dispatch: &PreparedTurnDispatch,
-        prompt: &mut String,
-    ) -> Result<Vec<&'static str>, ManagerRunnerError> {
-        if dispatch.ctx.conversation.kind != ConversationKind::Coding
-            || !dispatch.prepared.initial_skill_ids.is_empty()
-        {
-            return Ok(Vec::new());
-        }
-        let Some(project_dir) = dispatch.lease.mounted_project_dir.clone() else {
-            return Ok(Vec::new());
-        };
-        let already_injected: std::collections::BTreeSet<&'static str> = {
-            let guard = lock_unpoison(&self.peer_sessions);
-            guard
-                .get(&dispatch.lease.peer_id)
-                .map(|started| {
-                    started
-                        .system_skill_ids
-                        .iter()
-                        .chain(started.turn_skill_ids.iter())
-                        .copied()
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let store = Arc::clone(&self.store);
-        let project_id = dispatch.ctx.conversation.project_id.clone();
-        let conv_id = dispatch.ctx.conversation.id;
-        let turn_text = dispatch.trailing_prompt.latest_prompt().to_owned();
-        let resolved = tokio::task::spawn_blocking(move || {
-            crate::skill_detect::resolve_coding_skills_sync(
-                &project_dir,
-                Some(&store),
-                project_id.as_ref(),
-                Some(conv_id),
-                &turn_text,
-            )
-        })
-        .await
-        .map_err(|source| ManagerRunnerError::BlockingTask {
-            operation: "re-evaluate turn skills",
-            source,
-        })?;
-        let newly_matched: Vec<&'static beamshift_skills::SkillEntry> = resolved
-            .active
-            .into_iter()
-            .filter(|skill| !already_injected.contains(skill.id))
-            .collect();
-        if newly_matched.is_empty() {
-            return Ok(Vec::new());
-        }
-        let addendum = beamshift_skills::render_turn_skills_addendum(&newly_matched);
-        *prompt = crate::skill_detect::append_markdown_block(std::mem::take(prompt), &addendum);
-        Ok(newly_matched.into_iter().map(|skill| skill.id).collect())
     }
 
     async fn bind_turn_peer_and_vm(
@@ -5321,6 +5446,49 @@ impl PendingWaitingWork {
     }
 }
 
+fn collect_skill_context_text(blocks: &[Block], trailing: &TrailingUserPrompt) -> String {
+    let start_idx = blocks
+        .iter()
+        .rposition(|block| {
+            matches!(
+                block.payload,
+                BlockPayload::Status {
+                    kind: StatusKind::Compacted { .. }
+                }
+            )
+        })
+        .map_or(0, |idx| idx + 1);
+    let has_assistant_reply = blocks[start_idx..].iter().any(|block| {
+        matches!(
+            block.payload,
+            BlockPayload::Text {
+                role: Role::Assistant,
+                ..
+            }
+        )
+    });
+    if has_assistant_reply {
+        return trailing.trigger_text().to_owned();
+    }
+    let window_text = blocks[start_idx..]
+        .iter()
+        .filter_map(|block| match &block.payload {
+            BlockPayload::Text {
+                role: Role::User,
+                content,
+                ..
+            } if !content.trim().is_empty() => Some(content.trim().to_owned()),
+            other => format_autonomous_notification(other),
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if window_text.is_empty() {
+        trailing.trigger_text().to_owned()
+    } else {
+        window_text
+    }
+}
+
 fn collect_pending_waiting_work(
     conversation: &Conversation,
     blocks: &[Block],
@@ -5362,6 +5530,16 @@ fn collect_pending_waiting_work(
                     None => block.id,
                 });
                 notification_items.push((block.id, formatted));
+            } else if let BlockPayload::SkillInjection { phase, items } = &block.payload {
+                let rendered = project_skill_injection_block(*phase, items);
+                let trimmed = rendered.trim();
+                if !trimmed.is_empty() {
+                    max_notification_block_id = Some(match max_notification_block_id {
+                        Some(existing) => existing.max(block.id),
+                        None => block.id,
+                    });
+                    notification_items.push((block.id, trimmed.to_owned()));
+                }
             }
         }
     }
@@ -6084,8 +6262,6 @@ mod tests {
                         StartedPeerSession {
                             conv_id: conv.id,
                             harness: HarnessId::parse("pi")?,
-                            system_skill_ids: std::collections::BTreeSet::new(),
-                            turn_skill_ids: std::collections::BTreeSet::new(),
                         },
                     )
                     .is_none()
@@ -6554,7 +6730,7 @@ mod tests {
             seed: SessionSeed::PriorTranscript,
             commit_session_id: Some(HarnessSessionId::new("fresh-sid")),
             discovered_commands: Some((Vec::new(), start_rev)),
-            initial_skill_ids: std::collections::BTreeSet::new(),
+            compacted_history: false,
         };
         let turn_id = TurnId::new("turn-unseeded");
         let cancel = CancellationToken::new();
@@ -7304,6 +7480,567 @@ mod tests {
         assert!(lock_unpoison(&fixture.runner.pending_wakes).contains(&conv.id));
 
         drop(done_tx);
+        fixture.finish().await;
+        Ok(())
+    }
+
+    fn seed_test_subagent(
+        store: &beamshift_store::SqliteStore,
+        parent_conversation_id: ConversationId,
+        project_id: &beamshift_core::project::ProjectId,
+        harness: &HarnessId,
+        role: &str,
+        model: &str,
+        complete: bool,
+    ) -> Result<beamshift_core::subagent::SubagentRun, RunnerTestError> {
+        use beamshift_core::ledger::ReasoningEffort;
+        use beamshift_core::subagent::{NewSubagentRun, SubagentStatus, SubagentStore};
+
+        let run = store.create_subagent(&NewSubagentRun {
+            parent_conversation_id,
+            parent_subagent_id: None,
+            project_id: project_id.clone(),
+            role: role.to_owned(),
+            task_prompt: format!("task for {role}"),
+            workspace_subdir: format!("sub-{role}"),
+            harness: harness.clone(),
+            model: model.to_owned(),
+            reasoning_effort: ReasoningEffort::Medium,
+            depth: 1,
+        })?;
+        if complete {
+            let done = store.complete_subagent(run.id, "done", "full result")?;
+            assert_eq!(done.status, SubagentStatus::Completed);
+            Ok(done)
+        } else {
+            Ok(run)
+        }
+    }
+
+    async fn load_coding_test_dispatch(
+        fixture: &RunnerDeleteFixture,
+        conv_id: ConversationId,
+        repo_root: &std::path::Path,
+        harness: &HarnessId,
+    ) -> Result<super::PreparedTurnDispatch, RunnerTestError> {
+        use beamshift_contracts::ReasoningEffortLevel;
+
+        use super::prompt::{ResolvedTurnConfig, SessionSeed, extract_trailing_user_prompt};
+        use super::session::PreparedPeerSession;
+        use crate::manager_vm::ManagerVmLease;
+
+        let ctx = fixture
+            .runner
+            .load_turn_context(conv_id)
+            .await?
+            .ok_or(RunnerTestError::MissingTurnContext)?;
+        let trailing_prompt = extract_trailing_user_prompt(&ctx.blocks)
+            .ok_or(RunnerTestError::MissingTrailingPrompt)?;
+        Ok(super::PreparedTurnDispatch {
+            ctx,
+            trailing_prompt,
+            config: ResolvedTurnConfig {
+                harness: harness.clone(),
+                model: String::from("pi-default"),
+                effort: ReasoningEffortLevel::Medium,
+            },
+            lease: ManagerVmLease {
+                peer_id: uuid::Uuid::new_v4(),
+                vm_id: None,
+                workspace_dir: fixture.pool.workspace_dir(conv_id),
+                session_dir: fixture.temp_dir.path.join("sess"),
+                mounted_git_dir: None,
+                mounted_project_dir: Some(repo_root.to_path_buf()),
+                scratch_dir_recreated: false,
+            },
+            prepared: PreparedPeerSession {
+                seed: SessionSeed::ContinueNative,
+                commit_session_id: None,
+                discovered_commands: None,
+                compacted_history: false,
+            },
+            recovery_mode: None,
+        })
+    }
+
+    async fn setup_coding_skill_fixture(
+        prefix: &str,
+    ) -> Result<
+        (
+            RunnerDeleteFixture,
+            HarnessId,
+            beamshift_core::project::ProjectId,
+            std::path::PathBuf,
+            beamshift_core::ledger::Conversation,
+        ),
+        RunnerTestError,
+    > {
+        use beamshift_core::ledger::{ConversationKind, ReasoningEffort};
+        use beamshift_core::manager_catalog::{
+            CatalogModel, CatalogWriteGate, ManagerCatalogStore,
+        };
+        use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+
+        use crate::manager_conversation::{SelectionOverride, commit_create_conversation_for_kind};
+
+        let fixture = RunnerDeleteFixture::new(prefix).await?;
+        let pi = HarnessId::parse("pi")?;
+        assert!(fixture.store.replace_harness_models_if_allowed(
+            &pi,
+            CatalogWriteGate::Unconditional,
+            &[CatalogModel {
+                harness: pi.clone(),
+                id: String::from("pi-default"),
+                name: String::from("Pi Default"),
+                provider: None,
+                context: None,
+                default_effort: ReasoningEffort::Medium,
+                supported_efforts: vec![ReasoningEffort::Medium],
+            }],
+        )?);
+        let project_id = ProjectId::new("proj-skill-ledger");
+        let repo_root = fixture.temp_dir.path.join("repo");
+        std::fs::create_dir_all(repo_root.join("src"))?;
+        std::fs::write(repo_root.join("src/main.rs"), "fn main() {}\n")?;
+        let project = fixture.store.create_project(&NewProject {
+            id: project_id.clone(),
+            name: String::from("Skill Ledger"),
+            root_path: repo_root.to_string_lossy().into_owned(),
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+        })?;
+        assert_eq!(project.id, project_id);
+        let conv = commit_create_conversation_for_kind(
+            &fixture.store,
+            &fixture.runner.harnesses,
+            &project_id,
+            ConversationKind::Coding,
+            None,
+            &SelectionOverride {
+                harness: None,
+                model: None,
+                reasoning_effort: None,
+            },
+        )
+        .map_err(|err| std::io::Error::other(err.to_string()))?;
+        Ok((fixture, pi, project_id, repo_root, conv))
+    }
+
+    fn subagent_notif_block(
+        run: &beamshift_core::subagent::SubagentRun,
+        summary: &str,
+        notified_at: i64,
+    ) -> beamshift_core::ledger::NewBlock {
+        use beamshift_core::ledger::{BlockPayload, NewBlock};
+
+        NewBlock::visible(BlockPayload::SubagentNotification {
+            subagent_id: Some(run.id),
+            role: run.role.clone(),
+            status: run.status,
+            summary: summary.to_owned(),
+            notified_at,
+        })
+    }
+
+    fn assert_last_skill_injection(
+        blocks: &[beamshift_core::ledger::Block],
+        expected_phase: beamshift_core::ledger::SkillInjectionPhase,
+        required_ids: &[&str],
+        forbidden_ids: &[&str],
+    ) -> Result<(), RunnerTestError> {
+        use beamshift_core::ledger::BlockPayload;
+
+        match &blocks
+            .last()
+            .ok_or(RunnerTestError::MissingTurnContext)?
+            .payload
+        {
+            BlockPayload::SkillInjection { phase, items } => {
+                assert_eq!(*phase, expected_phase);
+                for id in required_ids {
+                    assert!(items.iter().any(|item| item.id == *id));
+                }
+                for id in forbidden_ids {
+                    assert!(!items.iter().any(|item| item.id == *id));
+                }
+                Ok(())
+            }
+            _ => Err(RunnerTestError::MissingTrailingPrompt),
+        }
+    }
+
+    async fn persist_coding_turn_injections(
+        fixture: &RunnerDeleteFixture,
+        conv_id: ConversationId,
+        repo_root: &std::path::Path,
+        pi: &HarnessId,
+    ) -> Result<super::PreparedTurnDispatch, RunnerTestError> {
+        let mut dispatch = load_coding_test_dispatch(fixture, conv_id, repo_root, pi).await?;
+        let direct = fixture
+            .runner
+            .load_direct_subagents_for_prompt(conv_id)
+            .await?;
+        fixture
+            .runner
+            .persist_turn_skill_injections(conv_id, &mut dispatch, &direct)
+            .await?;
+        Ok(dispatch)
+    }
+
+    fn text_block(
+        role: beamshift_core::ledger::Role,
+        content: &str,
+    ) -> beamshift_core::ledger::NewBlock {
+        use beamshift_core::ledger::{BlockPayload, NewBlock};
+
+        NewBlock::visible(BlockPayload::Text {
+            role,
+            content: content.to_owned(),
+            queued_from: None,
+        })
+    }
+
+    fn append_mixed_subagent_turn_blocks(
+        store: &beamshift_store::SqliteStore,
+        conv_id: ConversationId,
+        project_id: &beamshift_core::project::ProjectId,
+        pi: &HarnessId,
+    ) -> Result<(), RunnerTestError> {
+        use beamshift_core::ledger::{LedgerStore, Role};
+
+        let other_conv = store.create_conversation(project_id)?;
+        let direct_done = seed_test_subagent(
+            store,
+            conv_id,
+            project_id,
+            pi,
+            "implementer",
+            "claude-opus-5-6",
+            true,
+        )?;
+        let orphan_done = seed_test_subagent(
+            store,
+            other_conv.id,
+            project_id,
+            pi,
+            "researcher",
+            "gemini-4-argon",
+            true,
+        )?;
+        let direct_running = seed_test_subagent(
+            store,
+            conv_id,
+            project_id,
+            pi,
+            "auditor",
+            "gemini-4-carbon",
+            false,
+        )?;
+        let ids = store.append_blocks(
+            conv_id,
+            &[
+                text_block(Role::User, "Fix the Rust parser"),
+                subagent_notif_block(&direct_done, "done", 1_700_000_000_000),
+                subagent_notif_block(&orphan_done, "researched", 1_700_000_000_001),
+                beamshift_core::ledger::NewBlock::visible(
+                    beamshift_core::ledger::BlockPayload::SubagentNotification {
+                        subagent_id: Some(direct_running.id),
+                        role: direct_running.role.clone(),
+                        status: beamshift_core::subagent::SubagentStatus::Completed,
+                        summary: String::from("stale"),
+                        notified_at: 1_700_000_000_002,
+                    },
+                ),
+            ],
+        )?;
+        assert_eq!(ids.len(), 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn turn_skill_and_model_guidance_injection_persists_and_is_crash_idempotent()
+    -> Result<(), RunnerTestError> {
+        use beamshift_core::ledger::{
+            BlockPayload, InjectedItemKind, LedgerStore, SkillInjectionPhase,
+        };
+
+        use super::prompt::{
+            SessionSeed, build_turn_prompt_for_mode, extract_trailing_user_prompt,
+        };
+        use crate::ledger_projection::{SealedSystemPrefix, announced_injection_keys};
+
+        let (fixture, pi, project_id, repo_root, conv) =
+            setup_coding_skill_fixture("beamshift-runner-skill-crash").await?;
+        append_mixed_subagent_turn_blocks(&fixture.store, conv.id, &project_id, &pi)?;
+
+        let mut dispatch =
+            persist_coding_turn_injections(&fixture, conv.id, &repo_root, &pi).await?;
+        let prefix = SealedSystemPrefix::from_ledger(&dispatch.ctx.blocks)
+            .ok_or(RunnerTestError::MissingTurnContext)?;
+        assert!(!prefix.as_str().contains("# Beamshift Engineering Guidance"));
+
+        let blocks = fixture.store.list_blocks(conv.id)?;
+        let phases: Vec<SkillInjectionPhase> = blocks
+            .iter()
+            .filter_map(|block| match block.payload {
+                BlockPayload::SkillInjection { phase, .. } => Some(phase),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            phases,
+            vec![
+                SkillInjectionPhase::SessionStart,
+                SkillInjectionPhase::ModelGuidance
+            ]
+        );
+        let announced = announced_injection_keys(&blocks);
+        assert!(announced.contains(&(InjectedItemKind::Skill, String::from("writing-rust"))));
+        assert!(
+            announced.contains(&(InjectedItemKind::ModelGuidance, String::from("claude-opus")))
+        );
+        assert!(announced.contains(&(
+            InjectedItemKind::ModelGuidance,
+            String::from("gemini-argon")
+        )));
+        assert!(!announced.contains(&(
+            InjectedItemKind::ModelGuidance,
+            String::from("gemini-carbon")
+        )));
+
+        let direct = fixture
+            .runner
+            .load_direct_subagents_for_prompt(conv.id)
+            .await?;
+        let prompt = build_turn_prompt_for_mode(
+            &dispatch.ctx.blocks,
+            &dispatch.trailing_prompt,
+            &SessionSeed::ContinueNative,
+            None,
+            &direct,
+        );
+        assert!(prompt.contains("(writing-rust)") && prompt.contains("## claude-opus"));
+        assert!(prompt.contains("## gemini-argon") && !prompt.contains("## gemini-carbon"));
+
+        fixture
+            .runner
+            .persist_turn_skill_injections(conv.id, &mut dispatch, &direct)
+            .await?;
+        let after_retry = fixture.store.list_blocks(conv.id)?;
+        assert_eq!(after_retry.len(), blocks.len());
+        let retry_trailing = extract_trailing_user_prompt(&after_retry)
+            .ok_or(RunnerTestError::MissingTrailingPrompt)?;
+        let retry_prompt = build_turn_prompt_for_mode(
+            &after_retry,
+            &retry_trailing,
+            &SessionSeed::ContinueNative,
+            None,
+            &direct,
+        );
+        assert!(retry_prompt.contains("(writing-rust)"));
+        assert!(retry_prompt.contains("## claude-opus"));
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn turn_skill_injection_appends_turn_addendum_and_reannounces_after_compaction()
+    -> Result<(), RunnerTestError> {
+        use beamshift_core::ledger::{
+            BlockPayload, CompactionCause, LedgerStore, NewBlock, Role, SkillInjectionPhase,
+            StatusKind,
+        };
+
+        use super::prompt::{SessionSeed, build_turn_prompt_for_mode};
+
+        let (fixture, pi, _project_id, repo_root, conv) =
+            setup_coding_skill_fixture("beamshift-runner-skill-compact").await?;
+        assert_eq!(
+            fixture
+                .store
+                .append_blocks(conv.id, &[text_block(Role::User, "Write Rust")])?
+                .len(),
+            1
+        );
+        let dispatch1 = persist_coding_turn_injections(&fixture, conv.id, &repo_root, &pi).await?;
+        assert!(!dispatch1.ctx.blocks.is_empty());
+
+        std::fs::write(
+            repo_root.join("src/helper.py"),
+            "def ok() -> int:\n    return 1\n",
+        )?;
+        assert_eq!(
+            fixture
+                .store
+                .append_blocks(
+                    conv.id,
+                    &[
+                        text_block(Role::Assistant, "Turn 1 complete."),
+                        text_block(Role::User, "Now update the Python helper"),
+                    ],
+                )?
+                .len(),
+            2
+        );
+        let dispatch2 = persist_coding_turn_injections(&fixture, conv.id, &repo_root, &pi).await?;
+        assert_last_skill_injection(
+            &fixture.store.list_blocks(conv.id)?,
+            SkillInjectionPhase::TurnAddendum,
+            &["writing-python"],
+            &["writing-rust"],
+        )?;
+        let native2 = build_turn_prompt_for_mode(
+            &dispatch2.ctx.blocks,
+            &dispatch2.trailing_prompt,
+            &SessionSeed::ContinueNative,
+            None,
+            &[],
+        );
+        assert!(native2.contains("# Additional Active Beamshift Guidance"));
+        assert!(native2.contains("(writing-python)") && !native2.contains("(writing-rust)"));
+        let transcript2 = build_turn_prompt_for_mode(
+            &dispatch2.ctx.blocks,
+            &dispatch2.trailing_prompt,
+            &SessionSeed::PriorTranscript,
+            None,
+            &[],
+        );
+        assert!(transcript2.contains("(writing-rust)") && transcript2.contains("(writing-python)"));
+
+        assert_eq!(
+            fixture
+                .store
+                .append_blocks(
+                    conv.id,
+                    &[
+                        text_block(Role::Assistant, "Turn 2 complete."),
+                        NewBlock::visible(BlockPayload::Status {
+                            kind: StatusKind::Compacted {
+                                cause: CompactionCause::Automatic
+                            },
+                        }),
+                        text_block(Role::User, "Continue after compaction"),
+                    ],
+                )?
+                .len(),
+            3
+        );
+        let dispatch3 = persist_coding_turn_injections(&fixture, conv.id, &repo_root, &pi).await?;
+        assert!(!dispatch3.ctx.blocks.is_empty());
+        assert_last_skill_injection(
+            &fixture.store.list_blocks(conv.id)?,
+            SkillInjectionPhase::SessionStart,
+            &["writing-rust", "writing-python"],
+            &[],
+        )?;
+
+        fixture.finish().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn waiting_turn_steer_persists_model_guidance_first_and_projects_from_ledger()
+    -> Result<(), RunnerTestError> {
+        use std::collections::HashSet;
+
+        use beamshift_core::ledger::{
+            BlockPayload, LedgerStore, NewBlock, Role, SkillInjectionPhase,
+        };
+
+        let (fixture, pi, project_id, _repo_root, conv) =
+            setup_coding_skill_fixture("beamshift-runner-wait-guidance").await?;
+        let initial_ids = fixture.store.append_blocks(
+            conv.id,
+            &[
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("spawn worker"),
+                    queued_from: None,
+                }),
+                NewBlock::visible(BlockPayload::Text {
+                    role: Role::Assistant,
+                    content: String::from("waiting for worker"),
+                    queued_from: None,
+                }),
+            ],
+        )?;
+        let turn_start_id = initial_ids[1];
+        let worker = seed_test_subagent(
+            &fixture.store,
+            conv.id,
+            &project_id,
+            &pi,
+            "worker",
+            "claude-opus-5-6",
+            true,
+        )?;
+        let notif_ids = fixture.store.append_blocks(
+            conv.id,
+            &[subagent_notif_block(
+                &worker,
+                "worker done",
+                1_700_000_000_000,
+            )],
+        )?;
+        let notif_block_id = notif_ids[0];
+
+        let snapshot = super::WaitingTurnSnapshot {
+            turn_id: TurnId::new("turn-wait-guidance"),
+            active_config: None,
+            turn_start_block_id: Some(turn_start_id),
+            dispatched_notification_through_block_id: Some(turn_start_id),
+            steered_queued_record_ids: HashSet::new(),
+        };
+        let blocks = fixture.store.list_blocks(conv.id)?;
+        let initial_pending = super::collect_pending_waiting_work(&conv, &blocks, &snapshot);
+        assert_eq!(initial_pending.notified_subagent_ids, vec![worker.id]);
+        assert!(!initial_pending.prompt.contains("# Model Guidance"));
+
+        let refreshed_blocks = fixture
+            .runner
+            .persist_waiting_turn_model_guidance(
+                &conv,
+                &blocks,
+                &initial_pending.notified_subagent_ids,
+            )
+            .await
+            .ok_or(RunnerTestError::MissingTurnContext)?;
+        let guidance_block = refreshed_blocks
+            .last()
+            .ok_or(RunnerTestError::MissingTurnContext)?;
+        assert!(matches!(
+            guidance_block.payload,
+            BlockPayload::SkillInjection {
+                phase: SkillInjectionPhase::ModelGuidance,
+                ..
+            }
+        ));
+        assert!(guidance_block.id > notif_block_id);
+
+        let projected = super::collect_pending_waiting_work(&conv, &refreshed_blocks, &snapshot);
+        assert_eq!(projected.max_notification_block_id, Some(guidance_block.id));
+        assert!(projected.prompt.contains("worker done"));
+        assert!(projected.prompt.contains("# Model Guidance"));
+        assert!(projected.prompt.contains("## claude-opus"));
+        assert!(projected.notification_prompt.contains("## claude-opus"));
+
+        assert!(
+            fixture
+                .runner
+                .persist_waiting_turn_model_guidance(
+                    &conv,
+                    &refreshed_blocks,
+                    &projected.notified_subagent_ids,
+                )
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            fixture.store.list_blocks(conv.id)?.len(),
+            refreshed_blocks.len()
+        );
+
         fixture.finish().await;
         Ok(())
     }

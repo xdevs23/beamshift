@@ -766,13 +766,11 @@ impl ManagerRunner {
                     target.lease,
                     HarnessSessionId::new(session_id),
                     None,
-                    None,
                 )
                 .await;
                 false
             }
             HarnessTurnEvent::ContextCompacted { reason } => {
-                self.clear_turn_injected_skills(conv_id);
                 match self
                     .record_context_compacted_with_cursor(
                         conv_id,

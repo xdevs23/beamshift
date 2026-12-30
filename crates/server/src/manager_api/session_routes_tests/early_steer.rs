@@ -79,7 +79,9 @@ impl StartingTurn {
         };
         let started = turn.send("initial question", "queue", &[]).await?;
         assert!(!started.queued);
-        assert_eq!(turn.await_run_turn().await?, "initial question");
+        let initial_prompt = turn.await_run_turn().await?;
+        assert!(initial_prompt.starts_with("initial question"));
+        assert!(initial_prompt.contains("# Beamshift Engineering Guidance"));
         assert_eq!(turn.steer_state(), ActiveSteerState::Starting);
         Ok(turn)
     }

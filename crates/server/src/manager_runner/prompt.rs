@@ -112,6 +112,7 @@ impl DirectSubagentStatus {
 pub(super) struct TrailingUserPrompt {
     split_idx: usize,
     latest_prompt: String,
+    trigger_text: String,
     post_failure_prompt: String,
     attachments: Vec<StoredAttachment>,
     focus: TrailingTriggerFocus,
@@ -122,8 +123,8 @@ pub(super) struct TrailingUserPrompt {
 }
 
 impl TrailingUserPrompt {
-    pub(super) fn latest_prompt(&self) -> &str {
-        &self.latest_prompt
+    pub(super) fn trigger_text(&self) -> &str {
+        &self.trigger_text
     }
 
     pub(super) fn notified_subagent_ids(&self) -> &[SubagentId] {
@@ -484,7 +485,7 @@ fn predefined_subagent_role_list() -> String {
     )
 }
 
-pub(super) fn coding_system_prompt(project_dir: &str, attachments_dir: &str) -> String {
+pub(crate) fn coding_system_prompt(project_dir: &str, attachments_dir: &str) -> String {
     let subagent_tools = subagent_tool_list();
     let predefined_roles = predefined_subagent_role_list();
     let reviewer_role = beamshift_skills::SkillRole::Reviewer.as_str();
@@ -494,13 +495,13 @@ pub(super) fn coding_system_prompt(project_dir: &str, attachments_dir: &str) -> 
     )
 }
 
-pub(super) fn scratch_system_prompt(scratch_dir: &str, attachments_dir: &str) -> String {
+pub(crate) fn scratch_system_prompt(scratch_dir: &str, attachments_dir: &str) -> String {
     format!(
         "You are running inside an ephemeral scratch session without an attached project or board. Your temporary read-write working directory is `{scratch_dir}`; its contents are discarded when this VM stops. User-uploaded attachments for this session are stored in `{attachments_dir}`."
     )
 }
 
-pub(super) fn manager_system_prompt(has_git_repo: bool, has_project_dir: bool) -> String {
+pub(crate) fn manager_system_prompt(has_git_repo: bool, has_project_dir: bool) -> String {
     let subagent_tools = subagent_tool_list();
     let predefined_roles = predefined_subagent_role_list();
     let reviewer_role = beamshift_skills::SkillRole::Reviewer.as_str();
@@ -644,6 +645,7 @@ pub(super) fn extract_trailing_user_prompt(blocks: &[Block]) -> Option<TrailingU
     Some(TrailingUserPrompt {
         split_idx: trailing.split_idx,
         latest_prompt: trailing.segments.join("\n\n"),
+        trigger_text: trailing.trigger_segments.join("\n\n"),
         post_failure_prompt: trailing.post_failure_segments.join("\n\n"),
         attachments: trailing.attachments,
         focus: trailing.focus,
@@ -692,34 +694,6 @@ fn format_direct_subagent_status(
     ))
 }
 
-pub(super) fn append_embedded_skills(
-    base: String,
-    resolved: &beamshift_skills::ResolvedSkills<'_>,
-) -> String {
-    let rendered = beamshift_skills::render_skills_prompt(resolved);
-    crate::skill_detect::append_markdown_block(base, &rendered)
-}
-
-fn append_direct_subagent_model_guidance(
-    prompt: String,
-    direct_subagents: &[DirectSubagentStatus],
-    trailing: &TrailingUserPrompt,
-) -> String {
-    if !trailing.has_subagent_notification || trailing.notified_subagent_ids.is_empty() {
-        return prompt;
-    }
-    crate::skill_detect::append_model_guidance_section(
-        prompt,
-        direct_subagents
-            .iter()
-            .filter(|sub| {
-                sub.status != SubagentStatus::Running
-                    && trailing.notified_subagent_ids.contains(&sub.id)
-            })
-            .map(|sub| sub.model.as_str()),
-    )
-}
-
 pub(super) fn build_turn_prompt_for_mode(
     blocks: &[Block],
     trailing: &TrailingUserPrompt,
@@ -739,7 +713,6 @@ pub(super) fn build_turn_prompt_for_mode(
     } else {
         build_turn_prompt(blocks, trailing, seed)
     };
-    let prompt = append_direct_subagent_model_guidance(prompt, direct_subagents, trailing);
     let Some(status_line) = format_direct_subagent_status(direct_subagents, trailing, seed) else {
         return prompt;
     };
@@ -871,6 +844,7 @@ pub(super) fn build_turn_prompt(
 struct TrailingTriggerSegments {
     split_idx: usize,
     segments: Vec<String>,
+    trigger_segments: Vec<String>,
     post_failure_segments: Vec<String>,
     attachments: Vec<StoredAttachment>,
     focus: TrailingTriggerFocus,
@@ -921,6 +895,10 @@ enum TrailingTriggerItem {
         subagent_id: Option<SubagentId>,
         formatted: String,
     },
+    SkillInjection {
+        index: usize,
+        formatted: String,
+    },
 }
 
 impl TrailingTriggerItem {
@@ -930,8 +908,13 @@ impl TrailingTriggerItem {
             | Self::UserAttachment { index, .. }
             | Self::ScheduledWake { index, .. }
             | Self::BoardNotification { index, .. }
-            | Self::SubagentNotification { index, .. } => *index,
+            | Self::SubagentNotification { index, .. }
+            | Self::SkillInjection { index, .. } => *index,
         }
+    }
+
+    const fn is_user_trigger(&self) -> bool {
+        matches!(self, Self::UserText { .. } | Self::UserAttachment { .. })
     }
 
     const fn is_autonomous_trigger(&self) -> bool {
@@ -941,6 +924,14 @@ impl TrailingTriggerItem {
                 | Self::BoardNotification { .. }
                 | Self::SubagentNotification { .. }
         )
+    }
+
+    const fn is_trigger(&self) -> bool {
+        self.is_user_trigger() || self.is_autonomous_trigger()
+    }
+
+    const fn is_retry_passthrough(&self) -> bool {
+        self.is_autonomous_trigger() || matches!(self, Self::SkillInjection { .. })
     }
 }
 
@@ -1004,6 +995,14 @@ fn extract_trigger_item(index: usize, payload: &BlockPayload) -> Option<Trailing
                 *notified_at,
             ),
         }),
+        BlockPayload::SkillInjection { phase, items } => {
+            let rendered = crate::ledger_projection::project_skill_injection_block(*phase, items);
+            let trimmed = rendered.trim();
+            (!trimmed.is_empty()).then(|| TrailingTriggerItem::SkillInjection {
+                index,
+                formatted: trimmed.to_owned(),
+            })
+        }
         _ => None,
     }
 }
@@ -1030,6 +1029,10 @@ impl TrailingScanCollector {
     }
 
     fn visit(&mut self, index: usize, block: &Block) -> bool {
+        if let Some(item) = extract_trigger_item(index, &block.payload) {
+            self.push_trigger_item(item);
+            return true;
+        }
         if block.frontier_transparent() {
             if matches!(
                 self.state,
@@ -1044,14 +1047,11 @@ impl TrailingScanCollector {
             }
             return true;
         }
-        if let Some(item) = extract_trigger_item(index, &block.payload) {
-            self.push_trigger_item(item);
-            return true;
-        }
         self.visit_non_trigger(block)
     }
 
     fn push_trigger_item(&mut self, item: TrailingTriggerItem) {
+        let is_skill_injection = matches!(item, TrailingTriggerItem::SkillInjection { .. });
         match self.state {
             TrailingScanState::Normal | TrailingScanState::CollectingOriginalTriggers => {
                 self.items.push(item);
@@ -1061,9 +1061,9 @@ impl TrailingScanCollector {
                 current_attempt_open,
                 ..
             } => {
-                let is_autonomous = item.is_autonomous_trigger();
+                let stays_in_failed_scan = item.is_retry_passthrough();
                 self.items.push(item);
-                if is_autonomous {
+                if stays_in_failed_scan {
                     if current_attempt_open {
                         self.post_failure_count += 1;
                     }
@@ -1075,7 +1075,9 @@ impl TrailingScanCollector {
                 seen_target: true, ..
             } => {
                 self.items.push(item);
-                self.state = TrailingScanState::CollectingOriginalTriggers;
+                if !is_skill_injection {
+                    self.state = TrailingScanState::CollectingOriginalTriggers;
+                }
             }
         }
     }
@@ -1087,7 +1089,7 @@ impl TrailingScanCollector {
                     if self
                         .items
                         .iter()
-                        .all(TrailingTriggerItem::is_autonomous_trigger) =>
+                        .all(TrailingTriggerItem::is_retry_passthrough) =>
                 {
                     self.in_retry_recovery = true;
                     self.post_failure_count = self.items.len();
@@ -1214,6 +1216,108 @@ fn collect_completed_attempt_tools(attempt_blocks: &[Block]) -> Vec<String> {
         .collect()
 }
 
+impl TrailingTriggerFocus {
+    const fn merge(current: Option<Self>, next: Self) -> Self {
+        match (current, next) {
+            (Some(Self::UserMessage), _) | (_, Self::UserMessage) => Self::UserMessage,
+            (None, other) => other,
+            (Some(a), b) => match (a, b) {
+                (Self::AllAutonomousTriggers, _) | (_, Self::AllAutonomousTriggers) => {
+                    Self::AllAutonomousTriggers
+                }
+                (Self::ScheduledWake, Self::BoardNotification)
+                | (Self::BoardNotification, Self::ScheduledWake)
+                | (
+                    Self::ScheduledWakeAndBoardNotification,
+                    Self::ScheduledWake | Self::BoardNotification,
+                ) => Self::ScheduledWakeAndBoardNotification,
+                (Self::ScheduledWake, Self::SubagentNotification)
+                | (Self::SubagentNotification, Self::ScheduledWake)
+                | (
+                    Self::ScheduledWakeAndSubagentNotification,
+                    Self::ScheduledWake | Self::SubagentNotification,
+                ) => Self::ScheduledWakeAndSubagentNotification,
+                (Self::BoardNotification, Self::SubagentNotification)
+                | (Self::SubagentNotification, Self::BoardNotification)
+                | (
+                    Self::BoardAndSubagentNotification,
+                    Self::BoardNotification | Self::SubagentNotification,
+                ) => Self::BoardAndSubagentNotification,
+                (Self::ScheduledWake, Self::ScheduledWake) => Self::ScheduledWake,
+                (Self::BoardNotification, Self::BoardNotification) => Self::BoardNotification,
+                (Self::SubagentNotification, Self::SubagentNotification) => {
+                    Self::SubagentNotification
+                }
+                _ => Self::AllAutonomousTriggers,
+            },
+        }
+    }
+}
+
+#[derive(Default)]
+struct TrailingSegmentsAccumulator {
+    segments: Vec<String>,
+    trigger_segments: Vec<String>,
+    post_failure_segments: Vec<String>,
+    attachments: Vec<StoredAttachment>,
+    focus: Option<TrailingTriggerFocus>,
+    has_subagent_notification: bool,
+    notified_subagent_ids: Vec<SubagentId>,
+}
+
+impl TrailingSegmentsAccumulator {
+    fn push_formatted(&mut self, is_post_failure: bool, formatted: String) {
+        if is_post_failure {
+            self.post_failure_segments.push(formatted.clone());
+        }
+        self.segments.push(formatted);
+    }
+
+    fn record_focus(&mut self, next: TrailingTriggerFocus) {
+        self.focus = Some(TrailingTriggerFocus::merge(self.focus, next));
+    }
+
+    fn push(&mut self, item: TrailingTriggerItem, is_post_failure: bool) {
+        match item {
+            TrailingTriggerItem::UserText { content, .. } => {
+                self.trigger_segments.push(content.clone());
+                self.segments.push(content);
+                self.record_focus(TrailingTriggerFocus::UserMessage);
+            }
+            TrailingTriggerItem::UserAttachment { attachment, .. } => {
+                self.attachments.push(attachment);
+                self.record_focus(TrailingTriggerFocus::UserMessage);
+            }
+            TrailingTriggerItem::ScheduledWake { formatted, .. } => {
+                self.trigger_segments.push(formatted.clone());
+                self.push_formatted(is_post_failure, formatted);
+                self.record_focus(TrailingTriggerFocus::ScheduledWake);
+            }
+            TrailingTriggerItem::BoardNotification { formatted, .. } => {
+                self.trigger_segments.push(formatted.clone());
+                self.push_formatted(is_post_failure, formatted);
+                self.record_focus(TrailingTriggerFocus::BoardNotification);
+            }
+            TrailingTriggerItem::SubagentNotification {
+                subagent_id,
+                formatted,
+                ..
+            } => {
+                if let Some(id) = subagent_id {
+                    self.notified_subagent_ids.push(id);
+                }
+                self.trigger_segments.push(formatted.clone());
+                self.push_formatted(is_post_failure, formatted);
+                self.has_subagent_notification = true;
+                self.record_focus(TrailingTriggerFocus::SubagentNotification);
+            }
+            TrailingTriggerItem::SkillInjection { formatted, .. } => {
+                self.push_formatted(is_post_failure, formatted);
+            }
+        }
+    }
+}
+
 fn trailing_trigger_segments(blocks: &[Block]) -> Option<TrailingTriggerSegments> {
     let TrailingScan {
         items,
@@ -1227,78 +1331,20 @@ fn trailing_trigger_segments(blocks: &[Block]) -> Option<TrailingTriggerSegments
     let start = if preceded_by_interrupt {
         items
             .iter()
-            .position(|item| !item.is_autonomous_trigger())?
+            .position(TrailingTriggerItem::is_user_trigger)?
     } else {
         0
     };
+    if !items[start..].iter().any(TrailingTriggerItem::is_trigger) {
+        return None;
+    }
     let mut iter = items.into_iter().enumerate().skip(start).peekable();
     let split_idx = iter.peek()?.1.index();
-    let mut segments = Vec::new();
-    let mut post_failure_segments = Vec::new();
-    let mut attachments = Vec::new();
-    let mut has_user_message = false;
-    let mut has_scheduled_wake = false;
-    let mut has_board_notification = false;
-    let mut has_subagent_notification = false;
-    let mut notified_subagent_ids = Vec::new();
+    let mut acc = TrailingSegmentsAccumulator::default();
     for (pos, item) in iter {
         let is_post_failure = in_retry_recovery && pos >= post_failure_start;
-        match item {
-            TrailingTriggerItem::UserText { content, .. } => {
-                segments.push(content);
-                has_user_message = true;
-            }
-            TrailingTriggerItem::UserAttachment { attachment, .. } => {
-                attachments.push(attachment);
-                has_user_message = true;
-            }
-            TrailingTriggerItem::ScheduledWake { formatted, .. } => {
-                if is_post_failure {
-                    post_failure_segments.push(formatted.clone());
-                }
-                segments.push(formatted);
-                has_scheduled_wake = true;
-            }
-            TrailingTriggerItem::BoardNotification { formatted, .. } => {
-                if is_post_failure {
-                    post_failure_segments.push(formatted.clone());
-                }
-                segments.push(formatted);
-                has_board_notification = true;
-            }
-            TrailingTriggerItem::SubagentNotification {
-                subagent_id,
-                formatted,
-                ..
-            } => {
-                if is_post_failure {
-                    post_failure_segments.push(formatted.clone());
-                }
-                if let Some(id) = subagent_id {
-                    notified_subagent_ids.push(id);
-                }
-                segments.push(formatted);
-                has_subagent_notification = true;
-            }
-        }
+        acc.push(item, is_post_failure);
     }
-    let focus = if has_user_message {
-        TrailingTriggerFocus::UserMessage
-    } else {
-        match (
-            has_scheduled_wake,
-            has_board_notification,
-            has_subagent_notification,
-        ) {
-            (true, true, true) => TrailingTriggerFocus::AllAutonomousTriggers,
-            (true, true, false) => TrailingTriggerFocus::ScheduledWakeAndBoardNotification,
-            (true, false, true) => TrailingTriggerFocus::ScheduledWakeAndSubagentNotification,
-            (false, true, true) => TrailingTriggerFocus::BoardAndSubagentNotification,
-            (false, true, false) => TrailingTriggerFocus::BoardNotification,
-            (false, false, true) => TrailingTriggerFocus::SubagentNotification,
-            (true | false, false, false) => TrailingTriggerFocus::ScheduledWake,
-        }
-    };
     let completed_attempt_tools = if in_retry_recovery {
         collect_completed_attempt_tools(&blocks[split_idx..])
     } else {
@@ -1306,12 +1352,13 @@ fn trailing_trigger_segments(blocks: &[Block]) -> Option<TrailingTriggerSegments
     };
     Some(TrailingTriggerSegments {
         split_idx,
-        segments,
-        post_failure_segments,
-        attachments,
-        focus,
-        has_subagent_notification,
-        notified_subagent_ids,
+        segments: acc.segments,
+        trigger_segments: acc.trigger_segments,
+        post_failure_segments: acc.post_failure_segments,
+        attachments: acc.attachments,
+        focus: acc.focus.unwrap_or(TrailingTriggerFocus::ScheduledWake),
+        has_subagent_notification: acc.has_subagent_notification,
+        notified_subagent_ids: acc.notified_subagent_ids,
         had_partial_assistant_output,
         completed_attempt_tools,
     })
@@ -1455,7 +1502,9 @@ pub(crate) fn format_subagent_notification(
 fn format_prior_transcript(blocks: &[Block]) -> String {
     let parts: Vec<String> = blocks
         .iter()
-        .filter(|block| block.frontend_visible)
+        .filter(|block| {
+            block.frontend_visible || matches!(block.payload, BlockPayload::SkillInjection { .. })
+        })
         .filter_map(format_prior_transcript_block)
         .collect();
     parts.join("\n\n")
@@ -2131,6 +2180,7 @@ mod tests {
         let make_trailing = |storage_name: &str| TrailingUserPrompt {
             split_idx: 0,
             latest_prompt: String::new(),
+            trigger_text: String::new(),
             post_failure_prompt: String::new(),
             attachments: vec![StoredAttachment {
                 storage_name: storage_name.to_owned(),
@@ -3744,14 +3794,16 @@ mod tests {
     }
 
     #[test]
-    fn subagent_wake_injects_model_guidance_only_for_notified_terminal_subagents()
+    fn subagent_wake_projects_model_guidance_strictly_from_ledger_skill_injection()
     -> Result<(), PromptTestError> {
-        use beamshift_core::ledger::{BlockPayload, Role};
+        use beamshift_core::ledger::{
+            BlockPayload, InjectedContextItem, InjectedItemKind, Role, SkillInjectionPhase,
+        };
         use beamshift_core::subagent::{SubagentId, SubagentStatus};
 
         use super::{SessionSeed, build_turn_prompt_for_mode, extract_trailing_user_prompt};
 
-        let wake_blocks = vec![
+        let wake_without_ledger_guidance = vec![
             make_text_block(1, Role::User, "Implement the parser"),
             make_text_block(2, Role::Assistant, "Spawned implementer."),
             make_visible_block(
@@ -3765,74 +3817,209 @@ mod tests {
                 },
             ),
         ];
-        let wake_trailing = extract_trailing_user_prompt(&wake_blocks)
+        let wake_trailing = extract_trailing_user_prompt(&wake_without_ledger_guidance)
             .ok_or(PromptTestError::MissingTrailingPrompt)?;
-
         let notified_opus_roster = vec![super::DirectSubagentStatus {
             id: SubagentId::new(7),
             role: String::from("implementer"),
             model: beamshift_harness::CanonicalModelSlug::new("claude-opus-5-6"),
             status: SubagentStatus::Completed,
         }];
-        let prompt_with_opus = build_turn_prompt_for_mode(
-            &wake_blocks,
+        let prompt_without_ledger_block = build_turn_prompt_for_mode(
+            &wake_without_ledger_guidance,
             &wake_trailing,
             &SessionSeed::ContinueNative,
             None,
             &notified_opus_roster,
         );
-        assert!(prompt_with_opus.contains("# Model Guidance"));
-        assert!(prompt_with_opus.contains("## claude-opus"));
+        assert!(!prompt_without_ledger_block.contains("# Model Guidance"));
 
-        let older_opus_plus_new_untracked = vec![
-            super::DirectSubagentStatus {
-                id: SubagentId::new(5),
-                role: String::from("implementer"),
-                model: beamshift_harness::CanonicalModelSlug::new("claude-opus-5-6"),
-                status: SubagentStatus::Completed,
+        let mut wake_with_ledger_guidance = wake_without_ledger_guidance;
+        wake_with_ledger_guidance.push(make_visible_block(
+            4,
+            BlockPayload::SkillInjection {
+                phase: SkillInjectionPhase::ModelGuidance,
+                items: vec![InjectedContextItem {
+                    id: String::from("claude-opus"),
+                    title: String::from("claude-opus"),
+                    kind: InjectedItemKind::ModelGuidance,
+                    content: String::from("Stored verbatim model guidance."),
+                }],
             },
-            super::DirectSubagentStatus {
-                id: SubagentId::new(7),
-                role: String::from("implementer"),
-                model: beamshift_harness::CanonicalModelSlug::new("custom-unknown-model"),
-                status: SubagentStatus::Completed,
-            },
-        ];
-        let prompt_older_ignored = build_turn_prompt_for_mode(
-            &wake_blocks,
-            &wake_trailing,
-            &SessionSeed::ContinueNative,
-            None,
-            &older_opus_plus_new_untracked,
-        );
-        assert!(!prompt_older_ignored.contains("# Model Guidance"));
-
-        let running_opus_roster = vec![super::DirectSubagentStatus {
-            id: SubagentId::new(7),
-            role: String::from("implementer"),
-            model: beamshift_harness::CanonicalModelSlug::new("claude-opus-5-6"),
-            status: SubagentStatus::Running,
-        }];
-        let prompt_running_ignored = build_turn_prompt_for_mode(
-            &wake_blocks,
-            &wake_trailing,
-            &SessionSeed::ContinueNative,
-            None,
-            &running_opus_roster,
-        );
-        assert!(!prompt_running_ignored.contains("# Model Guidance"));
-
-        let user_blocks = vec![make_text_block(1, Role::User, "Continue")];
-        let user_trailing = extract_trailing_user_prompt(&user_blocks)
+        ));
+        let trailing_with_guidance = extract_trailing_user_prompt(&wake_with_ledger_guidance)
             .ok_or(PromptTestError::MissingTrailingPrompt)?;
-        let prompt_not_wake = build_turn_prompt_for_mode(
-            &user_blocks,
-            &user_trailing,
+        let prompt_with_ledger_block = build_turn_prompt_for_mode(
+            &wake_with_ledger_guidance,
+            &trailing_with_guidance,
             &SessionSeed::ContinueNative,
             None,
             &notified_opus_roster,
         );
-        assert!(!prompt_not_wake.contains("# Model Guidance"));
+        assert!(prompt_with_ledger_block.contains("# Model Guidance"));
+        assert!(prompt_with_ledger_block.contains("## claude-opus"));
+        assert!(prompt_with_ledger_block.contains("Stored verbatim model guidance."));
+        Ok(())
+    }
+
+    fn make_skill_injection_block(
+        id: i64,
+        phase: beamshift_core::ledger::SkillInjectionPhase,
+        skill_id: &str,
+        body: &str,
+    ) -> beamshift_core::ledger::Block {
+        use beamshift_core::ledger::{BlockPayload, InjectedContextItem, InjectedItemKind};
+
+        make_visible_block(
+            id,
+            BlockPayload::SkillInjection {
+                phase,
+                items: vec![InjectedContextItem {
+                    id: skill_id.to_owned(),
+                    title: String::from("Historical Rule"),
+                    kind: InjectedItemKind::Skill,
+                    content: body.to_owned(),
+                }],
+            },
+        )
+    }
+
+    #[test]
+    fn trailing_user_prompt_and_prior_transcript_project_skill_injections_in_chronological_order()
+    -> Result<(), PromptTestError> {
+        use beamshift_core::ledger::{Role, SkillInjectionPhase};
+
+        use super::{
+            SessionSeed, build_turn_prompt, extract_trailing_user_prompt, format_prior_transcript,
+        };
+
+        let lone = vec![
+            make_text_block(1, Role::User, "hi"),
+            make_text_block(2, Role::Assistant, "done"),
+            make_skill_injection_block(
+                3,
+                SkillInjectionPhase::TurnAddendum,
+                "retired-rule",
+                "stray",
+            ),
+        ];
+        assert!(extract_trailing_user_prompt(&lone).is_none());
+
+        let before_user = vec![
+            make_skill_injection_block(
+                1,
+                SkillInjectionPhase::SessionStart,
+                "retired-v1",
+                "FIRST RULE BODY",
+            ),
+            make_text_block(2, Role::User, "Do the task"),
+        ];
+        let trailing_before = extract_trailing_user_prompt(&before_user)
+            .ok_or(PromptTestError::MissingTrailingPrompt)?;
+        assert!(
+            trailing_before.latest_prompt.find("FIRST RULE BODY")
+                < trailing_before.latest_prompt.find("Do the task")
+        );
+
+        let after_user = vec![
+            make_text_block(1, Role::User, "Turn 1"),
+            make_skill_injection_block(
+                2,
+                SkillInjectionPhase::SessionStart,
+                "retired-1999",
+                "EXACT HISTORICAL SKILL TEXT",
+            ),
+            make_text_block(3, Role::Assistant, "Finished turn 1"),
+            make_text_block(4, Role::User, "Turn 2"),
+            make_skill_injection_block(
+                5,
+                SkillInjectionPhase::TurnAddendum,
+                "turn-2-skill",
+                "TURN TWO ADDENDUM",
+            ),
+        ];
+        let trailing_after = extract_trailing_user_prompt(&after_user)
+            .ok_or(PromptTestError::MissingTrailingPrompt)?;
+        assert!(
+            trailing_after.latest_prompt.find("Turn 2")
+                < trailing_after.latest_prompt.find("TURN TWO ADDENDUM")
+        );
+        assert!(
+            !trailing_after
+                .latest_prompt
+                .contains("EXACT HISTORICAL SKILL TEXT")
+        );
+
+        let prior = format_prior_transcript(&after_user[..3]);
+        assert!(prior.find("Turn 1") < prior.find("EXACT HISTORICAL SKILL TEXT"));
+        assert!(prior.find("EXACT HISTORICAL SKILL TEXT") < prior.find("Finished turn 1"));
+
+        let rebuilt =
+            build_turn_prompt(&after_user, &trailing_after, &SessionSeed::PriorTranscript);
+        assert!(rebuilt.contains("EXACT HISTORICAL SKILL TEXT"));
+        assert!(rebuilt.contains("TURN TWO ADDENDUM"));
+        Ok(())
+    }
+
+    #[test]
+    fn retry_and_resume_project_skill_injections_across_turn_recovery()
+    -> Result<(), PromptTestError> {
+        use beamshift_contracts::RecoverManagerTurnMode;
+        use beamshift_core::ledger::{BlockId, BlockPayload, Role, SkillInjectionPhase};
+
+        use super::{SessionSeed, build_turn_prompt_for_mode, extract_trailing_user_prompt};
+
+        let retried = vec![
+            make_text_block(1, Role::User, "Start work"),
+            make_skill_injection_block(
+                2,
+                SkillInjectionPhase::SessionStart,
+                "initial-skill",
+                "INITIAL BODY",
+            ),
+            make_text_block(3, Role::Assistant, "partial output"),
+            make_visible_block(
+                4,
+                BlockPayload::TurnError {
+                    message: String::from("network dropped"),
+                },
+            ),
+            make_visible_block(
+                5,
+                BlockPayload::TurnRetry {
+                    for_error_block_id: BlockId::new(4),
+                },
+            ),
+            make_skill_injection_block(
+                6,
+                SkillInjectionPhase::TurnAddendum,
+                "post-retry-skill",
+                "POST RETRY BODY",
+            ),
+        ];
+        let trailing_retry =
+            extract_trailing_user_prompt(&retried).ok_or(PromptTestError::MissingTrailingPrompt)?;
+        let resume_prompt = build_turn_prompt_for_mode(
+            &retried,
+            &trailing_retry,
+            &SessionSeed::ContinueNative,
+            Some(RecoverManagerTurnMode::Resume),
+            &[],
+        );
+        assert!(resume_prompt.contains("Continue from where the previous turn stopped"));
+        assert!(resume_prompt.contains("POST RETRY BODY"));
+        assert!(!resume_prompt.contains("INITIAL BODY"));
+
+        let fresh_retry_prompt = build_turn_prompt_for_mode(
+            &retried,
+            &trailing_retry,
+            &SessionSeed::PriorTranscript,
+            Some(RecoverManagerTurnMode::Retry),
+            &[],
+        );
+        assert!(fresh_retry_prompt.contains("Start work"));
+        assert!(fresh_retry_prompt.contains("INITIAL BODY"));
+        assert!(fresh_retry_prompt.contains("POST RETRY BODY"));
         Ok(())
     }
 }

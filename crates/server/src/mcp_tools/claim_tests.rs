@@ -566,6 +566,9 @@ async fn dead_session_takeover_self_claim_and_revocation_guard_enforce_stop_sema
     .await?;
     assert_revoked_writes_blocked(&store, &dir.path, &session_a, task_id, "Session #42").await?;
 
+    run_git(&wt1, &["add", "wip.txt"])?;
+    run_git(&wt1, &["commit", "-m", "Finish unfinished work"])?;
+
     let moved_by_b = invoke_with_liveness(
         &store,
         &dir.path,

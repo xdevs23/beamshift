@@ -11,6 +11,9 @@ mod drafts;
 mod get_attachment;
 mod git;
 mod media;
+mod review_git;
+#[cfg(test)]
+mod review_git_tests;
 mod schedule;
 pub(crate) mod scope;
 mod skills;
@@ -649,6 +652,7 @@ enum ToolCallError {
     Subagent(subagent::SubagentToolError),
     CodeReview(crate::code_review::CodeReviewError),
     Git(git::GitToolError),
+    ReviewGit(review_git::ReviewGitError),
     NoFieldsToUpdate,
     ReplyRequiresParentComment,
     TrackNotAllowedForCreate(TaskTrack),
@@ -700,6 +704,9 @@ impl ToolCallError {
             }
             Self::AttachmentIo(err) => {
                 error!(%err, "failed to read board comment attachment");
+            }
+            Self::ReviewGit(err @ review_git::ReviewGitError::GitInspect { .. }) => {
+                error!(%err, "failed to inspect Git checkout before moving task to in_review");
             }
             Self::Store(err) if is_unexpected_store_error(err) => {
                 error!(%err, "MCP board storage operation failed");
@@ -809,6 +816,7 @@ impl fmt::Display for ToolCallError {
             Self::Subagent(err) => err.fmt(formatter),
             Self::CodeReview(err) => err.fmt(formatter),
             Self::Git(err) => err.fmt(formatter),
+            Self::ReviewGit(err) => err.fmt(formatter),
             Self::DraftRequiresManagerSession
             | Self::SkillLoadUnavailable
             | Self::InvalidSkillId(_)
@@ -1005,6 +1013,7 @@ impl Error for ToolCallError {
             Self::Subagent(err) => Some(err),
             Self::CodeReview(err) => Some(err),
             Self::Git(err) => Some(err),
+            Self::ReviewGit(err) => Some(err),
             Self::Store(err) => Some(err),
             Self::StorageJoin(err) => Some(err),
             Self::ToolNotAllowed(_)
@@ -1714,6 +1723,9 @@ async fn handle_update_task_with_liveness(
         args.parent_task_id.is_changed(),
     )
     .await?;
+    if status == Some(TaskStatus::InReview) {
+        review_git::ensure_clean_git_for_in_review(claim_runtime, principal, task_id).await?;
+    }
     let guard = principal.task_write_guard(status.is_some() || args.parent_task_id.is_changed());
     let patch = TaskPatch {
         title,
@@ -1762,6 +1774,9 @@ async fn handle_move_task_status_with_liveness(
         false,
     )
     .await?;
+    if status == TaskStatus::InReview {
+        review_git::ensure_clean_git_for_in_review(claim_runtime, principal, task_id).await?;
+    }
     let guard = principal.task_write_guard(true);
     let patch = TaskPatch {
         status: Some(status),

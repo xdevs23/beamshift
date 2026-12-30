@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![forbid(unsafe_code)]
 
+mod css_hygiene_check;
 mod hand_drawn_icon_check;
 mod lucide_sprite;
 
@@ -33,6 +34,9 @@ enum IconCommand {
     },
     CheckNoHandDrawnSvgIcons {
         crates_dir: PathBuf,
+    },
+    CheckCssHygiene {
+        web_dir: PathBuf,
     },
 }
 
@@ -82,6 +86,22 @@ fn check_no_hand_drawn_svg_icons(crates_dir: &Path) -> ToolExit {
     }
 }
 
+fn check_css_hygiene(web_dir: &Path) -> ToolExit {
+    match css_hygiene_check::find_violations(web_dir) {
+        Ok(violations) if violations.is_empty() => ToolExit::Success,
+        Ok(violations) => {
+            for violation in &violations {
+                eprintln!("{violation}");
+            }
+            eprintln!(
+                "Web styles must stay within the CSS ceiling, avoid raw layout/feature classes, and omit Tailwind dark: variants."
+            );
+            ToolExit::ViolationsFound
+        }
+        Err(error) => report_failure(&error),
+    }
+}
+
 fn main() -> ExitCode {
     let exit = match Cli::parse().command {
         IconCommand::BuildSprite {
@@ -92,6 +112,7 @@ fn main() -> ExitCode {
         IconCommand::CheckNoHandDrawnSvgIcons { crates_dir } => {
             check_no_hand_drawn_svg_icons(&crates_dir)
         }
+        IconCommand::CheckCssHygiene { web_dir } => check_css_hygiene(&web_dir),
     };
     exit.into()
 }

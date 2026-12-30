@@ -372,9 +372,7 @@ body[data-dragging-project] * {
   .bs-rim-card,
   .bs-rim-row,
   .bs-rim-left {
-    position: relative;
-    isolation: isolate;
-    overflow: hidden;
+    @apply relative isolate overflow-hidden;
     --card-tint: transparent;
   }
   .bs-rim-card,
@@ -412,15 +410,11 @@ body[data-dragging-project] * {
 
   :is(.bs-rim-card, .bs-rim-left)::after,
   :is(.bs-rim-card, .bs-rim-row, .bs-rim-left, .bs-rim-hover)::before {
-    content: "";
-    position: absolute;
-    inset: 0;
-    border-radius: inherit;
-    padding: 1px;
-    pointer-events: none;
-    -webkit-mask: linear-gradient(black 0 0) content-box, linear-gradient(black 0 0);
+    @apply content-[''] absolute inset-0 rounded-[inherit] p-px pointer-events-none;
+    --rim-mask: linear-gradient(black 0 0) content-box, linear-gradient(black 0 0);
+    -webkit-mask: var(--rim-mask);
     -webkit-mask-composite: xor;
-    mask: linear-gradient(black 0 0) content-box, linear-gradient(black 0 0);
+    mask: var(--rim-mask);
     mask-composite: exclude;
   }
   .bs-rim-card::after {
@@ -468,16 +462,11 @@ body[data-dragging-project] * {
   }
 
   .css-spinner {
-    display: inline-block;
-    width: 14px;
-    height: 14px;
-    flex: none;
-    border-radius: 9999px;
-    background: currentColor;
-    pointer-events: none;
-    -webkit-mask-image: radial-gradient(farthest-side, transparent calc(100% - 2.35px), #000 calc(100% - 1.65px), #000 calc(100% - 0.45px), transparent 100%), conic-gradient(from var(--spinner-cutout-angle), transparent 0deg 82deg, #000 92deg 350deg, transparent 360deg);
+    @apply inline-block size-[14px] flex-none rounded-full bg-current pointer-events-none;
+    --spinner-mask: radial-gradient(farthest-side, transparent calc(100% - 2.35px), #000 calc(100% - 1.65px), #000 calc(100% - 0.45px), transparent 100%), conic-gradient(from var(--spinner-cutout-angle), transparent 0deg 82deg, #000 92deg 350deg, transparent 360deg);
+    -webkit-mask-image: var(--spinner-mask);
     -webkit-mask-composite: source-in;
-    mask-image: radial-gradient(farthest-side, transparent calc(100% - 2.35px), #000 calc(100% - 1.65px), #000 calc(100% - 0.45px), transparent 100%), conic-gradient(from var(--spinner-cutout-angle), transparent 0deg 82deg, #000 92deg 350deg, transparent 360deg);
+    mask-image: var(--spinner-mask);
     mask-composite: intersect;
   }
   @media (prefers-reduced-motion: no-preference) {

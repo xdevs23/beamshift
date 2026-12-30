@@ -1601,6 +1601,21 @@ font.save(sys.argv[2])
           mkdir -p "$out"
         '';
 
+      cssHygieneCheckFor = pkgs:
+        let
+          fs = pkgs.lib.fileset;
+          webSrc = fs.toSource {
+            root = ./.;
+            fileset = fs.difference ./crates/web (fs.maybeMissing ./crates/web/dist);
+          };
+        in
+        pkgs.runCommand "beamshift-check-css-hygiene" {
+          nativeBuildInputs = [ (beamshiftIconToolsFor pkgs) ];
+        } ''
+          beamshift-icon-tools check-css-hygiene ${webSrc}/crates/web
+          mkdir -p "$out"
+        '';
+
       beamshiftClippyWebCheckFor = pkgs:
         let
           deps = beamshiftCheckWebDepsFor pkgs;
@@ -1996,6 +2011,7 @@ font.save(sys.argv[2])
           clippyWorkspace = beamshiftClippyWorkspaceCheckFor pkgs;
           test = beamshiftTestCheckFor pkgs;
           noHandDrawnSvgIcons = noHandDrawnSvgIconsCheckFor pkgs;
+          cssHygiene = cssHygieneCheckFor pkgs;
           visualHarness = visualHarnessCheckFor pkgs;
         in
         {
@@ -2003,6 +2019,7 @@ font.save(sys.argv[2])
           clippy-web = clippyWeb;
           clippy-workspace = clippyWorkspace;
           no-hand-drawn-svg-icons = noHandDrawnSvgIcons;
+          css-hygiene = cssHygiene;
           visual-harness = visualHarness;
           default = pkgs.runCommand "beamshift-check" { } ''
             mkdir -p "$out"
@@ -2011,6 +2028,7 @@ font.save(sys.argv[2])
             ln -s "${clippyWorkspace}" "$out/clippy-workspace"
             ln -s "${test}" "$out/test"
             ln -s "${noHandDrawnSvgIcons}" "$out/no-hand-drawn-svg-icons"
+            ln -s "${cssHygiene}" "$out/css-hygiene"
             ln -s "${visualHarness}" "$out/visual-harness"
           '';
         });

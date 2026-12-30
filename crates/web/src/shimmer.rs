@@ -1,10 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod phase_clock;
+#[cfg(test)]
+pub(crate) mod tests;
+
 use beamshift_contracts::ManagerToolKind;
 use leptos::prelude::*;
 
-const SHIMMER_FAST_TEXT_CLASS: &str = "bg-[linear-gradient(110deg,var(--text-muted)_35%,var(--text-strong)_50%,var(--text-muted)_65%)] bg-[length:200%_100%] bg-clip-text text-transparent motion-safe:animate-shimmer-fast motion-reduce:bg-none motion-reduce:text-text-muted";
-const SHIMMER_CALM_TEXT_CLASS: &str = "bg-[linear-gradient(110deg,var(--text-muted)_20%,var(--text-strong)_50%,var(--text-muted)_80%)] bg-[length:200%_100%] bg-clip-text text-transparent motion-safe:animate-shimmer-calm motion-reduce:bg-none motion-reduce:text-text-muted";
+use phase_clock::{
+    SHIMMER_CALM_PERIOD_MS, SHIMMER_FAST_PERIOD_MS, SHIMMER_LIVE_PERIOD_MS,
+    delay_css_for_global_mode, release_global_shimmer_mode, transition_global_shimmer_mode,
+};
+
+const SHIMMER_FAST_TEXT_CLASS: &str = "bg-[linear-gradient(110deg,var(--text-muted)_35%,var(--text-strong)_50%,var(--text-muted)_65%)] bg-[length:720px_100%] bg-clip-text text-transparent motion-safe:animate-shimmer-fast motion-reduce:bg-none motion-reduce:text-text-muted";
+const SHIMMER_CALM_TEXT_CLASS: &str = "bg-[linear-gradient(110deg,var(--text-muted)_20%,var(--text-strong)_50%,var(--text-muted)_80%)] bg-[length:720px_100%] bg-clip-text text-transparent motion-safe:animate-shimmer-calm motion-reduce:bg-none motion-reduce:text-text-muted";
 const SHIMMER_LIVE_TEXT_CLASS: &str = "bs-shimmer-live";
 
 pub const DEFAULT_SHIMMER_LINE_CONTAINER_CLASS: &str = "block truncate flex-1 min-w-0";
@@ -42,8 +51,11 @@ impl ShimmerPace {
     }
 
     #[must_use]
-    pub const fn text_class(self) -> &'static str {
-        self.as_mode().text_class()
+    pub const fn period_ms(self) -> f64 {
+        match self {
+            Self::Fast => SHIMMER_FAST_PERIOD_MS,
+            Self::Calm => SHIMMER_CALM_PERIOD_MS,
+        }
     }
 
     #[must_use]
@@ -68,6 +80,25 @@ impl ShimmerMode {
     #[must_use]
     pub const fn is_active(self) -> bool {
         !matches!(self, Self::None)
+    }
+
+    #[must_use]
+    pub const fn pace(self) -> Option<ShimmerPace> {
+        match self {
+            Self::Fast => Some(ShimmerPace::Fast),
+            Self::Calm => Some(ShimmerPace::Calm),
+            Self::None | Self::Live => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn period_ms(self) -> Option<f64> {
+        match self {
+            Self::Fast => Some(SHIMMER_FAST_PERIOD_MS),
+            Self::Calm => Some(SHIMMER_CALM_PERIOD_MS),
+            Self::Live => Some(SHIMMER_LIVE_PERIOD_MS),
+            Self::None => None,
+        }
     }
 
     #[must_use]
@@ -193,287 +224,80 @@ pub fn build_shimmer_line_layout(
     }
 }
 
-#[component]
-pub fn ShimmerLine(
-    segments: Vec<ShimmerSegment>,
-    mode: ShimmerMode,
-    #[prop(default = DEFAULT_SHIMMER_LINE_CONTAINER_CLASS)] container_class: &'static str,
-    #[prop(optional_no_strip, into)] title: Option<String>,
-) -> impl IntoView {
-    let layout = build_shimmer_line_layout(segments, mode, container_class);
-    let count = layout.segments.len();
+pub(crate) struct ShimmerLineState {
+    pub(crate) container_class: Memo<String>,
+    pub(crate) segments: Memo<Vec<ResolvedShimmerSegment>>,
+    pub(crate) delay_css: Memo<Option<String>>,
+}
 
-    view! {
-        <span class=layout.container_class title=title>
-            {layout
-                .segments
-                .into_iter()
-                .enumerate()
-                .map(|(idx, segment)| {
-                    let has_next = idx + 1 < count;
-                    view! {
-                        <span class=segment.class title=segment.title>{segment.text}</span>
-                        {has_next.then(|| view! { <span class="mr-1">" "</span> })}
-                    }
-                })
-                .collect_view()}
-        </span>
+impl ShimmerLineState {
+    pub(crate) fn new(
+        segments: Signal<Vec<ShimmerSegment>>,
+        mode: Signal<ShimmerMode>,
+        base_container_class: &'static str,
+    ) -> Self {
+        let active_mode = Memo::new(move |_| mode.get());
+        let container_class =
+            Memo::new(move |_| shimmer_container_class(base_container_class, active_mode.get()));
+        let resolved_segments = Memo::new(move |_| {
+            let current_mode = active_mode.get();
+            build_shimmer_line_layout(segments.get(), current_mode, base_container_class).segments
+        });
+        let registered_mode = StoredValue::new(ShimmerMode::None);
+        let delay_css = Memo::new(move |_| {
+            let next_mode = active_mode.get();
+            let prev_mode = registered_mode.get_value();
+            if prev_mode == next_mode {
+                return delay_css_for_global_mode(next_mode);
+            }
+            registered_mode.set_value(next_mode);
+            transition_global_shimmer_mode(prev_mode, next_mode)
+        });
+        on_cleanup(move || {
+            let prev_mode = registered_mode.get_value();
+            if prev_mode.is_active() {
+                registered_mode.set_value(ShimmerMode::None);
+                release_global_shimmer_mode(prev_mode);
+            }
+        });
+        Self {
+            container_class,
+            segments: resolved_segments,
+            delay_css,
+        }
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
-    use beamshift_contracts::ManagerToolKind;
+#[component]
+pub fn ShimmerLine(
+    #[prop(into)] segments: Signal<Vec<ShimmerSegment>>,
+    #[prop(into)] mode: Signal<ShimmerMode>,
+    #[prop(default = DEFAULT_SHIMMER_LINE_CONTAINER_CLASS)] container_class: &'static str,
+    #[prop(optional, into)] title: MaybeProp<String>,
+) -> impl IntoView {
+    let state = ShimmerLineState::new(segments, mode, container_class);
 
-    use super::{
-        DEFAULT_SHIMMER_LINE_CONTAINER_CLASS, ShimmerLineLayout, ShimmerMode, ShimmerPace,
-        ShimmerSegment, build_shimmer_line_layout, shimmer_container_class, shimmer_segment_class,
-    };
-
-    pub(crate) fn assert_single_active_shimmer_sweep(
-        layout: &ShimmerLineLayout,
-        expected_mode: ShimmerMode,
-    ) {
-        assert!(expected_mode.is_active());
-        let expected_class = expected_mode.text_class();
-        assert!(
-            layout.container_class.contains(expected_class),
-            "outer container must carry active shimmer class `{expected_class}`, got: {}",
-            layout.container_class
-        );
-        if matches!(expected_mode, ShimmerMode::Calm | ShimmerMode::Fast) {
-            assert!(layout.container_class.contains("bg-clip-text"));
-            assert!(layout.container_class.contains("text-transparent"));
-        }
-
-        for segment in &layout.segments {
-            for forbidden in [
-                "animate-shimmer",
-                "bs-shimmer-live",
-                "bg-clip-text",
-                "text-transparent",
-                "text-text",
-                "text-danger-text",
-                "flex",
-                "block",
-                "inline-block",
-                "overflow-hidden",
-                "truncate",
-            ] {
-                assert!(
-                    !segment
-                        .class
-                        .split_whitespace()
-                        .any(|tok| { tok == forbidden || tok.starts_with(forbidden) }),
-                    "active inner segment `{}` must not contain `{forbidden}`, got: {}",
-                    segment.text,
-                    segment.class
-                );
-            }
-        }
-    }
-
-    pub(crate) fn assert_idle_shimmer_layout(layout: &ShimmerLineLayout) {
-        for forbidden in [
-            "animate-shimmer",
-            "bs-shimmer-live",
-            "bg-clip-text",
-            "text-transparent",
-        ] {
-            assert!(
-                !layout.container_class.contains(forbidden),
-                "idle container must not carry `{forbidden}`, got: {}",
-                layout.container_class
-            );
-        }
-        for segment in &layout.segments {
-            for forbidden in [
-                "animate-shimmer",
-                "bs-shimmer-live",
-                "bg-clip-text",
-                "text-transparent",
-                "flex",
-                "block",
-                "inline-block",
-                "overflow-hidden",
-                "truncate",
-            ] {
-                assert!(
-                    !segment
-                        .class
-                        .split_whitespace()
-                        .any(|tok| { tok == forbidden || tok.starts_with(forbidden) }),
-                    "idle inner segment `{}` must not contain `{forbidden}`, got: {}",
-                    segment.text,
-                    segment.class
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn shimmer_pace_uses_fast_only_for_known_fast_tool_kinds() {
-        for fast_kind in [
-            ManagerToolKind::FileRead,
-            ManagerToolKind::Search,
-            ManagerToolKind::BoardRead,
-            ManagerToolKind::BoardWrite,
-            ManagerToolKind::Schema,
-        ] {
-            assert_eq!(ShimmerPace::for_tool_kind(fast_kind), ShimmerPace::Fast);
-        }
-
-        for calm_kind in [
-            ManagerToolKind::Command,
-            ManagerToolKind::Web,
-            ManagerToolKind::Edit,
-            ManagerToolKind::Think,
-            ManagerToolKind::Other,
-            ManagerToolKind::Unknown,
-        ] {
-            assert_eq!(ShimmerPace::for_tool_kind(calm_kind), ShimmerPace::Calm);
-        }
-
-        assert!(
-            ShimmerPace::Fast
-                .text_class()
-                .contains("motion-safe:animate-shimmer-fast")
-        );
-        assert!(
-            ShimmerPace::Calm
-                .text_class()
-                .contains("motion-safe:animate-shimmer-calm")
-        );
-    }
-
-    #[test]
-    fn shimmer_pace_combine_prefers_calm_when_any_activity_is_long_running() {
-        assert_eq!(
-            ShimmerPace::combine(None, ShimmerPace::Fast),
-            ShimmerPace::Fast
-        );
-        assert_eq!(
-            ShimmerPace::combine(Some(ShimmerPace::Fast), ShimmerPace::Fast),
-            ShimmerPace::Fast
-        );
-        assert_eq!(
-            ShimmerPace::combine(Some(ShimmerPace::Fast), ShimmerPace::Calm),
-            ShimmerPace::Calm
-        );
-        assert_eq!(
-            ShimmerPace::combine(Some(ShimmerPace::Calm), ShimmerPace::Fast),
-            ShimmerPace::Calm
-        );
-    }
-
-    #[test]
-    fn shimmer_mode_maps_all_variants_and_pace_conversions() {
-        assert!(!ShimmerMode::None.is_active());
-        assert_eq!(ShimmerMode::None.text_class(), "");
-        assert!(ShimmerMode::Calm.is_active());
-        assert!(
-            ShimmerMode::Calm
-                .text_class()
-                .contains("motion-safe:animate-shimmer-calm")
-        );
-        assert!(ShimmerMode::Fast.is_active());
-        assert!(
-            ShimmerMode::Fast
-                .text_class()
-                .contains("motion-safe:animate-shimmer-fast")
-        );
-        assert!(ShimmerMode::Live.is_active());
-        assert_eq!(ShimmerMode::Live.text_class(), "bs-shimmer-live");
-
-        assert_eq!(ShimmerMode::from(ShimmerPace::Fast), ShimmerMode::Fast);
-        assert_eq!(ShimmerMode::from(ShimmerPace::Calm), ShimmerMode::Calm);
-        assert_eq!(
-            ShimmerMode::from(Some(ShimmerPace::Fast)),
-            ShimmerMode::Fast
-        );
-        assert_eq!(ShimmerMode::from(None), ShimmerMode::None);
-    }
-
-    #[test]
-    fn active_shimmer_line_applies_gradient_only_to_outer_box_and_omits_idle_colors() {
-        for mode in [ShimmerMode::Calm, ShimmerMode::Fast, ShimmerMode::Live] {
-            let layout = build_shimmer_line_layout(
-                vec![
-                    ShimmerSegment::new("Thinking", "text-[12px] font-semibold", "text-text-muted"),
-                    ShimmerSegment::new(
-                        "Checking concurrency invariants",
-                        "text-[12.5px] font-medium",
-                        "text-text",
-                    )
-                    .with_title("Checking concurrency invariants"),
-                ],
-                mode,
-                DEFAULT_SHIMMER_LINE_CONTAINER_CLASS,
-            );
-            assert_single_active_shimmer_sweep(&layout, mode);
-            assert!(
-                layout
-                    .container_class
-                    .starts_with("block truncate flex-1 min-w-0")
-            );
-            assert_eq!(layout.segments.len(), 2);
-            assert_eq!(layout.segments[0].class, "text-[12px] font-semibold");
-            assert_eq!(layout.segments[1].class, "text-[12.5px] font-medium");
-            assert_eq!(
-                layout.segments[1].title.as_deref(),
-                Some("Checking concurrency invariants")
-            );
-        }
-    }
-
-    #[test]
-    fn idle_shimmer_line_applies_semantic_colors_to_segments_without_outer_shimmer() {
-        let layout = build_shimmer_line_layout(
-            vec![
-                ShimmerSegment::new("Read", "text-[12px] font-semibold", "text-text-muted"),
-                ShimmerSegment::new(
-                    "src/shimmer.rs",
-                    "font-mono text-[12px]",
-                    "text-text-strong",
-                ),
-            ],
-            ShimmerMode::None,
-            DEFAULT_SHIMMER_LINE_CONTAINER_CLASS,
-        );
-        assert_idle_shimmer_layout(&layout);
-        assert_eq!(layout.container_class, DEFAULT_SHIMMER_LINE_CONTAINER_CLASS);
-        assert_eq!(layout.segments.len(), 2);
-        assert_eq!(
-            layout.segments[0].class,
-            "text-[12px] font-semibold text-text-muted"
-        );
-        assert_eq!(
-            layout.segments[1].class,
-            "font-mono text-[12px] text-text-strong"
-        );
-    }
-
-    #[test]
-    fn shimmer_line_drops_empty_segments_and_trims_class_joins() {
-        let layout = build_shimmer_line_layout(
-            vec![
-                ShimmerSegment::new("", "text-[12px]", "text-text-muted"),
-                ShimmerSegment::new("Schemas", "text-[12px] font-semibold", "text-text-muted"),
-                ShimmerSegment::new("", "text-[12px]", "text-text"),
-            ],
-            ShimmerMode::Fast,
-            "block truncate flex-1 min-w-0 leading-[20px]",
-        );
-        assert_single_active_shimmer_sweep(&layout, ShimmerMode::Fast);
-        assert_eq!(layout.segments.len(), 1);
-        assert_eq!(layout.segments[0].text, "Schemas");
-        assert_eq!(
-            shimmer_container_class("  block truncate  ", ShimmerMode::None),
-            "block truncate"
-        );
-        assert_eq!(
-            shimmer_segment_class("font-mono", "", ShimmerMode::None),
-            "font-mono"
-        );
+    view! {
+        <span
+            class=move || state.container_class.get()
+            style:--shimmer-delay=move || state.delay_css.get()
+            title=move || title.get()
+        >
+            {move || {
+                let resolved = state.segments.get();
+                let count = resolved.len();
+                resolved
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, segment)| {
+                        let has_next = idx + 1 < count;
+                        view! {
+                            <span class=segment.class title=segment.title>{segment.text}</span>
+                            {has_next.then(|| view! { <span class="mr-1">" "</span> })}
+                        }
+                    })
+                    .collect_view()
+            }}
+        </span>
     }
 }

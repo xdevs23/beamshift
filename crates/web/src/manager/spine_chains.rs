@@ -480,19 +480,33 @@ fn thinking_header_shimmer_parts(
 }
 
 fn render_thinking_header_inner(
-    presentation: ThinkingHeaderPresentation,
+    resolved: Memo<ThinkingHeaderPresentation>,
     chain_size: bool,
 ) -> impl IntoView {
-    let (mode, segments, outer_tooltip) = thinking_header_shimmer_parts(&presentation, chain_size);
+    let shimmer_parts = Memo::new(move |_| {
+        resolved.with(|presentation| thinking_header_shimmer_parts(presentation, chain_size))
+    });
+    let shimmer_mode = Memo::new(move |_| shimmer_parts.with(|(mode, _, _)| *mode));
+    let shimmer_segments = Memo::new(move |_| shimmer_parts.with(|(_, segs, _)| segs.clone()));
+    let shimmer_title = Memo::new(move |_| shimmer_parts.with(|(_, _, title)| title.clone()));
+    let duration_label =
+        Memo::new(move |_| resolved.with(|presentation| presentation.duration_label.clone()));
+
     view! {
-        <ShimmerLine segments=segments mode=mode title=outer_tooltip />
-        {presentation.duration_label.map(|dur| {
-            view! {
-                <span class="ml-auto text-[12px] text-text-muted tabular-nums whitespace-nowrap flex-none">
-                    {dur}
-                </span>
-            }
-        })}
+        <ShimmerLine
+            segments=shimmer_segments
+            mode=shimmer_mode
+            title=shimmer_title
+        />
+        {move || {
+            duration_label.get().map(|dur| {
+                view! {
+                    <span class="ml-auto text-[12px] text-text-muted tabular-nums whitespace-nowrap flex-none">
+                        {dur}
+                    </span>
+                }
+            })
+        }}
     }
 }
 
@@ -546,7 +560,7 @@ pub(super) fn ThinkingSpineRow(
                                 });
                             }
                         >
-                            {move || render_thinking_header_inner(resolved.get(), false)}
+                            {render_thinking_header_inner(resolved, false)}
                             <span class=move || {
                                 let base = rotating_chevron_class(
                                     item_key.with_value(|k| is_expanded(expanded, k)),
@@ -565,7 +579,7 @@ pub(super) fn ThinkingSpineRow(
                 } else {
                     view! {
                         <div class="w-full min-h-[34px] px-2 pl-1.5 py-1 rounded-[9px] flex items-center gap-2 min-w-0 overflow-hidden text-left">
-                            {move || render_thinking_header_inner(resolved.get(), false)}
+                            {render_thinking_header_inner(resolved, false)}
                         </div>
                     }
                     .into_any()
@@ -623,7 +637,7 @@ pub(super) fn ThinkingChainRow(
                     class="group/thinking w-full min-h-[34px] px-2 pl-1.5 py-1 rounded-[9px] flex items-center gap-2 min-w-0 overflow-hidden hover:bg-hover cursor-pointer transition-colors text-left"
                     on:click=move |_| key.with_value(|k| toggle_expand(expanded, k))
                 >
-                    {move || render_thinking_header_inner(resolved.get(), true)}
+                    {render_thinking_header_inner(resolved, true)}
                     <span class=move || {
                         let base =
                             rotating_chevron_class(key.with_value(|k| is_expanded(expanded, k)));

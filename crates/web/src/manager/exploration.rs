@@ -528,17 +528,6 @@ fn standalone_header_shimmer_parts(
     (mode, segments, outer_tooltip)
 }
 
-fn render_standalone_header_content(
-    header: ChainHeader,
-    running_pace: Option<ShimmerPace>,
-) -> AnyView {
-    let (mode, segments, tooltip) = standalone_header_shimmer_parts(header, running_pace);
-    view! {
-        <ShimmerLine segments=segments mode=mode title=tooltip />
-    }
-    .into_any()
-}
-
 #[component]
 pub(super) fn StandaloneToolRow(
     tool: CollapsibleTool,
@@ -562,6 +551,13 @@ pub(super) fn StandaloneToolRow(
         base_header
             .with_value(|header| resolve_chain_header(header, base_running_pace, working.as_ref()))
     });
+    let shimmer_parts = Memo::new(move |_| {
+        let (header, running_pace) = resolved.get();
+        standalone_header_shimmer_parts(header, running_pace)
+    });
+    let shimmer_mode = Memo::new(move |_| shimmer_parts.with(|(mode, _, _)| *mode));
+    let shimmer_segments = Memo::new(move |_| shimmer_parts.with(|(_, segs, _)| segs.clone()));
+    let shimmer_title = Memo::new(move |_| shimmer_parts.with(|(_, _, title)| title.clone()));
     let image_preview = tool_image_preview_memo(stored_exec, file_scope);
     let is_row_expanded = Memo::new(move |_| item_key.with_value(|k| is_expanded(expanded, k)));
     let failed_hrefs = RwSignal::new(HashSet::<String>::new());
@@ -584,10 +580,11 @@ pub(super) fn StandaloneToolRow(
                         });
                     }
                 >
-                    {move || {
-                        let (header, running_pace) = resolved.get();
-                        render_standalone_header_content(header, running_pace)
-                    }}
+                    <ShimmerLine
+                        segments=shimmer_segments
+                        mode=shimmer_mode
+                        title=shimmer_title
+                    />
                     <CollapsedImageThumbsStrip
                         is_row_expanded=is_row_expanded
                         collapsed_thumbs=collapsed_thumbs
@@ -675,12 +672,12 @@ fn chain_header_wrapper_class(is_running: bool) -> &'static str {
     }
 }
 
-fn render_running_chain_header(
-    header: ChainHeader,
+fn running_chain_header_shimmer_parts(
+    header: &ChainHeader,
     pace: ShimmerPace,
     fitted: &FittedChainClauses,
     show_live_target: bool,
-) -> AnyView {
+) -> (ShimmerMode, Vec<ShimmerSegment>, String) {
     let tooltip = match header.live_target.as_deref() {
         Some(target) => format!("{} — {target}", header.title),
         None => header.title.clone(),
@@ -694,22 +691,13 @@ fn render_running_chain_header(
         )
         .with_title(tooltip.clone()),
     ];
-    if show_live_target && let Some(target) = header.live_target {
-        let target_title = target.clone();
+    if show_live_target && let Some(target) = header.live_target.as_deref() {
         segments.push(
             ShimmerSegment::new(target, "font-mono text-[12px]", "text-text-muted")
-                .with_title(target_title),
+                .with_title(target),
         );
     }
-    view! {
-        <ShimmerLine
-            segments=segments
-            mode=ShimmerMode::from(pace)
-            container_class="block truncate flex-1 min-w-0 leading-[20px]"
-            title=tooltip
-        />
-    }
-    .into_any()
+    (ShimmerMode::from(pace), segments, tooltip)
 }
 
 fn render_finished_chain_clauses(fitted: FittedChainClauses) -> impl IntoView {
@@ -739,20 +727,13 @@ fn render_finished_chain_clauses(fitted: FittedChainClauses) -> impl IntoView {
     }
 }
 
-fn render_chain_header_content(
-    header: ChainHeader,
-    running_pace: Option<ShimmerPace>,
-    measure: Option<&ChainHeaderMeasure>,
+fn render_finished_chain_header(
+    title_tooltip: String,
+    chips: Vec<String>,
+    overflow: usize,
+    fitted: FittedChainClauses,
 ) -> AnyView {
-    let (fitted, show_live_target) = fit_chain_header_for_measure(&header, measure, running_pace);
-    if let Some(pace) = running_pace {
-        return render_running_chain_header(header, pace, &fitted, show_live_target);
-    }
-    let title_tooltip = header.title;
-    let has_chips = !header.chips.is_empty();
-    let chips = header.chips;
-    let overflow = header.overflow_count;
-
+    let has_chips = !chips.is_empty();
     view! {
         <>
             <span
@@ -794,6 +775,13 @@ fn ChainRow(
     let header_ref = NodeRef::<Span>::new();
     let header_measure = RwSignal::new(Option::<ChainHeaderMeasure>::None);
     install_chain_header_measure_observer(header_ref, header_measure);
+    let is_running_header = Memo::new(move |_| resolved.with(|(_, pace)| pace.is_some()));
+    let fitted_header = Memo::new(move |_| {
+        let (header, running_pace) = resolved.get();
+        let (fitted, show_live_target) = header_measure
+            .with(|measure| fit_chain_header_for_measure(&header, measure.as_ref(), running_pace));
+        (header, running_pace, fitted, show_live_target)
+    });
     let chain_image_previews = Memo::new(move |_| {
         let pid = file_scope.project_id.get();
         let root = file_scope.project_root.get();
@@ -828,16 +816,63 @@ fn ChainRow(
                 >
                     <span
                         node_ref=header_ref
-                        class=move || {
-                            chain_header_wrapper_class(resolved.with(|(_, pace)| pace.is_some()))
-                        }
+                        class=move || chain_header_wrapper_class(is_running_header.get())
                     >
-                        {move || {
-                            let (header, running_pace) = resolved.get();
-                            header_measure.with(|measure| {
-                                render_chain_header_content(header, running_pace, measure.as_ref())
-                            })
-                        }}
+                        <Show
+                            when=move || is_running_header.get()
+                            fallback=move || {
+                                let finished_state = Memo::new(move |_| {
+                                    fitted_header.with(|(header, _, fitted, _)| {
+                                        (
+                                            header.title.clone(),
+                                            header.chips.clone(),
+                                            header.overflow_count,
+                                            fitted.clone(),
+                                        )
+                                    })
+                                });
+                                view! {
+                                    {move || {
+                                        let (title_tooltip, chips, overflow, fitted) =
+                                            finished_state.get();
+                                        render_finished_chain_header(
+                                            title_tooltip,
+                                            chips,
+                                            overflow,
+                                            fitted,
+                                        )
+                                    }}
+                                }
+                            }
+                        >
+                            {move || {
+                                let running_parts = Memo::new(move |_| {
+                                    fitted_header.with(
+                                        |(header, pace, fitted, show_live_target)| {
+                                            running_chain_header_shimmer_parts(
+                                                header,
+                                                pace.unwrap_or(ShimmerPace::Calm),
+                                                fitted,
+                                                *show_live_target,
+                                            )
+                                        },
+                                    )
+                                });
+                                let mode = Memo::new(move |_| running_parts.with(|(m, _, _)| *m));
+                                let segments =
+                                    Memo::new(move |_| running_parts.with(|(_, s, _)| s.clone()));
+                                let title =
+                                    Memo::new(move |_| running_parts.with(|(_, _, t)| t.clone()));
+                                view! {
+                                    <ShimmerLine
+                                        segments=segments
+                                        mode=mode
+                                        container_class="block truncate flex-1 min-w-0 leading-[20px]"
+                                        title=title
+                                    />
+                                }
+                            }}
+                        </Show>
                     </span>
                     <CollapsedImageThumbsStrip
                         is_row_expanded=is_row_expanded
@@ -1293,8 +1328,8 @@ mod tests {
 
     use super::{
         CollapsedImageThumbItem, CollapsedImageThumbs, build_collapsed_image_thumbs,
-        chain_step_shimmer_parts, collect_chain_image_previews, schema_batch_shimmer_parts,
-        standalone_header_shimmer_parts,
+        chain_step_shimmer_parts, collect_chain_image_previews, running_chain_header_shimmer_parts,
+        schema_batch_shimmer_parts, standalone_header_shimmer_parts,
     };
 
     fn read_tool_item(block_id: i64, path: &str, status: ToolRunStatus) -> ChainDisplayItem {
@@ -1660,5 +1695,35 @@ mod tests {
         assert_eq!(layout.segments.len(), 2);
         assert_eq!(layout.segments[0].text, "Reading 2 files");
         assert_eq!(layout.segments[1].text, "crates/web/src/shimmer.rs");
+
+        let fitted = crate::manager::chain_summary::FittedChainClauses {
+            visible_clauses: vec![String::from("Reading 2 files")],
+            hidden_item_count: 0,
+        };
+        let (chain_mode, chain_segments, chain_tooltip) = running_chain_header_shimmer_parts(
+            &ChainHeader {
+                title: String::from("Reading 2 files"),
+                clauses: vec![ChainClause {
+                    text: String::from("Reading 2 files"),
+                    count: 2,
+                }],
+                live_target: Some(String::from("crates/web/src/shimmer.rs")),
+                chips: Vec::new(),
+                overflow_count: 0,
+            },
+            ShimmerPace::Calm,
+            &fitted,
+            true,
+        );
+        let chain_layout = build_shimmer_line_layout(
+            chain_segments,
+            chain_mode,
+            "block truncate flex-1 min-w-0 leading-[20px]",
+        );
+        assert_single_active_shimmer_sweep(&chain_layout, ShimmerMode::Calm);
+        assert_eq!(chain_tooltip, "Reading 2 files — crates/web/src/shimmer.rs");
+        assert_eq!(chain_layout.segments.len(), 2);
+        assert_eq!(chain_layout.segments[0].text, "Reading 2 files");
+        assert_eq!(chain_layout.segments[1].text, "crates/web/src/shimmer.rs");
     }
 }

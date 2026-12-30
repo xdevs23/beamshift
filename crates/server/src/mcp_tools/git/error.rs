@@ -8,23 +8,35 @@ use beamshift_store::StoreError;
 use tokio::task;
 
 use crate::code_review::diff::DiffInspectError;
+use crate::code_review::git_ref::validate_git_ref as validate_shared_git_ref;
 use crate::task_claims::ClaimPathError;
 
-use super::schema::{
-    DEFAULT_GIT_LOG_LIMIT, DEFAULT_GIT_MCP_OUTPUT_BYTES, MAX_GIT_DIFF_CONTEXT_LINES,
-    MAX_GIT_LOG_LIMIT, MAX_GIT_MCP_OUTPUT_BYTES,
-};
+use super::schema::MAX_GIT_MCP_OUTPUT_BYTES;
 
 #[derive(Debug)]
 pub(in crate::mcp_tools) enum GitToolError {
     ProjectNotFound,
     SubagentNotFound,
     WorkspaceUnavailable(Box<ClaimPathError>),
-    InvalidRef { raw: String, reason: &'static str },
-    InvalidPath { raw: String, reason: &'static str },
+    InvalidRef {
+        raw: String,
+        reason: &'static str,
+    },
+    InvalidPath {
+        raw: String,
+        reason: &'static str,
+    },
     InvalidMaxBytes,
     InvalidLimit,
-    InvalidContextLines,
+    OffsetOutOfRange {
+        offset_bytes: usize,
+        size_bytes: usize,
+    },
+    MaxBytesTooSmall {
+        max_bytes: usize,
+        offset_bytes: usize,
+    },
+    OffsetOverflow,
     ConflictingDiffOptions,
     FileContentRequiresPath,
     ConflictingShowOptions,
@@ -48,14 +60,22 @@ impl fmt::Display for GitToolError {
                 f,
                 "Invalid tool arguments: max_bytes must be between 1 and {MAX_GIT_MCP_OUTPUT_BYTES}."
             ),
-            Self::InvalidLimit => write!(
+            Self::InvalidLimit => f.write_str("Invalid tool arguments: limit must be at least 1."),
+            Self::OffsetOutOfRange {
+                offset_bytes,
+                size_bytes,
+            } => write!(
                 f,
-                "Invalid tool arguments: limit must be between 1 and {MAX_GIT_LOG_LIMIT}."
+                "Invalid tool arguments: offset_bytes ({offset_bytes}) exceeds output size ({size_bytes} bytes)."
             ),
-            Self::InvalidContextLines => write!(
+            Self::MaxBytesTooSmall {
+                max_bytes,
+                offset_bytes,
+            } => write!(
                 f,
-                "Invalid tool arguments: context_lines must be between 0 and {MAX_GIT_DIFF_CONTEXT_LINES}."
+                "Invalid tool arguments: max_bytes ({max_bytes}) is too small to fit the next UTF-8 character at offset_bytes ({offset_bytes})."
             ),
+            Self::OffsetOverflow => f.write_str("Invalid tool arguments: byte offset overflow."),
             Self::ConflictingDiffOptions => f.write_str(
                 "Invalid tool arguments: specify either staged=true or base_ref, not both.",
             ),
@@ -86,7 +106,9 @@ impl Error for GitToolError {
             | Self::InvalidPath { .. }
             | Self::InvalidMaxBytes
             | Self::InvalidLimit
-            | Self::InvalidContextLines
+            | Self::OffsetOutOfRange { .. }
+            | Self::MaxBytesTooSmall { .. }
+            | Self::OffsetOverflow
             | Self::ConflictingDiffOptions
             | Self::FileContentRequiresPath
             | Self::ConflictingShowOptions
@@ -96,22 +118,7 @@ impl Error for GitToolError {
 }
 
 pub(super) fn validate_git_ref(raw: &str, allow_range: bool) -> Result<String, GitToolError> {
-    let reason = if raw.is_empty() {
-        "ref cannot be empty."
-    } else if raw.starts_with('-') {
-        "ref cannot start with '-'."
-    } else if raw.chars().any(char::is_control) {
-        "ref cannot contain control characters."
-    } else if raw.chars().any(char::is_whitespace) {
-        "ref cannot contain whitespace."
-    } else if raw.contains(':') {
-        "ref cannot contain ':'."
-    } else if !allow_range && raw.contains("..") {
-        "ref cannot be a revision range."
-    } else {
-        return Ok(raw.to_owned());
-    };
-    Err(GitToolError::InvalidRef {
+    validate_shared_git_ref(raw, allow_range).map_err(|reason| GitToolError::InvalidRef {
         raw: raw.to_owned(),
         reason,
     })
@@ -152,24 +159,16 @@ pub(super) fn validate_optional_path(raw: Option<&str>) -> Result<String, GitToo
 
 pub(super) const fn validate_max_bytes(raw: Option<usize>) -> Result<usize, GitToolError> {
     match raw {
-        None => Ok(DEFAULT_GIT_MCP_OUTPUT_BYTES),
+        None => Ok(MAX_GIT_MCP_OUTPUT_BYTES),
         Some(value) if value >= 1 && value <= MAX_GIT_MCP_OUTPUT_BYTES => Ok(value),
         Some(_) => Err(GitToolError::InvalidMaxBytes),
     }
 }
 
-pub(super) const fn validate_limit(raw: Option<u32>) -> Result<u32, GitToolError> {
-    match raw {
-        None => Ok(DEFAULT_GIT_LOG_LIMIT),
-        Some(value) if value >= 1 && value <= MAX_GIT_LOG_LIMIT => Ok(value),
-        Some(_) => Err(GitToolError::InvalidLimit),
-    }
-}
-
-pub(super) const fn validate_context_lines(raw: Option<u32>) -> Result<Option<u32>, GitToolError> {
+pub(super) const fn validate_limit(raw: Option<u32>) -> Result<Option<u32>, GitToolError> {
     match raw {
         None => Ok(None),
-        Some(value) if value <= MAX_GIT_DIFF_CONTEXT_LINES => Ok(Some(value)),
-        Some(_) => Err(GitToolError::InvalidContextLines),
+        Some(value) if value >= 1 => Ok(Some(value)),
+        Some(_) => Err(GitToolError::InvalidLimit),
     }
 }

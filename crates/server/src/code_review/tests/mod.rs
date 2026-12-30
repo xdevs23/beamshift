@@ -2,5 +2,6 @@
 
 mod diff_tests;
 mod fixture;
+mod git_safety_tests;
 mod orchestrator_tests;
 mod prompt_tests;

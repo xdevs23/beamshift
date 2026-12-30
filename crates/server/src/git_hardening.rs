@@ -59,6 +59,7 @@ pub(crate) struct CapturedGitOutput {
     pub(crate) stderr: Vec<u8>,
     pub(crate) status: ExitStatus,
     pub(crate) stdout_truncated: bool,
+    pub(crate) stdout_skipped_bytes: usize,
 }
 
 #[derive(Debug)]
@@ -75,6 +76,7 @@ pub(crate) enum HardenedGitExecError {
 struct StdoutCapture {
     bytes: Vec<u8>,
     truncated: bool,
+    skipped_bytes: usize,
 }
 
 struct StderrCapture {
@@ -103,6 +105,17 @@ pub(crate) fn run_hardened_git_command(
     target: ConfigInspectTarget<'_>,
     profile: HardeningProfile<'_>,
     extra_overrides: &[(&str, &str)],
+    limits: GitExecLimits,
+    configure: impl FnOnce(&mut Command) -> &mut Command,
+) -> Result<CapturedGitOutput, HardenedGitExecError> {
+    run_hardened_git_command_window(target, profile, extra_overrides, 0, limits, configure)
+}
+
+pub(crate) fn run_hardened_git_command_window(
+    target: ConfigInspectTarget<'_>,
+    profile: HardeningProfile<'_>,
+    extra_overrides: &[(&str, &str)],
+    skip_stdout_bytes: usize,
     limits: GitExecLimits,
     configure: impl FnOnce(&mut Command) -> &mut Command,
 ) -> Result<CapturedGitOutput, HardenedGitExecError> {
@@ -179,8 +192,9 @@ pub(crate) fn run_hardened_git_command(
     );
 
     let prepared = configure(prepared);
-    run_command_with_timeout_raw(
+    run_command_with_timeout_window(
         prepared,
+        skip_stdout_bytes,
         limits.max_stdout_bytes,
         limits.max_stderr_bytes,
         limits.allow_stdout_truncation,
@@ -440,7 +454,30 @@ fn resolve_relative_path(base: &Path, candidate: &Path) -> PathBuf {
     }
 }
 
-fn read_stdout_capped(mut stdout: impl Read, max_bytes: usize) -> io::Result<StdoutCapture> {
+fn read_stdout_window(
+    mut stdout: impl Read,
+    skip_bytes: usize,
+    max_bytes: usize,
+) -> io::Result<StdoutCapture> {
+    let mut skipped_bytes = 0_usize;
+    if skip_bytes > 0 {
+        let mut discard = [0_u8; 8192];
+        while skipped_bytes < skip_bytes {
+            let want = (skip_bytes - skipped_bytes).min(discard.len());
+            match stdout.read(&mut discard[..want]) {
+                Ok(0) => {
+                    return Ok(StdoutCapture {
+                        bytes: Vec::new(),
+                        truncated: false,
+                        skipped_bytes,
+                    });
+                }
+                Ok(n) => skipped_bytes += n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
     let mut bytes = Vec::new();
     let max_read = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
     let read_len = stdout.by_ref().take(max_read).read_to_end(&mut bytes)?;
@@ -448,7 +485,11 @@ fn read_stdout_capped(mut stdout: impl Read, max_bytes: usize) -> io::Result<Std
     if truncated {
         bytes.truncate(max_bytes);
     }
-    Ok(StdoutCapture { bytes, truncated })
+    Ok(StdoutCapture {
+        bytes,
+        truncated,
+        skipped_bytes,
+    })
 }
 
 fn read_stderr_capped_and_drain(
@@ -525,23 +566,34 @@ pub(crate) fn run_command_with_timeout_raw(
     allow_stdout_truncation: bool,
     timeout: Duration,
 ) -> Result<CapturedGitOutput, HardenedGitExecError> {
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(HardenedGitExecError::Spawn)?;
+    run_command_with_timeout_window(
+        cmd,
+        0,
+        max_stdout_bytes,
+        max_stderr_bytes,
+        allow_stdout_truncation,
+        timeout,
+    )
+}
 
-    let deadline = Instant::now() + timeout;
+fn spawn_pipe_readers(
+    child: &mut Child,
+    skip_stdout_bytes: usize,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+) -> (
+    Receiver<PipeEvent>,
+    Option<thread::JoinHandle<()>>,
+    Option<thread::JoinHandle<()>>,
+) {
     let (tx, rx) = mpsc::channel::<PipeEvent>();
-
     let stdout_handle = child.stdout.take().map(|stdout| {
         let sender = tx.clone();
         thread::spawn(move || {
-            let result = read_stdout_capped(stdout, max_stdout_bytes);
+            let result = read_stdout_window(stdout, skip_stdout_bytes, max_stdout_bytes);
             if sender.send(PipeEvent::Stdout(result)).is_err() {}
         })
     });
-
     let stderr_handle = child.stderr.take().map(|stderr| {
         let sender = tx.clone();
         thread::spawn(move || {
@@ -550,10 +602,43 @@ pub(crate) fn run_command_with_timeout_raw(
         })
     });
     drop(tx);
+    (rx, stdout_handle, stderr_handle)
+}
+
+fn join_pipe_reader(handle: Option<thread::JoinHandle<()>>, label: &str) {
+    if let Some(handle) = handle
+        && handle.join().is_err()
+    {
+        warn!(pipe = label, "git output reader thread panicked");
+    }
+}
+
+fn run_command_with_timeout_window(
+    cmd: &mut Command,
+    skip_stdout_bytes: usize,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+    allow_stdout_truncation: bool,
+    timeout: Duration,
+) -> Result<CapturedGitOutput, HardenedGitExecError> {
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(HardenedGitExecError::Spawn)?;
+
+    let deadline = Instant::now() + timeout;
+    let (rx, stdout_handle, stderr_handle) = spawn_pipe_readers(
+        &mut child,
+        skip_stdout_bytes,
+        max_stdout_bytes,
+        max_stderr_bytes,
+    );
 
     let mut stdout_capture = stdout_handle.is_none().then_some(StdoutCapture {
         bytes: Vec::new(),
         truncated: false,
+        skipped_bytes: 0,
     });
     let mut stderr_capture = stderr_handle.is_none().then_some(StderrCapture {
         bytes: Vec::new(),
@@ -577,12 +662,14 @@ pub(crate) fn run_command_with_timeout_raw(
                         return Err(HardenedGitExecError::OutputTooLarge);
                     }
                     let stderr_bytes = collect_stderr_after_kill(&rx, stderr_capture);
-                    let stdout_bytes = stdout_capture.map_or_else(Vec::new, |item| item.bytes);
+                    let (stdout_bytes, stdout_skipped_bytes) = stdout_capture
+                        .map_or((Vec::new(), 0), |item| (item.bytes, item.skipped_bytes));
                     return Ok(CapturedGitOutput {
                         stdout: stdout_bytes,
                         stderr: stderr_bytes,
                         status,
                         stdout_truncated: true,
+                        stdout_skipped_bytes,
                     });
                 }
             }
@@ -610,19 +697,11 @@ pub(crate) fn run_command_with_timeout_raw(
     }
 
     let status = wait_child_with_deadline(&mut child, deadline, timeout)?;
+    join_pipe_reader(stdout_handle, "stdout");
+    join_pipe_reader(stderr_handle, "stderr");
 
-    if let Some(handle) = stdout_handle
-        && handle.join().is_err()
-    {
-        warn!("git stdout reader thread panicked");
-    }
-    if let Some(handle) = stderr_handle
-        && handle.join().is_err()
-    {
-        warn!("git stderr reader thread panicked");
-    }
-
-    let stdout_bytes = stdout_capture.map_or_else(Vec::new, |item| item.bytes);
+    let (stdout_bytes, stdout_skipped_bytes) =
+        stdout_capture.map_or((Vec::new(), 0), |item| (item.bytes, item.skipped_bytes));
     let stderr_bytes = stderr_capture.map_or_else(Vec::new, |item| item.bytes);
 
     Ok(CapturedGitOutput {
@@ -630,5 +709,6 @@ pub(crate) fn run_command_with_timeout_raw(
         stderr: stderr_bytes,
         status,
         stdout_truncated: false,
+        stdout_skipped_bytes,
     })
 }

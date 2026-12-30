@@ -12,12 +12,13 @@ use tracing::warn;
 
 use crate::git_hardening::{
     CapturedGitOutput, ConfigInspectTarget, GitExecLimits, HardeningProfile, MAX_REPO_STDOUT_BYTES,
-    MAX_STDERR_BYTES, OFFLINE_GIT_TIMEOUT, run_hardened_git_command,
+    MAX_STDERR_BYTES, OFFLINE_GIT_TIMEOUT, run_hardened_git_command_window,
 };
 use crate::skill_detect::is_not_git_repo_stderr;
 
 pub use super::diff_error::DiffInspectError;
 pub(crate) use super::diff_error::{map_failed_git_output, map_hardened_error};
+use super::git_ref::{resolve_commit_rev_spec, validate_git_ref};
 use super::git_safety::{
     ConfinedDirEntry, decode_bounded_text, open_confined_workspace_chain, read_confined_agents_md,
     resolve_confined_git_repo,
@@ -35,6 +36,8 @@ const DIFF_EXTRA_OVERRIDES: &[(&str, &str)] = &[
 pub(crate) struct WorkspaceDiffSnapshot {
     pub(crate) base_ref: Option<String>,
     pub(crate) workspace_subdir: String,
+    pub(crate) git_root: String,
+    pub(crate) scope_rel_to_git_root: String,
     pub(crate) is_git_repo: bool,
     pub(crate) repo_paths: Vec<String>,
     pub(crate) touched_paths: Vec<String>,
@@ -45,21 +48,21 @@ pub(crate) struct WorkspaceDiffSnapshot {
     pub(crate) agents_md: Option<String>,
 }
 
+impl WorkspaceDiffSnapshot {
+    #[must_use]
+    pub(crate) fn scope_relative_path<'a>(&self, git_rel_path: &'a str) -> &'a str {
+        if self.scope_rel_to_git_root.is_empty() {
+            return git_rel_path;
+        }
+        git_rel_path
+            .strip_prefix(&self.scope_rel_to_git_root)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .unwrap_or(git_rel_path)
+    }
+}
+
 pub(crate) fn validate_base_ref(raw: &str) -> Result<String, DiffInspectError> {
-    let reason = if raw.is_empty() {
-        "base_ref cannot be empty."
-    } else if raw.starts_with('-') {
-        "base_ref cannot start with '-'."
-    } else if raw.chars().any(char::is_control) {
-        "base_ref cannot contain control characters."
-    } else if raw.chars().any(char::is_whitespace) {
-        "base_ref cannot contain whitespace."
-    } else if raw.contains(':') {
-        "base_ref cannot contain ':'."
-    } else {
-        return Ok(raw.to_owned());
-    };
-    Err(DiffInspectError::InvalidBaseRef {
+    validate_git_ref(raw, true).map_err(|reason| DiffInspectError::InvalidBaseRef {
         raw: raw.to_owned(),
         reason,
     })
@@ -103,6 +106,10 @@ pub(crate) fn inspect_workspace_diff(
         ));
     }
 
+    let resolved_base_ref = validated_base_ref
+        .as_deref()
+        .map(|spec| resolve_commit_rev_spec(git_root_path, spec, true))
+        .transpose()?;
     let pathspec = resolved_repo.pathspec();
     let repo_paths = collect_repo_paths(git_root_path, pathspec)?;
     let include_uncommitted = validated_base_ref
@@ -116,7 +123,7 @@ pub(crate) fn inspect_workspace_diff(
     let git_diff = collect_git_diff(
         git_root_path,
         pathspec,
-        validated_base_ref.as_deref(),
+        resolved_base_ref.as_deref(),
         &uncommitted_touched,
         status_truncated,
     )?;
@@ -130,6 +137,8 @@ pub(crate) fn inspect_workspace_diff(
     Ok(WorkspaceDiffSnapshot {
         base_ref: validated_base_ref,
         workspace_subdir: normalized_subdir,
+        git_root: resolved_repo.git_root_rel_to_workspace,
+        scope_rel_to_git_root: resolved_repo.scope_rel_to_git_root,
         is_git_repo: git_diff.is_git_repo,
         repo_paths,
         touched_paths: git_diff.touched_paths,
@@ -180,6 +189,8 @@ fn build_non_git_snapshot(
     WorkspaceDiffSnapshot {
         base_ref: None,
         workspace_subdir: normalized_subdir,
+        git_root: String::new(),
+        scope_rel_to_git_root: String::new(),
         is_git_repo: false,
         repo_paths,
         touched_paths: Vec::new(),
@@ -407,10 +418,29 @@ pub(crate) fn run_git_raw(
     allow_stdout_truncation: bool,
     args: &[&str],
 ) -> Result<CapturedGitOutput, DiffInspectError> {
-    run_hardened_git_command(
+    run_git_raw_window(
+        root_path,
+        operation,
+        0,
+        max_stdout_bytes,
+        allow_stdout_truncation,
+        args,
+    )
+}
+
+pub(crate) fn run_git_raw_window(
+    root_path: &Path,
+    operation: &'static str,
+    skip_stdout_bytes: usize,
+    max_stdout_bytes: usize,
+    allow_stdout_truncation: bool,
+    args: &[&str],
+) -> Result<CapturedGitOutput, DiffInspectError> {
+    run_hardened_git_command_window(
         ConfigInspectTarget::WorkTreeDir(root_path),
         HardeningProfile::Offline,
         DIFF_EXTRA_OVERRIDES,
+        skip_stdout_bytes,
         GitExecLimits {
             max_stdout_bytes,
             max_stderr_bytes: MAX_STDERR_BYTES,

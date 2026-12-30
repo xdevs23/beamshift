@@ -46,6 +46,11 @@ impl Drop for TempDirGuard {
 }
 
 pub(super) fn run_isolated_git(dir: &Path, args: &[&str]) -> Result<(), Box<dyn Error>> {
+    drop(run_isolated_git_stdout(dir, args)?);
+    Ok(())
+}
+
+pub(super) fn run_isolated_git_stdout(dir: &Path, args: &[&str]) -> Result<String, Box<dyn Error>> {
     let output = Command::new("git")
         .env("LC_ALL", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -68,7 +73,7 @@ pub(super) fn run_isolated_git(dir: &Path, args: &[&str]) -> Result<(), Box<dyn 
         )
         .into());
     }
-    Ok(())
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 pub(super) struct GitMcpFixture {
@@ -223,7 +228,9 @@ pub(super) struct GitStatusRes {
     pub(super) git_root: String,
     pub(super) scope_path: String,
     pub(super) output: String,
+    pub(super) offset_bytes: usize,
     pub(super) truncated: bool,
+    pub(super) next_offset_bytes: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -234,7 +241,9 @@ pub(super) struct GitDiffRes {
     pub(super) staged: bool,
     pub(super) stat_only: bool,
     pub(super) output: String,
+    pub(super) offset_bytes: usize,
     pub(super) truncated: bool,
+    pub(super) next_offset_bytes: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -242,9 +251,11 @@ pub(super) struct GitLogRes {
     pub(super) git_root: String,
     pub(super) scope_path: String,
     pub(super) rev: String,
-    pub(super) limit: u32,
+    pub(super) limit: Option<u32>,
     pub(super) output: String,
+    pub(super) offset_bytes: usize,
     pub(super) truncated: bool,
+    pub(super) next_offset_bytes: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -255,5 +266,7 @@ pub(super) struct GitShowRes {
     pub(super) stat_only: bool,
     pub(super) file_content: bool,
     pub(super) output: String,
+    pub(super) offset_bytes: usize,
     pub(super) truncated: bool,
+    pub(super) next_offset_bytes: Option<usize>,
 }

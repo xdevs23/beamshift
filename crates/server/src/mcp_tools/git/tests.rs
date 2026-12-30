@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod fixture;
+mod security_and_pagination_tests;
 
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -121,7 +122,12 @@ async fn git_tools_inspect_status_diff_log_show_and_bound_output() -> Result<(),
     let status: GitStatusRes = fx
         .call_ok(&reviewer, BoardTool::GitStatus, json!({}))
         .await?;
-    assert!(!marker.exists() && !status.truncated);
+    assert!(
+        !marker.exists()
+            && !status.truncated
+            && status.offset_bytes == 0
+            && status.next_offset_bytes.is_none()
+    );
     assert_eq!(
         (status.git_root.as_str(), status.scope_path.as_str()),
         ("", ".")
@@ -151,7 +157,26 @@ async fn git_tools_inspect_status_diff_log_show_and_bound_output() -> Result<(),
             json!({ "path": "src/lib.rs", "max_bytes": 256, "context_lines": 1 }),
         )
         .await?;
-    assert!(bounded.truncated && bounded.output.len() <= 256);
+    assert!(
+        bounded.truncated
+            && bounded.offset_bytes == 0
+            && bounded.output.len() <= 256
+            && bounded.next_offset_bytes == Some(bounded.output.len())
+    );
+    let next_diff_page: GitDiffRes = fx
+        .call_ok(
+            &reviewer,
+            BoardTool::GitDiff,
+            json!({
+                "path": "src/lib.rs",
+                "offset_bytes": bounded.next_offset_bytes,
+                "max_bytes": 256,
+                "context_lines": 1
+            }),
+        )
+        .await?;
+    assert_eq!(next_diff_page.offset_bytes, bounded.output.len());
+    assert!(!next_diff_page.output.is_empty());
 
     let range_stat: GitDiffRes = fx
         .call_ok(
@@ -163,9 +188,19 @@ async fn git_tools_inspect_status_diff_log_show_and_bound_output() -> Result<(),
     assert_eq!(range_stat.base_ref.as_deref(), Some("HEAD~1..HEAD"));
     assert!(range_stat.stat_only && range_stat.output.contains("src/lib.rs"));
 
+    verify_git_log_and_show_ops(&fx, &reviewer).await?;
+    assert!(!marker.exists());
+    fx.finish().await;
+    Ok(())
+}
+
+async fn verify_git_log_and_show_ops(
+    fx: &GitMcpFixture,
+    reviewer: &McpPrincipal,
+) -> Result<(), Box<dyn Error>> {
     let log: GitLogRes = fx
         .call_ok(
-            &reviewer,
+            reviewer,
             BoardTool::GitLog,
             json!({ "limit": 1, "stat": true }),
         )
@@ -177,17 +212,24 @@ async fn git_tools_inspect_status_diff_log_show_and_bound_output() -> Result<(),
             log.rev.as_str(),
             log.limit
         ),
-        ("", ".", "HEAD", 1)
+        ("", ".", "HEAD", Some(1))
     );
     assert!(
-        !log.truncated
+        log.truncated
+            && log.offset_bytes == 0
+            && log.next_offset_bytes.is_none()
             && log.output.contains("Second commit")
             && !log.output.contains("First commit")
     );
 
+    let full_log: GitLogRes = fx.call_ok(reviewer, BoardTool::GitLog, json!({})).await?;
+    assert_eq!(full_log.limit, None);
+    assert!(!full_log.truncated);
+    assert!(full_log.output.contains("First commit") && full_log.output.contains("Second commit"));
+
     let show_commit: GitShowRes = fx
         .call_ok(
-            &reviewer,
+            reviewer,
             BoardTool::GitShow,
             json!({ "rev": "HEAD", "stat_only": true }),
         )
@@ -201,14 +243,12 @@ async fn git_tools_inspect_status_diff_log_show_and_bound_output() -> Result<(),
 
     let show_blob: GitShowRes = fx
         .call_ok(
-            &reviewer,
+            reviewer,
             BoardTool::GitShow,
             json!({ "rev": "HEAD~1", "path": "src/lib.rs", "file_content": true }),
         )
         .await?;
-    assert!(show_blob.file_content && show_blob.output == "pub fn v() -> u32 { 1 }");
-    assert!(!marker.exists());
-    fx.finish().await;
+    assert!(show_blob.file_content && show_blob.output == "pub fn v() -> u32 { 1 }\n");
     Ok(())
 }
 
@@ -259,7 +299,7 @@ async fn git_tools_confine_subagent_to_subdir_and_detect_nested_repo() -> Result
         .await?;
     assert_eq!(
         (show_ok.scope_path.as_str(), show_ok.output.as_str()),
-        ("crates/server/src/lib.rs", "pub fn ok() {}")
+        ("crates/server/src/lib.rs", "pub fn ok() {}\n")
     );
 
     for (tool, args) in [
@@ -275,7 +315,7 @@ async fn git_tools_confine_subagent_to_subdir_and_detect_nested_repo() -> Result
     }
 
     let nested_fx = GitMcpFixture::new("beamshift-git-mcp-nested").await?;
-    let nested_repo = nested_fx.workspace.join("packages/apps/librehup");
+    let nested_repo = nested_fx.workspace.join("packages/apps/app-alpha");
     fs::create_dir_all(nested_repo.join("src"))?;
     run_isolated_git(&nested_repo, &["init"])?;
     fs::write(
@@ -292,7 +332,7 @@ async fn git_tools_confine_subagent_to_subdir_and_detect_nested_repo() -> Result
         "fn main() { println!(\"2\"); }\n",
     )?;
 
-    let nested_rev = nested_fx.make_subagent_principal("packages/apps/librehup", None)?;
+    let nested_rev = nested_fx.make_subagent_principal("packages/apps/app-alpha", None)?;
     let nested_diff: GitDiffRes = nested_fx
         .call_ok(&nested_rev, BoardTool::GitDiff, json!({}))
         .await?;
@@ -301,7 +341,7 @@ async fn git_tools_confine_subagent_to_subdir_and_detect_nested_repo() -> Result
             nested_diff.git_root.as_str(),
             nested_diff.scope_path.as_str()
         ),
-        ("packages/apps/librehup", ".")
+        ("packages/apps/app-alpha", ".")
     );
     assert!(nested_diff.output.contains("println!(\"2\")"));
 
@@ -310,12 +350,12 @@ async fn git_tools_confine_subagent_to_subdir_and_detect_nested_repo() -> Result
         .call_ok(
             &parent_rev,
             BoardTool::GitDiff,
-            json!({ "path": "packages/apps/librehup/src/main.rs" }),
+            json!({ "path": "packages/apps/app-alpha/src/main.rs" }),
         )
         .await?;
     assert_eq!(
         (via_path.git_root.as_str(), via_path.scope_path.as_str()),
-        ("packages/apps/librehup", "src/main.rs")
+        ("packages/apps/app-alpha", "src/main.rs")
     );
     assert!(via_path.output.contains("println!(\"2\")"));
 
@@ -347,13 +387,16 @@ async fn git_tools_reject_flag_ref_range_and_pathspec_injection() -> Result<(), 
         ),
         (BoardTool::GitDiff, json!({ "path": ":!a.txt" })),
         (BoardTool::GitDiff, json!({ "path": "-a.txt" })),
-        (BoardTool::GitDiff, json!({ "context_lines": 21 })),
         (BoardTool::GitDiff, json!({ "max_bytes": 0 })),
+        (BoardTool::GitDiff, json!({ "base_ref": "HEAD^!" })),
+        (BoardTool::GitDiff, json!({ "base_ref": "HEAD^-" })),
+        (BoardTool::GitDiff, json!({ "base_ref": "HEAD^@" })),
         (BoardTool::GitLog, json!({ "rev": "--all" })),
+        (BoardTool::GitLog, json!({ "rev": "HEAD^!" })),
         (BoardTool::GitLog, json!({ "limit": 0 })),
-        (BoardTool::GitLog, json!({ "limit": 101 })),
         (BoardTool::GitShow, json!({ "rev": "HEAD~1..HEAD" })),
         (BoardTool::GitShow, json!({ "rev": "HEAD:a.txt" })),
+        (BoardTool::GitShow, json!({ "rev": "HEAD^!" })),
         (BoardTool::GitShow, json!({ "file_content": true })),
         (
             BoardTool::GitShow,

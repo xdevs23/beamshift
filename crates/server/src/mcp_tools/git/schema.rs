@@ -5,17 +5,14 @@ use serde_json::{Value, json};
 
 use crate::mcp_tools::media::MAX_MCP_TEXT_BYTES;
 
-pub(super) const DEFAULT_GIT_MCP_OUTPUT_BYTES: usize = 64 * 1024;
 pub(super) const MAX_GIT_MCP_OUTPUT_BYTES: usize = MAX_MCP_TEXT_BYTES;
-pub(super) const DEFAULT_GIT_LOG_LIMIT: u32 = 20;
-pub(super) const MAX_GIT_LOG_LIMIT: u32 = 100;
-pub(super) const MAX_GIT_DIFF_CONTEXT_LINES: u32 = 20;
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct GitStatusArgs {
     pub(super) path: Option<String>,
     pub(super) include_untracked: Option<bool>,
+    pub(super) offset_bytes: Option<usize>,
     pub(super) max_bytes: Option<usize>,
 }
 
@@ -27,6 +24,7 @@ pub(super) struct GitDiffArgs {
     pub(super) path: Option<String>,
     pub(super) stat_only: Option<bool>,
     pub(super) context_lines: Option<u32>,
+    pub(super) offset_bytes: Option<usize>,
     pub(super) max_bytes: Option<usize>,
 }
 
@@ -38,6 +36,7 @@ pub(super) struct GitLogArgs {
     pub(super) limit: Option<u32>,
     pub(super) stat: Option<bool>,
     pub(super) oneline: Option<bool>,
+    pub(super) offset_bytes: Option<usize>,
     pub(super) max_bytes: Option<usize>,
 }
 
@@ -48,6 +47,7 @@ pub(super) struct GitShowArgs {
     pub(super) path: Option<String>,
     pub(super) stat_only: Option<bool>,
     pub(super) file_content: Option<bool>,
+    pub(super) offset_bytes: Option<usize>,
     pub(super) max_bytes: Option<usize>,
 }
 
@@ -58,7 +58,10 @@ pub(super) struct GitStatusOutput {
     pub(super) git_root: String,
     pub(super) scope_path: String,
     pub(super) output: String,
+    pub(super) offset_bytes: usize,
     pub(super) truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) next_offset_bytes: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -72,7 +75,10 @@ pub(super) struct GitDiffOutput {
     pub(super) staged: bool,
     pub(super) stat_only: bool,
     pub(super) output: String,
+    pub(super) offset_bytes: usize,
     pub(super) truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) next_offset_bytes: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -82,9 +88,13 @@ pub(super) struct GitLogOutput {
     pub(super) git_root: String,
     pub(super) scope_path: String,
     pub(super) rev: String,
-    pub(super) limit: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) limit: Option<u32>,
     pub(super) output: String,
+    pub(super) offset_bytes: usize,
     pub(super) truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) next_offset_bytes: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -97,7 +107,10 @@ pub(super) struct GitShowOutput {
     pub(super) stat_only: bool,
     pub(super) file_content: bool,
     pub(super) output: String,
+    pub(super) offset_bytes: usize,
     pub(super) truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) next_offset_bytes: Option<usize>,
 }
 
 pub(in crate::mcp_tools) fn schema_git_status() -> Value {
@@ -112,11 +125,16 @@ pub(in crate::mcp_tools) fn schema_git_status() -> Value {
                 "type": "boolean",
                 "description": "Whether to include untracked files (default true)."
             },
+            "offset_bytes": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Optional byte offset into stdout to continue a previous truncated response using next_offset_bytes (default 0)."
+            },
             "max_bytes": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": MAX_GIT_MCP_OUTPUT_BYTES,
-                "description": format!("Maximum UTF-8 output bytes to return (default {DEFAULT_GIT_MCP_OUTPUT_BYTES}, max {MAX_GIT_MCP_OUTPUT_BYTES}).")
+                "description": format!("Maximum UTF-8 output bytes to return per page (default {MAX_GIT_MCP_OUTPUT_BYTES}, max {MAX_GIT_MCP_OUTPUT_BYTES}).")
             }
         },
         "additionalProperties": false
@@ -129,7 +147,7 @@ pub(in crate::mcp_tools) fn schema_git_diff() -> Value {
         "properties": {
             "base_ref": {
                 "type": "string",
-                "description": "Optional Git ref or range to diff against (e.g. 'HEAD', 'main', 'HEAD~1..HEAD'). Defaults to unstaged working tree changes; pass 'HEAD' for all uncommitted changes."
+                "description": "Optional Git commit ref or commit range to diff against (e.g. 'HEAD', 'main', 'HEAD~1..HEAD'). Defaults to unstaged working tree changes; pass 'HEAD' for all uncommitted changes."
             },
             "staged": {
                 "type": "boolean",
@@ -146,14 +164,18 @@ pub(in crate::mcp_tools) fn schema_git_diff() -> Value {
             "context_lines": {
                 "type": "integer",
                 "minimum": 0,
-                "maximum": MAX_GIT_DIFF_CONTEXT_LINES,
-                "description": format!("Optional number of unified diff context lines (0..={MAX_GIT_DIFF_CONTEXT_LINES}).")
+                "description": "Optional number of unified diff context lines."
+            },
+            "offset_bytes": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Optional byte offset into stdout to continue a previous truncated response using next_offset_bytes (default 0)."
             },
             "max_bytes": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": MAX_GIT_MCP_OUTPUT_BYTES,
-                "description": format!("Maximum UTF-8 output bytes to return (default {DEFAULT_GIT_MCP_OUTPUT_BYTES}, max {MAX_GIT_MCP_OUTPUT_BYTES}).")
+                "description": format!("Maximum UTF-8 output bytes to return per page (default {MAX_GIT_MCP_OUTPUT_BYTES}, max {MAX_GIT_MCP_OUTPUT_BYTES}).")
             }
         },
         "additionalProperties": false
@@ -166,7 +188,7 @@ pub(in crate::mcp_tools) fn schema_git_log() -> Value {
         "properties": {
             "rev": {
                 "type": "string",
-                "description": "Optional revision or range to inspect (e.g. 'HEAD', 'main', 'HEAD~5..HEAD'). Defaults to 'HEAD'."
+                "description": "Optional commit revision or range to inspect (e.g. 'HEAD', 'main', 'HEAD~5..HEAD'). Defaults to 'HEAD'."
             },
             "path": {
                 "type": "string",
@@ -175,8 +197,7 @@ pub(in crate::mcp_tools) fn schema_git_log() -> Value {
             "limit": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": MAX_GIT_LOG_LIMIT,
-                "description": format!("Maximum number of commits to return (default {DEFAULT_GIT_LOG_LIMIT}, max {MAX_GIT_LOG_LIMIT}).")
+                "description": "Optional maximum number of commits to return. Omit to stream bounded by max_bytes."
             },
             "stat": {
                 "type": "boolean",
@@ -186,11 +207,16 @@ pub(in crate::mcp_tools) fn schema_git_log() -> Value {
                 "type": "boolean",
                 "description": "When true (default), return compact one-line commit entries; set false for full commit messages."
             },
+            "offset_bytes": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Optional byte offset into stdout to continue a previous truncated response using next_offset_bytes (default 0)."
+            },
             "max_bytes": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": MAX_GIT_MCP_OUTPUT_BYTES,
-                "description": format!("Maximum UTF-8 output bytes to return (default {DEFAULT_GIT_MCP_OUTPUT_BYTES}, max {MAX_GIT_MCP_OUTPUT_BYTES}).")
+                "description": format!("Maximum UTF-8 output bytes to return per page (default {MAX_GIT_MCP_OUTPUT_BYTES}, max {MAX_GIT_MCP_OUTPUT_BYTES}).")
             }
         },
         "additionalProperties": false
@@ -203,7 +229,7 @@ pub(in crate::mcp_tools) fn schema_git_show() -> Value {
         "properties": {
             "rev": {
                 "type": "string",
-                "description": "Single Git revision or commit hash to inspect (default 'HEAD'). Ranges and '<rev>:<path>' specs are rejected; use path + file_content to read a file at a revision."
+                "description": "Single Git commit revision or hash to inspect (default 'HEAD'). Ranges, tree/blob revisions, and '<rev>:<path>' specs are rejected; use path + file_content to read a file at a commit."
             },
             "path": {
                 "type": "string",
@@ -217,11 +243,16 @@ pub(in crate::mcp_tools) fn schema_git_show() -> Value {
                 "type": "boolean",
                 "description": "When true, return the raw file contents at rev for the specified confined path instead of commit diff."
             },
+            "offset_bytes": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Optional byte offset into stdout to continue a previous truncated response using next_offset_bytes (default 0)."
+            },
             "max_bytes": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": MAX_GIT_MCP_OUTPUT_BYTES,
-                "description": format!("Maximum UTF-8 output bytes to return (default {DEFAULT_GIT_MCP_OUTPUT_BYTES}, max {MAX_GIT_MCP_OUTPUT_BYTES}).")
+                "description": format!("Maximum UTF-8 output bytes to return per page (default {MAX_GIT_MCP_OUTPUT_BYTES}, max {MAX_GIT_MCP_OUTPUT_BYTES}).")
             }
         },
         "additionalProperties": false

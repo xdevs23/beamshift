@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod error;
+mod exec;
 mod schema;
 #[cfg(test)]
 mod tests;
@@ -14,21 +15,17 @@ use beamshift_core::subagent::{SubagentStore, normalize_workspace_subdir};
 use serde_json::Value;
 use tokio::task;
 
-use crate::code_review::diff::{
-    DiffInspectError, check_inside_work_tree, map_failed_git_output, run_git_raw,
-};
+use crate::code_review::diff::{DiffInspectError, check_inside_work_tree};
+use crate::code_review::git_ref::{resolve_commit_oid, resolve_commit_rev_spec};
 use crate::code_review::git_safety::{
-    ResolvedConfinedGitRepo, decode_bounded_text, open_confined_existing_prefix_chain,
-    resolve_confined_git_repo,
+    ResolvedConfinedGitRepo, open_confined_existing_prefix_chain, resolve_confined_git_repo,
 };
 use crate::task_claims::resolve_project_checkout_context;
 
 use super::types::CallToolResult;
 use super::{McpToolContext, ToolCallError, encode_json_result, parse_args, require_permission};
-use error::{
-    validate_context_lines, validate_git_ref, validate_limit, validate_max_bytes,
-    validate_optional_path,
-};
+use error::{validate_git_ref, validate_limit, validate_max_bytes, validate_optional_path};
+use exec::{GitExecutionResult, has_more_commits_after_limit, run_paged_git_op};
 use schema::{
     GitDiffArgs, GitDiffOutput, GitLogArgs, GitLogOutput, GitShowArgs, GitShowOutput,
     GitStatusArgs, GitStatusOutput,
@@ -42,13 +39,6 @@ struct CallerGitScope {
     confined_subdir: String,
 }
 
-struct GitExecutionResult {
-    git_root: String,
-    scope_path: String,
-    output: String,
-    truncated: bool,
-}
-
 pub(super) async fn handle_git_status(
     ctx: &McpToolContext<'_>,
     principal: &McpPrincipal,
@@ -58,23 +48,25 @@ pub(super) async fn handle_git_status(
     let args: GitStatusArgs = parse_args(arguments)?;
     let path = validate_optional_path(args.path.as_deref()).map_err(ToolCallError::Git)?;
     let include_untracked = args.include_untracked.unwrap_or(true);
+    let offset_bytes = args.offset_bytes.unwrap_or(0);
     let max_bytes = validate_max_bytes(args.max_bytes).map_err(ToolCallError::Git)?;
 
     let scope = resolve_caller_git_scope(ctx, principal)
         .await
         .map_err(ToolCallError::Git)?;
     let workspace_subdir = scope.confined_subdir.clone();
-    let result = run_scoped_git(scope, path, max_bytes, move |resolved, cap| {
+    let result = run_scoped_git(scope, path, move |resolved| {
         let untracked_flag = if include_untracked {
             "--untracked-files=all"
         } else {
             "--untracked-files=no"
         };
         let pathspec = resolved.pathspec();
-        run_bounded_git_op(
+        run_paged_git_op(
             resolved,
             "status",
-            cap,
+            offset_bytes,
+            max_bytes,
             &[
                 "status",
                 "--porcelain=v1",
@@ -94,7 +86,9 @@ pub(super) async fn handle_git_status(
         git_root: result.git_root,
         scope_path: result.scope_path,
         output: result.output,
+        offset_bytes: result.offset_bytes,
         truncated: result.truncated,
+        next_offset_bytes: result.next_offset_bytes,
     })
 }
 
@@ -119,7 +113,8 @@ pub(super) async fn handle_git_diff(
     }
     let path = validate_optional_path(args.path.as_deref()).map_err(ToolCallError::Git)?;
     let stat_only = args.stat_only.unwrap_or(false);
-    let context_lines = validate_context_lines(args.context_lines).map_err(ToolCallError::Git)?;
+    let context_lines = args.context_lines;
+    let offset_bytes = args.offset_bytes.unwrap_or(0);
     let max_bytes = validate_max_bytes(args.max_bytes).map_err(ToolCallError::Git)?;
 
     let scope = resolve_caller_git_scope(ctx, principal)
@@ -127,7 +122,12 @@ pub(super) async fn handle_git_diff(
         .map_err(ToolCallError::Git)?;
     let workspace_subdir = scope.confined_subdir.clone();
     let base_ref_for_cmd = base_ref.clone();
-    let result = run_scoped_git(scope, path, max_bytes, move |resolved, cap| {
+    let result = run_scoped_git(scope, path, move |resolved| {
+        let resolved_ref = base_ref_for_cmd
+            .as_deref()
+            .map(|spec| resolve_commit_rev_spec(resolved.git_root_dir.as_path(), spec, true))
+            .transpose()
+            .map_err(|err| GitToolError::Inspect(Box::new(err)))?;
         let context_flag = context_lines.map(|n| format!("-U{n}"));
         let mut cmd_args = vec![
             "diff",
@@ -143,12 +143,12 @@ pub(super) async fn handle_git_diff(
         }
         if staged {
             cmd_args.push("--cached");
-        } else if let Some(ref_spec) = base_ref_for_cmd.as_deref() {
+        } else if let Some(ref_spec) = resolved_ref.as_deref() {
             cmd_args.push(ref_spec);
         }
         cmd_args.push("--");
         cmd_args.push(resolved.pathspec());
-        run_bounded_git_op(resolved, "diff", cap, &cmd_args)
+        run_paged_git_op(resolved, "diff", offset_bytes, max_bytes, &cmd_args)
     })
     .await
     .map_err(ToolCallError::Git)?;
@@ -161,7 +161,9 @@ pub(super) async fn handle_git_diff(
         staged,
         stat_only,
         output: result.output,
+        offset_bytes: result.offset_bytes,
         truncated: result.truncated,
+        next_offset_bytes: result.next_offset_bytes,
     })
 }
 
@@ -180,6 +182,7 @@ pub(super) async fn handle_git_log(
     let limit = validate_limit(args.limit).map_err(ToolCallError::Git)?;
     let stat = args.stat.unwrap_or(false);
     let oneline = args.oneline.unwrap_or(true);
+    let offset_bytes = args.offset_bytes.unwrap_or(0);
     let max_bytes = validate_max_bytes(args.max_bytes).map_err(ToolCallError::Git)?;
 
     let scope = resolve_caller_git_scope(ctx, principal)
@@ -187,8 +190,11 @@ pub(super) async fn handle_git_log(
         .map_err(ToolCallError::Git)?;
     let workspace_subdir = scope.confined_subdir.clone();
     let rev_for_cmd = rev.clone();
-    let result = run_scoped_git(scope, path, max_bytes, move |resolved, cap| {
-        let limit_str = limit.to_string();
+    let result = run_scoped_git(scope, path, move |resolved| {
+        let resolved_rev =
+            resolve_commit_rev_spec(resolved.git_root_dir.as_path(), &rev_for_cmd, true)
+                .map_err(|err| GitToolError::Inspect(Box::new(err)))?;
+        let limit_str = limit.map(|n| n.to_string());
         let format_arg = if oneline {
             "--format=format:%h %ad %an %s"
         } else {
@@ -200,16 +206,30 @@ pub(super) async fn handle_git_log(
             "--no-textconv",
             "--date=iso-strict",
             format_arg,
-            "-n",
-            &limit_str,
         ];
+        if let Some(limit_arg) = limit_str.as_deref() {
+            cmd_args.push("-n");
+            cmd_args.push(limit_arg);
+        }
         if stat {
             cmd_args.push("--stat");
         }
-        cmd_args.push(&rev_for_cmd);
+        cmd_args.push(&resolved_rev);
         cmd_args.push("--");
         cmd_args.push(resolved.pathspec());
-        run_bounded_git_op(resolved, "log", cap, &cmd_args)
+        let mut res = run_paged_git_op(resolved, "log", offset_bytes, max_bytes, &cmd_args)?;
+        if !res.truncated
+            && let Some(commit_limit) = limit
+            && has_more_commits_after_limit(
+                resolved.git_root_dir.as_path(),
+                &resolved_rev,
+                resolved.pathspec(),
+                commit_limit,
+            )?
+        {
+            res.truncated = true;
+        }
+        Ok(res)
     })
     .await
     .map_err(ToolCallError::Git)?;
@@ -221,7 +241,9 @@ pub(super) async fn handle_git_log(
         rev,
         limit,
         output: result.output,
+        offset_bytes: result.offset_bytes,
         truncated: result.truncated,
+        next_offset_bytes: result.next_offset_bytes,
     })
 }
 
@@ -245,6 +267,7 @@ pub(super) async fn handle_git_show(
     if file_content && stat_only {
         return Err(ToolCallError::Git(GitToolError::ConflictingShowOptions));
     }
+    let offset_bytes = args.offset_bytes.unwrap_or(0);
     let max_bytes = validate_max_bytes(args.max_bytes).map_err(ToolCallError::Git)?;
 
     let scope = resolve_caller_git_scope(ctx, principal)
@@ -252,16 +275,19 @@ pub(super) async fn handle_git_show(
         .map_err(ToolCallError::Git)?;
     let workspace_subdir = scope.confined_subdir.clone();
     let rev_for_cmd = rev.clone();
-    let result = run_scoped_git(scope, path, max_bytes, move |resolved, cap| {
+    let result = run_scoped_git(scope, path, move |resolved| {
+        let commit_oid = resolve_commit_oid(resolved.git_root_dir.as_path(), &rev_for_cmd)
+            .map_err(|err| GitToolError::Inspect(Box::new(err)))?;
         if file_content {
             if resolved.scope_rel_to_git_root.is_empty() {
                 return Err(GitToolError::FileContentRequiresPath);
             }
-            let object_spec = format!("{rev_for_cmd}:{}", resolved.scope_rel_to_git_root);
-            run_bounded_git_op(
+            let object_spec = format!("{commit_oid}:{}", resolved.scope_rel_to_git_root);
+            run_paged_git_op(
                 resolved,
                 "cat-file",
-                cap,
+                offset_bytes,
+                max_bytes,
                 &["cat-file", "blob", &object_spec],
             )
         } else {
@@ -274,10 +300,10 @@ pub(super) async fn handle_git_show(
             if stat_only {
                 cmd_args.push("--stat");
             }
-            cmd_args.push(&rev_for_cmd);
+            cmd_args.push(&commit_oid);
             cmd_args.push("--");
             cmd_args.push(resolved.pathspec());
-            run_bounded_git_op(resolved, "show", cap, &cmd_args)
+            run_paged_git_op(resolved, "show", offset_bytes, max_bytes, &cmd_args)
         }
     })
     .await
@@ -291,7 +317,9 @@ pub(super) async fn handle_git_show(
         stat_only,
         file_content,
         output: result.output,
+        offset_bytes: result.offset_bytes,
         truncated: result.truncated,
+        next_offset_bytes: result.next_offset_bytes,
     })
 }
 
@@ -338,11 +366,10 @@ async fn resolve_caller_git_scope(
 async fn run_scoped_git<F>(
     scope: CallerGitScope,
     extra_path: String,
-    max_bytes: usize,
     execute: F,
 ) -> Result<GitExecutionResult, GitToolError>
 where
-    F: FnOnce(&ResolvedConfinedGitRepo, usize) -> Result<GitExecutionResult, GitToolError>
+    F: FnOnce(&ResolvedConfinedGitRepo) -> Result<GitExecutionResult, GitToolError>
         + Send
         + 'static,
 {
@@ -362,38 +389,10 @@ where
         if !inside {
             return Err(GitToolError::NotAGitRepo);
         }
-        execute(&resolved, max_bytes)
+        execute(&resolved)
     })
     .await
     .map_err(GitToolError::BlockingTask)?
-}
-
-fn run_bounded_git_op(
-    resolved: &ResolvedConfinedGitRepo,
-    operation: &'static str,
-    max_bytes: usize,
-    args: &[&str],
-) -> Result<GitExecutionResult, GitToolError> {
-    let out = run_git_raw(
-        resolved.git_root_dir.as_path(),
-        operation,
-        max_bytes,
-        true,
-        args,
-    )
-    .map_err(|err| GitToolError::Inspect(Box::new(err)))?;
-    if !out.stdout_truncated && !out.status.success() {
-        return Err(GitToolError::Inspect(Box::new(map_failed_git_output(
-            operation, &out,
-        ))));
-    }
-    let output = decode_bounded_text(&out.stdout, out.stdout_truncated);
-    Ok(GitExecutionResult {
-        git_root: resolved.git_root_rel_to_workspace.clone(),
-        scope_path: resolved.pathspec().to_owned(),
-        output,
-        truncated: out.stdout_truncated,
-    })
 }
 
 fn join_rel_paths(base: &str, extra: &str) -> String {

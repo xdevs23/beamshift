@@ -19,7 +19,6 @@ const GIT_CRITICAL_FILES: &[&str] = &[
 ];
 const GIT_CRITICAL_DIRS: &[&str] = &["objects", "refs", "logs", "info"];
 const GIT_FORBIDDEN_ALTERNATES: &[&str] = &["alternates", "http-alternates"];
-const GIT_REFS_SUBDIRS: &[&str] = &["heads", "tags", "remotes"];
 
 pub(super) fn verify_git_dir_internals(
     git_dir: &ConfinedDir,
@@ -40,10 +39,9 @@ pub(super) fn verify_git_dir_internals(
         match git_dir.open_subdir_nofollow(OsStr::new(name)) {
             Ok(subdir) => {
                 if name == "objects" {
-                    verify_git_objects_dir(&subdir)?;
-                } else if name == "refs" {
-                    verify_optional_subdirs_nofollow(&subdir, GIT_REFS_SUBDIRS)?;
+                    verify_git_objects_alternates(&subdir)?;
                 }
+                verify_dir_tree_no_symlinks(subdir)?;
             }
             Err(ConfinedPathError::NotFound) => {}
             Err(_) => {
@@ -68,8 +66,7 @@ pub(super) fn verify_git_dir_internals(
     Ok(())
 }
 
-fn verify_git_objects_dir(objects_dir: &ConfinedDir) -> Result<(), DiffInspectError> {
-    verify_optional_subdirs_nofollow(objects_dir, &["pack"])?;
+fn verify_git_objects_alternates(objects_dir: &ConfinedDir) -> Result<(), DiffInspectError> {
     match objects_dir.open_subdir_nofollow(OsStr::new("info")) {
         Ok(info_dir) => {
             for &name in GIT_FORBIDDEN_ALTERNATES {
@@ -91,17 +88,33 @@ fn verify_git_objects_dir(objects_dir: &ConfinedDir) -> Result<(), DiffInspectEr
     }
 }
 
-fn verify_optional_subdirs_nofollow(
-    dir: &ConfinedDir,
-    names: &[&str],
-) -> Result<(), DiffInspectError> {
-    for &name in names {
-        match dir.open_subdir_nofollow(OsStr::new(name)) {
-            Ok(_) | Err(ConfinedPathError::NotFound) => {}
-            Err(_) => {
-                return Err(DiffInspectError::UnsafeGitConfig {
-                    path: dir.as_path().join(name),
-                });
+fn verify_dir_tree_no_symlinks(root: ConfinedDir) -> Result<(), DiffInspectError> {
+    let mut stack = vec![root];
+    while let Some(dir) = stack.pop() {
+        let names = dir
+            .list_entry_names()
+            .map_err(|_| DiffInspectError::UnsafeGitConfig {
+                path: dir.as_path().to_path_buf(),
+            })?;
+        for name in names {
+            match dir.open_subdir_nofollow(&name) {
+                Ok(child_dir) => stack.push(child_dir),
+                Err(ConfinedPathError::NotDirectory(_)) => {
+                    match dir.verify_regular_file_nofollow(&name) {
+                        Ok(()) | Err(ConfinedPathError::NotFound) => {}
+                        Err(_) => {
+                            return Err(DiffInspectError::UnsafeGitConfig {
+                                path: dir.as_path().join(&name),
+                            });
+                        }
+                    }
+                }
+                Err(ConfinedPathError::NotFound) => {}
+                Err(_) => {
+                    return Err(DiffInspectError::UnsafeGitConfig {
+                        path: dir.as_path().join(&name),
+                    });
+                }
             }
         }
     }
@@ -154,8 +167,11 @@ fn is_safe_git_config_text(
     confinement_root: &Path,
 ) -> bool {
     let content = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let Some(logical_lines) = unfold_git_config_logical_lines(content) else {
+        return false;
+    };
     let mut in_core_section = false;
-    for raw_line in content.lines() {
+    for raw_line in &logical_lines {
         let mut rest = raw_line.trim_start();
         if rest.is_empty() || rest.starts_with('#') || rest.starts_with(';') {
             continue;
@@ -183,6 +199,65 @@ fn is_safe_git_config_text(
         }
     }
     true
+}
+
+fn unfold_git_config_logical_lines(content: &str) -> Option<Vec<String>> {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut in_comment = false;
+    let mut escaped = false;
+    let mut chars = content.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+                lines.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        if escaped {
+            escaped = false;
+            if ch == '\n' {
+                continue;
+            }
+            if ch == '\r' && chars.next_if_eq(&'\n').is_some() {
+                continue;
+            }
+            current.push('\\');
+            current.push(ch);
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '"' => {
+                in_quotes = !in_quotes;
+                current.push(ch);
+            }
+            '#' | ';' if !in_quotes => in_comment = true,
+            '\n' => {
+                if in_quotes {
+                    return None;
+                }
+                lines.push(std::mem::take(&mut current));
+            }
+            '\r' if chars.next_if_eq(&'\n').is_some() => {
+                if in_quotes {
+                    return None;
+                }
+                lines.push(std::mem::take(&mut current));
+            }
+            _ => current.push(ch),
+        }
+    }
+    if in_quotes || escaped {
+        return None;
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    Some(lines)
 }
 
 fn is_safe_core_worktree_entry(

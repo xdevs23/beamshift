@@ -1976,3 +1976,62 @@ async fn role_attenuation_strips_disallowed_board_and_schedule_permissions()
     credentials.shutdown().await;
     Ok(())
 }
+
+#[test]
+fn git_read_role_attenuation_requires_project_files_read_for_target_project()
+-> Result<(), Box<dyn Error>> {
+    use beamshift_core::access::{
+        LedgerEventType, Permission as AccessPermission, PermissionLedgerEvent, PermissionRegistry,
+        PermissionScope, fold_role_permissions,
+    };
+    use beamshift_core::mcp_auth::McpPermission;
+
+    let p1 = ProjectId::new("proj-git-rbac-1");
+    let p2 = ProjectId::new("proj-git-rbac-2");
+    let registry = PermissionRegistry::build_builtin()?;
+    let base = [McpPermission::BoardTasksRead, McpPermission::GitRead];
+
+    let without_files_read = fold_role_permissions(
+        &registry,
+        [
+            PermissionLedgerEvent {
+                permission: AccessPermission::ProjectManagerRead,
+                scope: PermissionScope::Project(p1.clone()),
+                event_type: LedgerEventType::Granted,
+            },
+            PermissionLedgerEvent {
+                permission: AccessPermission::ProjectWorktreesRead,
+                scope: PermissionScope::Project(p1.clone()),
+                event_type: LedgerEventType::Granted,
+            },
+            PermissionLedgerEvent {
+                permission: AccessPermission::ProjectVmRead,
+                scope: PermissionScope::Project(p1.clone()),
+                event_type: LedgerEventType::Granted,
+            },
+            PermissionLedgerEvent {
+                permission: AccessPermission::ProjectBoardRead,
+                scope: PermissionScope::Project(p1.clone()),
+                event_type: LedgerEventType::Granted,
+            },
+        ],
+    )?;
+    let attenuated_without =
+        super::attenuate_mcp_permissions_for_role(&base, &without_files_read, &p1);
+    assert!(attenuated_without.contains(&McpPermission::BoardTasksRead));
+    assert!(!attenuated_without.contains(&McpPermission::GitRead));
+
+    let with_files_read = fold_role_permissions(
+        &registry,
+        [PermissionLedgerEvent {
+            permission: AccessPermission::ProjectFilesRead,
+            scope: PermissionScope::Project(p1.clone()),
+            event_type: LedgerEventType::Granted,
+        }],
+    )?;
+    let attenuated_p1 = super::attenuate_mcp_permissions_for_role(&base, &with_files_read, &p1);
+    assert!(attenuated_p1.contains(&McpPermission::GitRead));
+    let attenuated_p2 = super::attenuate_mcp_permissions_for_role(&base, &with_files_read, &p2);
+    assert!(!attenuated_p2.contains(&McpPermission::GitRead));
+    Ok(())
+}

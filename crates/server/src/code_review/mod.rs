@@ -4,6 +4,7 @@ mod author_model;
 pub(crate) mod diff;
 mod diff_error;
 mod git_config_safety;
+pub(crate) mod git_ref;
 pub(crate) mod git_safety;
 pub(crate) mod prompt;
 #[cfg(test)]

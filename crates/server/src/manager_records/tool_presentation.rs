@@ -158,6 +158,12 @@ struct ToolCallInputFields {
     body: Option<String>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     question: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    base_ref: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    rev: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    staged: Option<bool>,
     #[serde(default, alias = "Thought", deserialize_with = "deserialize_lossy_opt")]
     thought: Option<String>,
     #[serde(default, deserialize_with = "deserialize_lossy_string_vec")]
@@ -353,6 +359,8 @@ struct PresentationContext<'a> {
     subagent_role: Option<&'a str>,
     relation: RelationFields<'a>,
     path: Option<&'a str>,
+    git_ref: Option<&'a str>,
+    git_staged: bool,
     query: Option<&'a str>,
     url: Option<&'a str>,
     title: Option<&'a str>,
@@ -806,6 +814,8 @@ pub(super) fn build_tool_presentation(
     ]);
     let command = extract_command(raw_name, &fields);
 
+    let git_ref = first_non_empty([fields.rev.as_deref(), fields.base_ref.as_deref()]);
+    let git_staged = fields.staged.unwrap_or(false);
     let task_key = enrichment.and_then(|item| item.task_key.as_deref());
     let relation = extract_relation_fields(&fields, enrichment);
 
@@ -822,6 +832,8 @@ pub(super) fn build_tool_presentation(
         subagent_role: fields.role.as_deref().and_then(non_empty_trimmed),
         relation,
         path: cleaned_path.as_deref(),
+        git_ref,
+        git_staged,
         query,
         url,
         title,
@@ -1017,6 +1029,10 @@ fn build_tool_label(ctx: &PresentationContext<'_>) -> String {
                     Some(title) => format!("Skill {title}"),
                     None => String::from("Load skill"),
                 },
+                (Some(BoardTool::GitStatus), _) => String::from("Git status"),
+                (Some(BoardTool::GitDiff), _) => String::from("Git diff"),
+                (Some(BoardTool::GitLog), _) => String::from("Git log"),
+                (Some(BoardTool::GitShow), _) => String::from("Git show"),
                 _ => String::from("Board overview"),
             }
         }
@@ -1167,52 +1183,7 @@ fn build_tool_summary(ctx: &PresentationContext<'_>) -> String {
             (None, None) => String::new(),
         },
         ManagerToolKind::Command => ctx.command.map(first_line_owned).unwrap_or_default(),
-        ManagerToolKind::BoardRead => {
-            match (ctx.board_tool, display_task_key(ctx.task_key, ctx.task_id)) {
-                (Some(BoardTool::GetTask), Some(key)) => format!("Task {key}"),
-                (Some(BoardTool::GetTask), None) => String::from("Board task"),
-                (Some(BoardTool::GetAttachment), _) => match ctx.title {
-                    Some(filename) => format!("Attachment {filename}"),
-                    None => String::from("Board attachment"),
-                },
-                (Some(BoardTool::ListDrafts), Some(key)) => format!("Board drafts · {key}"),
-                (Some(BoardTool::ListDrafts), None) => match ctx.status_label {
-                    Some(status) => format!("Board drafts · {status}"),
-                    None => String::from("Board drafts"),
-                },
-                (Some(BoardTool::GetDraft), _) => match ctx.title {
-                    Some(title) => format!("Draft {title}"),
-                    None => String::from("Board draft"),
-                },
-                (Some(BoardTool::GetChanges), Some(key)) => format!("Board changes · {key}"),
-                (Some(BoardTool::GetChanges), None) => String::from("Board changes"),
-                (Some(BoardTool::ScheduleList), _) => match ctx.status_label {
-                    Some(status) => format!("Schedules · {status}"),
-                    None => String::from("Schedules"),
-                },
-                (Some(BoardTool::SubagentListModels), _) => String::from("Subagent models"),
-                (Some(BoardTool::SubagentList), _) => match ctx.status_label {
-                    Some(status) => format!("Subagents · {status}"),
-                    None => String::from("Subagents"),
-                },
-                (Some(BoardTool::SubagentGetResult), _) => match ctx.subagent_id {
-                    Some(id) => format!("Subagent #{id} result"),
-                    None => String::from("Subagent result"),
-                },
-                (Some(BoardTool::SkillLoad), _) => match ctx.title {
-                    Some(title) => format!("Skill {title}"),
-                    None => String::from("Skill"),
-                },
-                _ => match (ctx.status_label, ctx.task_type_label) {
-                    (Some(status), Some(task_type)) => {
-                        format!("Board overview · {status} · {task_type}")
-                    }
-                    (Some(status), None) => format!("Board overview · {status}"),
-                    (None, Some(task_type)) => format!("Board overview · {task_type}"),
-                    (None, None) => String::from("Board overview"),
-                },
-            }
-        }
+        ManagerToolKind::BoardRead => build_board_read_summary(ctx),
         ManagerToolKind::Web => ctx
             .query
             .or(ctx.url)
@@ -1242,6 +1213,64 @@ fn build_tool_summary(ctx: &PresentationContext<'_>) -> String {
                 }
             }
         }
+    }
+}
+
+fn build_board_read_summary(ctx: &PresentationContext<'_>) -> String {
+    match (ctx.board_tool, display_task_key(ctx.task_key, ctx.task_id)) {
+        (Some(BoardTool::GetTask), Some(key)) => format!("Task {key}"),
+        (Some(BoardTool::GetTask), None) => String::from("Board task"),
+        (Some(BoardTool::GetAttachment), _) => match ctx.title {
+            Some(filename) => format!("Attachment {filename}"),
+            None => String::from("Board attachment"),
+        },
+        (Some(BoardTool::ListDrafts), Some(key)) => format!("Board drafts · {key}"),
+        (Some(BoardTool::ListDrafts), None) => match ctx.status_label {
+            Some(status) => format!("Board drafts · {status}"),
+            None => String::from("Board drafts"),
+        },
+        (Some(BoardTool::GetDraft), _) => match ctx.title {
+            Some(title) => format!("Draft {title}"),
+            None => String::from("Board draft"),
+        },
+        (Some(BoardTool::GetChanges), Some(key)) => format!("Board changes · {key}"),
+        (Some(BoardTool::GetChanges), None) => String::from("Board changes"),
+        (Some(BoardTool::ScheduleList), _) => match ctx.status_label {
+            Some(status) => format!("Schedules · {status}"),
+            None => String::from("Schedules"),
+        },
+        (Some(BoardTool::SubagentListModels), _) => String::from("Subagent models"),
+        (Some(BoardTool::SubagentList), _) => match ctx.status_label {
+            Some(status) => format!("Subagents · {status}"),
+            None => String::from("Subagents"),
+        },
+        (Some(BoardTool::SubagentGetResult), _) => match ctx.subagent_id {
+            Some(id) => format!("Subagent #{id} result"),
+            None => String::from("Subagent result"),
+        },
+        (Some(BoardTool::SkillLoad), _) => match ctx.title {
+            Some(title) => format!("Skill {title}"),
+            None => String::from("Skill"),
+        },
+        (Some(BoardTool::GitStatus), _) => format_git_tool_summary("Git status", None, ctx.path),
+        (Some(BoardTool::GitDiff), _) => {
+            let ref_ctx = if ctx.git_staged {
+                Some("staged")
+            } else {
+                ctx.git_ref
+            };
+            format_git_tool_summary("Git diff", ref_ctx, ctx.path)
+        }
+        (Some(BoardTool::GitLog), _) => format_git_tool_summary("Git log", ctx.git_ref, ctx.path),
+        (Some(BoardTool::GitShow), _) => format_git_tool_summary("Git show", ctx.git_ref, ctx.path),
+        _ => match (ctx.status_label, ctx.task_type_label) {
+            (Some(status), Some(task_type)) => {
+                format!("Board overview · {status} · {task_type}")
+            }
+            (Some(status), None) => format!("Board overview · {status}"),
+            (None, Some(task_type)) => format!("Board overview · {task_type}"),
+            (None, None) => String::from("Board overview"),
+        },
     }
 }
 
@@ -1299,6 +1328,19 @@ fn build_milestone_summary(ctx: &PresentationContext<'_>) -> String {
         return format!("Subagent #{id}");
     }
     String::new()
+}
+
+fn format_git_tool_summary(base: &str, ref_ctx: Option<&str>, path: Option<&str>) -> String {
+    let mut out = String::from(base);
+    if let Some(rev) = ref_ctx {
+        out.push_str(" · ");
+        out.push_str(rev);
+    }
+    if let Some(path) = path {
+        out.push_str(" · ");
+        out.push_str(path);
+    }
+    out
 }
 
 fn path_basename(path: &str) -> &str {
@@ -2261,5 +2303,68 @@ mod tests {
             &[],
         );
         assert_eq!(bash.kind, ManagerToolKind::Command);
+    }
+
+    #[test]
+    fn formats_git_mcp_tools_with_git_labels_and_context_never_board_overview() {
+        let status = build_tool_presentation(
+            "mcp__beamshift__git_status",
+            &json!({ "path": "crates/server" }).to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(status.kind, ManagerToolKind::BoardRead);
+        assert_eq!(status.label, "Git status");
+        assert_eq!(status.summary, "Git status · crates/server");
+
+        let diff_staged = build_tool_presentation(
+            "call_mcp_tool",
+            &json!({
+                "ServerName": "beamshift",
+                "ToolName": "git_diff",
+                "Arguments": { "staged": true, "path": "crates/server/src/lib.rs" }
+            })
+            .to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(diff_staged.label, "Git diff");
+        assert_eq!(
+            diff_staged.summary,
+            "Git diff · staged · crates/server/src/lib.rs"
+        );
+
+        let diff_ref = build_tool_presentation(
+            "git_diff",
+            &json!({ "base_ref": "HEAD~1..HEAD" }).to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(diff_ref.label, "Git diff");
+        assert_eq!(diff_ref.summary, "Git diff · HEAD~1..HEAD");
+
+        let log = build_tool_presentation(
+            "mcp__beamshift__git_log",
+            &json!({ "rev": "main", "path": "src" }).to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(log.label, "Git log");
+        assert_eq!(log.summary, "Git log · main · src");
+
+        let show = build_tool_presentation(
+            "git_show",
+            &json!({ "rev": "HEAD", "path": "src/lib.rs", "file_content": true }).to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(show.label, "Git show");
+        assert_eq!(show.summary, "Git show · HEAD · src/lib.rs");
+
+        for tool in ["git_status", "git_diff", "git_log", "git_show"] {
+            let empty = build_tool_presentation(tool, "{}", None, &[]);
+            assert_ne!(empty.label, "Board overview");
+            assert_ne!(empty.summary, "Board overview");
+        }
     }
 }

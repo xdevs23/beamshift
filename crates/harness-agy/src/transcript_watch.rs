@@ -291,7 +291,7 @@ mod platform {
         None
     }
 
-    struct LinuxTranscriptWatcher {
+    pub(super) struct LinuxTranscriptWatcher {
         notify_rx: mpsc::UnboundedReceiver<()>,
         watching_logs_dir: Arc<AtomicBool>,
         wake_pending: Arc<AtomicBool>,
@@ -314,65 +314,73 @@ mod platform {
     }
 
     pub(crate) struct TranscriptWatcher {
-        inner: Option<LinuxTranscriptWatcher>,
+        pub(super) logs_dir: Option<PathBuf>,
+        pub(super) inner: Option<LinuxTranscriptWatcher>,
+    }
+
+    fn start_linux_watcher(logs_dir: PathBuf) -> Option<(LinuxTranscriptWatcher, bool)> {
+        let inotify = match Inotify::init(InitFlags::IN_NONBLOCK | InitFlags::IN_CLOEXEC) {
+            Ok(inotify) => inotify,
+            Err(err) => {
+                warn!(error = %err, "failed to initialize agy transcript inotify watcher");
+                return None;
+            }
+        };
+        let (wake_rx, wake_tx) = match std::io::pipe() {
+            Ok(pair) => pair,
+            Err(err) => {
+                warn!(error = %err, "failed to create agy transcript watcher wake pipe");
+                return None;
+            }
+        };
+        let watching_logs_dir = Arc::new(AtomicBool::new(false));
+        let mut state = InotifyWatchState {
+            logs_dir,
+            inotify,
+            target: WatchTarget::Detached,
+            watching_logs_dir: Arc::clone(&watching_logs_dir),
+        };
+        let attached_logs_dir = state.refresh_watch();
+        debug!(
+            logs_dir = %state.logs_dir.display(),
+            attached_logs_dir,
+            "initialized agy transcript watcher"
+        );
+        let wake_pending = Arc::new(AtomicBool::new(false));
+        let (notify_tx, notify_rx) = mpsc::unbounded_channel();
+        let thread_wake_pending = Arc::clone(&wake_pending);
+        let thread = match std::thread::Builder::new()
+            .name("agy-tx-watch".to_owned())
+            .spawn(move || {
+                run_watcher_loop(state, wake_rx, &thread_wake_pending, &notify_tx);
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                warn!(error = %err, "failed to spawn agy transcript watcher thread");
+                return None;
+            }
+        };
+        Some((
+            LinuxTranscriptWatcher {
+                notify_rx,
+                watching_logs_dir,
+                wake_pending,
+                wake_tx: Some(wake_tx),
+                thread: Some(thread),
+            },
+            attached_logs_dir,
+        ))
     }
 
     impl TranscriptWatcher {
         #[must_use]
         pub(crate) fn new(brain_dir: Option<&Path>, session_id: &str) -> Self {
-            let Some(logs_dir) = transcript_logs_dir_for_session(brain_dir, session_id) else {
-                return Self { inner: None };
-            };
-            let inotify = match Inotify::init(InitFlags::IN_NONBLOCK | InitFlags::IN_CLOEXEC) {
-                Ok(inotify) => inotify,
-                Err(err) => {
-                    warn!(error = %err, "failed to initialize agy transcript inotify watcher");
-                    return Self { inner: None };
-                }
-            };
-            let (wake_rx, wake_tx) = match std::io::pipe() {
-                Ok(pair) => pair,
-                Err(err) => {
-                    warn!(error = %err, "failed to create agy transcript watcher wake pipe");
-                    return Self { inner: None };
-                }
-            };
-            let watching_logs_dir = Arc::new(AtomicBool::new(false));
-            let mut state = InotifyWatchState {
-                logs_dir,
-                inotify,
-                target: WatchTarget::Detached,
-                watching_logs_dir: Arc::clone(&watching_logs_dir),
-            };
-            let attached_logs_dir = state.refresh_watch();
-            debug!(
-                logs_dir = %state.logs_dir.display(),
-                attached_logs_dir,
-                "initialized agy transcript watcher"
-            );
-            let wake_pending = Arc::new(AtomicBool::new(false));
-            let (notify_tx, notify_rx) = mpsc::unbounded_channel();
-            let thread_wake_pending = Arc::clone(&wake_pending);
-            let thread = match std::thread::Builder::new()
-                .name("agy-tx-watch".to_owned())
-                .spawn(move || {
-                    run_watcher_loop(state, wake_rx, &thread_wake_pending, &notify_tx);
-                }) {
-                Ok(handle) => handle,
-                Err(err) => {
-                    warn!(error = %err, "failed to spawn agy transcript watcher thread");
-                    return Self { inner: None };
-                }
-            };
-            Self {
-                inner: Some(LinuxTranscriptWatcher {
-                    notify_rx,
-                    watching_logs_dir,
-                    wake_pending,
-                    wake_tx: Some(wake_tx),
-                    thread: Some(thread),
-                }),
-            }
+            let logs_dir = transcript_logs_dir_for_session(brain_dir, session_id);
+            let inner = logs_dir
+                .clone()
+                .and_then(start_linux_watcher)
+                .map(|(watcher, _)| watcher);
+            Self { logs_dir, inner }
         }
 
         #[must_use]
@@ -380,22 +388,39 @@ mod platform {
             self.inner.is_some()
         }
 
-        pub(crate) fn ensure_watching(&mut self) {
+        pub(crate) fn ensure_watching(&mut self) -> bool {
+            if self.inner.is_none() {
+                return self.restart_watcher();
+            }
             let Some(inner) = self.inner.as_mut() else {
-                return;
+                return false;
             };
             if inner.watching_logs_dir.load(Ordering::Acquire) {
-                return;
+                return false;
             }
             if inner.wake_pending.swap(true, Ordering::AcqRel) {
-                return;
+                return false;
             }
             if let Some(wake_tx) = inner.wake_tx.as_mut()
                 && let Err(err) = wake_tx.write_all(&[1])
             {
                 inner.wake_pending.store(false, Ordering::Release);
-                debug!(error = %err, "failed to wake agy transcript watcher");
+                debug!(error = %err, "failed to wake agy transcript watcher; restarting");
+                self.inner = None;
+                return self.restart_watcher();
             }
+            false
+        }
+
+        fn restart_watcher(&mut self) -> bool {
+            let Some(logs_dir) = self.logs_dir.clone() else {
+                return false;
+            };
+            let Some((watcher, attached_logs_dir)) = start_linux_watcher(logs_dir) else {
+                return false;
+            };
+            self.inner = Some(watcher);
+            attached_logs_dir
         }
 
         pub(crate) async fn wait_for_change(&mut self) -> bool {
@@ -430,7 +455,9 @@ mod platform {
             false
         }
 
-        pub(crate) const fn ensure_watching(&mut self) {}
+        pub(crate) const fn ensure_watching(&mut self) -> bool {
+            false
+        }
 
         pub(crate) async fn wait_for_change(&mut self) -> bool {
             std::future::pending::<()>().await;
@@ -440,3 +467,6 @@ mod platform {
 }
 
 pub(crate) use platform::TranscriptWatcher;
+
+#[cfg(test)]
+mod tests;

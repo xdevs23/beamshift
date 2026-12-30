@@ -295,7 +295,7 @@ fn build_user_prompt(inputs: &ReviewerPromptInputs<'_>) -> String {
         append_optional_section(&mut out, "## Repository AGENTS.md", Some(agents_md));
     }
     append_optional_section(&mut out, "## Review Focus", inputs.focus);
-    append_touched_files(&mut out, &inputs.diff.touched_paths);
+    append_touched_files(&mut out, inputs.diff);
     append_fenced_section(&mut out, "## Diff Stat", "text", &inputs.diff.diff_stat);
     append_diff_excerpt(&mut out, inputs.diff);
     append_author_summary(&mut out, inputs.author_summary);
@@ -390,22 +390,37 @@ fn append_diff_scope(out: &mut String, diff: &WorkspaceDiffSnapshot) {
         out.push_str(&diff.workspace_subdir);
         out.push('`');
     }
+    if diff.is_git_repo && (!diff.git_root.is_empty() || !diff.scope_rel_to_git_root.is_empty()) {
+        let git_root_display = if diff.git_root.is_empty() {
+            "."
+        } else {
+            diff.git_root.as_str()
+        };
+        out.push_str("\n- Git root: `");
+        out.push_str(git_root_display);
+        out.push('`');
+        if !diff.scope_rel_to_git_root.is_empty() {
+            out.push_str(" (review scope within repo: `");
+            out.push_str(&diff.scope_rel_to_git_root);
+            out.push_str("`; touched paths below are relative to your workspace subdirectory)");
+        }
+    }
 }
 
-fn append_touched_files(out: &mut String, touched_paths: &[String]) {
+fn append_touched_files(out: &mut String, diff: &WorkspaceDiffSnapshot) {
     out.push_str("\n\n## Touched Files\n\n");
-    if touched_paths.is_empty() {
+    if diff.touched_paths.is_empty() {
         out.push_str(
             "No modified or untracked files were reported in the diff scope. Inspect the workspace directly read-only.",
         );
         return;
     }
-    for (idx, path) in touched_paths.iter().enumerate() {
+    for (idx, path) in diff.touched_paths.iter().enumerate() {
         if idx > 0 {
             out.push('\n');
         }
         out.push_str("- `");
-        out.push_str(path);
+        out.push_str(diff.scope_relative_path(path));
         out.push('`');
     }
 }

@@ -588,8 +588,12 @@ pub fn HarnessUnlockDialog(ctx: HarnessConsentCtx) -> impl IntoView {
                     .map_or_else(|| harness.as_str().to_owned(), |item| item.package_name.clone());
                 let title = format!("Allow {name}?");
                 let subtitle = match &vendor {
-                    Some(v) => format!("{name} is proprietary. Prompts go to {v}."),
-                    None => format!("{name} is proprietary."),
+                    Some(v) => format!(
+                        "{name} is proprietary. Requests may go to {v} depending on your API URL, and telemetry may still reach {v} even when disabled."
+                    ),
+                    None => format!(
+                        "{name} is proprietary. Telemetry may still reach its vendor even when disabled."
+                    ),
                 };
                 let confirm_label = format!("Allow {name}");
 

@@ -29,6 +29,7 @@ use crate::fs_browse;
 use crate::git_repos::{self, GitOperation, GitRepoError, WorktreeGitState};
 use crate::routes::ServerContext;
 use crate::scratch_cleanup::load_project_roots;
+use crate::session_git::summarize_git_error_text;
 use crate::task_claims::{ClaimRuntime, probe_subject};
 use crate::vms;
 
@@ -663,15 +664,17 @@ pub fn project_has_active_sessions(
 }
 
 fn map_git_command_failed(operation: GitOperation, status: Option<i32>, stderr: &str) -> ApiError {
-    warn!(%operation, ?status, %stderr, "git command failed");
+    let summary = summarize_git_error_text(stderr);
+    warn!(%operation, ?status, stderr = %summary, "git command failed");
     match operation {
         GitOperation::Clone => ApiError::bad_gateway(
             "git_clone_failed",
-            "Failed to clone the remote Git repository.",
+            format_git_clone_failure_message(&summary),
         ),
-        GitOperation::WorktreeRemove => {
-            ApiError::conflict("worktree_remove_failed", "Failed to remove Git worktree.")
-        }
+        GitOperation::WorktreeRemove => ApiError::conflict(
+            "worktree_remove_failed",
+            format_git_worktree_remove_failure_message(&summary),
+        ),
         GitOperation::CheckRefFormat
         | GitOperation::Init
         | GitOperation::CommitTree
@@ -685,8 +688,54 @@ fn map_git_command_failed(operation: GitOperation, status: Option<i32>, stderr: 
         | GitOperation::WorktreeAdd
         | GitOperation::WorktreePrune
         | GitOperation::BranchDelete
-        | GitOperation::Status => ApiError::internal("Git operation failed on the server."),
+        | GitOperation::Status => ApiError::internal(
+            "Git operation failed on the server. The failure was recorded in server logs; retry or check the repository state.",
+        ),
     }
+}
+
+fn format_git_clone_failure_message(summary: &str) -> String {
+    if summary.is_empty() {
+        return String::from(
+            "Failed to clone the remote Git repository (failure recorded in server logs). Verify the repository URL and host Git credentials, then retry.",
+        );
+    }
+    let lower = summary.to_ascii_lowercase();
+    let next_step = if lower.contains("host key verification failed")
+        || lower.contains("known_hosts")
+        || lower.contains("authenticity of host")
+    {
+        "Add the Git host key to the Beamshift host's SSH known_hosts or switch to an HTTPS URL, then retry."
+    } else if lower.contains("permission denied (publickey)")
+        || lower.contains("authentication failed")
+        || lower.contains("could not read username")
+        || lower.contains("terminal prompts disabled")
+    {
+        "Verify SSH keys or non-interactive Git credentials on the Beamshift host for this remote, then retry."
+    } else if lower.contains("repository not found")
+        || lower.contains("does not appear to be a git repository")
+    {
+        "Verify the repository URL and host access permissions, then retry."
+    } else if lower.contains("could not resolve host")
+        || lower.contains("failed to connect")
+        || lower.contains("connection timed out")
+    {
+        "Check network connectivity and DNS on the Beamshift host, then retry."
+    } else {
+        "Verify the repository URL and host Git credentials, then retry."
+    };
+    format!("Failed to clone the remote Git repository: {summary} {next_step}")
+}
+
+fn format_git_worktree_remove_failure_message(summary: &str) -> String {
+    if summary.is_empty() {
+        return String::from(
+            "Failed to remove Git worktree. Commit or discard remaining changes, or force-delete the worktree.",
+        );
+    }
+    format!(
+        "Failed to remove Git worktree: {summary} Commit or discard remaining changes, or force-delete the worktree."
+    )
 }
 
 pub fn map_git_repo_error(err: &GitRepoError) -> ApiError {

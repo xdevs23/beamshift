@@ -1152,7 +1152,7 @@ async fn start_manager_conversation_creates_configured_conversation_and_wakes_ru
     assert_eq!(conversations[0].id, new_conv_id);
 
     let blocks = fx.store.list_blocks(new_conv_id)?;
-    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks.len(), 3);
     assert!(!blocks[0].frontend_visible);
     assert_eq!(
         blocks[0].payload,
@@ -1162,9 +1162,11 @@ async fn start_manager_conversation_creates_configured_conversation_and_wakes_ru
             reasoning_effort: ReasoningEffort::High,
         }
     );
-    assert!(blocks[1].frontend_visible);
+    assert!(!blocks[1].frontend_visible);
+    assert!(matches!(blocks[1].payload, BlockPayload::SystemPrompt { .. }));
+    assert!(blocks[2].frontend_visible);
     assert_eq!(
-        blocks[1].payload,
+        blocks[2].payload,
         BlockPayload::ScheduledWake {
             schedule_id: Some(sched.id),
             label: Some(String::from("Daily triage")),

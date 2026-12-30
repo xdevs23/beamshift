@@ -931,3 +931,182 @@ async fn batched_overview_liveness_reports_per_subject_state() -> Result<(), Box
     assert_eq!(entry["claim"]["owner_liveness"], "dead");
     Ok(())
 }
+
+struct NestedWorktreeFixture {
+    store: Arc<SqliteStore>,
+    project_id: ProjectId,
+    wt_a: PathBuf,
+    wt_a_sub: PathBuf,
+    wt_b: PathBuf,
+    plain_sub: PathBuf,
+    unrelated: PathBuf,
+}
+
+fn setup_nested_worktree_project(dir: &Path) -> Result<NestedWorktreeFixture, Box<dyn Error>> {
+    let store = Arc::new(SqliteStore::open(dir)?);
+    let primary = dir.join("primary");
+    init_clean_repo(&primary)?;
+    fs::write(primary.join(".gitignore"), ".cache/\n")?;
+    run_git(&primary, &["add", ".gitignore"])?;
+    run_git(&primary, &["commit", "-m", "ignore cache"])?;
+
+    let wt_root = primary.join(".cache").join("worktrees");
+    fs::create_dir_all(&wt_root)?;
+    let wt_a = wt_root.join("wt-a");
+    let wt_b = wt_root.join("wt-b");
+    run_git(
+        &primary,
+        &["worktree", "add", "-b", "wt-a", &wt_a.to_string_lossy()],
+    )?;
+    run_git(
+        &primary,
+        &["worktree", "add", "-b", "wt-b", &wt_b.to_string_lossy()],
+    )?;
+    let wt_a_sub = wt_a.join("subdir");
+    fs::create_dir_all(&wt_a_sub)?;
+    let plain_sub = primary.join("subdir");
+    fs::create_dir_all(&plain_sub)?;
+    let unrelated = primary.join(".cache").join("other");
+    init_clean_repo(&unrelated)?;
+
+    let project_id = ProjectId::new(Uuid::new_v4().to_string());
+    drop(store.create_project(&NewProject {
+        id: project_id.clone(),
+        name: String::from("Nested Worktrees"),
+        root_path: primary.to_string_lossy().into_owned(),
+        source_kind: ProjectSourceKind::Local,
+        remote_url: None,
+    })?);
+
+    Ok(NestedWorktreeFixture {
+        store,
+        project_id,
+        wt_a,
+        wt_a_sub,
+        wt_b,
+        plain_sub,
+        unrelated,
+    })
+}
+
+async fn claim_worktree_via_mcp(
+    fx: &NestedWorktreeFixture,
+    data_dir: &Path,
+    actor: &McpPrincipal,
+    task_id: TaskId,
+    path: &Path,
+) -> Result<CallToolResult, Box<dyn Error>> {
+    invoke_with_liveness(
+        &fx.store,
+        data_dir,
+        actor,
+        BoardTool::ClaimTask,
+        json!({
+            "task_id": task_id.as_i64(),
+            "isolation_mode": "worktree",
+            "path": path.to_string_lossy(),
+        }),
+        SubjectLiveness::Alive,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn nested_linked_worktrees_coexist_with_in_tree_and_reject_overlaps_and_subdirs()
+-> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new("beamshift-claim-nested-mcp")?;
+    let fx = setup_nested_worktree_project(&dir.path)?;
+
+    let task_in_tree = create_ready_task(&fx.store, &fx.project_id, None, "Primary in-tree")?;
+    let task_wt_a = create_ready_task(&fx.store, &fx.project_id, None, "Nested wt-a")?;
+    let task_wt_b = create_ready_task(&fx.store, &fx.project_id, None, "Nested wt-b")?;
+    let task_extra = create_ready_task(&fx.store, &fx.project_id, None, "Extra task")?;
+
+    let session_in_tree = manual_principal(&fx.project_id, 71);
+    let session_wt_a = manual_principal(&fx.project_id, 72);
+    let session_wt_b = manual_principal(&fx.project_id, 73);
+    let session_extra = manual_principal(&fx.project_id, 74);
+
+    assert!(
+        invoke_with_liveness(
+            &fx.store,
+            &dir.path,
+            &session_in_tree,
+            BoardTool::ClaimTask,
+            json!({ "task_id": task_in_tree.id.as_i64(), "isolation_mode": "in_tree" }),
+            SubjectLiveness::Alive,
+        )
+        .await?
+        .is_error
+        .is_none()
+    );
+
+    let claimed_wt_a =
+        claim_worktree_via_mcp(&fx, &dir.path, &session_wt_a, task_wt_a.id, &fx.wt_a).await?;
+    assert!(claimed_wt_a.is_error.is_none());
+    let claimed_wt_a_json: Value = serde_json::from_str(extract_text(&claimed_wt_a)?)?;
+    assert_eq!(
+        claimed_wt_a_json["claim"]["canonical_path"],
+        fs::canonicalize(&fx.wt_a)?.to_string_lossy().as_ref()
+    );
+
+    assert!(
+        claim_worktree_via_mcp(&fx, &dir.path, &session_wt_b, task_wt_b.id, &fx.wt_b)
+            .await?
+            .is_error
+            .is_none()
+    );
+
+    for conflicting_path in [&fx.wt_a, &fx.wt_a_sub] {
+        let conflict = claim_worktree_via_mcp(
+            &fx,
+            &dir.path,
+            &session_extra,
+            task_extra.id,
+            conflicting_path,
+        )
+        .await?;
+        assert_eq!(conflict.is_error, Some(true));
+        let conflict_json: Value = serde_json::from_str(extract_text(&conflict)?)?;
+        assert_eq!(conflict_json["code"], "path_already_claimed");
+    }
+
+    for (rejected_path, expected_msg) in [
+        (&fx.plain_sub, "resolves inside the primary Git checkout"),
+        (&fx.unrelated, "not an accessible checkout"),
+    ] {
+        let rejected =
+            claim_worktree_via_mcp(&fx, &dir.path, &session_extra, task_extra.id, rejected_path)
+                .await?;
+        assert_eq!(rejected.is_error, Some(true));
+        assert!(extract_text(&rejected)?.contains(expected_msg));
+    }
+
+    assert!(
+        invoke_with_liveness(
+            &fx.store,
+            &dir.path,
+            &session_in_tree,
+            BoardTool::ReleaseClaim,
+            json!({ "task_id": task_in_tree.id.as_i64(), "return_to_ready": true }),
+            SubjectLiveness::Alive,
+        )
+        .await?
+        .is_error
+        .is_none()
+    );
+    assert!(
+        invoke_with_liveness(
+            &fx.store,
+            &dir.path,
+            &session_in_tree,
+            BoardTool::ClaimTask,
+            json!({ "task_id": task_in_tree.id.as_i64(), "isolation_mode": "in_tree" }),
+            SubjectLiveness::Alive,
+        )
+        .await?
+        .is_error
+        .is_none()
+    );
+    Ok(())
+}

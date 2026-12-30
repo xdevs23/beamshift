@@ -861,6 +861,50 @@ fn resolve_and_verify_in_tree(
     Ok(Some(canonical_str))
 }
 
+struct PrimaryRepoIdentity {
+    checkout_canon: PathBuf,
+    root: PathBuf,
+    common_dir: Option<PathBuf>,
+    git_dir: Option<PathBuf>,
+}
+
+enum LinkedWorktreeCheck {
+    Valid(PathBuf),
+    InsidePrimaryCheckout,
+    UnrelatedRepo,
+    InvalidLinkedWorktree,
+    NotAGitRepo,
+}
+
+fn resolve_primary_repo_identity(
+    primary_checkout: &Path,
+) -> Result<PrimaryRepoIdentity, ClaimPathError> {
+    let checkout_canon = fs::canonicalize(primary_checkout)
+        .map_err(|_| ClaimPathError::PrimaryCheckoutUnavailable)?;
+    if !checkout_canon.is_dir() {
+        return Err(ClaimPathError::PrimaryCheckoutUnavailable);
+    }
+    let primary_toplevel = match git_toplevel(&checkout_canon)? {
+        GitRepoLookup::Value(toplevel) => Some(toplevel),
+        GitRepoLookup::NotAGitRepo => None,
+    };
+    let root = primary_toplevel.unwrap_or_else(|| checkout_canon.clone());
+    let common_dir = match git_common_dir(&checkout_canon)? {
+        GitRepoLookup::Value(common) => Some(common),
+        GitRepoLookup::NotAGitRepo => None,
+    };
+    let git_dir = match git_dir(&checkout_canon)? {
+        GitRepoLookup::Value(dir) => Some(dir),
+        GitRepoLookup::NotAGitRepo => None,
+    };
+    Ok(PrimaryRepoIdentity {
+        checkout_canon,
+        root,
+        common_dir,
+        git_dir,
+    })
+}
+
 fn resolve_and_verify_worktree(
     raw_path: Option<&str>,
     checkout: &ProjectCheckoutContext,
@@ -872,68 +916,14 @@ fn resolve_and_verify_worktree(
         });
     };
 
-    let primary_checkout_canon = fs::canonicalize(&checkout.primary_checkout)
-        .map_err(|_| ClaimPathError::PrimaryCheckoutUnavailable)?;
-    if !primary_checkout_canon.is_dir() {
-        return Err(ClaimPathError::PrimaryCheckoutUnavailable);
-    }
-    let primary_toplevel = match git_toplevel(&primary_checkout_canon)? {
-        GitRepoLookup::Value(toplevel) => Some(toplevel),
-        GitRepoLookup::NotAGitRepo => None,
-    };
-    let primary_root = primary_toplevel
-        .as_deref()
-        .unwrap_or(primary_checkout_canon.as_path());
-    let primary_common_dir = match git_common_dir(&primary_checkout_canon)? {
-        GitRepoLookup::Value(common) => Some(common),
-        GitRepoLookup::NotAGitRepo => None,
-    };
-
+    let primary = resolve_primary_repo_identity(&checkout.primary_checkout)?;
     let candidate = map_guest_or_relative_path(raw, &checkout.caller_host_root);
     let canonical = fs::canonicalize(&candidate).map_err(|_| ClaimPathError::PathNotAccessible)?;
     if !canonical.is_dir() {
         return Err(ClaimPathError::PathNotAccessible);
     }
 
-    check_worktree_primary_overlap(&canonical, &primary_checkout_canon, primary_root)?;
-
-    let canonical_registered: Vec<PathBuf> = checkout
-        .registered_worktrees
-        .iter()
-        .filter_map(|wt| fs::canonicalize(wt).ok())
-        .filter(|wt| !paths_overlap_buf(wt, primary_root))
-        .collect();
-    let caller_root_canon = fs::canonicalize(&checkout.caller_host_root)
-        .ok()
-        .filter(|root| root.is_dir() && !paths_overlap_buf(root, primary_root));
-
-    let within_registered = canonical_registered
-        .iter()
-        .any(|wt| canonical.starts_with(wt));
-    let within_caller_root = caller_root_canon
-        .as_deref()
-        .is_some_and(|root| canonical.starts_with(root));
-
-    let accessible = if within_registered || within_caller_root {
-        true
-    } else if let Some(expected_common) = primary_common_dir.as_deref() {
-        match git_common_dir(&canonical) {
-            Ok(GitRepoLookup::Value(candidate_common)) => candidate_common == expected_common,
-            Ok(GitRepoLookup::NotAGitRepo) | Err(_) => false,
-        }
-    } else {
-        false
-    };
-
-    if !accessible {
-        return Err(ClaimPathError::PathNotAccessible);
-    }
-
-    let normalized = match git_toplevel(&canonical)? {
-        GitRepoLookup::Value(toplevel) => toplevel,
-        GitRepoLookup::NotAGitRepo => canonical,
-    };
-    check_worktree_primary_overlap(&normalized, &primary_checkout_canon, primary_root)?;
+    let normalized = resolve_worktree_root(&canonical, &primary, checkout)?;
 
     let normalized_str = normalized.to_string_lossy().into_owned();
     let allow_dirty = reusing_dead_claim_path == Some(normalized_str.as_str());
@@ -944,26 +934,179 @@ fn resolve_and_verify_worktree(
     Ok(Some(normalized_str))
 }
 
-fn check_worktree_primary_overlap(
-    candidate: &Path,
-    primary_checkout_canon: &Path,
-    primary_root: &Path,
-) -> Result<(), ClaimPathError> {
-    if candidate == primary_checkout_canon || candidate == primary_root {
+fn resolve_worktree_root(
+    canonical: &Path,
+    primary: &PrimaryRepoIdentity,
+    checkout: &ProjectCheckoutContext,
+) -> Result<PathBuf, ClaimPathError> {
+    if canonical == primary.checkout_canon || canonical == primary.root {
         return Err(ClaimPathError::WorktreeEqualsPrimaryCheckout {
-            path: candidate.display().to_string(),
+            path: canonical.display().to_string(),
         });
     }
-    if candidate.starts_with(primary_checkout_canon) || candidate.starts_with(primary_root) {
-        return Err(ClaimPathError::WorktreeInsidePrimaryRepo {
-            path: candidate.display().to_string(),
-            primary_root: primary_root.display().to_string(),
-        });
-    }
-    if primary_checkout_canon.starts_with(candidate) || primary_root.starts_with(candidate) {
+    if primary.checkout_canon.starts_with(canonical) || primary.root.starts_with(canonical) {
         return Err(ClaimPathError::PathNotAccessible);
     }
-    Ok(())
+
+    if canonical.starts_with(&primary.checkout_canon) || canonical.starts_with(&primary.root) {
+        return match verify_linked_worktree_of_primary(canonical, primary)? {
+            LinkedWorktreeCheck::Valid(toplevel) => Ok(toplevel),
+            LinkedWorktreeCheck::UnrelatedRepo => Err(ClaimPathError::PathNotAccessible),
+            LinkedWorktreeCheck::InsidePrimaryCheckout
+            | LinkedWorktreeCheck::InvalidLinkedWorktree
+            | LinkedWorktreeCheck::NotAGitRepo => Err(ClaimPathError::WorktreeInsidePrimaryRepo {
+                path: canonical.display().to_string(),
+                primary_root: primary.root.display().to_string(),
+            }),
+        };
+    }
+
+    let canonical_registered: Vec<PathBuf> = checkout
+        .registered_worktrees
+        .iter()
+        .filter_map(|wt| fs::canonicalize(wt).ok())
+        .filter(|wt| !paths_overlap_buf(wt, &primary.root))
+        .collect();
+    let caller_root_canon = fs::canonicalize(&checkout.caller_host_root)
+        .ok()
+        .filter(|root| root.is_dir() && !paths_overlap_buf(root, &primary.root));
+
+    let within_registered = canonical_registered
+        .iter()
+        .any(|wt| canonical.starts_with(wt));
+    let within_caller_root = caller_root_canon
+        .as_deref()
+        .is_some_and(|root| canonical.starts_with(root));
+
+    if within_registered || within_caller_root {
+        let normalized = match git_toplevel(canonical)? {
+            GitRepoLookup::Value(toplevel) => toplevel,
+            GitRepoLookup::NotAGitRepo => canonical.to_path_buf(),
+        };
+        if normalized == primary.checkout_canon || normalized == primary.root {
+            return Err(ClaimPathError::WorktreeEqualsPrimaryCheckout {
+                path: normalized.display().to_string(),
+            });
+        }
+        if primary.checkout_canon.starts_with(&normalized) || primary.root.starts_with(&normalized)
+        {
+            return Err(ClaimPathError::PathNotAccessible);
+        }
+        if normalized.starts_with(&primary.checkout_canon) || normalized.starts_with(&primary.root)
+        {
+            return Err(ClaimPathError::WorktreeInsidePrimaryRepo {
+                path: normalized.display().to_string(),
+                primary_root: primary.root.display().to_string(),
+            });
+        }
+        return Ok(normalized);
+    }
+
+    match verify_linked_worktree_of_primary(canonical, primary) {
+        Ok(LinkedWorktreeCheck::Valid(toplevel)) => Ok(toplevel),
+        Ok(
+            LinkedWorktreeCheck::InsidePrimaryCheckout
+            | LinkedWorktreeCheck::UnrelatedRepo
+            | LinkedWorktreeCheck::InvalidLinkedWorktree
+            | LinkedWorktreeCheck::NotAGitRepo,
+        )
+        | Err(_) => Err(ClaimPathError::PathNotAccessible),
+    }
+}
+
+fn verify_linked_worktree_of_primary(
+    candidate: &Path,
+    primary: &PrimaryRepoIdentity,
+) -> Result<LinkedWorktreeCheck, ClaimPathError> {
+    let Some(expected_common) = primary.common_dir.as_deref() else {
+        return Ok(LinkedWorktreeCheck::NotAGitRepo);
+    };
+    match git_inside_work_tree(candidate)? {
+        GitRepoLookup::NotAGitRepo => return Ok(LinkedWorktreeCheck::NotAGitRepo),
+        GitRepoLookup::Value(false) => return Ok(LinkedWorktreeCheck::InsidePrimaryCheckout),
+        GitRepoLookup::Value(true) => {}
+    }
+    let toplevel = match git_toplevel(candidate)? {
+        GitRepoLookup::Value(toplevel) => toplevel,
+        GitRepoLookup::NotAGitRepo => return Ok(LinkedWorktreeCheck::NotAGitRepo),
+    };
+    if toplevel == primary.checkout_canon || toplevel == primary.root {
+        return Ok(LinkedWorktreeCheck::InsidePrimaryCheckout);
+    }
+    if primary.checkout_canon.starts_with(&toplevel) || primary.root.starts_with(&toplevel) {
+        return Ok(LinkedWorktreeCheck::UnrelatedRepo);
+    }
+
+    let candidate_common = match git_common_dir(&toplevel)? {
+        GitRepoLookup::Value(common) => common,
+        GitRepoLookup::NotAGitRepo => return Ok(LinkedWorktreeCheck::NotAGitRepo),
+    };
+    if candidate_common != expected_common {
+        return Ok(LinkedWorktreeCheck::UnrelatedRepo);
+    }
+
+    if !is_genuine_linked_worktree_layout(&toplevel, expected_common, primary.git_dir.as_deref())? {
+        return Ok(LinkedWorktreeCheck::InvalidLinkedWorktree);
+    }
+    Ok(LinkedWorktreeCheck::Valid(toplevel))
+}
+
+fn is_genuine_linked_worktree_layout(
+    toplevel: &Path,
+    expected_common: &Path,
+    primary_git_dir: Option<&Path>,
+) -> Result<bool, ClaimPathError> {
+    let dot_git = toplevel.join(".git");
+    let Ok(dot_git_meta) = fs::symlink_metadata(&dot_git) else {
+        return Ok(false);
+    };
+    if !dot_git_meta.file_type().is_file() {
+        return Ok(false);
+    }
+
+    let candidate_git_dir = match git_dir(toplevel)? {
+        GitRepoLookup::Value(dir) => dir,
+        GitRepoLookup::NotAGitRepo => return Ok(false),
+    };
+    if candidate_git_dir == expected_common || primary_git_dir == Some(candidate_git_dir.as_path())
+    {
+        return Ok(false);
+    }
+
+    let Ok(worktrees_admin_dir) = fs::canonicalize(expected_common.join("worktrees")) else {
+        return Ok(false);
+    };
+    if candidate_git_dir.parent() != Some(worktrees_admin_dir.as_path()) {
+        return Ok(false);
+    }
+
+    let backlink_file = candidate_git_dir.join("gitdir");
+    let Ok(backlink_meta) = fs::symlink_metadata(&backlink_file) else {
+        return Ok(false);
+    };
+    if !backlink_meta.file_type().is_file() {
+        return Ok(false);
+    }
+    let Ok(backlink_raw) = fs::read_to_string(&backlink_file) else {
+        return Ok(false);
+    };
+    let backlink_trimmed = backlink_raw.trim_end_matches(['\r', '\n']);
+    if backlink_trimmed.is_empty() {
+        return Ok(false);
+    }
+    let backlink_path = Path::new(backlink_trimmed);
+    let resolved_backlink = if backlink_path.is_absolute() {
+        backlink_path.to_path_buf()
+    } else {
+        candidate_git_dir.join(backlink_path)
+    };
+    let Ok(backlink_canon) = fs::canonicalize(&resolved_backlink) else {
+        return Ok(false);
+    };
+    let Ok(dot_git_canon) = fs::canonicalize(&dot_git) else {
+        return Ok(false);
+    };
+    Ok(backlink_canon == dot_git_canon)
 }
 
 fn paths_overlap_buf(left: &Path, right: &Path) -> bool {
@@ -997,12 +1140,12 @@ fn is_not_a_git_repo_error(stderr: &str) -> bool {
     stderr.to_ascii_lowercase().contains("not a git repository")
 }
 
-fn git_toplevel(dir: &Path) -> Result<GitRepoLookup<PathBuf>, ClaimPathError> {
+fn git_rev_parse_path(dir: &Path, flag: &str) -> Result<GitRepoLookup<PathBuf>, ClaimPathError> {
     let output = run_git_readonly_raw(
         dir,
         SessionGitOperation::RevParse,
         MAX_SMALL_OUTPUT_BYTES,
-        |cmd| cmd.args(["rev-parse", "--show-toplevel"]),
+        |cmd| cmd.args(["rev-parse", flag]),
     )
     .map_err(|err| ClaimPathError::GitCommandFailed {
         path: dir.display().to_string(),
@@ -1026,45 +1169,7 @@ fn git_toplevel(dir: &Path) -> Result<GitRepoLookup<PathBuf>, ClaimPathError> {
     if trimmed.is_empty() {
         return Err(ClaimPathError::GitCommandFailed {
             path: dir.display().to_string(),
-            message: String::from("git rev-parse --show-toplevel returned empty output"),
-        });
-    }
-    let path = PathBuf::from(trimmed);
-    Ok(GitRepoLookup::Value(
-        fs::canonicalize(&path).unwrap_or(path),
-    ))
-}
-
-fn git_common_dir(dir: &Path) -> Result<GitRepoLookup<PathBuf>, ClaimPathError> {
-    let output = run_git_readonly_raw(
-        dir,
-        SessionGitOperation::RevParse,
-        MAX_SMALL_OUTPUT_BYTES,
-        |cmd| cmd.args(["rev-parse", "--git-common-dir"]),
-    )
-    .map_err(|err| ClaimPathError::GitCommandFailed {
-        path: dir.display().to_string(),
-        message: err.to_string(),
-    })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if is_not_a_git_repo_error(&stderr) {
-            return Ok(GitRepoLookup::NotAGitRepo);
-        }
-        return Err(ClaimPathError::GitCommandFailed {
-            path: dir.display().to_string(),
-            message: extract_concise_git_error(&output),
-        });
-    }
-    let raw = String::from_utf8(output.stdout).map_err(|err| ClaimPathError::GitCommandFailed {
-        path: dir.display().to_string(),
-        message: err.to_string(),
-    })?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(ClaimPathError::GitCommandFailed {
-            path: dir.display().to_string(),
-            message: String::from("git rev-parse --git-common-dir returned empty output"),
+            message: format!("git rev-parse {flag} returned empty output"),
         });
     }
     let raw_path = PathBuf::from(trimmed);
@@ -1078,8 +1183,20 @@ fn git_common_dir(dir: &Path) -> Result<GitRepoLookup<PathBuf>, ClaimPathError> 
     ))
 }
 
-fn verify_git_clean(dir: &Path) -> Result<(), ClaimPathError> {
-    let inside_out = run_git_readonly_raw(
+fn git_toplevel(dir: &Path) -> Result<GitRepoLookup<PathBuf>, ClaimPathError> {
+    git_rev_parse_path(dir, "--show-toplevel")
+}
+
+fn git_common_dir(dir: &Path) -> Result<GitRepoLookup<PathBuf>, ClaimPathError> {
+    git_rev_parse_path(dir, "--git-common-dir")
+}
+
+fn git_dir(dir: &Path) -> Result<GitRepoLookup<PathBuf>, ClaimPathError> {
+    git_rev_parse_path(dir, "--git-dir")
+}
+
+fn git_inside_work_tree(dir: &Path) -> Result<GitRepoLookup<bool>, ClaimPathError> {
+    let output = run_git_readonly_raw(
         dir,
         SessionGitOperation::RevParse,
         MAX_SMALL_OUTPUT_BYTES,
@@ -1089,22 +1206,30 @@ fn verify_git_clean(dir: &Path) -> Result<(), ClaimPathError> {
         path: dir.display().to_string(),
         message: err.to_string(),
     })?;
-    if !inside_out.status.success() {
-        let stderr = String::from_utf8_lossy(&inside_out.stderr);
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
         if is_not_a_git_repo_error(&stderr) {
-            return Ok(());
+            return Ok(GitRepoLookup::NotAGitRepo);
         }
         return Err(ClaimPathError::GitCommandFailed {
             path: dir.display().to_string(),
-            message: extract_concise_git_error(&inside_out),
+            message: extract_concise_git_error(&output),
         });
     }
-    let is_inside = String::from_utf8_lossy(&inside_out.stdout).trim() == "true";
-    if !is_inside {
-        return Err(ClaimPathError::GitCommandFailed {
-            path: dir.display().to_string(),
-            message: String::from("Directory is inside a Git repository without a work tree."),
-        });
+    let is_inside = String::from_utf8_lossy(&output.stdout).trim() == "true";
+    Ok(GitRepoLookup::Value(is_inside))
+}
+
+fn verify_git_clean(dir: &Path) -> Result<(), ClaimPathError> {
+    match git_inside_work_tree(dir)? {
+        GitRepoLookup::NotAGitRepo => return Ok(()),
+        GitRepoLookup::Value(false) => {
+            return Err(ClaimPathError::GitCommandFailed {
+                path: dir.display().to_string(),
+                message: String::from("Directory is inside a Git repository without a work tree."),
+            });
+        }
+        GitRepoLookup::Value(true) => {}
     }
 
     let status_out =
@@ -1438,6 +1563,144 @@ mod tests {
             .as_deref(),
             Some(fs::canonicalize(&non_git_copy)?.to_string_lossy().as_ref())
         );
+        Ok(())
+    }
+
+    fn init_repo_with_ignored_cache(primary: &Path) -> Result<PathBuf, Box<dyn Error>> {
+        init_clean_repo(primary)?;
+        fs::write(primary.join(".gitignore"), ".cache/\n")?;
+        run_git(primary, &["add", ".gitignore"])?;
+        run_git(primary, &["commit", "-m", "ignore cache"])?;
+        let wt_a = primary.join(".cache").join("worktrees").join("wt-a");
+        fs::create_dir_all(wt_a.parent().ok_or("missing parent")?)?;
+        run_git(
+            primary,
+            &["worktree", "add", "-b", "wt-a", &wt_a.to_string_lossy()],
+        )?;
+        Ok(wt_a)
+    }
+
+    #[test]
+    fn worktree_allows_nested_linked_worktrees_and_normalizes_subdirs() -> Result<(), Box<dyn Error>>
+    {
+        let tmp = TempDir::new("beamshift-claim-nested-wt-ok")?;
+        let primary = tmp.path.join("primary");
+        let wt_a = init_repo_with_ignored_cache(&primary)?;
+        let wt_a_sub = wt_a.join("crates");
+        fs::create_dir_all(&wt_a_sub)?;
+        let canonical_wt_a = fs::canonicalize(&wt_a)?.to_string_lossy().into_owned();
+
+        let checkout = ProjectCheckoutContext {
+            primary_checkout: primary,
+            caller_host_root: tmp.path.join("primary"),
+            registered_worktrees: Vec::new(),
+        };
+
+        for candidate in [
+            wt_a.to_string_lossy().into_owned(),
+            wt_a_sub.to_string_lossy().into_owned(),
+            String::from(".cache/worktrees/wt-a"),
+        ] {
+            assert_eq!(
+                resolve_and_verify_claim_path(
+                    ClaimIsolationMode::Worktree,
+                    Some(&candidate),
+                    &checkout,
+                    None,
+                )?
+                .as_deref(),
+                Some(canonical_wt_a.as_str())
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worktree_rejects_nested_subdirs_unrelated_repos_and_forged_gitfiles()
+    -> Result<(), Box<dyn Error>> {
+        let tmp = TempDir::new("beamshift-claim-nested-wt-reject")?;
+        let primary = tmp.path.join("primary");
+        let wt_a = init_repo_with_ignored_cache(&primary)?;
+        assert!(wt_a.is_dir());
+        let checkout = ProjectCheckoutContext {
+            primary_checkout: primary.clone(),
+            caller_host_root: primary.clone(),
+            registered_worktrees: Vec::new(),
+        };
+
+        let plain_sub = primary.join("subdir");
+        fs::create_dir_all(&plain_sub)?;
+        let forged_primary_gitdir = primary.join(".cache").join("forged-primary");
+        fs::create_dir_all(&forged_primary_gitdir)?;
+        fs::write(
+            forged_primary_gitdir.join(".git"),
+            format!("gitdir: {}\n", primary.join(".git").display()),
+        )?;
+        let forged_hijack = primary.join(".cache").join("forged-hijack");
+        fs::create_dir_all(&forged_hijack)?;
+        fs::write(
+            forged_hijack.join(".git"),
+            format!(
+                "gitdir: {}\n",
+                primary
+                    .join(".git")
+                    .join("worktrees")
+                    .join("wt-a")
+                    .display()
+            ),
+        )?;
+
+        for inside_path in [
+            plain_sub,
+            primary.join(".git"),
+            forged_primary_gitdir,
+            forged_hijack,
+        ] {
+            assert!(matches!(
+                resolve_and_verify_claim_path(
+                    ClaimIsolationMode::Worktree,
+                    Some(&inside_path.to_string_lossy()),
+                    &checkout,
+                    None,
+                ),
+                Err(ClaimPathError::WorktreeInsidePrimaryRepo { .. })
+            ));
+        }
+
+        let unrelated_nested = primary.join(".cache").join("other");
+        init_clean_repo(&unrelated_nested)?;
+        fs::write(unrelated_nested.join("secret.txt"), "top-secret\n")?;
+        let unrelated_err = resolve_and_verify_claim_path(
+            ClaimIsolationMode::Worktree,
+            Some(&unrelated_nested.to_string_lossy()),
+            &checkout,
+            None,
+        );
+        assert_eq!(unrelated_err, Err(ClaimPathError::PathNotAccessible));
+        assert!(
+            !unrelated_err
+                .err()
+                .map(|err| err.to_string())
+                .unwrap_or_default()
+                .contains("secret.txt")
+        );
+
+        #[cfg(unix)]
+        {
+            let outside_unrelated = tmp.path.join("outside-unrelated");
+            init_clean_repo(&outside_unrelated)?;
+            let symlink_escape = primary.join(".cache").join("worktrees").join("escape");
+            std::os::unix::fs::symlink(&outside_unrelated, &symlink_escape)?;
+            assert_eq!(
+                resolve_and_verify_claim_path(
+                    ClaimIsolationMode::Worktree,
+                    Some(&symlink_escape.to_string_lossy()),
+                    &checkout,
+                    None,
+                ),
+                Err(ClaimPathError::PathNotAccessible)
+            );
+        }
         Ok(())
     }
 

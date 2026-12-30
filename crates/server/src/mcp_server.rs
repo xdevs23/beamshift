@@ -38,7 +38,7 @@ Transition rules:
 - A parent task cannot move to `in_review` or `done` until every subtask is `done`, and cannot move back to `ready` while any subtask has stored work (`stored_status != null`).
 
 Manual task claiming & isolation:
-- Use `board_claim_task` (`worktree`, `in_tree`, or `read_only`) before working on a manual-track task, and `board_release_claim` when stepping away. Only one active claim per task, no overlapping paths, `in_tree` excludes `worktree`, and either a parent or its subtasks may be claimed.
+- Use `board_claim_task` (`worktree`, `in_tree`, or `read_only`) before working on a manual-track task, and `board_release_claim` when stepping away. Only one active claim per task, no overlapping working trees, and either a parent or its subtasks may be claimed.
 - Take over a claim (`force_takeover: true` or `board_force_unclaim_task`) only when the holder's session is stopped. Check `revocations` in `board_get_changes`/`board_get_task`; if forcibly evicted, stop working unless you re-claim.
 
 Role permissions:

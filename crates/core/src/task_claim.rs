@@ -236,12 +236,6 @@ pub enum ClaimConflict {
         path: String,
         existing: Box<TaskClaim>,
     },
-    InTreeBlocksWorktree {
-        existing: Box<TaskClaim>,
-    },
-    WorktreeBlocksInTree {
-        existing: Box<TaskClaim>,
-    },
     ParentTaskClaimed {
         parent_task_id: TaskId,
         existing: Box<TaskClaim>,
@@ -273,8 +267,6 @@ impl ClaimConflict {
             Self::TaskAlreadyClaimed { existing }
             | Self::AlreadyHeldByCaller { existing }
             | Self::PathAlreadyClaimed { existing, .. }
-            | Self::InTreeBlocksWorktree { existing }
-            | Self::WorktreeBlocksInTree { existing }
             | Self::ParentTaskClaimed { existing, .. }
             | Self::SubtaskClaimed { existing, .. }
             | Self::OwnerStillRunning { existing }
@@ -298,8 +290,6 @@ impl ClaimConflict {
             Self::TaskAlreadyClaimed { .. } => "task_already_claimed",
             Self::AlreadyHeldByCaller { .. } => "already_claimed_by_self",
             Self::PathAlreadyClaimed { .. } => "path_already_claimed",
-            Self::InTreeBlocksWorktree { .. } => "in_tree_blocks_worktree",
-            Self::WorktreeBlocksInTree { .. } => "worktree_blocks_in_tree",
             Self::ParentTaskClaimed { .. } => "parent_task_claimed",
             Self::SubtaskClaimed { .. } => "subtask_claimed",
             Self::OwnerStillRunning { .. } => "owner_still_running",
@@ -355,16 +345,6 @@ impl fmt::Display for ClaimConflict {
                 formatter,
                 "Working directory '{path}' overlaps an active claim for task #{} by {}.",
                 existing.task_id, existing.owner_label
-            ),
-            Self::InTreeBlocksWorktree { existing } => write!(
-                formatter,
-                "Cannot claim while an in_tree claim is active on task #{} by {}.",
-                existing.task_id, existing.owner_label
-            ),
-            Self::WorktreeBlocksInTree { existing } => write!(
-                formatter,
-                "Cannot claim in_tree while task #{} is claimed ({}) by {}.",
-                existing.task_id, existing.isolation_mode, existing.owner_label
             ),
             Self::ParentTaskClaimed {
                 parent_task_id,
@@ -506,6 +486,25 @@ pub fn claim_paths_overlap(left: &str, right: &str) -> bool {
         || right_path.starts_with(left_path)
 }
 
+#[must_use]
+pub fn claims_paths_overlap(
+    left_mode: ClaimIsolationMode,
+    left_path: &str,
+    right_mode: ClaimIsolationMode,
+    right_path: &str,
+) -> bool {
+    let left = Path::new(left_path);
+    let right = Path::new(right_path);
+    if left == right {
+        return true;
+    }
+    match (left_mode, right_mode) {
+        (ClaimIsolationMode::InTree, ClaimIsolationMode::Worktree) => left.starts_with(right),
+        (ClaimIsolationMode::Worktree, ClaimIsolationMode::InTree) => right.starts_with(left),
+        _ => left.starts_with(right) || right.starts_with(left),
+    }
+}
+
 fn validate_claim_path_presence(
     isolation_mode: ClaimIsolationMode,
     canonical_path: Option<&str>,
@@ -533,7 +532,7 @@ fn check_other_claim_conflicts(
     isolation_mode: ClaimIsolationMode,
     normalized_path: Option<&str>,
 ) -> Result<(), ClaimConflict> {
-    let other_claims = active_claims
+    let mut other_claims = active_claims
         .iter()
         .filter(|claim| claim.task_id != target.id);
 
@@ -558,48 +557,19 @@ fn check_other_claim_conflicts(
     }
 
     if let Some(path) = normalized_path
-        && let Some(path_claim) = other_claims.clone().find(|claim| {
+        && let Some(path_claim) = other_claims.find(|claim| {
             claim
                 .canonical_path
                 .as_deref()
-                .is_some_and(|existing_path| claim_paths_overlap(existing_path, path))
+                .is_some_and(|existing_path| {
+                    claims_paths_overlap(claim.isolation_mode, existing_path, isolation_mode, path)
+                })
         })
     {
         return Err(ClaimConflict::PathAlreadyClaimed {
             path: path.to_owned(),
             existing: Box::new(path_claim.clone()),
         });
-    }
-
-    match isolation_mode {
-        ClaimIsolationMode::InTree => {
-            for claim in other_claims {
-                match claim.isolation_mode {
-                    ClaimIsolationMode::Worktree => {
-                        return Err(ClaimConflict::WorktreeBlocksInTree {
-                            existing: Box::new(claim.clone()),
-                        });
-                    }
-                    ClaimIsolationMode::InTree => {
-                        return Err(ClaimConflict::InTreeBlocksWorktree {
-                            existing: Box::new(claim.clone()),
-                        });
-                    }
-                    ClaimIsolationMode::ReadOnly => {}
-                }
-            }
-        }
-        ClaimIsolationMode::Worktree => {
-            if let Some(blocker) = other_claims
-                .clone()
-                .find(|claim| claim.isolation_mode == ClaimIsolationMode::InTree)
-            {
-                return Err(ClaimConflict::InTreeBlocksWorktree {
-                    existing: Box::new(blocker.clone()),
-                });
-            }
-        }
-        ClaimIsolationMode::ReadOnly => {}
     }
 
     Ok(())
@@ -841,60 +811,115 @@ mod tests {
     }
 
     #[test]
-    fn enforces_in_tree_and_worktree_mutual_exclusion() {
+    fn allows_concurrent_in_tree_and_nested_or_external_worktrees() {
         let caller = session(99);
         let task2 = make_task(2, None, TaskStatus::Ready, TaskTrack::Manual, false);
+        let nested_wt_a = "/repo/.cache/worktrees/wt-a";
+        let nested_wt_b = "/repo/.cache/worktrees/wt-b";
+
+        let in_tree_claims = vec![make_claim(1, ClaimIsolationMode::InTree, Some("/repo"), 10)];
+        for (mode, path) in [
+            (ClaimIsolationMode::Worktree, Some(nested_wt_a)),
+            (ClaimIsolationMode::Worktree, Some("/wt/external")),
+            (ClaimIsolationMode::ReadOnly, None),
+        ] {
+            assert_eq!(
+                evaluate_claim_conflicts(&ClaimConflictCheck {
+                    target: &task2,
+                    visible_subtask_ids: &[],
+                    active_claims: &in_tree_claims,
+                    caller_subject: &caller,
+                    isolation_mode: mode,
+                    canonical_path: path,
+                    force_takeover: false,
+                    existing_same_task_owner_liveness: None,
+                    expected_holder: None,
+                }),
+                Ok(None)
+            );
+        }
+
         let wt_claims = vec![make_claim(
             1,
             ClaimIsolationMode::Worktree,
-            Some("/wt/1"),
+            Some(nested_wt_a),
             10,
         )];
-        assert!(matches!(
-            evaluate_claim_conflicts(&ClaimConflictCheck {
-                target: &task2,
-                visible_subtask_ids: &[],
-                active_claims: &wt_claims,
-                caller_subject: &caller,
-                isolation_mode: ClaimIsolationMode::InTree,
-                canonical_path: Some("/repo"),
-                force_takeover: false,
-                existing_same_task_owner_liveness: None,
-                expected_holder: None,
-            }),
-            Err(ClaimConflict::WorktreeBlocksInTree { .. })
-        ));
+        for (mode, path) in [
+            (ClaimIsolationMode::InTree, Some("/repo")),
+            (ClaimIsolationMode::Worktree, Some(nested_wt_b)),
+        ] {
+            assert_eq!(
+                evaluate_claim_conflicts(&ClaimConflictCheck {
+                    target: &task2,
+                    visible_subtask_ids: &[],
+                    active_claims: &wt_claims,
+                    caller_subject: &caller,
+                    isolation_mode: mode,
+                    canonical_path: path,
+                    force_takeover: false,
+                    existing_same_task_owner_liveness: None,
+                    expected_holder: None,
+                }),
+                Ok(None)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_overlapping_in_tree_and_same_worktree_claims() {
+        let caller = session(99);
+        let task2 = make_task(2, None, TaskStatus::Ready, TaskTrack::Manual, false);
+        let nested_wt_a = "/repo/.cache/worktrees/wt-a";
 
         let in_tree_claims = vec![make_claim(1, ClaimIsolationMode::InTree, Some("/repo"), 10)];
-        assert!(matches!(
-            evaluate_claim_conflicts(&ClaimConflictCheck {
-                target: &task2,
-                visible_subtask_ids: &[],
-                active_claims: &in_tree_claims,
-                caller_subject: &caller,
-                isolation_mode: ClaimIsolationMode::Worktree,
-                canonical_path: Some("/wt/2"),
-                force_takeover: false,
-                existing_same_task_owner_liveness: None,
-                expected_holder: None,
-            }),
-            Err(ClaimConflict::InTreeBlocksWorktree { .. })
-        ));
+        for (mode, path) in [
+            (ClaimIsolationMode::Worktree, "/repo"),
+            (ClaimIsolationMode::Worktree, "/"),
+            (ClaimIsolationMode::InTree, "/repo"),
+        ] {
+            assert!(matches!(
+                evaluate_claim_conflicts(&ClaimConflictCheck {
+                    target: &task2,
+                    visible_subtask_ids: &[],
+                    active_claims: &in_tree_claims,
+                    caller_subject: &caller,
+                    isolation_mode: mode,
+                    canonical_path: Some(path),
+                    force_takeover: false,
+                    existing_same_task_owner_liveness: None,
+                    expected_holder: None,
+                }),
+                Err(ClaimConflict::PathAlreadyClaimed { .. })
+            ));
+        }
 
-        assert_eq!(
-            evaluate_claim_conflicts(&ClaimConflictCheck {
-                target: &task2,
-                visible_subtask_ids: &[],
-                active_claims: &in_tree_claims,
-                caller_subject: &caller,
-                isolation_mode: ClaimIsolationMode::ReadOnly,
-                canonical_path: None,
-                force_takeover: false,
-                existing_same_task_owner_liveness: None,
-                expected_holder: None,
-            }),
-            Ok(None)
-        );
+        let wt_claims = vec![make_claim(
+            1,
+            ClaimIsolationMode::Worktree,
+            Some(nested_wt_a),
+            10,
+        )];
+        for conflicting in [
+            nested_wt_a,
+            "/repo/.cache/worktrees/wt-a/crates",
+            "/repo/.cache/worktrees",
+        ] {
+            assert!(matches!(
+                evaluate_claim_conflicts(&ClaimConflictCheck {
+                    target: &task2,
+                    visible_subtask_ids: &[],
+                    active_claims: &wt_claims,
+                    caller_subject: &caller,
+                    isolation_mode: ClaimIsolationMode::Worktree,
+                    canonical_path: Some(conflicting),
+                    force_takeover: false,
+                    existing_same_task_owner_liveness: None,
+                    expected_holder: None,
+                }),
+                Err(ClaimConflict::PathAlreadyClaimed { .. })
+            ));
+        }
     }
 
     #[test]

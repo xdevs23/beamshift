@@ -1675,4 +1675,89 @@ mod tests {
         ));
         Ok(())
     }
+
+    #[test]
+    fn concurrent_in_tree_and_nested_worktrees_coexist_while_same_worktree_conflicts()
+    -> Result<(), Box<dyn Error>> {
+        let (_dir, store, project_id) = setup()?;
+        let task_primary = create_ready_manual_task(&store, &project_id, "Primary")?;
+        let task_wt_a = create_ready_manual_task(&store, &project_id, "Worktree A")?;
+        let task_wt_b = create_ready_manual_task(&store, &project_id, "Worktree B")?;
+        let task_conflict = create_ready_manual_task(&store, &project_id, "Conflict")?;
+
+        let (session_primary, actor_primary) = session_actor(401);
+        let in_tree = store.acquire_task_claim(&AcquireTaskClaimInput {
+            project_id: project_id.clone(),
+            task_id: task_primary.id,
+            isolation_mode: ClaimIsolationMode::InTree,
+            canonical_path: Some(String::from("/repo")),
+            owner_subject: session_primary.clone(),
+            owner_label: String::from("Session #401"),
+            force_takeover: false,
+            existing_same_task_owner_liveness: None,
+            expected_holder: None,
+            write_guard: None,
+            actor: actor_primary.clone(),
+        })?;
+        assert_eq!(in_tree.claim.task_id, task_primary.id);
+
+        let wt_a = store.acquire_task_claim(&make_worktree_claim(
+            &project_id,
+            task_wt_a.id,
+            "/repo/.cache/worktrees/wt-a",
+            402,
+        ))?;
+        assert_eq!(wt_a.claim.task_id, task_wt_a.id);
+
+        let wt_b = store.acquire_task_claim(&make_worktree_claim(
+            &project_id,
+            task_wt_b.id,
+            "/repo/.cache/worktrees/wt-b",
+            403,
+        ))?;
+        assert_eq!(wt_b.claim.task_id, task_wt_b.id);
+
+        for conflicting in [
+            "/repo/.cache/worktrees/wt-a",
+            "/repo/.cache/worktrees/wt-a/crates",
+        ] {
+            assert!(matches!(
+                store.acquire_task_claim(&make_worktree_claim(
+                    &project_id,
+                    task_conflict.id,
+                    conflicting,
+                    404,
+                )),
+                Err(StoreError::TaskClaimConflict(
+                    ClaimConflict::PathAlreadyClaimed { .. }
+                ))
+            ));
+        }
+
+        let released = store.release_own_task_claim(&ReleaseOwnTaskClaimInput {
+            project_id: project_id.clone(),
+            task_id: task_primary.id,
+            owner_subject: session_primary.clone(),
+            return_to_ready: true,
+            write_guard: None,
+            actor: actor_primary.clone(),
+        })?;
+        assert!(released.is_some());
+
+        let reacquired_in_tree = store.acquire_task_claim(&AcquireTaskClaimInput {
+            project_id,
+            task_id: task_primary.id,
+            isolation_mode: ClaimIsolationMode::InTree,
+            canonical_path: Some(String::from("/repo")),
+            owner_subject: session_primary,
+            owner_label: String::from("Session #401"),
+            force_takeover: false,
+            existing_same_task_owner_liveness: None,
+            expected_holder: None,
+            write_guard: None,
+            actor: actor_primary,
+        })?;
+        assert_eq!(reacquired_in_tree.claim.task_id, task_primary.id);
+        Ok(())
+    }
 }

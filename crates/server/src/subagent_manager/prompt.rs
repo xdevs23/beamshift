@@ -152,6 +152,16 @@ pub(super) fn project_subagent_steering_blocks(blocks: &[Block]) -> String {
                     parts.push(trimmed.to_owned());
                 }
             }
+            BlockPayload::Text {
+                role: Role::User,
+                content,
+                ..
+            } => {
+                let trimmed = content.trim();
+                if !trimmed.is_empty() {
+                    parts.push(trimmed.to_owned());
+                }
+            }
             _ => {}
         }
     }

@@ -5416,3 +5416,570 @@ async fn nested_child_completion_persists_notification_and_deduplicates_model_gu
     drop(ws);
     fx.finish().await
 }
+
+async fn accept_resume_turn_for_key(
+    ws: &mut MockWsStream,
+    expected_key: &SessionKey,
+    expected_turn_id: &str,
+    expected_after_seq: u64,
+) -> Result<(), SubagentTestError> {
+    loop {
+        match recv_host_command(ws).await? {
+            HostToAgentd::ResumeTurnStream {
+                request_id,
+                session_key,
+                turn_id,
+                after_seq,
+            } if session_key == *expected_key => {
+                assert_eq!(turn_id, expected_turn_id);
+                assert_eq!(after_seq, expected_after_seq);
+                send_agentd_msg(
+                    ws,
+                    &AgentdToHost::TurnAccepted {
+                        request_id,
+                        session_key,
+                        turn_id,
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+            HostToAgentd::AckTurnEvents { .. } | HostToAgentd::CloseSession { .. } => {}
+            other => {
+                tracing::debug!(
+                    ?other,
+                    "ignoring unrelated host command while waiting for ResumeTurnStream"
+                );
+            }
+        }
+    }
+}
+
+async fn emit_inflight_tool_call_and_commit_child(
+    fx: &SubagentFixture,
+    ws: &mut MockWsStream,
+    parent_session: &StartedSubagentSession,
+    parent_ledger_conv_id: ConversationId,
+    parent_turn_1: &str,
+    child_id: SubagentId,
+    child_principal: &McpPrincipal,
+) -> Result<beamshift_core::ledger::BlockId, SubagentTestError> {
+    for (seq, event) in [
+        (
+            None,
+            HarnessTurnEvent::ToolCallStart {
+                stream_id: String::from("tc-mid"),
+                call_id: String::from("call-mid-reattach"),
+                name: String::from("read_file"),
+            },
+        ),
+        (
+            Some(1),
+            HarnessTurnEvent::ToolCallEnd {
+                call_id: String::from("call-mid-reattach"),
+                name: String::from("read_file"),
+                input: String::from("{}"),
+            },
+        ),
+    ] {
+        send_agentd_msg(
+            ws,
+            &AgentdToHost::TurnEvent {
+                session_key: parent_session.session_key.clone(),
+                turn_id: parent_turn_1.to_owned(),
+                event_seq: seq,
+                event,
+            },
+        )
+        .await?;
+    }
+    let tool_call_block_id = wait_for_ledger_condition(&fx.bus, || {
+        let blocks = fx.store.list_blocks(parent_ledger_conv_id)?;
+        Ok(blocks.iter().find_map(|block| match &block.payload {
+            BlockPayload::ToolCall { call_id, .. } if call_id == "call-mid-reattach" => {
+                Some(block.id)
+            }
+            _ => None,
+        }))
+    })
+    .await?;
+
+    let submitted: SubmitOutput = fx
+        .call_ok(
+            child_principal,
+            BoardTool::SubagentSubmitResult,
+            json!({ "summary": "Mid-turn child complete", "content": "Child details" }),
+        )
+        .await?;
+    assert_eq!(submitted.status, "completed");
+    wait_for_ledger_condition(&fx.bus, || {
+        let blocks = fx.store.list_blocks(parent_ledger_conv_id)?;
+        let committed = blocks.iter().any(|block| {
+            matches!(
+                &block.payload,
+                BlockPayload::SubagentNotification {
+                    subagent_id: Some(id),
+                    summary,
+                    ..
+                } if *id == child_id && summary == "Mid-turn child complete"
+            )
+        });
+        Ok(committed.then_some(()))
+    })
+    .await?;
+    Ok(tool_call_block_id)
+}
+
+async fn finish_reattached_turn_and_verify(
+    fx: &SubagentFixture,
+    ws: &mut MockWsStream,
+    session_key: &SessionKey,
+    parent_id: SubagentId,
+    parent_ledger_conv_id: ConversationId,
+    parent_turn_1: &str,
+    tool_call_block_id: beamshift_core::ledger::BlockId,
+) -> Result<(), SubagentTestError> {
+    accept_resume_turn_for_key(ws, session_key, parent_turn_1, 1).await?;
+    for (seq, event) in [
+        (
+            2,
+            HarnessTurnEvent::ToolResult {
+                call_id: String::from("call-mid-reattach"),
+                content: String::from("mid-turn result ok"),
+            },
+        ),
+        (3, HarnessTurnEvent::TurnCompleted { cancelled: false }),
+    ] {
+        send_agentd_msg(
+            ws,
+            &AgentdToHost::TurnEvent {
+                session_key: session_key.clone(),
+                turn_id: parent_turn_1.to_owned(),
+                event_seq: Some(seq),
+                event,
+            },
+        )
+        .await?;
+    }
+
+    let (_, wake_prompt) = accept_turn_for_key(ws, session_key).await?;
+    assert!(wake_prompt.contains("Mid-turn child complete"));
+    assert!(wake_prompt.contains("# Model Guidance"));
+    assert!(wake_prompt.contains("## claude-opus"));
+
+    let blocks_after = fx.store.list_blocks(parent_ledger_conv_id)?;
+    assert!(blocks_after.iter().any(|block| {
+        matches!(
+            &block.payload,
+            BlockPayload::ToolResult {
+                call_id,
+                source_block_id,
+                content,
+                ..
+            } if call_id == "call-mid-reattach"
+                && *source_block_id == tool_call_block_id
+                && content == "mid-turn result ok"
+        )
+    }));
+    let refreshed_parent =
+        fx.store
+            .get_subagent(parent_id)?
+            .ok_or(SubagentTestError::Unexpected(
+                "missing parent after reattach",
+            ))?;
+    assert_eq!(refreshed_parent.nudge_count, 0);
+    Ok(())
+}
+
+fn build_reattached_manager(
+    fx: &SubagentFixture,
+    shutdown: CancellationToken,
+) -> Arc<super::SubagentManager> {
+    super::SubagentManager::new(super::SubagentManagerConfig {
+        store: Arc::clone(&fx.store),
+        harnesses: Arc::clone(&fx.runtime.subagents.harnesses),
+        bus: Arc::clone(&fx.bus),
+        agentd: Arc::clone(&fx.runtime.agentd),
+        mcp_auth: Arc::clone(&fx.runtime.mcp_auth),
+        manager_vms: Arc::clone(&fx.runtime.manager_vms),
+        manager_runner: Arc::clone(&fx.runtime.manager_runner),
+        shutdown,
+    })
+}
+
+fn live_active_turn_snapshot(
+    fx: &SubagentFixture,
+    session_key: &SessionKey,
+    session_id: &str,
+    turn_id: &str,
+    last_seq: u64,
+) -> LiveSessionSnapshot {
+    LiveSessionSnapshot {
+        session_key: session_key.clone(),
+        session_id: session_id.to_owned(),
+        harness: fx.harness.clone(),
+        commands: Vec::new(),
+        active_turn: Some(LiveTurnSnapshot {
+            turn_id: turn_id.to_owned(),
+            origin: TurnOrigin::Prompt,
+            completed: false,
+            first_available_seq: 1,
+            last_seq,
+            buffered_count: 0,
+        }),
+        completed_unacked_turns: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn reattached_parent_subagent_preserves_inflight_tool_call_and_delivers_committed_child_notification()
+-> Result<(), SubagentTestError> {
+    let fx = SubagentFixture::new("beamshift-subagent-reattach-midturn").await?;
+    assert!(fx.store.replace_harness_models_if_allowed(
+        &fx.harness,
+        CatalogWriteGate::Unconditional,
+        &[
+            catalog_model_entry(&fx.harness, "pi-fast", "Pi Fast"),
+            catalog_model_entry(&fx.harness, "claude-opus-5-5", "Claude Opus 5.5"),
+        ],
+    )?);
+
+    let pm = fx.provision_manager_principal(fx.conv_id).await?;
+    let mut ws = fx
+        .connect_mock_peer_with_reconnect_resume(fx.conv_id)
+        .await?;
+    let peer_id = fx
+        .runtime
+        .agentd
+        .connected_peer_for_conversation(fx.conv_id)
+        .ok_or(SubagentTestError::Unexpected("missing connected peer"))?;
+
+    let parent_spawn: SpawnOutput = fx
+        .call_ok(
+            &pm,
+            BoardTool::SubagentSpawn,
+            json!({
+                "role": "coordinator",
+                "prompt": "Run tool and await child",
+                "allow_nested_subagents": true
+            }),
+        )
+        .await?;
+    let parent_id = SubagentId::new(parent_spawn.subagent_id);
+    let parent_run = fx
+        .store
+        .get_subagent(parent_id)?
+        .ok_or(SubagentTestError::Unexpected("missing parent subagent"))?;
+    let parent_session = accept_started_session(&fx, &mut ws, "sess-reattach-parent").await?;
+    let (parent_turn_1, _) = accept_turn(&mut ws, &parent_session.session_key).await?;
+    let (child_id, child_session) = spawn_nested_opus_child(
+        &fx,
+        &parent_session.principal,
+        &mut ws,
+        "worker-opus",
+        "Check invariants",
+        "sess-reattach-child",
+    )
+    .await?;
+    let tool_call_block_id = emit_inflight_tool_call_and_commit_child(
+        &fx,
+        &mut ws,
+        &parent_session,
+        parent_run.ledger_conversation_id,
+        &parent_turn_1,
+        child_id,
+        &child_session.principal,
+    )
+    .await?;
+
+    fx.runtime.subagents.begin_detach_for_shutdown();
+    fx.runtime.subagents.shutdown(true).await;
+
+    let reattached_shutdown = CancellationToken::new();
+    let reattached = build_reattached_manager(&fx, reattached_shutdown.clone());
+    let snapshot = live_active_turn_snapshot(
+        &fx,
+        &parent_session.session_key,
+        "sess-reattach-parent",
+        &parent_turn_1,
+        1,
+    );
+    reattached
+        .handle_peer_reconnected(fx.conv_id, peer_id, vec![snapshot])
+        .await;
+
+    finish_reattached_turn_and_verify(
+        &fx,
+        &mut ws,
+        &parent_session.session_key,
+        parent_id,
+        parent_run.ledger_conversation_id,
+        &parent_turn_1,
+        tool_call_block_id,
+    )
+    .await?;
+
+    reattached_shutdown.cancel();
+    reattached.shutdown(false).await;
+    drop(ws);
+    fx.finish().await
+}
+
+fn assert_reinjected_start_prompt_and_ledger(
+    store: &SqliteStore,
+    ledger_conv_id: ConversationId,
+    prompt: &str,
+    expected_tail: &str,
+    expected_start_count: usize,
+    original_items: &[InjectedContextItem],
+) -> Result<(), SubagentTestError> {
+    for expected in [
+        "# Subagent Context & Guidance",
+        "writing-rust",
+        beamshift_skills::review_protocol(),
+        "Inspect every invariant boundary.",
+        "Verify error paths are not silently dropped.",
+        expected_tail,
+    ] {
+        assert!(prompt.contains(expected));
+    }
+    let blocks = store.list_blocks(ledger_conv_id)?;
+    let start_blocks: Vec<&[InjectedContextItem]> = blocks
+        .iter()
+        .filter_map(|block| match &block.payload {
+            BlockPayload::SkillInjection {
+                phase: SkillInjectionPhase::SubagentStart,
+                items,
+            } if block.frontend_visible => Some(items.as_slice()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(start_blocks.len(), expected_start_count);
+    assert_eq!(start_blocks.last().copied(), Some(original_items));
+    Ok(())
+}
+
+async fn send_compaction_and_wait_count(
+    fx: &SubagentFixture,
+    ws: &mut MockWsStream,
+    session_key: &SessionKey,
+    turn_id: &str,
+    ledger_conv_id: ConversationId,
+    reason: beamshift_agent_protocol::CompactionReason,
+    expected_count: usize,
+) -> Result<(), SubagentTestError> {
+    send_agentd_msg(
+        ws,
+        &AgentdToHost::TurnEvent {
+            session_key: session_key.clone(),
+            turn_id: turn_id.to_owned(),
+            event_seq: None,
+            event: HarnessTurnEvent::ContextCompacted { reason },
+        },
+    )
+    .await?;
+    wait_for_ledger_condition(&fx.bus, || {
+        let count = fx
+            .store
+            .list_blocks(ledger_conv_id)?
+            .iter()
+            .filter(|block| {
+                matches!(
+                    block.payload,
+                    BlockPayload::Status {
+                        kind: StatusKind::Compacted { .. }
+                    }
+                )
+            })
+            .count();
+        Ok((count == expected_count).then_some(()))
+    })
+    .await
+}
+
+async fn complete_turn_and_accept_next(
+    ws: &mut MockWsStream,
+    session_key: &SessionKey,
+    turn_id: String,
+) -> Result<(String, String), SubagentTestError> {
+    send_agentd_msg(
+        ws,
+        &AgentdToHost::TurnEvent {
+            session_key: session_key.clone(),
+            turn_id,
+            event_seq: None,
+            event: HarnessTurnEvent::TurnCompleted { cancelled: false },
+        },
+    )
+    .await?;
+    accept_turn(ws, session_key).await
+}
+
+async fn send_steering_and_complete_turn(
+    fx: &SubagentFixture,
+    ws: &mut MockWsStream,
+    principal: &McpPrincipal,
+    subagent_id: SubagentId,
+    session_key: &SessionKey,
+    turn_id: String,
+    message: &str,
+) -> Result<(String, String), SubagentTestError> {
+    let sent: SendMessageOutput = fx
+        .call_ok(
+            principal,
+            BoardTool::SubagentSendMessage,
+            json!({ "subagent_id": subagent_id.as_i64(), "message": message }),
+        )
+        .await?;
+    assert!(sent.queued);
+    complete_turn_and_accept_next(ws, session_key, turn_id).await
+}
+
+async fn spawn_reviewer_for_compaction_test(
+    fx: &SubagentFixture,
+    coding_principal: &McpPrincipal,
+    ws: &mut MockWsStream,
+) -> Result<
+    (
+        beamshift_core::subagent::SubagentRun,
+        StartedSubagentSession,
+        String,
+        Vec<InjectedContextItem>,
+    ),
+    SubagentTestError,
+> {
+    use beamshift_core::subagent::SubagentAttenuation;
+
+    let run = fx
+        .runtime
+        .subagents
+        .spawn_subagent(
+            coding_principal,
+            super::SpawnSubagentRequest {
+                role: String::from("reviewer"),
+                skill_role: Some(beamshift_skills::SkillRole::Reviewer),
+                actions: std::collections::BTreeSet::new(),
+                prompt: String::from("Review src/lib.rs thoroughly"),
+                model: None,
+                reasoning_effort: None,
+                workspace_subdir: String::new(),
+                attenuation: SubagentAttenuation::default(),
+                read_only: true,
+                skip_default_skills: false,
+                extra_context_items: sample_sealed_prefix_extra_items(),
+            },
+        )
+        .await?;
+    let started = accept_started_session(fx, ws, "sess-compaction-reinject").await?;
+    let (turn_1, _) = accept_turn(ws, &started.session_key).await?;
+    let original_items = fx
+        .store
+        .list_blocks(run.ledger_conversation_id)?
+        .into_iter()
+        .find_map(|block| match block.payload {
+            BlockPayload::SkillInjection {
+                phase: SkillInjectionPhase::SubagentStart,
+                items,
+            } => Some(items),
+            _ => None,
+        })
+        .ok_or(SubagentTestError::Unexpected(
+            "missing initial SubagentStart injection block",
+        ))?;
+    Ok((run, started, turn_1, original_items))
+}
+
+#[tokio::test]
+async fn subagent_reinjects_verbatim_start_context_after_compaction_on_nudge_and_steering()
+-> Result<(), SubagentTestError> {
+    use beamshift_agent_protocol::CompactionReason;
+
+    let fx = SubagentFixture::new("beamshift-subagent-compaction-reinject").await?;
+    let project_root = TempDirGuard::new("beamshift-subagent-compaction-proj")?;
+    fs::create_dir_all(project_root.path.join("src"))?;
+    fs::write(project_root.path.join("src/lib.rs"), "pub fn check() {}\n")?;
+    let (coding_conv_id, coding_principal) =
+        setup_coding_subagent_caller(&fx, &project_root.path).await?;
+    let mut ws = fx.connect_mock_peer(coding_conv_id).await?;
+    let (run, started, turn_1, original_items) =
+        spawn_reviewer_for_compaction_test(&fx, &coding_principal, &mut ws).await?;
+
+    send_compaction_and_wait_count(
+        &fx,
+        &mut ws,
+        &started.session_key,
+        &turn_1,
+        run.ledger_conversation_id,
+        CompactionReason::Automatic,
+        1,
+    )
+    .await?;
+    let (turn_2, nudge_prompt) =
+        complete_turn_and_accept_next(&mut ws, &started.session_key, turn_1).await?;
+    assert_reinjected_start_prompt_and_ledger(
+        &fx.store,
+        run.ledger_conversation_id,
+        &nudge_prompt,
+        "nudge 1/2",
+        2,
+        &original_items,
+    )?;
+
+    send_compaction_and_wait_count(
+        &fx,
+        &mut ws,
+        &started.session_key,
+        &turn_2,
+        run.ledger_conversation_id,
+        CompactionReason::Manual,
+        2,
+    )
+    .await?;
+    let (turn_3, steer_prompt) = send_steering_and_complete_turn(
+        &fx,
+        &mut ws,
+        &coding_principal,
+        run.id,
+        &started.session_key,
+        turn_2,
+        "Inspect lock ordering.",
+    )
+    .await?;
+    assert_reinjected_start_prompt_and_ledger(
+        &fx.store,
+        run.ledger_conversation_id,
+        &steer_prompt,
+        "Inspect lock ordering.",
+        3,
+        &original_items,
+    )?;
+
+    let (_, plain_prompt) = send_steering_and_complete_turn(
+        &fx,
+        &mut ws,
+        &coding_principal,
+        run.id,
+        &started.session_key,
+        turn_3,
+        "Final check.",
+    )
+    .await?;
+    assert_eq!(plain_prompt, "Final check.");
+    assert_eq!(
+        fx.store
+            .list_blocks(run.ledger_conversation_id)?
+            .iter()
+            .filter(|block| matches!(
+                block.payload,
+                BlockPayload::SkillInjection {
+                    phase: SkillInjectionPhase::SubagentStart,
+                    ..
+                }
+            ))
+            .count(),
+        3
+    );
+
+    drop(ws);
+    fx.finish().await
+}

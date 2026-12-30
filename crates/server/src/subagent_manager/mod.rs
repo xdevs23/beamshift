@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod error;
+mod ledger_delivery;
 mod prompt;
 mod runner;
 #[cfg(test)]
@@ -21,9 +22,8 @@ use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
 use beamshift_core::board::MAX_AUTHOR_LABEL_CHARS;
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{
-    Block, BlockId, BlockPayload, CasOutcome, ConversationId, ConversationKind,
-    InjectedContextItem, InjectedItemKind, LedgerStore, NewBlock, ReasoningEffort, Role,
-    SkillInjectionPhase,
+    Block, BlockPayload, ConversationId, ConversationKind, InjectedContextItem, LedgerStore,
+    NewBlock, ReasoningEffort, Role, SkillInjectionPhase,
 };
 use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_core::manager_session::TurnId;
@@ -54,16 +54,12 @@ use uuid::Uuid;
 use crate::agentd_bridge::AgentdBroker;
 use crate::bus::{ChangeHub, push_conversation_ledger};
 use crate::harness_policy::HarnessPolicy;
-use crate::ledger_projection::{
-    SealedSystemPrefix, announced_injection_keys, build_model_guidance_items,
-    build_skill_injection_items,
-};
+use crate::ledger_projection::{SealedSystemPrefix, build_skill_injection_items};
 use crate::manager_catalog::{
     CatalogCurationData, CatalogSelectionContext, CatalogSelectionError, ConversationConfig,
     config_block, effort_to_wire, filter_allowed_models, load_catalog_curation_data,
     resolve_config, wire_to_effort,
 };
-use crate::manager_conversation::{MAX_CAS_ATTEMPTS, observed_state};
 use crate::manager_records::active_conversation_config;
 use crate::manager_runner::{
     BackgroundWorkController, BackgroundWorkFuture, ManagerRunner, WakeEligibility,
@@ -82,9 +78,13 @@ use crate::model_roles::{
 pub use error::SubagentRuntimeError;
 pub(crate) use prompt::review_protocol_injection_item;
 
+use ledger_delivery::{
+    ChildNotificationPersist, ParentLedgerNotificationOutcome,
+    persist_child_notification_to_parent_ledger,
+};
 use prompt::{
     SubagentPromptMounts, SubagentSystemPromptInput, build_subagent_system_prompt,
-    deduplicate_injected_items, project_subagent_steering_blocks,
+    deduplicate_injected_items,
 };
 use runner::{
     SubagentLaunch, SubagentReattachLaunch, run_reattached_subagent_lifecycle,
@@ -147,7 +147,7 @@ pub struct SpawnSubagentRequest {
 
 pub(super) enum SubagentSteering {
     UserMessage(String),
-    CommittedLedgerPrompt(String),
+    LedgerPending,
 }
 
 pub struct SubagentManagerConfig {
@@ -1906,11 +1906,73 @@ impl SubagentManager {
         }
     }
 
+    async fn persist_child_notification_for_parent(
+        &self,
+        parent_sub_id: SubagentId,
+        input: ChildNotificationPersist,
+    ) -> Option<ChildToParentDeliveryOutcome> {
+        let child_id = input.child_id;
+        let store = Arc::clone(&self.store);
+        let shutdown = self.shutdown.clone();
+        match task::spawn_blocking(move || {
+            persist_child_notification_to_parent_ledger(&store, &input, &shutdown)
+        })
+        .await
+        {
+            Ok(Ok(ParentLedgerNotificationOutcome::Committed(committed_ids))) => {
+                debug!(
+                    subagent_id = child_id.as_i64(),
+                    parent_subagent_id = parent_sub_id.as_i64(),
+                    committed_blocks = committed_ids.len(),
+                    "persisted child notification into parent subagent ledger"
+                );
+                None
+            }
+            Ok(Ok(ParentLedgerNotificationOutcome::ParentConversationMissing)) => {
+                warn!(
+                    subagent_id = child_id.as_i64(),
+                    parent_subagent_id = parent_sub_id.as_i64(),
+                    "parent subagent ledger conversation missing when delivering child notification"
+                );
+                Some(ChildToParentDeliveryOutcome::ParentNotActive)
+            }
+            Ok(Ok(ParentLedgerNotificationOutcome::ShuttingDown)) => {
+                debug!(
+                    subagent_id = child_id.as_i64(),
+                    parent_subagent_id = parent_sub_id.as_i64(),
+                    "stopped persisting child notification into parent subagent ledger on shutdown"
+                );
+                Some(ChildToParentDeliveryOutcome::Aborted)
+            }
+            Ok(Err(err)) => {
+                warn!(
+                    subagent_id = child_id.as_i64(),
+                    parent_subagent_id = parent_sub_id.as_i64(),
+                    error = &err as &dyn Error,
+                    "failed to persist child subagent notification into parent subagent ledger"
+                );
+                Some(ChildToParentDeliveryOutcome::Aborted)
+            }
+            Err(err) => {
+                warn!(
+                    subagent_id = child_id.as_i64(),
+                    parent_subagent_id = parent_sub_id.as_i64(),
+                    %err,
+                    "persist child subagent notification task ended abnormally"
+                );
+                Some(ChildToParentDeliveryOutcome::Aborted)
+            }
+        }
+    }
+
     async fn deliver_child_notification_to_parent_subagent(
         &self,
         parent_sub_id: SubagentId,
         run: &SubagentRun,
-    ) -> bool {
+    ) -> ChildToParentDeliveryOutcome {
+        if self.shutdown.is_cancelled() {
+            return ChildToParentDeliveryOutcome::Aborted;
+        }
         let canonical_model = self.canonical_model_slug(&run.harness, &run.model).await;
         let parent_ledger_conv_id = {
             let state = lock_unpoison(&self.state);
@@ -1920,7 +1982,11 @@ impl SubagentManager {
                 .map(|handle| handle.ledger_conversation_id)
         };
         let Some(parent_ledger_conv_id) = parent_ledger_conv_id else {
-            return false;
+            return if self.shutdown.is_cancelled() || self.detach_signal.is_cancelled() {
+                ChildToParentDeliveryOutcome::Aborted
+            } else {
+                ChildToParentDeliveryOutcome::ParentNotActive
+            };
         };
         let (summary, notified_at) =
             match (format_terminal_notification_summary(run), run.finished_at) {
@@ -1931,7 +1997,7 @@ impl SubagentManager {
                         error = &err as &dyn Error,
                         "cannot format child subagent terminal notification summary"
                     );
-                    return false;
+                    return ChildToParentDeliveryOutcome::Aborted;
                 }
                 (Ok(_), None) => {
                     warn!(
@@ -1939,10 +2005,9 @@ impl SubagentManager {
                         status = %run.status,
                         "terminal child subagent is missing finished_at timestamp"
                     );
-                    return false;
+                    return ChildToParentDeliveryOutcome::Aborted;
                 }
             };
-        let store = Arc::clone(&self.store);
         let input = ChildNotificationPersist {
             parent_ledger_conv_id,
             child_id: run.id,
@@ -1952,56 +2017,27 @@ impl SubagentManager {
             notified_at,
             canonical_model: canonical_model.as_str().to_owned(),
         };
-        let committed = match task::spawn_blocking(move || {
-            persist_child_notification_to_parent_ledger(&store, &input)
-        })
-        .await
+        if let Some(early_outcome) = self
+            .persist_child_notification_for_parent(parent_sub_id, input)
+            .await
         {
-            Ok(Ok(ParentLedgerNotificationOutcome::Committed(committed))) => committed,
-            Ok(Ok(ParentLedgerNotificationOutcome::ParentConversationMissing)) => {
-                warn!(
-                    subagent_id = run.id.as_i64(),
-                    parent_subagent_id = parent_sub_id.as_i64(),
-                    "parent subagent ledger conversation missing when delivering child notification"
-                );
-                return false;
-            }
-            Ok(Ok(ParentLedgerNotificationOutcome::CasExhausted)) => {
-                warn!(
-                    subagent_id = run.id.as_i64(),
-                    parent_subagent_id = parent_sub_id.as_i64(),
-                    "exhausted CAS retries persisting child notification into parent subagent ledger"
-                );
-                return false;
-            }
-            Ok(Err(err)) => {
-                warn!(
-                    subagent_id = run.id.as_i64(),
-                    parent_subagent_id = parent_sub_id.as_i64(),
-                    error = &err as &dyn Error,
-                    "failed to persist child subagent notification into parent subagent ledger"
-                );
-                return false;
-            }
-            Err(err) => {
-                warn!(
-                    subagent_id = run.id.as_i64(),
-                    parent_subagent_id = parent_sub_id.as_i64(),
-                    %err,
-                    "persist child subagent notification task ended abnormally"
-                );
-                return false;
-            }
-        };
+            return early_outcome;
+        }
         push_conversation_ledger(&self.store, &self.bus, parent_ledger_conv_id).await;
-        let steering_message = project_subagent_steering_blocks(&committed);
-        let state = lock_unpoison(&self.state);
-        state.active.get(&parent_sub_id).is_some_and(|handle| {
-            handle
-                .steering_tx
-                .send(SubagentSteering::CommittedLedgerPrompt(steering_message))
-                .is_ok()
-        })
+        let signaled = {
+            let state = lock_unpoison(&self.state);
+            state.active.get(&parent_sub_id).is_some_and(|handle| {
+                handle
+                    .steering_tx
+                    .send(SubagentSteering::LedgerPending)
+                    .is_ok()
+            })
+        };
+        if signaled || self.shutdown.is_cancelled() || self.detach_signal.is_cancelled() {
+            ChildToParentDeliveryOutcome::Delivered
+        } else {
+            ChildToParentDeliveryOutcome::ParentNotActive
+        }
     }
 
     async fn notify_parent_terminal(
@@ -2016,14 +2052,17 @@ impl SubagentManager {
             return;
         }
         if let Some(parent_sub_id) = run.parent_subagent_id {
-            let delivered = self
+            let outcome = self
                 .deliver_child_notification_to_parent_subagent(parent_sub_id, run)
                 .await;
             if let Some(guard) = pending_guard {
                 guard.finish();
             }
-            if delivered {
-                return;
+            match outcome {
+                ChildToParentDeliveryOutcome::Delivered | ChildToParentDeliveryOutcome::Aborted => {
+                    return;
+                }
+                ChildToParentDeliveryOutcome::ParentNotActive => {}
             }
             debug!(
                 subagent_id = run.id.as_i64(),
@@ -2262,6 +2301,17 @@ impl SubagentManager {
             let appended = store
                 .append_blocks(run.ledger_conversation_id, &initial_blocks)
                 .map_err(|err| (Some(run.id), SubagentRuntimeError::Store(err)))?;
+            if let Some(&last_initial_block_id) = appended.last() {
+                let cursor_advance = store
+                    .advance_cursor(run.ledger_conversation_id, last_initial_block_id)
+                    .map_err(|err| (Some(run.id), SubagentRuntimeError::Store(err)))?;
+                debug!(
+                    subagent_id = run.id.as_i64(),
+                    last_initial_block_id = last_initial_block_id.as_i64(),
+                    ?cursor_advance,
+                    "initialized subagent ledger delivered-through watermark"
+                );
+            }
             let committed_blocks = store
                 .list_blocks(run.ledger_conversation_id)
                 .map_err(|err| (Some(run.id), SubagentRuntimeError::Store(err)))?;
@@ -2953,72 +3003,10 @@ struct SubagentStartSpecInput<'a> {
     read_only: bool,
 }
 
-enum ParentLedgerNotificationOutcome {
-    Committed(Vec<Block>),
-    ParentConversationMissing,
-    CasExhausted,
-}
-
-struct ChildNotificationPersist {
-    parent_ledger_conv_id: ConversationId,
-    child_id: SubagentId,
-    child_role: String,
-    child_status: SubagentStatus,
-    summary: String,
-    notified_at: i64,
-    canonical_model: String,
-}
-
-fn persist_child_notification_to_parent_ledger(
-    store: &SqliteStore,
-    input: &ChildNotificationPersist,
-) -> Result<ParentLedgerNotificationOutcome, StoreError> {
-    let resolved_guidance = beamshift_skills::resolve_model_guidance(&input.canonical_model);
-    for _ in 0..MAX_CAS_ATTEMPTS {
-        let Some(conversation) = store.get_conversation(input.parent_ledger_conv_id)? else {
-            return Ok(ParentLedgerNotificationOutcome::ParentConversationMissing);
-        };
-        let blocks = store.list_blocks(input.parent_ledger_conv_id)?;
-        let announced = announced_injection_keys(&blocks);
-        let unannounced: Vec<_> = resolved_guidance
-            .iter()
-            .copied()
-            .filter(|entry| {
-                !announced.contains(&(InjectedItemKind::ModelGuidance, entry.id.to_owned()))
-            })
-            .collect();
-        let guidance_items = build_model_guidance_items(&unannounced);
-
-        let mut batch = Vec::with_capacity(2);
-        batch.push(NewBlock::visible(BlockPayload::SubagentNotification {
-            subagent_id: Some(input.child_id),
-            role: input.child_role.clone(),
-            status: input.child_status,
-            summary: input.summary.clone(),
-            notified_at: input.notified_at,
-        }));
-        if !guidance_items.is_empty() {
-            batch.push(NewBlock::visible(BlockPayload::SkillInjection {
-                phase: SkillInjectionPhase::ModelGuidance,
-                items: guidance_items,
-            }));
-        }
-
-        let observed = observed_state(&conversation, &blocks);
-        match store.append_blocks_if_unchanged(input.parent_ledger_conv_id, observed, &batch)? {
-            CasOutcome::Appended(appended_ids) => {
-                let id_set: HashSet<BlockId> = appended_ids.into_iter().collect();
-                let committed = store
-                    .list_blocks(input.parent_ledger_conv_id)?
-                    .into_iter()
-                    .filter(|block| id_set.contains(&block.id))
-                    .collect();
-                return Ok(ParentLedgerNotificationOutcome::Committed(committed));
-            }
-            CasOutcome::Stale { .. } => {}
-        }
-    }
-    Ok(ParentLedgerNotificationOutcome::CasExhausted)
+enum ChildToParentDeliveryOutcome {
+    Delivered,
+    ParentNotActive,
+    Aborted,
 }
 
 const fn skill_role_to_model_role(role: SkillRole) -> Option<ModelRole> {

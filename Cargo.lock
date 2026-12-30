@@ -479,6 +479,7 @@ dependencies = [
  "beamshift-contracts",
  "beamshift-harness",
  "beamshift-registry",
+ "nix",
  "percent-encoding",
  "rusqlite",
  "serde",

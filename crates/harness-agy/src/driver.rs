@@ -2,8 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -36,6 +34,11 @@ use uuid::Uuid;
 use crate::auth::{AGY_AUTH_SPEC, check_agy_auth};
 #[cfg(feature = "terminal-session-import")]
 use crate::terminal_sessions::AGY_TERMINAL_SESSION_STORE;
+use crate::transcript_tail::{
+    TranscriptTailState, default_transcript_brain_dir, inspect_transcript_tail,
+    transcript_path_for_session,
+};
+use crate::transcript_watch::TranscriptWatcher;
 
 const AGY_ENTRYPOINTS: &[HarnessEntrypoint] = &[HarnessEntrypoint {
     id: "agy",
@@ -2304,6 +2307,8 @@ async fn start_agy_session_with_brain_dir(
     }
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let transcript_watcher =
+        TranscriptWatcher::new(transcript_brain_dir.as_deref(), &handshake.session_id);
     let actor = AgySessionActor {
         child,
         events,
@@ -2319,6 +2324,8 @@ async fn start_agy_session_with_brain_dir(
         active_turn: None,
         scoped_mcp_server_names,
         transcript_brain_dir,
+        transcript_watcher,
+        last_handled_text_only_step: None,
         transcript_check_generation: 0,
         pending_transcript_check: None,
     };
@@ -2379,198 +2386,6 @@ struct OpenStream {
     content: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-enum TranscriptEntryKind {
-    #[serde(
-        rename = "PLANNER_RESPONSE",
-        alias = "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
-    )]
-    PlannerResponse,
-    #[serde(other)]
-    Other,
-}
-
-#[derive(Deserialize)]
-struct TranscriptPlannerEntry {
-    #[serde(default, rename = "type")]
-    kind: Option<TranscriptEntryKind>,
-    #[serde(default)]
-    tool_calls: Option<Vec<serde::de::IgnoredAny>>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TranscriptPlannerOutcome {
-    HasToolCalls,
-    TextOnly,
-    Unavailable,
-}
-
-fn default_transcript_brain_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .map(|home| PathBuf::from(home).join(".gemini/antigravity-cli/brain"))
-}
-
-fn transcript_path_for_session(brain_dir: Option<&Path>, session_id: &str) -> Option<PathBuf> {
-    let brain_dir = brain_dir?;
-    if session_id.is_empty()
-        || session_id == "."
-        || session_id == ".."
-        || session_id.contains('/')
-        || session_id.contains('\\')
-    {
-        return None;
-    }
-    Some(
-        brain_dir
-            .join(session_id)
-            .join(".system_generated/logs/transcript.jsonl"),
-    )
-}
-
-enum ParsedTranscriptLine {
-    Blank,
-    Planner(TranscriptPlannerOutcome),
-    OtherEntry,
-    Malformed,
-}
-
-fn parse_transcript_line(line_bytes: &[u8]) -> ParsedTranscriptLine {
-    let trimmed = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
-    if trimmed.iter().all(u8::is_ascii_whitespace) {
-        return ParsedTranscriptLine::Blank;
-    }
-    let entry = match serde_json::from_slice::<TranscriptPlannerEntry>(trimmed) {
-        Ok(entry) => entry,
-        Err(err) => {
-            debug!(error = %err, "agy transcript line failed JSON parse");
-            return ParsedTranscriptLine::Malformed;
-        }
-    };
-    if entry.kind == Some(TranscriptEntryKind::PlannerResponse) {
-        let has_tools = entry
-            .tool_calls
-            .as_ref()
-            .is_some_and(|calls| !calls.is_empty());
-        ParsedTranscriptLine::Planner(if has_tools {
-            TranscriptPlannerOutcome::HasToolCalls
-        } else {
-            TranscriptPlannerOutcome::TextOnly
-        })
-    } else {
-        ParsedTranscriptLine::OtherEntry
-    }
-}
-
-fn inspect_transcript_lines_rev<'a>(
-    lines: impl Iterator<Item = &'a [u8]>,
-    saw_non_empty_line: &mut bool,
-) -> Option<TranscriptPlannerOutcome> {
-    for line in lines {
-        match parse_transcript_line(line) {
-            ParsedTranscriptLine::Blank => {}
-            ParsedTranscriptLine::Malformed => {
-                if !*saw_non_empty_line {
-                    return Some(TranscriptPlannerOutcome::Unavailable);
-                }
-                *saw_non_empty_line = true;
-            }
-            ParsedTranscriptLine::Planner(outcome) => {
-                *saw_non_empty_line = true;
-                return Some(outcome);
-            }
-            ParsedTranscriptLine::OtherEntry => {
-                *saw_non_empty_line = true;
-            }
-        }
-    }
-    None
-}
-
-fn inspect_transcript_last_planner(path: &Path) -> TranscriptPlannerOutcome {
-    let mut file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(err) => {
-            debug!(
-                path = %path.display(),
-                error = %err,
-                "failed to open agy transcript for background wait check"
-            );
-            return TranscriptPlannerOutcome::Unavailable;
-        }
-    };
-    let meta = match file.metadata() {
-        Ok(meta) => meta,
-        Err(err) => {
-            debug!(
-                path = %path.display(),
-                error = %err,
-                "failed to stat agy transcript for background wait check"
-            );
-            return TranscriptPlannerOutcome::Unavailable;
-        }
-    };
-    let file_len = meta.len();
-    if file_len == 0 {
-        return TranscriptPlannerOutcome::Unavailable;
-    }
-    let mut offset = file_len;
-    let mut chunk_size = meta.blksize().max(1);
-    let mut carry = Vec::new();
-    let mut saw_non_empty_line = false;
-    while offset > 0 {
-        let read_len = offset.min(chunk_size);
-        let Ok(read_usize) = usize::try_from(read_len) else {
-            return TranscriptPlannerOutcome::Unavailable;
-        };
-        let new_offset = offset - read_len;
-        if let Err(err) = file.seek(SeekFrom::Start(new_offset)) {
-            debug!(
-                path = %path.display(),
-                error = %err,
-                "failed to seek agy transcript during background wait check"
-            );
-            return TranscriptPlannerOutcome::Unavailable;
-        }
-        let mut chunk = vec![0u8; read_usize];
-        if let Err(err) = file.read_exact(&mut chunk) {
-            debug!(
-                path = %path.display(),
-                error = %err,
-                "failed to read agy transcript during background wait check"
-            );
-            return TranscriptPlannerOutcome::Unavailable;
-        }
-        offset = new_offset;
-        if !carry.is_empty() {
-            chunk.extend_from_slice(&carry);
-            carry.clear();
-        }
-        if offset > 0 {
-            if let Some(first_newline) = chunk.iter().position(|&byte| byte == b'\n') {
-                if let Some(outcome) = inspect_transcript_lines_rev(
-                    chunk[first_newline + 1..]
-                        .split(|&byte| byte == b'\n')
-                        .rev(),
-                    &mut saw_non_empty_line,
-                ) {
-                    return outcome;
-                }
-                carry.extend_from_slice(&chunk[..first_newline]);
-            } else {
-                carry = chunk;
-            }
-        } else if let Some(outcome) = inspect_transcript_lines_rev(
-            chunk.split(|&byte| byte == b'\n').rev(),
-            &mut saw_non_empty_line,
-        ) {
-            return outcome;
-        }
-        chunk_size = chunk_size.saturating_mul(2);
-    }
-    TranscriptPlannerOutcome::Unavailable
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionUpdateOutcome {
     Continue,
@@ -2613,13 +2428,13 @@ fn is_terminal_tool_status(status: Option<&str>) -> bool {
 
 fn should_cancel_transcript_check(update: &SessionUpdateBody) -> bool {
     match update.session_update {
-        SessionUpdateKind::AgentMessageChunk
-        | SessionUpdateKind::AgentThoughtChunk
+        SessionUpdateKind::AgentThoughtChunk
         | SessionUpdateKind::UserMessageChunk
         | SessionUpdateKind::ToolCall
         | SessionUpdateKind::StateUpdate => true,
         SessionUpdateKind::ToolCallUpdate => is_terminal_tool_status(update.status.as_deref()),
-        SessionUpdateKind::UsageUpdate
+        SessionUpdateKind::AgentMessageChunk
+        | SessionUpdateKind::UsageUpdate
         | SessionUpdateKind::AvailableCommandsUpdate
         | SessionUpdateKind::ConfigOptionUpdate
         | SessionUpdateKind::Unknown => false,
@@ -2985,7 +2800,7 @@ impl ActiveAgyTurn {
 struct PendingTranscriptCheck {
     turn_id: String,
     generation: u64,
-    handle: tokio::task::JoinHandle<TranscriptPlannerOutcome>,
+    handle: tokio::task::JoinHandle<TranscriptTailState>,
 }
 
 struct AgySessionActor {
@@ -3003,6 +2818,8 @@ struct AgySessionActor {
     active_turn: Option<ActiveAgyTurn>,
     scoped_mcp_server_names: Vec<String>,
     transcript_brain_dir: Option<PathBuf>,
+    transcript_watcher: TranscriptWatcher,
+    last_handled_text_only_step: Option<u64>,
     transcript_check_generation: u64,
     pending_transcript_check: Option<PendingTranscriptCheck>,
 }
@@ -3024,6 +2841,18 @@ impl AgySessionActor {
         }
     }
 
+    fn active_turn_id_eligible_for_transcript_watch(&self) -> Option<String> {
+        let turn = self.active_turn.as_ref()?;
+        if turn.cancel_requested || turn.is_waiting_for_background() {
+            return None;
+        }
+        if turn.is_out_of_turn() || !turn.open_tool_calls.is_empty() {
+            Some(turn.turn_id.clone())
+        } else {
+            None
+        }
+    }
+
     fn schedule_transcript_check(&mut self, turn_id: String) {
         self.cancel_pending_transcript_check();
         let Some(path) =
@@ -3032,7 +2861,7 @@ impl AgySessionActor {
             return;
         };
         let generation = self.transcript_check_generation;
-        let handle = tokio::task::spawn_blocking(move || inspect_transcript_last_planner(&path));
+        let handle = tokio::task::spawn_blocking(move || inspect_transcript_tail(&path));
         self.pending_transcript_check = Some(PendingTranscriptCheck {
             turn_id,
             generation,
@@ -3043,6 +2872,7 @@ impl AgySessionActor {
     async fn run(mut self, mut commands: mpsc::UnboundedReceiver<SessionCommand>) {
         loop {
             tokio::select! {
+                biased;
                 cmd = commands.recv() => {
                     let Some(cmd) = cmd else {
                         self.cancel_pending_transcript_check();
@@ -3096,6 +2926,13 @@ impl AgySessionActor {
                         }
                     }
                 }
+                changed = self.transcript_watcher.wait_for_change(), if self.transcript_watcher.is_active() => {
+                    if changed
+                        && let Some(turn_id) = self.active_turn_id_eligible_for_transcript_watch()
+                    {
+                        self.schedule_transcript_check(turn_id);
+                    }
+                }
             }
         }
     }
@@ -3104,10 +2941,18 @@ impl AgySessionActor {
         &mut self,
         turn_id: &str,
         generation: u64,
-        outcome: TranscriptPlannerOutcome,
+        outcome: TranscriptTailState,
     ) {
-        if generation != self.transcript_check_generation
-            || outcome != TranscriptPlannerOutcome::TextOnly
+        if generation != self.transcript_check_generation {
+            return;
+        }
+        let TranscriptTailState::TextOnlyPlannerDone { step_index } = outcome else {
+            return;
+        };
+        if let Some(step) = step_index
+            && self
+                .last_handled_text_only_step
+                .is_some_and(|handled| step <= handled)
         {
             return;
         }
@@ -3119,22 +2964,19 @@ impl AgySessionActor {
             {
                 return;
             }
-            if turn.is_out_of_turn() {
-                if turn.open_tool_calls.is_empty() && turn.in_flight_prompt_rpc_ids.is_empty() {
-                    true
-                } else if !turn.open_tool_calls.is_empty() {
-                    turn.resumed_from_waiting_pending_output = false;
-                    turn.background_wait = BackgroundWaitState::Waiting;
-                    emit_turn_event(
-                        self.events.as_ref(),
-                        &turn.turn_id,
-                        HarnessTurnEvent::TurnWaitingForBackground,
-                    );
-                    false
-                } else {
-                    return;
+            if turn.is_out_of_turn()
+                && turn.open_tool_calls.is_empty()
+                && turn.in_flight_prompt_rpc_ids.is_empty()
+            {
+                if let Some(step) = step_index {
+                    self.last_handled_text_only_step = Some(step);
                 }
+                true
             } else if !turn.open_tool_calls.is_empty() {
+                if let Some(step) = step_index {
+                    self.last_handled_text_only_step = Some(step);
+                }
+                turn.flush_stream(self.events.as_ref());
                 turn.resumed_from_waiting_pending_output = false;
                 turn.background_wait = BackgroundWaitState::Waiting;
                 emit_turn_event(
@@ -3502,6 +3344,9 @@ impl AgySessionActor {
             self.update_known_commands(commands);
         }
         self.session_id.clone_from(&forked_id);
+        self.last_handled_text_only_step = None;
+        self.transcript_watcher =
+            TranscriptWatcher::new(self.transcript_brain_dir.as_deref(), &self.session_id);
         Ok(forked_id)
     }
 
@@ -3824,6 +3669,10 @@ impl AgySessionActor {
             }
             return;
         }
+        let should_ensure_watch = matches!(
+            update.session_update,
+            SessionUpdateKind::UsageUpdate | SessionUpdateKind::AgentMessageChunk
+        );
         if should_cancel_transcript_check(&update) {
             self.cancel_pending_transcript_check();
         }
@@ -3838,6 +3687,9 @@ impl AgySessionActor {
             Some(turn) => turn.apply_session_update(update, self.events.as_ref()),
             None => SessionUpdateOutcome::Continue,
         };
+        if should_ensure_watch {
+            self.transcript_watcher.ensure_watching();
+        }
         match outcome {
             SessionUpdateOutcome::Continue => {}
             SessionUpdateOutcome::CompleteOutOfTurn => {
@@ -6415,20 +6267,58 @@ done
         let tx_path = dir.join("transcript.jsonl");
         fs::write(
             &tx_path,
-            "{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{\"name\":\"run_command\"}]}\n",
+            "{\"step_index\":3149,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"run_command\"}]}\n",
         )?;
         assert_eq!(
-            super::inspect_transcript_last_planner(&tx_path),
-            super::TranscriptPlannerOutcome::HasToolCalls
+            super::inspect_transcript_tail(&tx_path),
+            super::TranscriptTailState::Active
         );
 
         fs::write(
             &tx_path,
-            "{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{\"name\":\"run_command\"}]}\n{\"type\":\"CORTEX_STEP_TYPE_PLANNER_RESPONSE\",\"tool_calls\":[]}\n",
+            "{\"step_index\":3149,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"run_command\"}]}\n{\"step_index\":3151,\"type\":\"CORTEX_STEP_TYPE_PLANNER_RESPONSE\",\"status\":\"done\",\"tool_calls\":[]}\n",
         )?;
         assert_eq!(
-            super::inspect_transcript_last_planner(&tx_path),
-            super::TranscriptPlannerOutcome::TextOnly
+            super::inspect_transcript_tail(&tx_path),
+            super::TranscriptTailState::TextOnlyPlannerDone {
+                step_index: Some(3151),
+            }
+        );
+
+        fs::write(
+            &tx_path,
+            "{\"step_index\":3151,\"type\":\"PLANNER_RESPONSE\",\"status\":\"RUNNING\",\"content\":\"streaming\"}\n",
+        )?;
+        assert_eq!(
+            super::inspect_transcript_tail(&tx_path),
+            super::TranscriptTailState::Active
+        );
+
+        fs::write(
+            &tx_path,
+            "{\"step_index\":3151,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"done\"}\n{\"step_index\":3152,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\"}\n",
+        )?;
+        assert_eq!(
+            super::inspect_transcript_tail(&tx_path),
+            super::TranscriptTailState::Active
+        );
+
+        fs::write(
+            &tx_path,
+            "{\"step_index\":3151,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"done\"}\n{\"step_index\":3221,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\"}\n",
+        )?;
+        assert_eq!(
+            super::inspect_transcript_tail(&tx_path),
+            super::TranscriptTailState::Active
+        );
+
+        fs::write(
+            &tx_path,
+            "{\"step_index\":3151,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"done\"}\n{\"step_index\":3150,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"RUNNING\"}\n",
+        )?;
+        assert_eq!(
+            super::inspect_transcript_tail(&tx_path),
+            super::TranscriptTailState::Active
         );
 
         let large_padding = "x".repeat(96 * 1024);
@@ -6439,13 +6329,13 @@ done
             ),
         )?;
         assert_eq!(
-            super::inspect_transcript_last_planner(&tx_path),
-            super::TranscriptPlannerOutcome::HasToolCalls
+            super::inspect_transcript_tail(&tx_path),
+            super::TranscriptTailState::Active
         );
 
         assert_eq!(
-            super::inspect_transcript_last_planner(&dir.join("missing.jsonl")),
-            super::TranscriptPlannerOutcome::Unavailable
+            super::inspect_transcript_tail(&dir.join("missing.jsonl")),
+            super::TranscriptTailState::Pending
         );
 
         fs::remove_dir_all(&dir)?;
@@ -6582,8 +6472,8 @@ done
             ),
         )?;
         assert_eq!(
-            super::inspect_transcript_last_planner(&large_tx_path),
-            super::TranscriptPlannerOutcome::HasToolCalls
+            super::inspect_transcript_tail(&large_tx_path),
+            super::TranscriptTailState::Active
         );
         started
             .handle
@@ -6889,7 +6779,7 @@ done
     }
 
     #[test]
-    fn transcript_inspection_returns_unavailable_on_partial_trailing_line_and_parses_strict_states()
+    fn transcript_inspection_returns_pending_on_partial_trailing_line_and_parses_strict_states()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = std::env::temp_dir().join(format!("beamshift-agy-tx-partial-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir)?;
@@ -6899,24 +6789,34 @@ done
             "{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[]}\n{\"type\":\"PLANNER_RESPO",
         )?;
         assert_eq!(
-            super::inspect_transcript_last_planner(&partial_path),
-            super::TranscriptPlannerOutcome::Unavailable
+            super::inspect_transcript_tail(&partial_path),
+            super::TranscriptTailState::Pending
+        );
+
+        let tool_result_tail_path = write_session_transcript(
+            &dir,
+            "sess-tool-tail",
+            "{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[]}\n{\"type\":\"TOOL_RESULT\"}\n\n",
+        )?;
+        assert_eq!(
+            super::inspect_transcript_tail(&tool_result_tail_path),
+            super::TranscriptTailState::Active
         );
 
         let valid_path = write_session_transcript(
             &dir,
             "sess-valid",
-            "{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[]}\n{\"type\":\"TOOL_RESULT\"}\n\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[]}\n\n",
         )?;
         assert_eq!(
-            super::inspect_transcript_last_planner(&valid_path),
-            super::TranscriptPlannerOutcome::TextOnly
+            super::inspect_transcript_tail(&valid_path),
+            super::TranscriptTailState::TextOnlyPlannerDone { step_index: None }
         );
 
         let missing_path = dir.join("missing.jsonl");
         assert_eq!(
-            super::inspect_transcript_last_planner(&missing_path),
-            super::TranscriptPlannerOutcome::Unavailable
+            super::inspect_transcript_tail(&missing_path),
+            super::TranscriptTailState::Pending
         );
 
         assert_eq!(
@@ -6943,6 +6843,11 @@ done
         let unknown_update: super::SessionUpdateBody =
             serde_json::from_value(json!({"sessionUpdate": "custom_vendor_ping"}))?;
         assert!(!super::should_cancel_transcript_check(&unknown_update));
+        let agent_chunk: super::SessionUpdateBody = serde_json::from_value(json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"text": "done"}
+        }))?;
+        assert!(!super::should_cancel_transcript_check(&agent_chunk));
         let in_progress_tool: super::SessionUpdateBody = serde_json::from_value(json!({
             "sessionUpdate": "tool_call_update",
             "toolCallId": "c1",
@@ -8027,6 +7932,353 @@ done
         assert_eq!(perm_replies[2]["result"]["outcome"]["outcome"], "selected");
         assert_eq!(perm_replies[3]["id"], 904);
         assert_eq!(perm_replies[3]["result"]["outcome"]["outcome"], "cancelled");
+        Ok(())
+    }
+
+    fn append_session_transcript(path: &std::path::Path, line: &str) -> Result<(), std::io::Error> {
+        use std::io::Write;
+
+        let mut file = fs::OpenOptions::new().append(true).open(path)?;
+        file.write_all(line.as_bytes())?;
+        file.flush()
+    }
+
+    fn write_fake_agy_inotify_wait_script(
+        dir: &std::path::Path,
+        session_id: &str,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let script = dir.join("fake-agy-inotify-wait");
+        let body = format!(
+            r#"#!/bin/sh
+first_prompt_id=""
+probe_prompt_id=""
+steer_prompt_id=""
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"agentInfo":{{"version":"1.6.1"}},"agentCapabilities":{{"promptCapabilities":{{"image":false}}}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"{session_id}","configOptions":[]}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*'"text":"start-delayed-bg"'*)
+      first_prompt_id="$id"
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"tool_call","toolCallId":"bg-inotify-1","title":"Command cargo build","kind":"execute","status":"in_progress","rawInput":{{"CommandLine":"cargo build"}}}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"text":"Started background build."}}}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"usage_update"}}}}}}'
+      ;;
+    *'"method":"session/prompt"'*'"text":"steer-same-step-probe"'*)
+      probe_prompt_id="$id"
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"text":"Checking status."}}}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"usage_update"}}}}}}'
+      ;;
+    *'"method":"session/prompt"'*'"text":"steer-while-bg"'*)
+      steer_prompt_id="$id"
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"text":"Still building, will update."}}}}}}}}'
+      ;;
+    *'"method":"session/prompt"'*'"text":"finish-bg"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"cancelled"}}}}\n' "$first_prompt_id"
+      if [ -n "$probe_prompt_id" ]; then
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"cancelled"}}}}\n' "$probe_prompt_id"
+      fi
+      if [ -n "$steer_prompt_id" ]; then
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"cancelled"}}}}\n' "$steer_prompt_id"
+      fi
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"tool_call_update","toolCallId":"bg-inotify-1","status":"completed","rawOutput":{{"text":"built"}}}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"text":"Build finished."}}}}}}}}'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*'"text":"lazy-dir-bg"'*)
+      first_prompt_id="$id"
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"tool_call","toolCallId":"bg-lazy-1","title":"Command sleep 60","kind":"execute","status":"in_progress","rawInput":{{"CommandLine":"sleep 60"}}}}}}}}'
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"text":"Created lazily."}}}}}}}}'
+      ;;
+  esac
+done
+"#
+        );
+        write_executable_test_script(&script, &body)?;
+        Ok(script)
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn verify_steer_step_index_dedup_and_reenter_waiting(
+        handle: &beamshift_harness::LiveSessionHandle,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<beamshift_harness::DriverTurnEvent>,
+        tx_path: &std::path::Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use beamshift_agent_protocol::HarnessTurnEvent;
+        use beamshift_harness::SteerTurnRequest;
+
+        assert_eq!(
+            handle
+                .steer_turn(SteerTurnRequest {
+                    turn_id: String::from("t-inotify"),
+                    prompt: String::from("steer-same-step-probe"),
+                    attachments: Vec::new(),
+                })
+                .await?,
+            None
+        );
+
+        let mut probe_events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            let saw_probe_end = matches!(
+                &ev.event,
+                HarnessTurnEvent::TextEnd { content, .. } if content == "Checking status."
+            );
+            probe_events.push(ev.event);
+            if saw_probe_end {
+                break;
+            }
+        }
+        assert_eq!(
+            probe_events.first(),
+            Some(&HarnessTurnEvent::TurnResumedFromBackground)
+        );
+        assert!(!probe_events.contains(&HarnessTurnEvent::TurnWaitingForBackground));
+
+        append_session_transcript(
+            tx_path,
+            "{\"step_index\":3152,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\"}\n",
+        )?;
+        assert_eq!(
+            super::inspect_transcript_tail(tx_path),
+            super::TranscriptTailState::Active
+        );
+
+        assert_eq!(
+            handle
+                .steer_turn(SteerTurnRequest {
+                    turn_id: String::from("t-inotify"),
+                    prompt: String::from("steer-while-bg"),
+                    attachments: Vec::new(),
+                })
+                .await?,
+            None
+        );
+
+        let mut steer_events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            let saw_delta = matches!(
+                &ev.event,
+                HarnessTurnEvent::TextDelta { delta, .. } if delta == "Still building, will update."
+            );
+            steer_events.push(ev.event);
+            if saw_delta {
+                break;
+            }
+        }
+        assert!(!steer_events.contains(&HarnessTurnEvent::TurnWaitingForBackground));
+
+        append_session_transcript(
+            tx_path,
+            "{\"step_index\":3153,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"Still building, will update.\"}\n",
+        )?;
+
+        let flushed_text = rx
+            .recv()
+            .await
+            .ok_or("channel closed before steer TextEnd")?;
+        assert!(matches!(
+            flushed_text.event,
+            HarnessTurnEvent::TextEnd { content, .. } if content == "Still building, will update."
+        ));
+        let second_waiting = rx
+            .recv()
+            .await
+            .ok_or("channel closed before second TurnWaitingForBackground")?;
+        assert_eq!(
+            second_waiting.event,
+            HarnessTurnEvent::TurnWaitingForBackground
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn delayed_transcript_flush_after_usage_update_wakes_via_inotify_and_respects_step_index()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use beamshift_agent_protocol::HarnessTurnEvent;
+        use beamshift_harness::{ImagePromptSupport, SteerTurnRequest, TurnEventSink, TurnRequest};
+        use tokio::sync::mpsc;
+
+        let dir =
+            std::env::temp_dir().join(format!("beamshift-agy-inotify-race-{}", Uuid::new_v4()));
+        let brain_dir = dir.join("brain");
+        fs::create_dir_all(&brain_dir)?;
+        let initial_transcript = concat!(
+            "{\"step_index\":3149,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"run_command\"}]}\n",
+            "{\"step_index\":3150,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"RUNNING\"}\n"
+        );
+        let tx_path = write_session_transcript(&brain_dir, "agy-inotify-1", initial_transcript)?;
+        assert_eq!(
+            super::inspect_transcript_tail(&tx_path),
+            super::TranscriptTailState::Active
+        );
+
+        let script = write_fake_agy_inotify_wait_script(&dir, "agy-inotify-1")?;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(RecordingSink(tx));
+        let started = super::start_agy_session_with_brain_dir(
+            agy_steer_test_spec(&dir)?,
+            script.into_os_string(),
+            sink,
+            ImagePromptSupport::Negotiated,
+            Some(brain_dir),
+        )
+        .await?;
+
+        started
+            .handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("t-inotify"),
+                prompt: String::from("start-delayed-bg"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+
+        let mut pre_flush_events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            let saw_text_end = matches!(
+                &ev.event,
+                HarnessTurnEvent::TextEnd { content, .. } if content == "Started background build."
+            );
+            pre_flush_events.push(ev.event);
+            if saw_text_end {
+                break;
+            }
+        }
+        assert!(!pre_flush_events.contains(&HarnessTurnEvent::TurnWaitingForBackground));
+        assert!(rx.try_recv().is_err());
+
+        append_session_transcript(
+            &tx_path,
+            "{\"step_index\":3151,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"Started background build.\"}\n",
+        )?;
+
+        let waiting_event = rx
+            .recv()
+            .await
+            .ok_or("channel closed before TurnWaitingForBackground")?;
+        assert_eq!(waiting_event.turn_id, "t-inotify");
+        assert_eq!(
+            waiting_event.event,
+            HarnessTurnEvent::TurnWaitingForBackground
+        );
+
+        verify_steer_step_index_dedup_and_reenter_waiting(&started.handle, &mut rx, &tx_path)
+            .await?;
+
+        assert_eq!(
+            started
+                .handle
+                .steer_turn(SteerTurnRequest {
+                    turn_id: String::from("t-inotify"),
+                    prompt: String::from("finish-bg"),
+                    attachments: Vec::new(),
+                })
+                .await?,
+            None
+        );
+        let final_events = collect_agy_turn_events(&mut rx).await;
+        assert_eq!(
+            final_events.first(),
+            Some(&HarnessTurnEvent::TurnResumedFromBackground)
+        );
+        assert!(final_events.contains(&HarnessTurnEvent::ToolResult {
+            call_id: String::from("bg-inotify-1"),
+            content: String::from("built"),
+        }));
+        assert!(final_events.iter().any(|ev| matches!(
+            ev,
+            HarnessTurnEvent::TextEnd { content, .. } if content == "Build finished."
+        )));
+        assert_eq!(
+            final_events.last(),
+            Some(&HarnessTurnEvent::TurnCompleted { cancelled: false })
+        );
+
+        started.handle.close().await?;
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn transcript_watcher_attaches_lazily_when_logs_directory_appears_after_start()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use beamshift_agent_protocol::HarnessTurnEvent;
+        use beamshift_harness::{ImagePromptSupport, TurnEventSink, TurnRequest};
+        use tokio::sync::mpsc;
+
+        let dir = std::env::temp_dir().join(format!("beamshift-agy-lazy-dir-{}", Uuid::new_v4()));
+        let brain_dir = dir.join("brain");
+        fs::create_dir_all(&brain_dir)?;
+        let script = write_fake_agy_inotify_wait_script(&dir, "agy-lazy-1")?;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(RecordingSink(tx));
+        let started = super::start_agy_session_with_brain_dir(
+            agy_steer_test_spec(&dir)?,
+            script.into_os_string(),
+            sink,
+            ImagePromptSupport::Negotiated,
+            Some(brain_dir.clone()),
+        )
+        .await?;
+
+        started
+            .handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("t-lazy"),
+                prompt: String::from("lazy-dir-bg"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+
+        while let Some(ev) = rx.recv().await {
+            if matches!(
+                &ev.event,
+                HarnessTurnEvent::TextDelta { delta, .. } if delta == "Created lazily."
+            ) {
+                break;
+            }
+        }
+
+        drop(write_session_transcript(
+            &brain_dir,
+            "agy-lazy-1",
+            "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"Created lazily.\"}\n",
+        )?);
+
+        let text_end = rx
+            .recv()
+            .await
+            .ok_or("channel closed before lazy TextEnd")?;
+        assert!(matches!(
+            text_end.event,
+            HarnessTurnEvent::TextEnd { content, .. } if content == "Created lazily."
+        ));
+        let waiting = rx
+            .recv()
+            .await
+            .ok_or("channel closed before lazy TurnWaitingForBackground")?;
+        assert_eq!(waiting.event, HarnessTurnEvent::TurnWaitingForBackground);
+
+        started.handle.close().await?;
+        fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }

@@ -1630,7 +1630,7 @@ impl ActionCtx {
     }
 
     fn handle_thread_scroll(&self, scroll_ref: NodeRef<Div>) {
-        let Some(el) = scroll_ref.get_untracked() else {
+        let Some(el) = scroll_ref.try_get_untracked().flatten() else {
             return;
         };
         let viewport =
@@ -1646,8 +1646,42 @@ impl ActionCtx {
         }
     }
 
+    fn handle_thread_resize(&self, scroll_ref: NodeRef<Div>) {
+        let Some(el) = scroll_ref.try_get_untracked().flatten() else {
+            return;
+        };
+        let viewport =
+            ScrollViewport::from_dom(el.scroll_top(), el.scroll_height(), el.client_height());
+        let has_more_before = self.thread.has_more_before.get_untracked();
+        let now_ms = monotonic_now_ms();
+        let decision = self
+            .prefetch_estimator
+            .try_update_value(|est| est.record_resize(viewport, now_ms, has_more_before))
+            .unwrap_or(PrefetchDecision::Idle);
+        if let PrefetchDecision::Fetch { limit } = decision {
+            self.start_older_blocks_fetch(scroll_ref, limit);
+        }
+    }
+
+    fn handle_seed_restored_viewport(&self, scroll_ref: NodeRef<Div>) {
+        let Some(el) = scroll_ref.try_get_untracked().flatten() else {
+            return;
+        };
+        let viewport =
+            ScrollViewport::from_dom(el.scroll_top(), el.scroll_height(), el.client_height());
+        let has_more_before = self.thread.has_more_before.get_untracked();
+        let now_ms = monotonic_now_ms();
+        let decision = self
+            .prefetch_estimator
+            .try_update_value(|est| est.seed_viewport(viewport, now_ms, has_more_before))
+            .unwrap_or(PrefetchDecision::Idle);
+        if let PrefetchDecision::Fetch { limit } = decision {
+            self.start_older_blocks_fetch(scroll_ref, limit);
+        }
+    }
+
     fn handle_thread_wheel(&self, scroll_ref: NodeRef<Div>, delta_y: f64) {
-        let Some(el) = scroll_ref.get_untracked() else {
+        let Some(el) = scroll_ref.try_get_untracked().flatten() else {
             return;
         };
         let viewport =
@@ -1835,6 +1869,9 @@ impl ActionCtx {
             on_scroll: Callback::new(move |()| {
                 ctx.handle_thread_scroll(scroll_ref);
             }),
+            on_resize: Callback::new(move |()| {
+                ctx.handle_thread_resize(scroll_ref);
+            }),
             on_wheel_delta_y: Callback::new(move |delta_y| {
                 ctx.handle_thread_wheel(scroll_ref, delta_y);
             }),
@@ -1842,17 +1879,7 @@ impl ActionCtx {
                 ctx.update_prefetch_estimator(ScrollPrefetchEstimator::reset_motion);
             }),
             on_seed_restored_viewport: Callback::new(move |()| {
-                if let Some(el) = scroll_ref.try_get_untracked().flatten() {
-                    let viewport = ScrollViewport::from_dom(
-                        el.scroll_top(),
-                        el.scroll_height(),
-                        el.client_height(),
-                    );
-                    let now_ms = monotonic_now_ms();
-                    ctx.update_prefetch_estimator(|est| {
-                        est.seed_viewport_without_intent(viewport, now_ms);
-                    });
-                }
+                ctx.handle_seed_restored_viewport(scroll_ref);
             }),
             on_thread_switch: Callback::new(move |()| {
                 reset.reset();
@@ -3414,6 +3441,7 @@ struct OlderBlocksPaneProps {
     error: RwSignal<Option<String>>,
     on_load_manual: Callback<()>,
     on_scroll: Callback<()>,
+    on_resize: Callback<()>,
     on_wheel_delta_y: Callback<f64>,
     on_reset_motion: Callback<()>,
     on_seed_restored_viewport: Callback<()>,
@@ -7103,18 +7131,28 @@ fn ScrollableThreadPane(
         scroll_key,
         scroll_ready,
         ScrollRestoreAxis::BottomAnchored,
-        Some(Callback::new(move |outcome: ScrollRestoreOutcome| {
-            match outcome {
-                ScrollRestoreOutcome::Restored(_) => sync_follow_to_position.run(()),
-                ScrollRestoreOutcome::SettledAtDefault => {
+        Some(Callback::new(
+            move |outcome: ScrollRestoreOutcome| match outcome {
+                ScrollRestoreOutcome::SettlingAtDefault => {
                     if !at_bottom_follow.is_disposed() {
                         at_bottom_follow.set(true);
                         is_far_from_bottom.set(false);
                     }
                 }
-            }
-            older_blocks.on_seed_restored_viewport.run(());
-        })),
+                ScrollRestoreOutcome::Restoring(_) => sync_follow_to_position.run(()),
+                ScrollRestoreOutcome::Restored(_) => {
+                    sync_follow_to_position.run(());
+                    older_blocks.on_seed_restored_viewport.run(());
+                }
+                ScrollRestoreOutcome::SettledAtDefault => {
+                    if !at_bottom_follow.is_disposed() {
+                        at_bottom_follow.set(true);
+                        is_far_from_bottom.set(false);
+                    }
+                    older_blocks.on_seed_restored_viewport.run(());
+                }
+            },
+        )),
         ScrollRestorePagination {
             has_more_before: thread.has_more_before,
             loading_older_blocks: older_blocks.loading,
@@ -7202,7 +7240,28 @@ fn ScrollableThreadPane(
             }
         });
     }));
-    observe_thread_resize(scroll_ref, move || sync_follow.run(drag.is_active()));
+    observe_thread_resize(scroll_ref, move || {
+        sync_follow.run(drag.is_active());
+        if !scroll_restore.is_restoring() && scroll_ready.try_get_untracked().unwrap_or(false) {
+            older_blocks.on_resize.run(());
+        }
+    });
+
+    let autofill_on_history_available = Effect::new(move |_| {
+        let ready = scroll_ready.get();
+        let has_more = thread.has_more_before.get();
+        if !ready || !has_more || scroll_restore.is_restoring() {
+            return;
+        }
+        request_animation_frame(move || {
+            if !scroll_restore.is_restoring()
+                && scroll_ready.try_get_untracked().unwrap_or(false)
+                && thread.has_more_before.try_get_untracked().unwrap_or(false)
+            {
+                older_blocks.on_resize.run(());
+            }
+        });
+    });
 
     let reveal_sent_message = Effect::new(move |_| {
         let reveal = sent_message_reveal.get();
@@ -7242,6 +7301,7 @@ fn ScrollableThreadPane(
 
     on_cleanup(move || {
         reset_on_thread_switch.stop();
+        autofill_on_history_available.stop();
         reveal_sent_message.stop();
     });
 
@@ -7405,19 +7465,7 @@ fn ScrollableThreadPane(
                                             }
                                             .into_any()
                                         } else {
-                                            view! {
-                                                <button
-                                                    type="button"
-                                                    class=format!("{BTN} h-8 min-h-8 px-3 rounded-full text-[12.5px]")
-                                                    on:click=move |event| {
-                                                        event.stop_propagation();
-                                                        older_blocks.on_load_manual.run(());
-                                                    }
-                                                >
-                                                    <span>"Load earlier messages"</span>
-                                                </button>
-                                            }
-                                            .into_any()
+                                            ().into_any()
                                         }
                                     }}
                                     </div>

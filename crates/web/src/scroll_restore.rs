@@ -18,6 +18,8 @@ pub const MAX_AUTO_RESTORE_PAGES: u8 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollRestoreOutcome {
+    SettlingAtDefault,
+    Restoring(i32),
     Restored(i32),
     SettledAtDefault,
 }
@@ -423,7 +425,7 @@ fn begin_key_restore(attempt_ctx: RestoreAttemptCtx, target_key: &str, next_gen:
         if attempt_ctx.axis == ScrollRestoreAxis::BottomAnchored {
             attempt_ctx.restoring.set_value(true);
             if let Some(cb) = attempt_ctx.on_restored {
-                cb.run(ScrollRestoreOutcome::SettledAtDefault);
+                cb.run(ScrollRestoreOutcome::SettlingAtDefault);
             }
             schedule_default_settle(attempt_ctx, next_gen, DEFAULT_SETTLE_FRAMES);
         } else {
@@ -696,7 +698,7 @@ fn schedule_restore_attempt(
                     ctx.deep_restore.set_value(Some(state));
                     ctx.restoring.set_value(true);
                     if let Some(cb) = ctx.on_restored {
-                        cb.run(ScrollRestoreOutcome::Restored(target_offset));
+                        cb.run(ScrollRestoreOutcome::Restoring(target_offset));
                     }
                     pag.on_request_older_page.run(());
                     if !pag.loading_older_blocks.get_untracked() {

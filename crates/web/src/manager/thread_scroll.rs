@@ -351,9 +351,12 @@ impl ViewportAnchor {
     fn compensate(&mut self) -> f64 {
         let growth_px = self.take_growth_above_px();
         if growth_px.abs() > 0.0 {
+            let before_scroll_top = self.scroller.scroll_top();
             self.scroller.scroll_by_with_x_and_y(0.0, growth_px);
+            let after_scroll_top = self.scroller.scroll_top();
+            return f64::from(after_scroll_top - before_scroll_top);
         }
-        growth_px
+        0.0
     }
 }
 

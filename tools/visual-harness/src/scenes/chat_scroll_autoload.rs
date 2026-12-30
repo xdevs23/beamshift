@@ -896,6 +896,7 @@ async fn step1_verify_conv_a_initial_bottom(
         && metrics.max_scroll > 500.0
         && metrics.overflow_anchor == "none"
         && !metrics.latest_button_visible
+        && !metrics.loader_slot_present
         && newest.found
         && newest.visible_in_container
         && blocks_count == 0;

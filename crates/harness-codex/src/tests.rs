@@ -2441,6 +2441,37 @@ fn read_only_thread_config_includes_beamshift_mcp_and_excludes_foreign_servers()
         "/run/subagent-ro.json"
     );
     assert_eq!(
+        read_only_encoded["mcp_servers"]["beamshift"]["enabled_tools"],
+        json!(beamshift_harness::READ_ONLY_BEAMSHIFT_MCP_TOOLS)
+    );
+    let enabled_tools = read_only_encoded["mcp_servers"]["beamshift"]["enabled_tools"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    assert_eq!(
+        enabled_tools.len(),
+        beamshift_harness::READ_ONLY_BEAMSHIFT_MCP_TOOLS.len()
+    );
+    for expected in [
+        "git_status",
+        "git_diff",
+        "git_log",
+        "git_show",
+        "subagent_submit_result",
+    ] {
+        assert!(
+            enabled_tools
+                .iter()
+                .any(|entry| entry.as_str() == Some(expected)),
+            "expected {expected} in codex read-only enabled_tools"
+        );
+    }
+    assert!(
+        !enabled_tools
+            .iter()
+            .any(|entry| entry.as_str() == Some("board_create_task"))
+    );
+    assert_eq!(
         read_only_encoded["mcp_servers"]
             .as_object()
             .map(serde_json::Map::len),

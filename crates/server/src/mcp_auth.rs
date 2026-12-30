@@ -907,6 +907,10 @@ pub fn attenuate_mcp_permissions_for_role(
     let can_read_board = effective.allows_project(Permission::ProjectBoardRead, project_id);
     let can_write_board = effective.allows_project(Permission::ProjectBoardWrite, project_id);
     let can_write_manager = effective.allows_project(Permission::ProjectManagerWrite, project_id);
+    let can_read_git = effective.allows_project(Permission::ProjectFilesRead, project_id)
+        || effective.allows_project(Permission::ProjectWorktreesRead, project_id)
+        || effective.allows_project(Permission::ProjectVmRead, project_id)
+        || effective.allows_project(Permission::ProjectManagerRead, project_id);
     base.iter()
         .copied()
         .filter(|perm| match perm {
@@ -929,6 +933,7 @@ pub fn attenuate_mcp_permissions_for_role(
             | McpPermission::BoardDraftsWrite
             | McpPermission::BoardSnippetsWrite => can_write_board,
             McpPermission::SchedulesManageOwn => can_write_manager,
+            McpPermission::GitRead => can_read_git,
             McpPermission::SubagentsManage | McpPermission::SubagentSubmitResult => true,
         })
         .collect()

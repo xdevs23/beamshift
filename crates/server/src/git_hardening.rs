@@ -210,12 +210,25 @@ fn inspect_neutralization_overrides(
         .env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "0")
         .env("GIT_CONFIG_COUNT", "0")
         .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         .stdin(Stdio::null());
 
     let prepared = match target {
         ConfigInspectTarget::None => return Ok(Vec::new()),
         ConfigInspectTarget::GitDir(git_dir) => prepared.arg("--git-dir").arg(git_dir),
-        ConfigInspectTarget::WorkTreeDir(repo_dir) => prepared.current_dir(repo_dir),
+        ConfigInspectTarget::WorkTreeDir(repo_dir) => {
+            let prepared = if let Some(parent) = repo_dir.parent() {
+                prepared.env("GIT_CEILING_DIRECTORIES", parent)
+            } else {
+                prepared
+            };
+            prepared.current_dir(repo_dir)
+        }
     };
     let prepared = prepared.args(["config", "--includes", "--list", "--null"]);
 

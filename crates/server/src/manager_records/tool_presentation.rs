@@ -608,7 +608,11 @@ fn classify_tool(
             | BoardTool::SubagentListModels
             | BoardTool::SubagentList
             | BoardTool::SubagentGetResult
-            | BoardTool::SkillLoad => ManagerToolKind::BoardRead,
+            | BoardTool::SkillLoad
+            | BoardTool::GitStatus
+            | BoardTool::GitDiff
+            | BoardTool::GitLog
+            | BoardTool::GitShow => ManagerToolKind::BoardRead,
             BoardTool::CreateTask
             | BoardTool::UpdateTask
             | BoardTool::MoveTaskStatus
@@ -1136,7 +1140,11 @@ fn build_milestone_label(ctx: &PresentationContext<'_>) -> String {
                 | BoardTool::SubagentListModels
                 | BoardTool::SubagentList
                 | BoardTool::SubagentGetResult
-                | BoardTool::SkillLoad,
+                | BoardTool::SkillLoad
+                | BoardTool::GitStatus
+                | BoardTool::GitDiff
+                | BoardTool::GitLog
+                | BoardTool::GitShow,
             )
             | None,
             _,

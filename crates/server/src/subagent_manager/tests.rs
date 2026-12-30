@@ -3830,6 +3830,7 @@ async fn reviewer_subagent_default_permissions_strip_all_mutating_mcp_permission
         McpPermission::BoardRequestsRead,
         McpPermission::BoardDraftsRead,
         McpPermission::SubagentSubmitResult,
+        McpPermission::GitRead,
     ] {
         assert!(default_reviewer.has_permission(allowed));
     }

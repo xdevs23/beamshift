@@ -77,4 +77,6 @@ pub use terminal_sessions::{
     read_bounded_head_and_tail_lines, resolve_confined_dir, resolve_confined_regular_file,
     sanitize_preview_text, serialize_bounded_tool_input,
 };
-pub use tool_policy::SessionToolPolicy;
+pub use tool_policy::{
+    READ_ONLY_BEAMSHIFT_MCP_TOOLS, SessionToolPolicy, is_allowed_read_only_beamshift_mcp_tool,
+};

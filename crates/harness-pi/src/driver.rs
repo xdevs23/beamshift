@@ -10,16 +10,16 @@ use beamshift_contracts::{HarnessId, ReasoningEffortLevel, SlashCommandDescripto
 #[cfg(feature = "terminal-session-import")]
 use beamshift_harness::TerminalSessionStore;
 use beamshift_harness::{
-    BoxFuture, CancelSessionPolicy, ChildProcess, CompactSupport, DriverError, DriverTurnEvent,
-    ForkSupport, HarnessAuthCheckTarget, HarnessAuthSpec, HarnessAuthStatus, HarnessCapabilities,
-    HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint, HarnessManifest,
-    HarnessModel, HarnessModelAlias, ImagePromptSupport, LiveSessionHandle,
-    PreparedTurnAttachments, SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession,
-    SteerTurnRequest, TurnEventSink, TurnRequest, apply_beamshift_mcp_config_env,
-    compose_turn_text, finalize_model_aliases, format_slash_command_prompt,
-    normalize_slash_commands, normalize_wire_model_id, pick_preferred_effort,
-    prepare_turn_attachments, record_model_alias, reply_oneshot, resolve_harness_program,
-    validate_advertised_command,
+    BEAMSHIFT_MCP_SERVER_NAME, BoxFuture, CancelSessionPolicy, ChildProcess, CompactSupport,
+    DriverError, DriverTurnEvent, ForkSupport, HarnessAuthCheckTarget, HarnessAuthSpec,
+    HarnessAuthStatus, HarnessCapabilities, HarnessDescriptor, HarnessDiscovery, HarnessDriver,
+    HarnessEntrypoint, HarnessManifest, HarnessModel, HarnessModelAlias, ImagePromptSupport,
+    LiveSessionHandle, PreparedTurnAttachments, READ_ONLY_BEAMSHIFT_MCP_TOOLS, SessionCommand,
+    SessionStartSpec, SlashCommandRequest, StartedSession, SteerTurnRequest, TurnEventSink,
+    TurnRequest, apply_beamshift_mcp_config_env, compose_turn_text, finalize_model_aliases,
+    format_slash_command_prompt, normalize_slash_commands, normalize_wire_model_id,
+    pick_preferred_effort, prepare_turn_attachments, record_model_alias, reply_oneshot,
+    resolve_harness_program, validate_advertised_command,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -747,6 +747,19 @@ async fn discover_pi(program: OsString) -> Result<HarnessDiscovery, DriverError>
     })
 }
 
+fn build_pi_read_only_tools_arg() -> String {
+    let mut tools = vec![
+        String::from("read"),
+        String::from("grep"),
+        String::from("find"),
+        String::from("ls"),
+    ];
+    for tool in READ_ONLY_BEAMSHIFT_MCP_TOOLS {
+        tools.push(format!("mcp__{BEAMSHIFT_MCP_SERVER_NAME}__{tool}"));
+    }
+    tools.join(",")
+}
+
 fn build_pi_session_args(spec: &SessionStartSpec) -> Vec<String> {
     let approval_flag = if spec.tool_policy.read_only && !spec.tool_policy.disable_tools {
         "--no-approve"
@@ -786,7 +799,7 @@ fn build_pi_session_args(spec: &SessionStartSpec) -> Vec<String> {
     } else if spec.tool_policy.read_only {
         args.extend([
             "--tools".to_owned(),
-            "read,grep,find,ls,mcp__beamshift__*".to_owned(),
+            build_pi_read_only_tools_arg(),
             "--no-extensions".to_owned(),
             "-e".to_owned(),
             "builtin:mcp".to_owned(),
@@ -3334,9 +3347,37 @@ done
             .iter()
             .position(|arg| arg == "--tools")
             .ok_or("missing --tools")?;
-        assert_eq!(
-            args.get(tools_idx + 1).map(String::as_str),
-            Some("read,grep,find,ls,mcp__beamshift__*")
+        let tools_val = args
+            .get(tools_idx + 1)
+            .map(String::as_str)
+            .ok_or("missing --tools value")?;
+        assert_eq!(tools_val, super::build_pi_read_only_tools_arg());
+        for expected in [
+            "read",
+            "grep",
+            "find",
+            "ls",
+            "mcp__beamshift__git_status",
+            "mcp__beamshift__git_diff",
+            "mcp__beamshift__git_log",
+            "mcp__beamshift__git_show",
+            "mcp__beamshift__subagent_submit_result",
+        ] {
+            assert!(
+                tools_val.split(',').any(|entry| entry == expected),
+                "expected {expected} in pi read-only --tools"
+            );
+        }
+        assert!(!tools_val.contains("mcp__beamshift__*"));
+        assert!(
+            !tools_val
+                .split(',')
+                .any(|entry| entry == "bash" || entry == "edit" || entry == "write")
+        );
+        assert!(
+            !tools_val
+                .split(',')
+                .any(|entry| entry == "mcp__beamshift__board_create_task")
         );
         assert!(args.iter().any(|arg| arg == "--no-approve"));
         assert!(!args.iter().any(|arg| arg == "--approve"));
@@ -3469,7 +3510,7 @@ done
             .ok_or("missing --tools")?;
         assert_eq!(
             recorded_args.get(tools_idx + 1).map(String::as_str),
-            Some("read,grep,find,ls,mcp__beamshift__*")
+            Some(super::build_pi_read_only_tools_arg().as_str())
         );
         assert_eq!(recorded_env.as_str(), subagent_creds.to_string_lossy());
         Ok(())

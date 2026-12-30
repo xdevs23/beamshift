@@ -17,10 +17,10 @@ use crate::git_hardening::{
 use crate::skill_detect::is_not_git_repo_stderr;
 
 pub use super::diff_error::DiffInspectError;
-use super::diff_error::{map_failed_git_output, map_hardened_error};
+pub(crate) use super::diff_error::{map_failed_git_output, map_hardened_error};
 use super::git_safety::{
-    WorkspaceGitState, decode_bounded_text, open_confined_workspace, read_confined_agents_md,
-    verify_workspace_git_entry,
+    ConfinedDirEntry, decode_bounded_text, open_confined_workspace_chain, read_confined_agents_md,
+    resolve_confined_git_repo,
 };
 
 const MAX_DIFF_STAT_BYTES: usize = 64 * 1024;
@@ -54,6 +54,8 @@ pub(crate) fn validate_base_ref(raw: &str) -> Result<String, DiffInspectError> {
         "base_ref cannot contain control characters."
     } else if raw.chars().any(char::is_whitespace) {
         "base_ref cannot contain whitespace."
+    } else if raw.contains(':') {
+        "base_ref cannot contain ':'."
     } else {
         return Ok(raw.to_owned());
     };
@@ -71,40 +73,48 @@ pub(crate) fn inspect_workspace_diff(
     let normalized_subdir = normalize_workspace_subdir(workspace_subdir)
         .map_err(DiffInspectError::InvalidWorkspaceSubdir)?;
     let validated_base_ref = base_ref.map(validate_base_ref).transpose()?;
-    let (root_dir, subdir_dir) = open_confined_workspace(workspace_root, &normalized_subdir)?;
-    let agents_md = read_agents_md_with_fallback(&root_dir, subdir_dir.as_ref())?;
-    let target_path = subdir_dir.as_ref().unwrap_or(&root_dir).as_path();
-    let root_path = root_dir.as_path();
+    let chain = open_confined_workspace_chain(workspace_root, &normalized_subdir)?;
+    let agents_md = read_agents_md_from_chain(&chain)?;
+    let target_path = chain.last().map_or_else(
+        || workspace_root.to_path_buf(),
+        |entry| entry.dir.as_path().to_path_buf(),
+    );
 
-    if verify_workspace_git_entry(&root_dir)? == WorkspaceGitState::NotAGitRepo
-        || !check_inside_work_tree(root_path)?
-    {
+    let Some(resolved_repo) = resolve_confined_git_repo(chain, &normalized_subdir)? else {
         if validated_base_ref.is_some() {
             return Err(DiffInspectError::NotAGitRepo);
         }
         return Ok(build_non_git_snapshot(
-            target_path,
+            &target_path,
+            normalized_subdir,
+            agents_md,
+        ));
+    };
+    let git_root_path = resolved_repo.git_root_dir.as_path();
+
+    if !check_inside_work_tree(git_root_path)? {
+        if validated_base_ref.is_some() {
+            return Err(DiffInspectError::NotAGitRepo);
+        }
+        return Ok(build_non_git_snapshot(
+            &target_path,
             normalized_subdir,
             agents_md,
         ));
     }
 
-    let pathspec = if normalized_subdir.is_empty() {
-        "."
-    } else {
-        normalized_subdir.as_str()
-    };
-    let repo_paths = collect_repo_paths(root_path, pathspec)?;
+    let pathspec = resolved_repo.pathspec();
+    let repo_paths = collect_repo_paths(git_root_path, pathspec)?;
     let include_uncommitted = validated_base_ref
         .as_deref()
         .is_none_or(|spec| !spec.contains(".."));
     let (uncommitted_touched, status_truncated) = if include_uncommitted {
-        collect_status_paths(root_path, pathspec)?
+        collect_status_paths(git_root_path, pathspec)?
     } else {
         (Vec::new(), false)
     };
     let git_diff = collect_git_diff(
-        root_path,
+        git_root_path,
         pathspec,
         validated_base_ref.as_deref(),
         &uncommitted_touched,
@@ -139,16 +149,15 @@ struct CollectedGitDiff {
     diff_truncated: bool,
 }
 
-fn read_agents_md_with_fallback(
-    root_dir: &beamshift_confined_fs::ConfinedDir,
-    subdir_dir: Option<&beamshift_confined_fs::ConfinedDir>,
+fn read_agents_md_from_chain(
+    chain: &[ConfinedDirEntry],
 ) -> Result<Option<String>, DiffInspectError> {
-    if let Some(sub) = subdir_dir
-        && let Some(content) = read_confined_agents_md(sub)?
-    {
-        return Ok(Some(content));
+    for entry in chain.iter().rev() {
+        if let Some(content) = read_confined_agents_md(&entry.dir)? {
+            return Ok(Some(content));
+        }
     }
-    read_confined_agents_md(root_dir)
+    Ok(None)
 }
 
 fn build_non_git_snapshot(
@@ -192,7 +201,7 @@ fn prefix_paths(paths: Vec<String>, normalized_subdir: &str) -> Vec<String> {
         .collect()
 }
 
-fn check_inside_work_tree(root_path: &Path) -> Result<bool, DiffInspectError> {
+pub(crate) fn check_inside_work_tree(root_path: &Path) -> Result<bool, DiffInspectError> {
     let out = match run_git_raw(
         root_path,
         "rev-parse",
@@ -391,7 +400,7 @@ fn collect_unborn_head_diff(
     })
 }
 
-fn run_git_raw(
+pub(crate) fn run_git_raw(
     root_path: &Path,
     operation: &'static str,
     max_stdout_bytes: usize,

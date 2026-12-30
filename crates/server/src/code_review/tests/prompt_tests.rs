@@ -127,6 +127,12 @@ fn prompt_framing_marks_author_summary_untrusted_and_renders_single_protocol()
             .contains("1. Missing symlink check on AGENTS.md")
     );
     assert!(built.user_prompt.contains("truncated for size"));
+    for tool in ["git_status", "git_diff", "git_log", "git_show"] {
+        assert!(
+            built.user_prompt.contains(tool),
+            "expected reviewer user prompt to mention {tool}"
+        );
+    }
     Ok(())
 }
 

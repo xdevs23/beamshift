@@ -119,6 +119,7 @@ pub enum McpPermission {
     SchedulesManageOwn,
     SubagentsManage,
     SubagentSubmitResult,
+    GitRead,
 }
 
 impl McpPermission {
@@ -146,6 +147,7 @@ impl McpPermission {
             Self::SchedulesManageOwn => "schedules:manage_own",
             Self::SubagentsManage => "subagents:manage",
             Self::SubagentSubmitResult => "subagents:submit_result",
+            Self::GitRead => "git:read",
         }
     }
 
@@ -158,7 +160,8 @@ impl McpPermission {
             | Self::BoardEvidenceRead
             | Self::BoardRequestsRead
             | Self::BoardDraftsRead
-            | Self::SubagentSubmitResult => true,
+            | Self::SubagentSubmitResult
+            | Self::GitRead => true,
             Self::BoardTasksCreate
             | Self::BoardTasksEditFields
             | Self::BoardTasksMoveStatus
@@ -234,6 +237,7 @@ impl FromStr for McpPermission {
             "schedules:manage_own" => Ok(Self::SchedulesManageOwn),
             "subagents:manage" => Ok(Self::SubagentsManage),
             "subagents:submit_result" => Ok(Self::SubagentSubmitResult),
+            "git:read" => Ok(Self::GitRead),
             other => Err(McpPermissionParseError {
                 raw: other.to_owned(),
             }),
@@ -258,6 +262,7 @@ const MANUAL_SESSION_PERMISSIONS: &[McpPermission] = &[
     McpPermission::BoardRequestsRead,
     McpPermission::BoardRequestsCreate,
     McpPermission::BoardDraftsRead,
+    McpPermission::GitRead,
 ];
 
 const PROJECT_MANAGER_PERMISSIONS: &[McpPermission] = &[
@@ -280,6 +285,7 @@ const PROJECT_MANAGER_PERMISSIONS: &[McpPermission] = &[
     McpPermission::BoardSnippetsWrite,
     McpPermission::SchedulesManageOwn,
     McpPermission::SubagentsManage,
+    McpPermission::GitRead,
 ];
 
 const ORCHESTRATED_AGENT_PERMISSIONS: &[McpPermission] = &[
@@ -293,6 +299,7 @@ const ORCHESTRATED_AGENT_PERMISSIONS: &[McpPermission] = &[
     McpPermission::BoardRequestsRead,
     McpPermission::BoardRequestsCreate,
     McpPermission::BoardDraftsRead,
+    McpPermission::GitRead,
 ];
 
 const ORCHESTRATED_TRACKS: &[TaskTrack] = &[TaskTrack::Orchestrated];
@@ -1621,6 +1628,62 @@ mod tests {
         assert_eq!(depth2.subagent_depth, 2);
         assert!(!depth2.has_permission(McpPermission::SubagentsManage));
         assert!(depth2.has_permission(McpPermission::SubagentSubmitResult));
+        assert!(depth2.has_permission(McpPermission::GitRead));
+        Ok(())
+    }
+
+    #[test]
+    fn git_read_permission_round_trips_and_attenuates_fail_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::collections::BTreeSet;
+
+        use crate::subagent::SubagentAttenuation;
+
+        let parsed: McpPermission = McpPermission::GitRead.as_str().parse()?;
+        assert_eq!(parsed, McpPermission::GitRead);
+        assert_eq!(McpPermission::GitRead.to_string(), "git:read");
+        assert!(McpPermission::GitRead.is_read_only_for_subagent());
+
+        let pm = McpPrincipal::for_role(
+            String::from("jti-pm-git"),
+            McpSubject::ManagerConversation(ConversationId::new(41)),
+            ProjectId::new("proj-git"),
+            McpRole::ProjectManager,
+            String::from("PM"),
+        );
+        assert!(pm.has_permission(McpPermission::GitRead));
+
+        let inherited = attenuate(&pm, 42, &SubagentAttenuation::default())?;
+        assert!(inherited.has_permission(McpPermission::GitRead));
+
+        let excluded = attenuate(
+            &pm,
+            43,
+            &SubagentAttenuation {
+                allowed_permissions: Some(BTreeSet::from([McpPermission::BoardTasksRead])),
+                ..SubagentAttenuation::default()
+            },
+        )?;
+        assert!(!excluded.has_permission(McpPermission::GitRead));
+
+        let mut without_git = pm.clone();
+        assert!(without_git.permissions.remove(&McpPermission::GitRead));
+        let escalation = attenuate(
+            &without_git,
+            44,
+            &SubagentAttenuation {
+                allowed_permissions: Some(BTreeSet::from([McpPermission::GitRead])),
+                ..SubagentAttenuation::default()
+            },
+        );
+        assert_eq!(
+            escalation,
+            Err(
+                crate::subagent::SubagentAttenuationError::PermissionEscalation(
+                    McpPermission::GitRead
+                )
+            )
+        );
         Ok(())
     }
 }

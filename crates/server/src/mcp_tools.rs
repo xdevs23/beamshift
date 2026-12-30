@@ -9,6 +9,7 @@ mod code_review;
 mod draft_read_tests;
 mod drafts;
 mod get_attachment;
+mod git;
 mod media;
 mod schedule;
 pub(crate) mod scope;
@@ -138,6 +139,10 @@ pub(crate) enum BoardTool {
     ForceUnclaimTask,
     SkillLoad,
     CodeReview,
+    GitStatus,
+    GitDiff,
+    GitLog,
+    GitShow,
 }
 
 struct BoardToolSpec {
@@ -361,6 +366,30 @@ impl BoardTool {
             description: "Launch parallel, read-only, lens-focused adversarial code review subagents against the current workspace diff.",
             reply_only_description: None,
         },
+        BoardToolSpec {
+            tool: Self::GitStatus,
+            name: "git_status",
+            description: "Inspect read-only Git working tree status scoped to your confined workspace.",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
+            tool: Self::GitDiff,
+            name: "git_diff",
+            description: "Inspect read-only Git diffs (unstaged, staged, or against a base_ref/range) scoped to your confined workspace.",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
+            tool: Self::GitLog,
+            name: "git_log",
+            description: "Inspect read-only Git commit history scoped to your confined workspace.",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
+            tool: Self::GitShow,
+            name: "git_show",
+            description: "Inspect a single Git commit diff or a confined file's contents at a revision read-only.",
+            reply_only_description: None,
+        },
     ];
 
     fn spec(self) -> &'static BoardToolSpec {
@@ -400,6 +429,10 @@ impl BoardTool {
             Self::ForceUnclaimTask => &Self::SPECS[32],
             Self::SkillLoad => &Self::SPECS[33],
             Self::CodeReview => &Self::SPECS[34],
+            Self::GitStatus => &Self::SPECS[35],
+            Self::GitDiff => &Self::SPECS[36],
+            Self::GitLog => &Self::SPECS[37],
+            Self::GitShow => &Self::SPECS[38],
         }
     }
 
@@ -477,6 +510,9 @@ impl BoardTool {
                     && principal.allows_track(TaskTrack::Manual)
             }
             Self::SkillLoad => skills::can_load_skills(principal),
+            Self::GitStatus | Self::GitDiff | Self::GitLog | Self::GitShow => {
+                principal.has_permission(McpPermission::GitRead)
+            }
         }
     }
 
@@ -535,6 +571,10 @@ impl BoardTool {
             Self::ForceUnclaimTask => schema_force_unclaim_task(),
             Self::SkillLoad => skills::schema_skill_load(principal),
             Self::CodeReview => code_review::schema_code_review(),
+            Self::GitStatus => git::schema_git_status(),
+            Self::GitDiff => git::schema_git_diff(),
+            Self::GitLog => git::schema_git_log(),
+            Self::GitShow => git::schema_git_show(),
         };
         ToolDefinition {
             name: spec.name,
@@ -608,6 +648,7 @@ enum ToolCallError {
     Schedule(schedule::ScheduleToolError),
     Subagent(subagent::SubagentToolError),
     CodeReview(crate::code_review::CodeReviewError),
+    Git(git::GitToolError),
     NoFieldsToUpdate,
     ReplyRequiresParentComment,
     TrackNotAllowedForCreate(TaskTrack),
@@ -767,6 +808,7 @@ impl fmt::Display for ToolCallError {
             Self::Schedule(err) => err.fmt(formatter),
             Self::Subagent(err) => err.fmt(formatter),
             Self::CodeReview(err) => err.fmt(formatter),
+            Self::Git(err) => err.fmt(formatter),
             Self::DraftRequiresManagerSession
             | Self::SkillLoadUnavailable
             | Self::InvalidSkillId(_)
@@ -962,6 +1004,7 @@ impl Error for ToolCallError {
             Self::Schedule(err) => Some(err),
             Self::Subagent(err) => Some(err),
             Self::CodeReview(err) => Some(err),
+            Self::Git(err) => Some(err),
             Self::Store(err) => Some(err),
             Self::StorageJoin(err) => Some(err),
             Self::ToolNotAllowed(_)
@@ -1146,6 +1189,52 @@ async fn dispatch_board_tool(
             }
             result
         }
+        BoardTool::ScheduleCreate
+        | BoardTool::ScheduleList
+        | BoardTool::ScheduleUpdate
+        | BoardTool::ScheduleCancel
+        | BoardTool::SubagentListModels
+        | BoardTool::SubagentSpawn
+        | BoardTool::SubagentSendMessage
+        | BoardTool::SubagentStop
+        | BoardTool::SubagentList
+        | BoardTool::SubagentGetResult
+        | BoardTool::SubagentSubmitResult
+        | BoardTool::SkillLoad
+        | BoardTool::CodeReview
+        | BoardTool::GitStatus
+        | BoardTool::GitDiff
+        | BoardTool::GitLog
+        | BoardTool::GitShow => dispatch_auxiliary_tool(ctx, principal, tool, arguments).await,
+        BoardTool::AddSnippet => {
+            snippets::handle_add_snippet(ctx.store, principal, arguments).await
+        }
+        BoardTool::DeleteSnippet => {
+            let result = snippets::handle_delete_snippet(ctx.store, principal, arguments).await;
+            if result.is_ok() {
+                ctx.bus
+                    .push(beamshift_core::change::ChangeSignal::for_project(
+                        beamshift_core::change::ChangeTopic::Board,
+                        principal.project_id.clone(),
+                    ));
+            }
+            result
+        }
+        BoardTool::ClaimTask => claims::handle_claim_task(ctx, principal, arguments).await,
+        BoardTool::ReleaseClaim => claims::handle_release_claim(ctx, principal, arguments).await,
+        BoardTool::ForceUnclaimTask => {
+            claims::handle_force_unclaim_task(ctx, principal, arguments).await
+        }
+    }
+}
+
+async fn dispatch_auxiliary_tool(
+    ctx: &McpToolContext<'_>,
+    principal: &McpPrincipal,
+    tool: BoardTool,
+    arguments: Option<Value>,
+) -> Result<CallToolResult, ToolCallError> {
+    match tool {
         BoardTool::ScheduleCreate => {
             schedule::handle_schedule_create(ctx, principal, arguments).await
         }
@@ -1173,27 +1262,13 @@ async fn dispatch_board_tool(
         BoardTool::SubagentSubmitResult => {
             subagent::handle_subagent_submit_result(ctx, principal, arguments).await
         }
-        BoardTool::AddSnippet => {
-            snippets::handle_add_snippet(ctx.store, principal, arguments).await
-        }
-        BoardTool::DeleteSnippet => {
-            let result = snippets::handle_delete_snippet(ctx.store, principal, arguments).await;
-            if result.is_ok() {
-                ctx.bus
-                    .push(beamshift_core::change::ChangeSignal::for_project(
-                        beamshift_core::change::ChangeTopic::Board,
-                        principal.project_id.clone(),
-                    ));
-            }
-            result
-        }
-        BoardTool::ClaimTask => claims::handle_claim_task(ctx, principal, arguments).await,
-        BoardTool::ReleaseClaim => claims::handle_release_claim(ctx, principal, arguments).await,
-        BoardTool::ForceUnclaimTask => {
-            claims::handle_force_unclaim_task(ctx, principal, arguments).await
-        }
         BoardTool::SkillLoad => skills::handle_skill_load(principal, arguments),
         BoardTool::CodeReview => code_review::handle_code_review(ctx, principal, arguments).await,
+        BoardTool::GitStatus => git::handle_git_status(ctx, principal, arguments).await,
+        BoardTool::GitDiff => git::handle_git_diff(ctx, principal, arguments).await,
+        BoardTool::GitLog => git::handle_git_log(ctx, principal, arguments).await,
+        BoardTool::GitShow => git::handle_git_show(ctx, principal, arguments).await,
+        _ => Err(ToolCallError::ToolNotAllowed(tool)),
     }
 }
 

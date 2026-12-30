@@ -5,8 +5,8 @@ use std::path::Path;
 
 use beamshift_harness::{
     BEAMSHIFT_MCP_BINARY_NAME, BEAMSHIFT_MCP_CONFIG_ENV_VAR, BEAMSHIFT_MCP_SERVER_NAME,
-    DriverError, SessionStartSpec, inject_beamshift_mcp_config_env, resolve_mcp_config_path,
-    validate_beamshift_mcp_config_path,
+    DriverError, READ_ONLY_BEAMSHIFT_MCP_TOOLS, SessionStartSpec, inject_beamshift_mcp_config_env,
+    resolve_mcp_config_path, validate_beamshift_mcp_config_path,
 };
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
@@ -75,6 +75,8 @@ pub(crate) enum CodexMcpServerConfig {
         env: BTreeMap<String, String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        enabled_tools: Vec<String>,
     },
     Http {
         url: String,
@@ -135,6 +137,10 @@ fn build_read_only_thread_config(
     beamshift_mcp_config_path: Option<&str>,
     disable_subagents: bool,
 ) -> Result<Option<CodexThreadConfig>, DriverError> {
+    let enabled_tools: Vec<String> = READ_ONLY_BEAMSHIFT_MCP_TOOLS
+        .iter()
+        .map(|tool| (*tool).to_owned())
+        .collect();
     let mcp_servers =
         if let Some(cred_path) = validate_beamshift_mcp_config_path(beamshift_mcp_config_path)? {
             BTreeMap::from([(
@@ -147,6 +153,7 @@ fn build_read_only_thread_config(
                         cred_path.to_owned(),
                     )]),
                     cwd: None,
+                    enabled_tools,
                 },
             )])
         } else if resolve_mcp_config_path(None, CODEX_DESCRIPTOR.mcp_config_env_var).is_some() {
@@ -157,6 +164,7 @@ fn build_read_only_thread_config(
                     args: Vec::new(),
                     env: BTreeMap::new(),
                     cwd: None,
+                    enabled_tools,
                 },
             )])
         } else {
@@ -225,6 +233,7 @@ pub(crate) fn parse_mcp_servers_json(
                     args: entry.args,
                     env: entry.env,
                     cwd,
+                    enabled_tools: Vec::new(),
                 },
                 (None, Some(url)) => CodexMcpServerConfig::Http {
                     url,

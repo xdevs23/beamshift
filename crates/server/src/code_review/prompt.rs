@@ -282,7 +282,7 @@ fn build_extra_system_prompt(inputs: &ReviewerPromptInputs<'_>) -> String {
 
 fn build_user_prompt(inputs: &ReviewerPromptInputs<'_>) -> String {
     let mut out = format!(
-        "# Code Review Assignment: {} (`{}`)\n\nSelection reason: {}\nInspect the raw diff and underlying source files read-only. Submit your structured findings via `subagent_submit_result`.",
+        "# Code Review Assignment: {} (`{}`)\n\nSelection reason: {}\nInspect the raw diff and underlying source files read-only. You can inspect Git state directly using the read-only Git MCP tools (`git_status`, `git_diff`, `git_log`, `git_show`) for full file diffs, truncated hunks, commit history, and file revisions without shell access. Submit your structured findings via `subagent_submit_result`.",
         inputs.lens.title,
         inputs.lens.id,
         inputs.selection_reason.trim()
@@ -411,7 +411,7 @@ fn append_diff_excerpt(out: &mut String, diff: &WorkspaceDiffSnapshot) {
     out.push_str("\n\n## Diff Excerpt\n\n");
     if diff.diff_truncated {
         out.push_str(
-            "Note: This diff excerpt was truncated for size. Inspect the full touched files read-only before finalizing findings.\n\n",
+            "Note: This diff excerpt was truncated for size. Use `git_diff` (scoped by `path`) and inspect the full touched files read-only before finalizing findings.\n\n",
         );
     }
     out.push_str("```diff\n");

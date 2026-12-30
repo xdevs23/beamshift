@@ -40,7 +40,7 @@ pub(super) fn build_subagent_system_prompt(input: &SubagentSystemPromptInput<'_>
     );
     if input.read_only {
         prompt.push_str(
-            " You are running in strict read-only mode: inspect files, git state, and board items read-only, and do not modify files, run mutating commands, or perform write operations.",
+            " You are running in strict read-only mode: inspect files, git state (via read-only `git_status`, `git_diff`, `git_log`, `git_show` MCP tools when available), and board items read-only, and do not modify files, run mutating commands, or perform write operations.",
         );
     }
     if input.can_spawn_nested {

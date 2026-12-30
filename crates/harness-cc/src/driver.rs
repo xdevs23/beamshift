@@ -15,12 +15,13 @@ use beamshift_harness::{
     HarnessAuthCheckTarget, HarnessAuthSpec, HarnessAuthStatus, HarnessCapabilities,
     HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint, HarnessManifest,
     HarnessModel, HarnessModelAlias, ImagePromptSupport, LiveSessionHandle,
-    PreparedTurnAttachments, SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession,
-    SteerTurnRequest, TurnEventSink, TurnRequest, apply_beamshift_mcp_config_env,
-    compose_turn_text, finalize_model_aliases, format_slash_command_prompt,
-    normalize_slash_commands, normalize_wire_model_id, parse_effort_token, pick_preferred_effort,
-    prepare_turn_attachments, record_model_alias, reply_oneshot, resolve_harness_program,
-    resolve_mcp_config_path, sort_and_dedup_efforts, validate_advertised_command,
+    PreparedTurnAttachments, READ_ONLY_BEAMSHIFT_MCP_TOOLS, SessionCommand, SessionStartSpec,
+    SlashCommandRequest, StartedSession, SteerTurnRequest, TurnEventSink, TurnRequest,
+    apply_beamshift_mcp_config_env, compose_turn_text, finalize_model_aliases,
+    format_slash_command_prompt, normalize_slash_commands, normalize_wire_model_id,
+    parse_effort_token, pick_preferred_effort, prepare_turn_attachments, record_model_alias,
+    reply_oneshot, resolve_harness_program, resolve_mcp_config_path, sort_and_dedup_efforts,
+    validate_advertised_command,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -777,6 +778,18 @@ struct ClaudeMcpServerOut<'a> {
     env: BTreeMap<&'static str, &'a str>,
 }
 
+fn build_read_only_claude_allowed_tools() -> String {
+    let mut allowed = vec![
+        String::from("Read"),
+        String::from("Glob"),
+        String::from("Grep"),
+    ];
+    for tool in READ_ONLY_BEAMSHIFT_MCP_TOOLS {
+        allowed.push(format!("mcp__{BEAMSHIFT_MCP_SERVER_NAME}__{tool}"));
+    }
+    allowed.join(",")
+}
+
 fn build_read_only_claude_mcp_config(
     beamshift_mcp: Option<&str>,
 ) -> Result<Option<String>, DriverError> {
@@ -851,6 +864,8 @@ fn spawn_claude_live(
     } else if spec.tool_policy.read_only {
         args.push("--tools".to_owned());
         args.push("Read,Glob,Grep".to_owned());
+        args.push("--allowedTools".to_owned());
+        args.push(build_read_only_claude_allowed_tools());
         args.push("--strict-mcp-config".to_owned());
         if let Some(mcp_json) = build_read_only_claude_mcp_config(beamshift_mcp)? {
             args.push("--mcp-config".to_owned());
@@ -3737,6 +3752,34 @@ done
         assert_eq!(
             recorded_args.get(tools_idx + 1).map(String::as_str),
             Some("Read,Glob,Grep")
+        );
+        let allowed_idx = recorded_args
+            .iter()
+            .position(|arg| arg == "--allowedTools")
+            .ok_or("missing --allowedTools")?;
+        let allowed_tools = recorded_args
+            .get(allowed_idx + 1)
+            .map(String::as_str)
+            .ok_or("missing --allowedTools value")?;
+        assert_eq!(allowed_tools, super::build_read_only_claude_allowed_tools());
+        for expected_git_tool in [
+            "mcp__beamshift__git_status",
+            "mcp__beamshift__git_diff",
+            "mcp__beamshift__git_log",
+            "mcp__beamshift__git_show",
+            "mcp__beamshift__subagent_submit_result",
+        ] {
+            assert!(
+                allowed_tools
+                    .split(',')
+                    .any(|entry| entry == expected_git_tool),
+                "expected {expected_git_tool} in CC read-only --allowedTools"
+            );
+        }
+        assert!(
+            !allowed_tools
+                .split(',')
+                .any(|entry| entry == "Bash" || entry == "mcp__beamshift__board_create_task")
         );
         let disallowed_count = recorded_args
             .iter()

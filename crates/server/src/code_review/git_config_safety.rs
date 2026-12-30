@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::ffi::OsStr;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use beamshift_confined_fs::{ConfinedDir, ConfinedPathError};
+
+use super::diff::DiffInspectError;
+
+const MAX_GIT_CONFIG_BYTES: usize = 512 * 1024;
+const GIT_CRITICAL_FILES: &[&str] = &[
+    "HEAD",
+    "index",
+    "packed-refs",
+    "config",
+    "config.worktree",
+    "shallow",
+];
+const GIT_CRITICAL_DIRS: &[&str] = &["objects", "refs", "logs", "info"];
+const GIT_FORBIDDEN_ALTERNATES: &[&str] = &["alternates", "http-alternates"];
+const GIT_REFS_SUBDIRS: &[&str] = &["heads", "tags", "remotes"];
+
+pub(super) fn verify_git_dir_internals(
+    git_dir: &ConfinedDir,
+    expected_worktree: Option<&Path>,
+    confinement_root: &Path,
+) -> Result<(), DiffInspectError> {
+    for &name in GIT_CRITICAL_FILES {
+        match git_dir.verify_regular_file_nofollow(OsStr::new(name)) {
+            Ok(()) | Err(ConfinedPathError::NotFound) => {}
+            Err(_) => {
+                return Err(DiffInspectError::UnsafeGitConfig {
+                    path: git_dir.as_path().join(name),
+                });
+            }
+        }
+    }
+    for &name in GIT_CRITICAL_DIRS {
+        match git_dir.open_subdir_nofollow(OsStr::new(name)) {
+            Ok(subdir) => {
+                if name == "objects" {
+                    verify_git_objects_dir(&subdir)?;
+                } else if name == "refs" {
+                    verify_optional_subdirs_nofollow(&subdir, GIT_REFS_SUBDIRS)?;
+                }
+            }
+            Err(ConfinedPathError::NotFound) => {}
+            Err(_) => {
+                return Err(DiffInspectError::UnsafeGitConfig {
+                    path: git_dir.as_path().join(name),
+                });
+            }
+        }
+    }
+    verify_optional_git_config_file(
+        git_dir,
+        OsStr::new("config"),
+        expected_worktree,
+        confinement_root,
+    )?;
+    verify_optional_git_config_file(
+        git_dir,
+        OsStr::new("config.worktree"),
+        expected_worktree,
+        confinement_root,
+    )?;
+    Ok(())
+}
+
+fn verify_git_objects_dir(objects_dir: &ConfinedDir) -> Result<(), DiffInspectError> {
+    verify_optional_subdirs_nofollow(objects_dir, &["pack"])?;
+    match objects_dir.open_subdir_nofollow(OsStr::new("info")) {
+        Ok(info_dir) => {
+            for &name in GIT_FORBIDDEN_ALTERNATES {
+                if !matches!(
+                    info_dir.verify_regular_file_nofollow(OsStr::new(name)),
+                    Err(ConfinedPathError::NotFound)
+                ) {
+                    return Err(DiffInspectError::UnsafeGitConfig {
+                        path: info_dir.as_path().join(name),
+                    });
+                }
+            }
+            Ok(())
+        }
+        Err(ConfinedPathError::NotFound) => Ok(()),
+        Err(_) => Err(DiffInspectError::UnsafeGitConfig {
+            path: objects_dir.as_path().join("info"),
+        }),
+    }
+}
+
+fn verify_optional_subdirs_nofollow(
+    dir: &ConfinedDir,
+    names: &[&str],
+) -> Result<(), DiffInspectError> {
+    for &name in names {
+        match dir.open_subdir_nofollow(OsStr::new(name)) {
+            Ok(_) | Err(ConfinedPathError::NotFound) => {}
+            Err(_) => {
+                return Err(DiffInspectError::UnsafeGitConfig {
+                    path: dir.as_path().join(name),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_optional_git_config_file(
+    git_dir: &ConfinedDir,
+    name: &OsStr,
+    expected_worktree: Option<&Path>,
+    confinement_root: &Path,
+) -> Result<(), DiffInspectError> {
+    let path = git_dir.as_path().join(name);
+    match git_dir.verify_regular_file_nofollow(name) {
+        Err(ConfinedPathError::NotFound) => return Ok(()),
+        Ok(()) => {}
+        Err(_) => return Err(DiffInspectError::UnsafeGitConfig { path }),
+    }
+    let Some(file) = git_dir
+        .open_regular_file_nofollow(name)
+        .map_err(|_| DiffInspectError::UnsafeGitConfig { path: path.clone() })?
+    else {
+        return Err(DiffInspectError::UnsafeGitConfig { path });
+    };
+    let mut bytes = Vec::new();
+    let max_read = u64::try_from(MAX_GIT_CONFIG_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
+    let read_len = file
+        .take(max_read)
+        .read_to_end(&mut bytes)
+        .map_err(|_| DiffInspectError::UnsafeGitConfig { path: path.clone() })?;
+    if read_len > MAX_GIT_CONFIG_BYTES || bytes.contains(&0) {
+        return Err(DiffInspectError::UnsafeGitConfig { path });
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    if !is_safe_git_config_text(
+        &text,
+        git_dir.as_path(),
+        expected_worktree,
+        confinement_root,
+    ) {
+        return Err(DiffInspectError::UnsafeGitConfig { path });
+    }
+    Ok(())
+}
+
+fn is_safe_git_config_text(
+    text: &str,
+    git_dir_path: &Path,
+    expected_worktree: Option<&Path>,
+    confinement_root: &Path,
+) -> bool {
+    let content = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut in_core_section = false;
+    for raw_line in content.lines() {
+        let mut rest = raw_line.trim_start();
+        if rest.is_empty() || rest.starts_with('#') || rest.starts_with(';') {
+            continue;
+        }
+        while rest.starts_with('[') {
+            let Some((section_name, after_header)) = parse_git_config_section_header(rest) else {
+                return false;
+            };
+            if section_name.eq_ignore_ascii_case("include")
+                || section_name.eq_ignore_ascii_case("includeif")
+            {
+                return false;
+            }
+            in_core_section = section_name.eq_ignore_ascii_case("core");
+            rest = after_header.trim_start();
+        }
+        if rest.is_empty() || rest.starts_with('#') || rest.starts_with(';') {
+            continue;
+        }
+        if in_core_section
+            && is_worktree_config_key(rest)
+            && !is_safe_core_worktree_entry(rest, git_dir_path, expected_worktree, confinement_root)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_safe_core_worktree_entry(
+    rest: &str,
+    git_dir_path: &Path,
+    expected_worktree: Option<&Path>,
+    confinement_root: &Path,
+) -> bool {
+    let Some(target_worktree) = expected_worktree else {
+        return false;
+    };
+    let Some(raw_value) = parse_config_entry_value(rest) else {
+        return false;
+    };
+    if raw_value.is_empty() || raw_value.chars().any(char::is_control) {
+        return false;
+    }
+    let candidate = resolve_relative_path(git_dir_path, Path::new(&raw_value));
+    let Ok(opened) = ConfinedDir::open_nofollow(&candidate) else {
+        return false;
+    };
+    opened.as_path() == target_worktree && opened.as_path().starts_with(confinement_root)
+}
+
+fn parse_config_entry_value(rest: &str) -> Option<String> {
+    let (_, rhs) = rest.split_once('=')?;
+    let trimmed = rhs.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in trimmed.chars() {
+        if escaped {
+            match ch {
+                '\\' | '"' => out.push(ch),
+                _ => return None,
+            }
+            escaped = false;
+        } else if in_quotes {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            } else {
+                out.push(ch);
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == '#' || ch == ';' {
+            break;
+        } else if ch == '\\' {
+            escaped = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    if in_quotes || escaped {
+        return None;
+    }
+    let value = out.trim_end().to_owned();
+    (!value.is_empty()).then_some(value)
+}
+
+fn parse_git_config_section_header(input: &str) -> Option<(&str, &str)> {
+    let after_open = input.strip_prefix('[')?;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in after_open.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == ']' {
+            let header = &after_open[..idx];
+            let rest = &after_open[idx + 1..];
+            let section_name = header
+                .trim_start()
+                .split(|c: char| c.is_ascii_whitespace() || c == '"' || c == '.')
+                .next()
+                .unwrap_or("");
+            return Some((section_name, rest));
+        }
+    }
+    None
+}
+
+fn is_worktree_config_key(rest: &str) -> bool {
+    let key = rest
+        .split(|c: char| c == '=' || c.is_whitespace() || c == '#' || c == ';')
+        .next()
+        .unwrap_or("");
+    key.eq_ignore_ascii_case("worktree")
+}
+
+fn resolve_relative_path(base: &Path, candidate: &Path) -> PathBuf {
+    if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        base.join(candidate)
+    }
+}

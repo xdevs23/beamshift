@@ -38,6 +38,7 @@ fn base_ref_validation_accepts_git_revs_and_rejects_flag_or_control_injection()
         "main\rHEAD",
         "main\tHEAD",
         "main\0HEAD",
+        "HEAD:secret.txt",
     ] {
         assert!(
             matches!(
@@ -261,7 +262,13 @@ fn inspect_workspace_diff_isolates_attacker_subdir_gitfile_and_rejects_escaping_
     )?;
     fs::write(workspace.join("sub/lib.rs"), "pub fn v() -> u32 { 2 }\n")?;
 
-    let snapshot = inspect_workspace_diff(&workspace, "sub", None)?;
+    let sub_err = inspect_workspace_diff(&workspace, "sub", None);
+    assert!(matches!(
+        sub_err,
+        Err(DiffInspectError::UnsafeGitConfig { .. })
+    ));
+
+    let snapshot = inspect_workspace_diff(&workspace, "", None)?;
     assert!(snapshot.is_git_repo);
     assert!(snapshot.repo_paths.iter().any(|p| p == "sub/lib.rs"));
     assert!(!snapshot.repo_paths.iter().any(|p| p.contains("secret.txt")));
@@ -452,5 +459,107 @@ fn inspect_workspace_diff_rejects_git_internal_symlinks_alternates_includes_and_
         inspect_workspace_diff(&worktree_cfg_repo, "", None),
         Err(DiffInspectError::UnsafeGitConfig { .. })
     ));
+    Ok(())
+}
+
+#[test]
+fn inspect_workspace_diff_detects_nested_git_repo_and_subdir_in_non_git_parent()
+-> Result<(), Box<dyn Error>> {
+    let dir = TempDirGuard::new("beamshift-codereview-nested-git")?;
+    let ws = dir.path.join("aosp-workspace");
+    let app = ws.join("packages/apps/librehup");
+    fs::create_dir_all(app.join("src"))?;
+    fs::create_dir_all(app.join("other"))?;
+
+    run_isolated_git(&app, &["init"])?;
+    fs::write(app.join("src/lib.rs"), "pub fn v() -> u32 { 1 }\n")?;
+    fs::write(app.join("other/note.txt"), "one\n")?;
+    run_isolated_git(&app, &["add", "."])?;
+    run_isolated_git(&app, &["commit", "--no-gpg-sign", "-m", "Init app"])?;
+
+    fs::write(app.join("src/lib.rs"), "pub fn v() -> u32 { 2 }\n")?;
+    fs::write(app.join("src/added.rs"), "pub fn added() {}\n")?;
+    fs::write(app.join("other/note.txt"), "two\n")?;
+    fs::write(app.join("AGENTS.md"), "Nested app rule.\n")?;
+
+    let app_snap = inspect_workspace_diff(&ws, "packages/apps/librehup", None)?;
+    assert!(app_snap.is_git_repo);
+    assert_eq!(app_snap.workspace_subdir, "packages/apps/librehup");
+    assert!(app_snap.touched_paths.iter().any(|p| p == "src/lib.rs"));
+    assert!(app_snap.touched_paths.iter().any(|p| p == "src/added.rs"));
+    assert!(app_snap.touched_paths.iter().any(|p| p == "other/note.txt"));
+    assert!(app_snap.diff_stat.contains("src/lib.rs"));
+    assert!(app_snap.diff_excerpt.contains("+pub fn v() -> u32 { 2 }"));
+    assert_eq!(app_snap.agents_md.as_deref(), Some("Nested app rule."));
+
+    let sub_snap = inspect_workspace_diff(&ws, "packages/apps/librehup/src", None)?;
+    assert!(sub_snap.is_git_repo);
+    assert_eq!(sub_snap.workspace_subdir, "packages/apps/librehup/src");
+    assert_eq!(
+        sub_snap.touched_paths,
+        vec![String::from("src/added.rs"), String::from("src/lib.rs")]
+    );
+    assert!(!sub_snap.diff_excerpt.contains("note.txt"));
+    assert_eq!(sub_snap.agents_md.as_deref(), Some("Nested app rule."));
+    Ok(())
+}
+
+#[test]
+fn inspect_workspace_diff_detects_git_submodule_in_workspace_subdir() -> Result<(), Box<dyn Error>>
+{
+    let dir = TempDirGuard::new("beamshift-codereview-submodule")?;
+    let upstream = dir.path.join("upstream-sub");
+    let superproject = dir.path.join("superproject");
+    fs::create_dir_all(upstream.join("src"))?;
+    fs::create_dir_all(&superproject)?;
+
+    run_isolated_git(&upstream, &["init"])?;
+    fs::write(upstream.join("src/mod.rs"), "pub fn sub() -> u32 { 1 }\n")?;
+    run_isolated_git(&upstream, &["add", "src/mod.rs"])?;
+    run_isolated_git(&upstream, &["commit", "--no-gpg-sign", "-m", "Sub init"])?;
+
+    run_isolated_git(&superproject, &["init"])?;
+    fs::write(superproject.join("README.txt"), "root\n")?;
+    run_isolated_git(&superproject, &["add", "README.txt"])?;
+    run_isolated_git(
+        &superproject,
+        &["commit", "--no-gpg-sign", "-m", "Root init"],
+    )?;
+    run_isolated_git(
+        &superproject,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            upstream.to_str().ok_or("utf8 upstream")?,
+            "libs/sub",
+        ],
+    )?;
+    run_isolated_git(
+        &superproject,
+        &["commit", "--no-gpg-sign", "-m", "Add submodule"],
+    )?;
+
+    let sub_root = superproject.join("libs/sub");
+    fs::write(sub_root.join("src/mod.rs"), "pub fn sub() -> u32 { 9 }\n")?;
+    fs::write(sub_root.join("src/extra.rs"), "pub fn extra() {}\n")?;
+
+    let snap = inspect_workspace_diff(&superproject, "libs/sub", None)?;
+    assert!(snap.is_git_repo);
+    assert_eq!(snap.workspace_subdir, "libs/sub");
+    assert_eq!(
+        snap.touched_paths,
+        vec![String::from("src/extra.rs"), String::from("src/mod.rs")]
+    );
+    assert!(snap.diff_stat.contains("src/mod.rs"));
+    assert!(snap.diff_excerpt.contains("+pub fn sub() -> u32 { 9 }"));
+
+    let nested_sub = inspect_workspace_diff(&superproject, "libs/sub/src", None)?;
+    assert!(nested_sub.is_git_repo);
+    assert_eq!(
+        nested_sub.touched_paths,
+        vec![String::from("src/extra.rs"), String::from("src/mod.rs")]
+    );
     Ok(())
 }

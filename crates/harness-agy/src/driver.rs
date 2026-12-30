@@ -19,7 +19,8 @@ use beamshift_harness::{
     PreparedTurnAttachments, SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession,
     SteerTurnRequest, TurnEventSink, TurnRequest, apply_beamshift_mcp_config_env,
     compose_turn_text, finalize_model_aliases, format_slash_command_prompt,
-    inject_beamshift_mcp_config_env, is_beamshift_mcp_server_entry, is_beamshift_mcp_server_name,
+    inject_beamshift_mcp_config_env, is_allowed_read_only_beamshift_mcp_tool,
+    is_beamshift_mcp_server_entry, is_beamshift_mcp_server_name,
     is_scoped_beamshift_mcp_server_name, normalize_slash_commands, parse_effort_token,
     pick_preferred_effort, prepare_turn_attachments, record_model_alias, reply_oneshot,
     resolve_harness_program, resolve_mcp_config_path, scoped_beamshift_mcp_server_name,
@@ -1171,6 +1172,10 @@ fn evaluate_read_only_mcp_request(
         .server_name
         .as_deref()
         .and_then(non_empty_trimmed);
+    let input_tool = parsed_input
+        .tool_name
+        .as_deref()
+        .and_then(non_empty_trimmed);
 
     if name.is_some_and(is_mcp_resource_tool) || title.is_some_and(is_mcp_resource_tool) {
         return Some(server.is_some_and(is_beamshift_mcp_server_name));
@@ -1183,13 +1188,30 @@ fn evaluate_read_only_mcp_request(
         || title.is_some_and(|raw| raw.eq_ignore_ascii_case("call_mcp_tool"))
         || mcp_title_tool.is_some();
     if is_mcp_wrapper {
+        let tool_from_title = mcp_title_tool.and_then(|raw| {
+            if is_mcp_prefixed(raw) {
+                extract_beamshift_mcp_tool_name(raw)
+            } else {
+                Some(raw)
+            }
+        });
         if let Some(server_name) = server {
-            return Some(is_beamshift_mcp_server_name(server_name));
+            if !is_beamshift_mcp_server_name(server_name) {
+                return Some(false);
+            }
+            let tool_allowed = match (input_tool, tool_from_title) {
+                (Some(a), Some(b)) => a == b && is_allowed_read_only_beamshift_mcp_tool(a),
+                (Some(tool), None) | (None, Some(tool)) => {
+                    is_allowed_read_only_beamshift_mcp_tool(tool)
+                }
+                (None, None) => false,
+            };
+            return Some(tool_allowed);
         }
         return Some(
             mcp_title_tool
                 .and_then(extract_beamshift_mcp_tool_name)
-                .is_some(),
+                .is_some_and(is_allowed_read_only_beamshift_mcp_tool),
         );
     }
 
@@ -1197,7 +1219,8 @@ fn evaluate_read_only_mcp_request(
         && is_mcp_prefixed(tool_name)
     {
         return Some(
-            extract_beamshift_mcp_tool_name(tool_name).is_some()
+            extract_beamshift_mcp_tool_name(tool_name)
+                .is_some_and(is_allowed_read_only_beamshift_mcp_tool)
                 && server.is_none_or(is_beamshift_mcp_server_name),
         );
     }
@@ -1205,13 +1228,17 @@ fn evaluate_read_only_mcp_request(
         && is_mcp_prefixed(title_text)
     {
         return Some(
-            extract_beamshift_mcp_tool_name(title_text).is_some()
+            extract_beamshift_mcp_tool_name(title_text)
+                .is_some_and(is_allowed_read_only_beamshift_mcp_tool)
                 && server.is_none_or(is_beamshift_mcp_server_name),
         );
     }
 
     if let Some(server_name) = server {
-        return Some(is_beamshift_mcp_server_name(server_name));
+        return Some(
+            is_beamshift_mcp_server_name(server_name)
+                && input_tool.is_some_and(is_allowed_read_only_beamshift_mcp_tool),
+        );
     }
 
     None
@@ -7611,6 +7638,36 @@ done
                 "options": options,
                 "toolCall": {
                     "kind": "other",
+                    "title": "mcp_beamshift_git_status"
+                }
+            }),
+            serde_json::json!({
+                "options": options,
+                "toolCall": {
+                    "kind": "other",
+                    "title": "mcp_beamshift_scoped_0123456789abcdef_git_diff"
+                }
+            }),
+            serde_json::json!({
+                "options": options,
+                "toolCall": {
+                    "kind": "other",
+                    "title": "call_mcp_tool",
+                    "rawInput": { "ServerName": "beamshift", "ToolName": "git_log" }
+                }
+            }),
+            serde_json::json!({
+                "options": options,
+                "toolCall": {
+                    "kind": "other",
+                    "title": "call_mcp_tool",
+                    "rawInput": { "ServerName": "beamshift_scoped_0123456789abcdef", "ToolName": "git_show" }
+                }
+            }),
+            serde_json::json!({
+                "options": options,
+                "toolCall": {
+                    "kind": "other",
                     "name": "read_resource",
                     "rawInput": { "ServerName": "beamshift", "Uri": "beamshift://board" }
                 }
@@ -7693,6 +7750,36 @@ done
             serde_json::json!({ "options": options, "toolCall": { "kind": "read", "name": "write_file" } }),
             serde_json::json!({ "options": options, "toolCall": { "kind": "other", "name": "bash" } }),
             serde_json::json!({ "options": options, "toolCall": { "kind": "other", "name": "delete" } }),
+            serde_json::json!({
+                "options": options,
+                "toolCall": {
+                    "kind": "other",
+                    "title": "mcp_beamshift_board_create_task"
+                }
+            }),
+            serde_json::json!({
+                "options": options,
+                "toolCall": {
+                    "kind": "other",
+                    "title": "mcp_beamshift_subagent_spawn"
+                }
+            }),
+            serde_json::json!({
+                "options": options,
+                "toolCall": {
+                    "kind": "other",
+                    "title": "call_mcp_tool",
+                    "rawInput": { "ServerName": "beamshift", "ToolName": "board_create_task" }
+                }
+            }),
+            serde_json::json!({
+                "options": options,
+                "toolCall": {
+                    "kind": "other",
+                    "title": "call_mcp_tool",
+                    "rawInput": { "ServerName": "foreign_mcp", "ToolName": "git_diff" }
+                }
+            }),
             serde_json::json!({
                 "options": options,
                 "toolCall": {

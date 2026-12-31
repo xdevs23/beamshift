@@ -814,6 +814,22 @@ fn build_read_only_claude_mcp_config(
         .map_err(|source| DriverError::Serialize { source })
 }
 
+fn append_claude_disallowed_tools(args: &mut Vec<String>, spec: &SessionStartSpec) {
+    if spec.tool_policy.disable_tools {
+        return;
+    }
+    let mut disallowed = Vec::new();
+    if spec.tool_policy.read_only {
+        disallowed.extend_from_slice(CLAUDE_READ_ONLY_DISALLOWED_TOOLS);
+        disallowed.extend_from_slice(CLAUDE_SUBAGENT_TOOLS);
+    } else if spec.tool_policy.disable_subagents {
+        disallowed.extend_from_slice(CLAUDE_SUBAGENT_TOOLS);
+    }
+    disallowed.extend_from_slice(CLAUDE_INTERACTIVE_QUESTION_TOOLS);
+    args.push("--disallowedTools".to_owned());
+    args.extend(disallowed.into_iter().map(str::to_owned));
+}
+
 fn spawn_claude_live(
     program: &OsStr,
     spec: &SessionStartSpec,
@@ -843,10 +859,12 @@ fn spawn_claude_live(
         "--setting-sources".to_owned(),
         setting_sources.to_owned(),
     ];
+    args.push("--settings".to_owned());
     if restricted {
-        args.push("--settings".to_owned());
-        args.push(r#"{"disableAllHooks":true}"#.to_owned());
+        args.push(r#"{"disableAllHooks":true,"autoMemoryEnabled":false}"#.to_owned());
         args.push("--disable-slash-commands".to_owned());
+    } else {
+        args.push(r#"{"autoMemoryEnabled":false}"#.to_owned());
     }
     if !spec.model.is_empty() {
         args.push("--model".to_owned());
@@ -891,18 +909,7 @@ fn spawn_claude_live(
         args.push("--append-system-prompt".to_owned());
         args.push(prompt_parts.join("\n\n"));
     }
-    if !spec.tool_policy.disable_tools {
-        let mut disallowed = Vec::new();
-        if spec.tool_policy.read_only {
-            disallowed.extend_from_slice(CLAUDE_READ_ONLY_DISALLOWED_TOOLS);
-            disallowed.extend_from_slice(CLAUDE_SUBAGENT_TOOLS);
-        } else if spec.tool_policy.disable_subagents {
-            disallowed.extend_from_slice(CLAUDE_SUBAGENT_TOOLS);
-        }
-        disallowed.extend_from_slice(CLAUDE_INTERACTIVE_QUESTION_TOOLS);
-        args.push("--disallowedTools".to_owned());
-        args.extend(disallowed.into_iter().map(str::to_owned));
-    }
+    append_claude_disallowed_tools(&mut args, spec);
     if let Some(resume_id) = &spec.resume_session_id {
         args.push("--resume".to_owned());
         args.push(resume_id.clone());
@@ -913,7 +920,10 @@ fn spawn_claude_live(
         args.push("--session-id".to_owned());
         args.push(session_id.to_owned());
     }
-    let configured = command.args(args).current_dir(&spec.cwd);
+    let configured = command
+        .args(args)
+        .current_dir(&spec.cwd)
+        .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
     let configured = apply_beamshift_mcp_config_env(configured, beamshift_mcp)?;
     ChildProcess::spawn(CC_DESCRIPTOR.binary_name, configured, CC_DESCRIPTOR.id)
 }
@@ -3745,7 +3755,7 @@ done
             .ok_or("missing --settings")?;
         assert_eq!(
             recorded_args.get(settings_idx + 1).map(String::as_str),
-            Some(r#"{"disableAllHooks":true}"#)
+            Some(r#"{"disableAllHooks":true,"autoMemoryEnabled":false}"#)
         );
         assert!(
             recorded_args
@@ -4081,12 +4091,14 @@ done
         );
         std::fs::create_dir_all(&dir.0)?;
         let args_log = dir.0.join("args.log");
+        let env_log = dir.0.join("env.log");
         let script = dir.0.join("fake-claude");
         write_executable_test_script(
             &script,
             &format!(
                 r#"#!/bin/sh
 printf '%s\n' "$@" > '{}'
+printf '%s' "${{CLAUDE_CODE_DISABLE_AUTO_MEMORY:-}}" > '{}'
 while IFS= read -r line; do
   case "$line" in
     *'"subtype":"initialize"'*)
@@ -4095,7 +4107,8 @@ while IFS= read -r line; do
   esac
 done
 "#,
-                args_log.display()
+                args_log.display(),
+                env_log.display(),
             ),
         )?;
 
@@ -4130,6 +4143,15 @@ done
             recorded_args.get(disallowed_idx + 1).map(String::as_str),
             Some("AskUserQuestion")
         );
+        let settings_idx = recorded_args
+            .iter()
+            .position(|arg| arg == "--settings")
+            .ok_or("missing --settings")?;
+        assert_eq!(
+            recorded_args.get(settings_idx + 1).map(String::as_str),
+            Some(r#"{"autoMemoryEnabled":false}"#)
+        );
+        assert_eq!(std::fs::read_to_string(&env_log)?, "1");
         Ok(())
     }
 }

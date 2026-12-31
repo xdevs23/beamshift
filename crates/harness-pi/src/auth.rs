@@ -11,6 +11,7 @@ pub(crate) const PI_AUTH_SPEC: HarnessAuthSpec = HarnessAuthSpec {
     flake_attr: "harness-pi",
     login_args: &["auth", "login"],
     requires_provider_for_login: true,
+    auth_env: &[],
 };
 
 #[derive(Deserialize)]

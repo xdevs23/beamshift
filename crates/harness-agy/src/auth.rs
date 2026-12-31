@@ -4,13 +4,16 @@ use std::ffi::{OsStr, OsString};
 
 use beamshift_harness::{
     AuthCommandOutput, HarnessAuthSpec, HarnessAuthStatus, owned_login_args,
-    run_auth_check_command, summarize_auth_command_output,
+    run_auth_check_command, run_auth_check_command_with_overrides, summarize_auth_command_output,
 };
+
+pub(crate) const AGY_AUTH_ENV: &[(&str, &str)] = &[("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")];
 
 pub(crate) const AGY_AUTH_SPEC: HarnessAuthSpec = HarnessAuthSpec {
     flake_attr: "harness-agy",
     login_args: &["login"],
     requires_provider_for_login: false,
+    auth_env: AGY_AUTH_ENV,
 };
 
 fn is_agy_not_signed_in(output: &AuthCommandOutput) -> bool {
@@ -33,11 +36,29 @@ fn unknown_agy_exit(output: &AuthCommandOutput) -> HarnessAuthStatus {
 }
 
 pub(crate) async fn check_agy_auth(program: &OsStr, prefix_args: &[OsString]) -> HarnessAuthStatus {
-    match run_auth_check_command(program, prefix_args, &["login", "--status"]).await {
+    match run_auth_check_command_with_overrides(
+        program,
+        prefix_args,
+        &["login", "--status"],
+        AGY_AUTH_ENV,
+    )
+    .await
+    {
         Ok(output) if output.status.success() => HarnessAuthStatus::Authenticated,
         Ok(output) if output.status.code() == Some(1) && is_agy_not_signed_in(&output) => {
+            let keyring_only = matches!(
+                run_auth_check_command(program, prefix_args, &["login", "--status"]).await,
+                Ok(plain) if plain.status.success()
+            );
+            let detail = if keyring_only {
+                String::from(
+                    "Antigravity is only signed in via the host keyring, which microVMs cannot access. Sign in again to save a file-backed token.",
+                )
+            } else {
+                String::from("Antigravity is not signed in.")
+            };
             HarnessAuthStatus::Unauthenticated {
-                detail: String::from("Antigravity is not signed in."),
+                detail,
                 provider: None,
                 login_args: Some(owned_login_args(AGY_AUTH_SPEC.login_args)),
             }
@@ -103,12 +124,13 @@ mod tests {
             assert_eq!(spec.flake_attr, "harness-agy");
             assert_eq!(spec.login_args, &["login"]);
             assert!(!spec.requires_provider_for_login);
+            assert_eq!(spec.auth_env, &[("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")]);
         }
 
         let ok_script = write_script(
             &dir.path,
             "ok.sh",
-            "#!/bin/sh\nif [ \"$1\" = \"--wrap\" ] && [ \"$2\" = \"login\" ] && [ \"$3\" = \"--status\" ]; then exit 0; fi\nexit 9\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--wrap\" ] && [ \"$2\" = \"login\" ] && [ \"$3\" = \"--status\" ] && [ \"${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-}\" = \"1\" ]; then exit 0; fi\nexit 9\n",
         )?;
         let status = driver
             .check_auth_with_command(
@@ -186,6 +208,35 @@ mod tests {
             )
             .await;
         assert!(matches!(missing, HarnessAuthStatus::Unknown { .. }));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn agy_auth_check_detects_keyring_only_sign_in() -> Result<(), io::Error> {
+        let dir = TempDirGuard::new("beamshift-agy-auth-keyring")?;
+        let driver = AgyDriver;
+        let keyring_only_script = write_script(
+            &dir.path,
+            "keyring-only.sh",
+            "#!/bin/sh\nif [ \"${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-}\" = \"1\" ]; then printf 'Not signed in.\\n' >&2; exit 1; fi\nexit 0\n",
+        )?;
+        let status = driver
+            .check_auth_with_command(
+                keyring_only_script.as_os_str(),
+                &[],
+                HarnessAuthCheckTarget::default(),
+            )
+            .await;
+        assert_eq!(
+            status,
+            HarnessAuthStatus::Unauthenticated {
+                detail: String::from(
+                    "Antigravity is only signed in via the host keyring, which microVMs cannot access. Sign in again to save a file-backed token.",
+                ),
+                provider: None,
+                login_args: Some(vec![String::from("login")]),
+            }
+        );
         Ok(())
     }
 }

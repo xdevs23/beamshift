@@ -16,8 +16,8 @@ use beamshift_contracts::{ClipboardOp, HarnessId, TermServerMessage};
 use serde::{Deserialize, Serialize};
 
 pub use capabilities::{DaemonCapabilities, DaemonCapability};
-pub(crate) use wire_compat::encode_open_tab_host_files;
 pub use wire_compat::resolve_open_tab_host_files;
+pub(crate) use wire_compat::{encode_open_tab_host_files, encode_open_tab_launch_spec};
 use wire_enum::define_wire_enum;
 
 pub const LEGACY_WIRE_COMPAT_VERSION: u32 = 5;
@@ -338,6 +338,8 @@ pub enum LaunchSpecWire {
         owner: TabOwnerWire,
         program: PathBuf,
         args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        env: Vec<(String, String)>,
         workdir: String,
         label: String,
     },

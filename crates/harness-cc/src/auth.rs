@@ -11,6 +11,7 @@ pub(crate) const CC_AUTH_SPEC: HarnessAuthSpec = HarnessAuthSpec {
     flake_attr: "harness-cc",
     login_args: &["auth", "login"],
     requires_provider_for_login: false,
+    auth_env: &[],
 };
 
 #[derive(Deserialize)]

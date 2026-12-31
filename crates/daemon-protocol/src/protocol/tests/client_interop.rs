@@ -553,6 +553,7 @@ async fn client_refuses_host_command_when_daemon_lacks_host_command_capability()
         },
         program: PathBuf::from("nix"),
         args: vec![String::from("run")],
+        env: Vec::new(),
         workdir: String::from("/tmp"),
         label: String::from("Claude Code login"),
     };
@@ -566,5 +567,271 @@ async fn client_refuses_host_command_when_daemon_lacks_host_command_capability()
         ))
     ));
     assert!(server.await?);
+    Ok(())
+}
+
+#[derive(Deserialize)]
+enum StrictLegacyOpenTabHello {
+    Rpc(StrictLegacyOpenTabRpc),
+}
+
+#[derive(Deserialize)]
+enum StrictLegacyOpenTabRpc {
+    Ping,
+    OpenTab { spec: StrictLegacyHostCommandSpec },
+}
+
+#[derive(Deserialize)]
+enum StrictLegacyHostCommandSpec {
+    HostCommand(StrictLegacyHostCommandFields),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictLegacyHostCommandFields {
+    owner: crate::protocol::TabOwnerWire,
+    program: PathBuf,
+    args: Vec<String>,
+    workdir: String,
+    label: String,
+}
+
+async fn serve_legacy_host_command_daemon(
+    listener: UnixListener,
+    expected_owner: crate::protocol::TabOwnerWire,
+) -> bool {
+    let mut observed_wrapped = false;
+    for _ in 0..2 {
+        let Ok((stream, _)) = listener.accept().await else {
+            break;
+        };
+        let (read_half, write_half) = stream.into_split();
+        let mut reader = FrameReader::new(read_half);
+        let mut writer = FrameWriter::new(write_half);
+        let Ok(Some(hello)) = reader.read::<StrictLegacyOpenTabHello>().await else {
+            break;
+        };
+        match hello {
+            StrictLegacyOpenTabHello::Rpc(StrictLegacyOpenTabRpc::Ping) => {
+                let reply = FuturePong::Pong {
+                    daemon_pid: 93,
+                    capabilities: vec!["tabs", "host_command"],
+                    extra: 0,
+                };
+                if writer.write(&reply).await.is_err() {
+                    break;
+                }
+            }
+            StrictLegacyOpenTabHello::Rpc(StrictLegacyOpenTabRpc::OpenTab {
+                spec: StrictLegacyHostCommandSpec::HostCommand(fields),
+            }) => {
+                assert_eq!(fields.program, PathBuf::from("env"));
+                assert_eq!(
+                    fields.args,
+                    vec![
+                        String::from("--"),
+                        String::from("AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1"),
+                        String::from("nix"),
+                        String::from("run"),
+                        String::from("github:xdevs23/beamshift#harness-agy"),
+                        String::from("--"),
+                        String::from("login"),
+                    ]
+                );
+                assert_eq!(fields.workdir, "/home/tester");
+                assert_eq!(fields.label, "Antigravity login");
+                assert_eq!(fields.owner, expected_owner);
+                observed_wrapped = true;
+                if writer
+                    .write(&RpcResponse::OpenedTab(sample_tab_meta_wire("tab-agy")))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
+    observed_wrapped
+}
+
+#[tokio::test]
+async fn client_wraps_host_command_env_when_daemon_lacks_host_command_env_capability()
+-> Result<(), Box<dyn Error>> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    use beamshift_contracts::HarnessId;
+    use beamshift_core::terminal::{LaunchSpec, TabOwner};
+
+    use crate::protocol::TabOwnerWire;
+
+    let dir = TempDataDir::new()?;
+    let run_dir = RunDirectory::new(&dir.path());
+    run_dir.create()?;
+    let listener = UnixListener::bind(run_dir.socket_path())?;
+    let agy = HarnessId::parse("agy")?;
+    let expected_owner = TabOwnerWire::HostLogin {
+        harness: agy.clone(),
+    };
+    let server = tokio::spawn(serve_legacy_host_command_daemon(listener, expected_owner));
+
+    let client = DaemonClient::connect_or_spawn(
+        dir.path(),
+        PathBuf::from("/nonexistent-daemon"),
+        sample_toolchain_wire(),
+    )
+    .await?;
+    assert!(client.supports(DaemonCapability::HostCommand));
+    assert!(!client.supports(DaemonCapability::HostCommandEnv));
+
+    let Some(size) = TerminalSize::new(80, 24) else {
+        return Err("invalid test terminal size".into());
+    };
+    let spec = LaunchSpec::HostCommand {
+        owner: TabOwner::HostLogin {
+            harness: agy.clone(),
+        },
+        program: PathBuf::from("nix"),
+        args: vec![
+            String::from("run"),
+            String::from("github:xdevs23/beamshift#harness-agy"),
+            String::from("--"),
+            String::from("login"),
+        ],
+        env: vec![(
+            String::from("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"),
+            String::from("1"),
+        )],
+        workdir: String::from("/home/tester"),
+        label: String::from("Antigravity login"),
+    };
+    let meta = client
+        .open_tab(TabId::new("tab-agy"), spec, size, Vec::new())
+        .await?;
+    assert_eq!(meta.id.as_str(), "tab-agy");
+    assert!(server.await?);
+
+    let non_utf8_spec = LaunchSpec::HostCommand {
+        owner: TabOwner::HostLogin { harness: agy },
+        program: PathBuf::from(OsStr::from_bytes(b"/tmp/bad\xff")),
+        args: vec![String::from("login")],
+        env: vec![(
+            String::from("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"),
+            String::from("1"),
+        )],
+        workdir: String::from("/home/tester"),
+        label: String::from("Antigravity login"),
+    };
+    let err = client
+        .open_tab(TabId::new("tab-agy-bad"), non_utf8_spec, size, Vec::new())
+        .await;
+    assert!(matches!(
+        err,
+        Err(DaemonClientError::UnsupportedCapability(
+            DaemonCapability::HostCommandEnv
+        ))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn client_sends_native_host_command_env_when_daemon_supports_it() -> Result<(), Box<dyn Error>>
+{
+    use beamshift_contracts::HarnessId;
+    use beamshift_core::terminal::{LaunchSpec, TabOwner};
+
+    use crate::protocol::{ClientHello, LaunchSpecWire, RpcRequest};
+
+    let modern_dir = TempDataDir::new()?;
+    let modern_run_dir = RunDirectory::new(&modern_dir.path());
+    modern_run_dir.create()?;
+    let modern_listener = UnixListener::bind(modern_run_dir.socket_path())?;
+    let modern_server = tokio::spawn(async move {
+        let mut observed_native_env = false;
+        for _ in 0..2 {
+            let Ok((stream, _)) = modern_listener.accept().await else {
+                break;
+            };
+            let (read_half, write_half) = stream.into_split();
+            let mut reader = FrameReader::new(read_half);
+            let mut writer = FrameWriter::new(write_half);
+            let Ok(Some(hello)) = reader.read::<ClientHello>().await else {
+                break;
+            };
+            match hello {
+                ClientHello::Rpc(RpcRequest::Ping) => {
+                    let reply = RpcResponse::Pong {
+                        protocol_version: None,
+                        daemon_pid: 94,
+                        capabilities: Some(DaemonCapabilities::current_daemon().to_wire()),
+                        build_hash: None,
+                    };
+                    if writer.write(&reply).await.is_err() {
+                        break;
+                    }
+                }
+                ClientHello::Rpc(RpcRequest::OpenTab { spec, .. }) => {
+                    if let LaunchSpecWire::HostCommand {
+                        program, args, env, ..
+                    } = *spec
+                    {
+                        assert_eq!(program, PathBuf::from("nix"));
+                        assert_eq!(args, vec![String::from("run")]);
+                        assert_eq!(
+                            env,
+                            vec![(
+                                String::from("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"),
+                                String::from("1"),
+                            )]
+                        );
+                        observed_native_env = true;
+                    }
+                    if writer
+                        .write(&RpcResponse::OpenedTab(sample_tab_meta_wire("tab-modern")))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        observed_native_env
+    });
+
+    let modern_client = DaemonClient::connect_or_spawn(
+        modern_dir.path(),
+        PathBuf::from("/nonexistent-daemon"),
+        sample_toolchain_wire(),
+    )
+    .await?;
+    assert!(modern_client.supports(DaemonCapability::HostCommandEnv));
+    let Some(size) = TerminalSize::new(80, 24) else {
+        return Err("invalid test terminal size".into());
+    };
+    let modern_meta = modern_client
+        .open_tab(
+            TabId::new("tab-modern"),
+            LaunchSpec::HostCommand {
+                owner: TabOwner::HostLogin {
+                    harness: HarnessId::parse("agy")?,
+                },
+                program: PathBuf::from("nix"),
+                args: vec![String::from("run")],
+                env: vec![(
+                    String::from("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"),
+                    String::from("1"),
+                )],
+                workdir: String::from("/home/tester"),
+                label: String::from("Antigravity login"),
+            },
+            size,
+            Vec::new(),
+        )
+        .await?;
+    assert_eq!(modern_meta.id.as_str(), "tab-modern");
+    assert!(modern_server.await?);
     Ok(())
 }

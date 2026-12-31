@@ -21,6 +21,7 @@ pub enum DaemonCapability {
     TabHistorySlice,
     GracefulStop,
     HostCommand,
+    HostCommandEnv,
     Unknown(String),
 }
 
@@ -38,6 +39,7 @@ impl DaemonCapability {
             Self::TabHistorySlice => "tab_history_slice",
             Self::GracefulStop => "graceful_stop",
             Self::HostCommand => "host_command",
+            Self::HostCommandEnv => "host_command_env",
             Self::Unknown(name) => name.as_str(),
         }
     }
@@ -54,6 +56,7 @@ impl DaemonCapability {
             "tab_history_slice" => Some(Self::TabHistorySlice),
             "graceful_stop" => Some(Self::GracefulStop),
             "host_command" => Some(Self::HostCommand),
+            "host_command_env" => Some(Self::HostCommandEnv),
             _ => None,
         }
     }
@@ -124,6 +127,7 @@ impl DaemonCapabilities {
                 DaemonCapability::TabHistorySlice,
                 DaemonCapability::GracefulStop,
                 DaemonCapability::HostCommand,
+                DaemonCapability::HostCommandEnv,
             ])
             .collect()
     }

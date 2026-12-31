@@ -155,6 +155,7 @@ pub enum LaunchSpec {
         owner: TabOwner,
         program: PathBuf,
         args: Vec<String>,
+        env: Vec<(String, String)>,
         workdir: String,
         label: String,
     },

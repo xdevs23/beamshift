@@ -488,6 +488,7 @@ impl PtyRuntime {
             LaunchSpec::HostCommand {
                 program,
                 args,
+                env,
                 workdir,
                 label,
                 ..
@@ -498,6 +499,9 @@ impl PtyRuntime {
                 cmd.env_remove("BEAMSHIFT_HEADLESS_ISOLATE_MOUNTS");
                 cmd.env("TERM", "xterm-256color");
                 cmd.env("COLORTERM", "truecolor");
+                for (key, value) in env {
+                    cmd.env(key, value);
+                }
                 Ok((cmd, label.clone()))
             }
         }

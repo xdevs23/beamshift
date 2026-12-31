@@ -61,32 +61,58 @@ fn configured_flake_ref(toolchain: &VmToolchain) -> Option<&str> {
         .filter(|value| !value.is_empty())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostLoginCommand {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+fn format_env_prefix(auth_env: &[(&str, &str)]) -> String {
+    let mut prefix = String::new();
+    for (key, value) in auth_env {
+        prefix.push_str(key);
+        prefix.push('=');
+        prefix.push_str(&shell_quote_arg(value));
+        prefix.push(' ');
+    }
+    prefix
+}
+
 #[must_use]
 pub fn format_nix_login_command(
     spec: HarnessAuthSpec,
     toolchain: &VmToolchain,
     login_args: &[String],
 ) -> String {
+    let env_prefix = format_env_prefix(spec.auth_env);
     let flake_ref = configured_flake_ref(toolchain).unwrap_or(DEFAULT_BEAMSHIFT_FLAKE);
     let installable = format!("{flake_ref}#{}", spec.flake_attr);
     if login_args.is_empty() {
-        format!("nix run {}", shell_quote_arg(&installable))
+        format!("{env_prefix}nix run {}", shell_quote_arg(&installable))
     } else {
         let args = login_args
             .iter()
             .map(|arg| shell_quote_arg(arg))
             .collect::<Vec<_>>()
             .join(" ");
-        format!("nix run {} -- {args}", shell_quote_arg(&installable))
+        format!(
+            "{env_prefix}nix run {} -- {args}",
+            shell_quote_arg(&installable)
+        )
     }
 }
 
 #[must_use]
 pub fn format_nix_login_command_template(spec: HarnessAuthSpec, toolchain: &VmToolchain) -> String {
+    let env_prefix = format_env_prefix(spec.auth_env);
     let flake_ref = configured_flake_ref(toolchain).unwrap_or(DEFAULT_BEAMSHIFT_FLAKE);
     let installable = format!("{flake_ref}#{}", spec.flake_attr);
     if spec.login_args.is_empty() {
-        format!("nix run {} -- <provider>", shell_quote_arg(&installable))
+        format!(
+            "{env_prefix}nix run {} -- <provider>",
+            shell_quote_arg(&installable)
+        )
     } else {
         let args = spec
             .login_args
@@ -95,7 +121,7 @@ pub fn format_nix_login_command_template(spec: HarnessAuthSpec, toolchain: &VmTo
             .collect::<Vec<_>>()
             .join(" ");
         format!(
-            "nix run {} -- {args} <provider>",
+            "{env_prefix}nix run {} -- {args} <provider>",
             shell_quote_arg(&installable)
         )
     }
@@ -146,7 +172,7 @@ pub fn build_host_login_command(
     toolchain: &VmToolchain,
     harness: &HarnessId,
     provider: Option<&str>,
-) -> Result<(PathBuf, Vec<String>), ApiError> {
+) -> Result<HostLoginCommand, ApiError> {
     let Some(spec) = harnesses.auth_spec(harness) else {
         return Err(ApiError::bad_request(
             "harness_auth_unsupported",
@@ -174,6 +200,11 @@ pub fn build_host_login_command(
             ),
         ));
     };
+    let env: Vec<(String, String)> = spec
+        .auth_env
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect();
     if let Some(flake_ref) = configured_flake_ref(toolchain) {
         let mut args = vec![
             String::from("run"),
@@ -183,12 +214,20 @@ pub fn build_host_login_command(
             args.push(String::from("--"));
             args.extend(login_args);
         }
-        return Ok((toolchain.nix_bin.clone(), args));
+        return Ok(HostLoginCommand {
+            program: toolchain.nix_bin.clone(),
+            args,
+            env,
+        });
     }
     if harnesses.is_available_on_host(harness)
         && let Some(program) = harnesses.resolve_program(harness)
     {
-        return Ok((PathBuf::from(program), login_args));
+        return Ok(HostLoginCommand {
+            program: PathBuf::from(program),
+            args: login_args,
+            env,
+        });
     }
     let mut args = vec![
         String::from("run"),
@@ -198,7 +237,11 @@ pub fn build_host_login_command(
         args.push(String::from("--"));
         args.extend(login_args);
     }
-    Ok((toolchain.nix_bin.clone(), args))
+    Ok(HostLoginCommand {
+        program: toolchain.nix_bin.clone(),
+        args,
+        env,
+    })
 }
 
 #[must_use]
@@ -403,6 +446,7 @@ mod tests {
             flake_attr: "harness-cc",
             login_args: &["auth", "login"],
             requires_provider_for_login: false,
+            auth_env: &[],
         };
         let default_tc = VmToolchain::with_default_nix();
         let cmd = format_nix_login_command(
@@ -427,6 +471,7 @@ mod tests {
             flake_attr: "harness-pi",
             login_args: &["auth", "login"],
             requires_provider_for_login: true,
+            auth_env: &[],
         };
         assert_eq!(
             format_nix_login_command_template(pi_spec, &default_tc),
@@ -443,6 +488,41 @@ mod tests {
                 ],
             ),
             format!("nix run {DEFAULT_BEAMSHIFT_FLAKE}#harness-pi -- auth login 'my gw'")
+        );
+
+        let agy_spec = HarnessAuthSpec {
+            flake_attr: "harness-agy",
+            login_args: &["login"],
+            requires_provider_for_login: false,
+            auth_env: &[("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")],
+        };
+        assert_eq!(
+            format_nix_login_command(agy_spec, &default_tc, &[String::from("login")]),
+            format!(
+                "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 nix run {DEFAULT_BEAMSHIFT_FLAKE}#harness-agy -- login"
+            )
+        );
+        assert_eq!(
+            format_nix_login_command_template(agy_spec, &default_tc),
+            format!(
+                "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 nix run {DEFAULT_BEAMSHIFT_FLAKE}#harness-agy -- login <provider>"
+            )
+        );
+
+        let quoted_env_spec = HarnessAuthSpec {
+            flake_attr: "harness-agy",
+            login_args: &["login"],
+            requires_provider_for_login: false,
+            auth_env: &[
+                ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1"),
+                ("CUSTOM_VALUE", "has space"),
+            ],
+        };
+        assert_eq!(
+            format_nix_login_command(quoted_env_spec, &default_tc, &[String::from("login")]),
+            format!(
+                "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 CUSTOM_VALUE='has space' nix run {DEFAULT_BEAMSHIFT_FLAKE}#harness-agy -- login"
+            )
         );
     }
 

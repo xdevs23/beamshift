@@ -3,6 +3,7 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use beamshift_core::terminal::LaunchSpec;
 use beamshift_guest_wire::{
     AGENTD_HOST_FILE_ENV_VAR, CLIPBOARD_HOST_FILE_ENV_VAR, MCP_HOST_FILE_ENV_VAR,
 };
@@ -10,7 +11,8 @@ use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer};
 use tracing::warn;
 
-use super::{DaemonCapabilities, DaemonCapability, HostFileWire};
+use super::{DaemonCapabilities, DaemonCapability, HostFileWire, LaunchSpecWire};
+use crate::client::DaemonClientError;
 
 pub(super) const UNKNOWN_WIRE_VARIANT_SERIALIZE_ERROR: &str =
     "cannot serialize unknown wire variant";
@@ -126,6 +128,44 @@ pub(crate) fn encode_open_tab_host_files(
         Vec::new()
     };
     (wire_host_files, legacy)
+}
+
+pub(crate) fn encode_open_tab_launch_spec(
+    spec: LaunchSpec,
+    capabilities: &DaemonCapabilities,
+) -> Result<LaunchSpecWire, DaemonClientError> {
+    match spec {
+        LaunchSpec::HostCommand {
+            owner,
+            program,
+            args,
+            env,
+            workdir,
+            label,
+        } if !env.is_empty() && !capabilities.supports(&DaemonCapability::HostCommandEnv) => {
+            let Some(orig_program) = program.to_str() else {
+                return Err(DaemonClientError::UnsupportedCapability(
+                    DaemonCapability::HostCommandEnv,
+                ));
+            };
+            let mut wrapped_args = Vec::with_capacity(env.len() + args.len() + 2);
+            wrapped_args.push(String::from("--"));
+            for (key, value) in env {
+                wrapped_args.push(format!("{key}={value}"));
+            }
+            wrapped_args.push(orig_program.to_owned());
+            wrapped_args.extend(args);
+            Ok(LaunchSpecWire::HostCommand {
+                owner: owner.into(),
+                program: PathBuf::from("env"),
+                args: wrapped_args,
+                env: Vec::new(),
+                workdir,
+                label,
+            })
+        }
+        other => Ok(other.into()),
+    }
 }
 
 #[must_use]

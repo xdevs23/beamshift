@@ -82,7 +82,7 @@ pub async fn start_host_login(
     ensure_harness_consent_allowed(&context, &harness).await?;
 
     let provider = validate_login_provider(payload.provider.as_deref())?;
-    let (program, args) = build_host_login_command(
+    let command = build_host_login_command(
         &context.harnesses,
         context.manager_vms.toolchain(),
         &harness,
@@ -100,8 +100,9 @@ pub async fn start_host_login(
     };
     let spec = LaunchSpec::HostCommand {
         owner: TabOwner::HostLogin { harness },
-        program,
-        args,
+        program: command.program,
+        args: command.args,
+        env: command.env,
         workdir,
         label,
     };
@@ -444,6 +445,7 @@ mod tests {
                 flake_attr: "harness-cc",
                 login_args: &["auth", "login"],
                 requires_provider_for_login: false,
+                auth_env: &[],
             },
             status: Arc::new(StdMutex::new(cc_status)),
             checks: Arc::clone(&cc_checks),
@@ -455,6 +457,7 @@ mod tests {
                 flake_attr: "harness-pi",
                 login_args: &["auth", "login"],
                 requires_provider_for_login: true,
+                auth_env: &[],
             },
             status: Arc::new(StdMutex::new(pi_status)),
             checks: Arc::clone(&pi_checks),
@@ -591,6 +594,23 @@ mod tests {
             .await
         }
 
+        async fn with_policy(
+            prefix: &str,
+            policy: Arc<HarnessPolicy>,
+        ) -> Result<Self, Box<dyn Error>> {
+            let dir = TempDir::new(prefix)?;
+            let project_dir = dir.path.join("project");
+            fs::create_dir_all(&project_dir)?;
+            let bundle = StubHarnessesBundle {
+                policy,
+                fake_cc_bin: dir.path.join("fake-claude"),
+                cc_checks: Arc::new(AtomicUsize::new(0)),
+                pi_checks: Arc::new(AtomicUsize::new(0)),
+                cc_invocations: Arc::new(StdMutex::new(Vec::new())),
+            };
+            Self::from_bundle(dir, project_dir, bundle).await
+        }
+
         async fn with_options(
             prefix: &str,
             nonfree: bool,
@@ -603,6 +623,14 @@ mod tests {
             fs::create_dir_all(&project_dir)?;
             let bundle =
                 build_stub_harnesses(&dir.path, nonfree, cc_status, pi_status, install_cc_binary)?;
+            Self::from_bundle(dir, project_dir, bundle).await
+        }
+
+        async fn from_bundle(
+            dir: TempDir,
+            project_dir: PathBuf,
+            bundle: StubHarnessesBundle,
+        ) -> Result<Self, Box<dyn Error>> {
             let store = Arc::new(SqliteStore::open(&dir.path)?);
             let shutdown = CancellationToken::new();
             let opened_specs = Arc::new(StdMutex::new(Vec::<LaunchSpecWire>::new()));
@@ -1179,6 +1207,7 @@ mod tests {
                 owner,
                 program,
                 args,
+                env,
                 ..
             } => {
                 assert_eq!(*owner, TabOwnerWire::HostLogin { harness: cc });
@@ -1193,9 +1222,84 @@ mod tests {
                         String::from("login"),
                     ]
                 );
+                assert!(env.is_empty());
             }
             other => return Err(format!("expected HostCommand, got {other:?}").into()),
         }
+        fixture.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn host_login_route_sets_force_file_token_storage_env_for_agy()
+    -> Result<(), Box<dyn Error>> {
+        let layer = Arc::new(beamshift_harnesses::load_harness_layer(
+            HarnessManifest::default(),
+        )?);
+        let fixture = AuthTestFixture::with_policy(
+            "beamshift-auth-login-agy",
+            Arc::new(HarnessPolicy::new(layer)),
+        )
+        .await?;
+        let owner = owner_session(&fixture.context.store)?;
+        let agy = HarnessId::parse("agy")?;
+        drop(
+            fixture
+                .context
+                .harnesses
+                .set_consent(&fixture.context.store, &agy, true)?,
+        );
+
+        let (status, Json(opened)) = start_host_login(
+            owner,
+            State(Arc::clone(&fixture.context)),
+            AxumPath(String::from("agy")),
+            Json(StartHarnessLoginRequest {
+                provider: None,
+                cols: 100,
+                rows: 30,
+            }),
+        )
+        .await
+        .map_err(|err| format!("{}: {}", err.error_code(), err.message()))?;
+        assert_eq!(status, StatusCode::CREATED);
+        assert!(!opened.id.is_empty());
+
+        let specs = fixture
+            .opened_specs
+            .lock()
+            .map_or_else(|_| Vec::new(), |guard| guard.clone());
+        assert_eq!(specs.len(), 1);
+        match &specs[0] {
+            LaunchSpecWire::HostCommand {
+                owner,
+                program,
+                args,
+                env,
+                ..
+            } => {
+                assert_eq!(*owner, TabOwnerWire::HostLogin { harness: agy });
+                assert_eq!(program, Path::new("nix"));
+                assert_eq!(
+                    args,
+                    &vec![
+                        String::from("run"),
+                        String::from("github:test/beamshift#harness-agy"),
+                        String::from("--"),
+                        String::from("login"),
+                    ]
+                );
+                assert_eq!(
+                    env,
+                    &vec![(
+                        String::from("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"),
+                        String::from("1"),
+                    )]
+                );
+            }
+            other => return Err(format!("expected HostCommand, got {other:?}").into()),
+        }
+
         fixture.shutdown().await;
         Ok(())
     }

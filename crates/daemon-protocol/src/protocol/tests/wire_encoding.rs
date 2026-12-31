@@ -491,16 +491,60 @@ fn host_command_launch_spec_and_host_login_owner_roundtrip() -> Result<(), Box<d
             String::from("login"),
             String::from("my gw"),
         ],
+        env: Vec::new(),
         workdir: String::from("/home/tester"),
         label: String::from("Pi login (my gw)"),
     };
 
     let wire: LaunchSpecWire = spec.clone().into();
     let encoded = serde_json::to_string(&wire)?;
+    assert!(!encoded.contains("\"env\""));
     let decoded_wire: LaunchSpecWire = serde_json::from_str(&encoded)?;
     assert_eq!(decoded_wire, wire);
     let roundtripped: LaunchSpec = decoded_wire.into();
     assert_eq!(roundtripped, spec);
+
+    let legacy_without_env: LaunchSpecWire = serde_json::from_str(
+        r#"{"HostCommand":{"owner":{"HostLogin":{"harness":"agy"}},"program":"nix","args":["run"],"workdir":"/home/tester","label":"Antigravity login"}}"#,
+    )?;
+    assert_eq!(
+        legacy_without_env,
+        LaunchSpecWire::HostCommand {
+            owner: TabOwnerWire::HostLogin {
+                harness: HarnessId::parse("agy")?,
+            },
+            program: PathBuf::from("nix"),
+            args: vec![String::from("run")],
+            env: Vec::new(),
+            workdir: String::from("/home/tester"),
+            label: String::from("Antigravity login"),
+        }
+    );
+
+    let spec_with_env = LaunchSpec::HostCommand {
+        owner: TabOwner::HostLogin {
+            harness: HarnessId::parse("agy")?,
+        },
+        program: PathBuf::from("nix"),
+        args: vec![
+            String::from("run"),
+            String::from("github:xdevs23/beamshift#harness-agy"),
+            String::from("--"),
+            String::from("login"),
+        ],
+        env: vec![(
+            String::from("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"),
+            String::from("1"),
+        )],
+        workdir: String::from("/home/tester"),
+        label: String::from("Antigravity login"),
+    };
+    let wire_with_env: LaunchSpecWire = spec_with_env.clone().into();
+    let encoded_with_env = serde_json::to_string(&wire_with_env)?;
+    let decoded_with_env: LaunchSpecWire = serde_json::from_str(&encoded_with_env)?;
+    assert_eq!(decoded_with_env, wire_with_env);
+    let roundtripped_with_env: LaunchSpec = decoded_with_env.into();
+    assert_eq!(roundtripped_with_env, spec_with_env);
 
     let owner_wire: TabOwnerWire = TabOwner::HostLogin { harness }.into();
     let owner_json = serde_json::to_string(&owner_wire)?;

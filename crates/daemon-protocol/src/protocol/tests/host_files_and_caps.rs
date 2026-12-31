@@ -73,12 +73,20 @@ fn capability_round_trip_and_handshake_semantics() -> Result<(), Box<dyn Error>>
     let current = DaemonCapabilities::current_daemon();
     assert!(current.supports(&DaemonCapability::GenericHostFiles));
     assert!(current.supports(&DaemonCapability::TabHistorySlice));
+    assert!(current.supports(&DaemonCapability::HostCommandEnv));
     assert!(!DaemonCapabilities::legacy_baseline().supports(&DaemonCapability::TabHistorySlice));
+    assert!(!DaemonCapabilities::legacy_baseline().supports(&DaemonCapability::HostCommandEnv));
     let tab_history_json = serde_json::to_string(&DaemonCapability::TabHistorySlice)?;
     assert_eq!(tab_history_json, r#""tab_history_slice""#);
     assert_eq!(
         serde_json::from_str::<DaemonCapability>(&tab_history_json)?,
         DaemonCapability::TabHistorySlice
+    );
+    let host_cmd_env_json = serde_json::to_string(&DaemonCapability::HostCommandEnv)?;
+    assert_eq!(host_cmd_env_json, r#""host_command_env""#);
+    assert_eq!(
+        serde_json::from_str::<DaemonCapability>(&host_cmd_env_json)?,
+        DaemonCapability::HostCommandEnv
     );
     let wire_json = serde_json::to_string(&current.to_wire())?;
     let round_tripped: Vec<DaemonCapability> = serde_json::from_str(&wire_json)?;

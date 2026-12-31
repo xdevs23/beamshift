@@ -438,8 +438,14 @@ async fn open_tab_spawns_host_command_and_reports_exit_status()
             program: PathBuf::from("/bin/sh"),
             args: vec![
                 String::from("-c"),
-                String::from("printf 'host-login-ready\\n'; exit 0"),
+                String::from(
+                    "if [ \"${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-}\" = \"1\" ]; then printf 'host-login-ready\\n'; exit 0; fi; exit 7",
+                ),
             ],
+            env: vec![(
+                String::from("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"),
+                String::from("1"),
+            )],
             workdir: std::env::temp_dir().to_string_lossy().into_owned(),
             label: String::from("Claude Code login"),
         },

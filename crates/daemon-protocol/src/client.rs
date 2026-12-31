@@ -29,7 +29,7 @@ use crate::frame::{FrameError, FrameReader, FrameWriter};
 use crate::protocol::{
     ClientHello, DaemonCapabilities, DaemonCapability, HostFileWire, INPUT_CHUNK_BYTES,
     LEGACY_WIRE_COMPAT_VERSION, RpcRequest, RpcResponse, SubscribeTabInit, VmToolchainWire,
-    encode_open_tab_host_files,
+    encode_open_tab_host_files, encode_open_tab_launch_spec,
 };
 use crate::run_dir::RunDirectory;
 
@@ -186,9 +186,10 @@ impl DaemonClient {
         }
         let capabilities = self.capabilities();
         let (wire_host_files, legacy) = encode_open_tab_host_files(host_files, &capabilities);
+        let wire_spec = encode_open_tab_launch_spec(spec, &capabilities)?;
         let request = RpcRequest::OpenTab {
             tab_id: tab_id.into_inner(),
-            spec: Box::new(spec.into()),
+            spec: Box::new(wire_spec),
             cols: size.cols(),
             rows: size.rows(),
             host_files: wire_host_files,

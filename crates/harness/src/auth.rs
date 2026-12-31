@@ -48,6 +48,7 @@ pub struct HarnessAuthSpec {
     pub flake_attr: &'static str,
     pub login_args: &'static [&'static str],
     pub requires_provider_for_login: bool,
+    pub auth_env: &'static [(&'static str, &'static str)],
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -116,7 +117,16 @@ pub async fn run_auth_check_command(
     prefix_args: &[OsString],
     check_args: &[&str],
 ) -> Result<AuthCommandOutput, io::Error> {
-    run_auth_check_command_with_env(program, prefix_args, check_args, |key| {
+    run_auth_check_command_with_overrides(program, prefix_args, check_args, &[]).await
+}
+
+pub async fn run_auth_check_command_with_overrides(
+    program: &OsStr,
+    prefix_args: &[OsString],
+    check_args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> Result<AuthCommandOutput, io::Error> {
+    run_auth_check_command_with_env(program, prefix_args, check_args, extra_env, |key| {
         std::env::var_os(key)
     })
     .await
@@ -126,6 +136,7 @@ async fn run_auth_check_command_with_env<F>(
     program: &OsStr,
     prefix_args: &[OsString],
     check_args: &[&str],
+    extra_env: &[(&str, &str)],
     mut lookup_env: F,
 ) -> Result<AuthCommandOutput, io::Error>
 where
@@ -135,6 +146,7 @@ where
     let output = loop {
         let mut command = Command::new(program);
         match apply_sanitized_auth_env(&mut command, &mut lookup_env)
+            .envs(extra_env.iter().copied())
             .args(prefix_args)
             .args(check_args)
             .stdin(Stdio::null())
@@ -176,7 +188,7 @@ mod tests {
 
     use super::{
         apply_sanitized_auth_env, owned_login_args, run_auth_check_command,
-        run_auth_check_command_with_env,
+        run_auth_check_command_with_env, run_auth_check_command_with_overrides,
     };
 
     struct TempDirGuard {
@@ -254,7 +266,7 @@ mod tests {
             OsString::from("sk-openai-leaked"),
         ));
 
-        let output = run_auth_check_command_with_env(script.as_os_str(), &[], &[], |key| {
+        let output = run_auth_check_command_with_env(script.as_os_str(), &[], &[], &[], |key| {
             simulated_parent.get(key).cloned()
         })
         .await?;
@@ -277,6 +289,53 @@ mod tests {
             String::from_utf8_lossy(&direct.stdout).trim(),
             "home=/tmp/auth-home|anthropic=|claude_oauth=|openai="
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn run_auth_check_command_with_overrides_applies_extra_env_after_sanitization()
+    -> Result<(), io::Error> {
+        let dir = TempDirGuard::new("beamshift-auth-env-override")?;
+        let script = dir.path.join("override.sh");
+        fs::write(
+            &script,
+            b"#!/bin/sh\nprintf 'home=%s|anthropic=%s|force_file=%s\\n' \"${HOME:-}\" \"${ANTHROPIC_API_KEY:-}\" \"${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-}\"\n",
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+
+        let mut simulated_parent = HashMap::<OsString, OsString>::new();
+        drop(simulated_parent.insert(OsString::from("HOME"), OsString::from("/tmp/auth-home")));
+        if let Some(path) = std::env::var_os("PATH") {
+            drop(simulated_parent.insert(OsString::from("PATH"), path));
+        }
+        drop(simulated_parent.insert(
+            OsString::from("ANTHROPIC_API_KEY"),
+            OsString::from("sk-ant-leaked"),
+        ));
+
+        let output = run_auth_check_command_with_env(
+            script.as_os_str(),
+            &[],
+            &[],
+            &[("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")],
+            |key| simulated_parent.get(key).cloned(),
+        )
+        .await?;
+        assert!(output.status.success());
+        assert_eq!(
+            output.stdout.trim(),
+            "home=/tmp/auth-home|anthropic=|force_file=1"
+        );
+
+        let direct = run_auth_check_command_with_overrides(
+            script.as_os_str(),
+            &[],
+            &[],
+            &[("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")],
+        )
+        .await?;
+        assert!(direct.status.success());
+        assert!(direct.stdout.trim().ends_with("|force_file=1"));
         Ok(())
     }
 

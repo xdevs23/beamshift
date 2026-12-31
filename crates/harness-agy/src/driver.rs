@@ -32,7 +32,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::auth::{AGY_AUTH_SPEC, check_agy_auth};
+use crate::auth::{AGY_AUTH_ENV, AGY_AUTH_SPEC, check_agy_auth};
 #[cfg(feature = "terminal-session-import")]
 use crate::terminal_sessions::AGY_TERMINAL_SESSION_STORE;
 use crate::transcript_search::{
@@ -1618,7 +1618,7 @@ fn spawn_agy(
     if skip_permissions {
         args.push("--dangerously-skip-permissions");
     }
-    let configured = command.args(args);
+    let configured = command.args(args).envs(AGY_AUTH_ENV.iter().copied());
     let configured = match cwd {
         Some(dir) => configured.current_dir(dir),
         None => configured,
@@ -10497,6 +10497,40 @@ done
 
         handle.close().await?;
         fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discover_agy_sets_force_file_token_storage_env()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir =
+            std::env::temp_dir().join(format!("beamshift-agy-discover-env-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let script = dir.join("fake-agy.sh");
+        write_executable_test_script(
+            &script,
+            r#"#!/bin/sh
+if [ "${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-}" != "1" ]; then
+    exit 42
+fi
+while IFS= read -r line; do
+    case "$line" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":1,"result":{"agentInfo":{"version":"1.5.26"},"agentCapabilities":{}}}\n'
+            ;;
+        *'"method":"session/new"'*)
+            printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-1","configOptions":[{"id":"model","currentValue":"gemini-2.5-pro","options":[{"value":"gemini-2.5-pro","name":"Gemini 2.5 Pro"}]}]}}\n'
+            ;;
+    esac
+done
+"#,
+        )?;
+
+        let result = super::discover_agy(script.into_os_string()).await;
+        drop(fs::remove_dir_all(&dir));
+        let discovery = result?;
+        assert_eq!(discovery.models.len(), 1);
+        assert_eq!(discovery.models[0].id, "gemini-2.5-pro");
         Ok(())
     }
 }

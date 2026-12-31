@@ -11,6 +11,7 @@ pub(crate) const CODEX_AUTH_SPEC: HarnessAuthSpec = HarnessAuthSpec {
     flake_attr: "harness-codex",
     login_args: &["login"],
     requires_provider_for_login: false,
+    auth_env: &[],
 };
 
 fn is_codex_not_logged_in(output: &AuthCommandOutput) -> bool {

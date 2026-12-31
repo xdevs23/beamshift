@@ -5,51 +5,13 @@ use std::io::Read;
 
 use beamshift_confined_fs::ConfinedDir;
 use regex::{Regex, RegexBuilder};
+use tracing::warn;
 
-use super::error::FsToolError;
+use super::confined::{WalkBudget, WalkStats};
+use super::glob::{REGEX_DFA_SIZE_LIMIT, REGEX_SIZE_LIMIT, glob_to_regex_body};
 
-pub(super) const REGEX_SIZE_LIMIT: usize = 1024 * 1024;
-pub(super) const REGEX_DFA_SIZE_LIMIT: usize = 1024 * 1024;
-const GITIGNORE_REGEX_SIZE_LIMIT: usize = 256 * 1024;
 const MAX_GITIGNORE_FILE_BYTES: u64 = 64 * 1024;
 const MAX_GITIGNORE_RULES_PER_FILE: usize = 2_048;
-
-pub(super) fn compile_glob_regex(
-    pattern: &str,
-    match_basename_if_no_slash: bool,
-) -> Result<Regex, FsToolError> {
-    let body = glob_to_regex_body(pattern, true);
-    let expr = if match_basename_if_no_slash && !pattern.contains('/') {
-        format!("^(?:.+/)?{body}$")
-    } else {
-        format!("^{body}$")
-    };
-    RegexBuilder::new(&expr)
-        .size_limit(REGEX_SIZE_LIMIT)
-        .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
-        .build()
-        .map_err(|_| FsToolError::InvalidGlob {
-            reason: "glob pattern could not be compiled within safety bounds.",
-        })
-}
-
-pub(super) fn compile_search_regex(
-    pattern: &str,
-    is_regex: bool,
-    case_insensitive: bool,
-) -> Result<Regex, FsToolError> {
-    let expr = if is_regex {
-        pattern.to_owned()
-    } else {
-        regex::escape(pattern)
-    };
-    RegexBuilder::new(&expr)
-        .case_insensitive(case_insensitive)
-        .size_limit(REGEX_SIZE_LIMIT)
-        .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
-        .build()
-        .map_err(|source| FsToolError::InvalidRegex { source })
-}
 
 struct GitignoreRule {
     regex: Regex,
@@ -68,14 +30,26 @@ pub(super) struct GitignoreStack {
 }
 
 impl GitignoreStack {
-    pub(super) fn push_ancestor_dir(&mut self, dir: &ConfinedDir, base_rel: &str) {
-        if let Some(layer) = load_gitignore_layer(dir, base_rel) {
+    pub(super) fn push_ancestor_dir(
+        &mut self,
+        dir: &ConfinedDir,
+        base_rel: &str,
+        budget: &mut WalkBudget,
+        stats: &mut WalkStats,
+    ) {
+        if let Some(layer) = load_gitignore_layer(dir, base_rel, budget, stats) {
             self.layers.push(layer);
         }
     }
 
-    pub(super) fn push_dir(&mut self, dir: &ConfinedDir, base_rel: &str) -> bool {
-        if let Some(layer) = load_gitignore_layer(dir, base_rel) {
+    pub(super) fn push_dir(
+        &mut self,
+        dir: &ConfinedDir,
+        base_rel: &str,
+        budget: &mut WalkBudget,
+        stats: &mut WalkStats,
+    ) -> bool {
+        if let Some(layer) = load_gitignore_layer(dir, base_rel, budget, stats) {
             self.layers.push(layer);
             true
         } else {
@@ -112,21 +86,58 @@ impl GitignoreStack {
     }
 }
 
-fn load_gitignore_layer(dir: &ConfinedDir, base_rel: &str) -> Option<GitignoreLayer> {
-    let file = dir
-        .open_regular_file_nofollow(OsStr::new(".gitignore"))
-        .ok()??;
+enum ParsedGitignoreLine {
+    Skip,
+    Invalid,
+    Rule(GitignoreRule),
+}
+
+fn load_gitignore_layer(
+    dir: &ConfinedDir,
+    base_rel: &str,
+    budget: &mut WalkBudget,
+    stats: &mut WalkStats,
+) -> Option<GitignoreLayer> {
+    if !budget.check_deadline() {
+        return None;
+    }
+    let file = match dir.open_regular_file_nofollow(OsStr::new(".gitignore")) {
+        Ok(Some(file)) => file,
+        Ok(None) => return None,
+        Err(err) => {
+            warn!(base_rel, error = %err, "failed to open .gitignore");
+            stats.record_gitignore_warning();
+            return None;
+        }
+    };
     let mut bytes = Vec::new();
     let read_limit = MAX_GITIGNORE_FILE_BYTES.saturating_add(1);
-    let read_bytes = file.take(read_limit).read_to_end(&mut bytes).ok()?;
+    let read_bytes = match file.take(read_limit).read_to_end(&mut bytes) {
+        Ok(count) => count,
+        Err(err) => {
+            warn!(base_rel, error = %err, "failed to read .gitignore");
+            stats.record_gitignore_warning();
+            return None;
+        }
+    };
     if read_bytes == 0 {
         return None;
     }
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_GITIGNORE_FILE_BYTES {
+        warn!(
+            base_rel,
+            limit_bytes = MAX_GITIGNORE_FILE_BYTES,
+            ".gitignore exceeded size limit; truncating at last complete line"
+        );
+        stats.record_gitignore_warning();
         bytes.truncate(usize::try_from(MAX_GITIGNORE_FILE_BYTES).unwrap_or(usize::MAX));
+        if let Some(last_nl) = bytes.iter().rposition(|&b| b == b'\n') {
+            bytes.truncate(last_nl);
+        } else {
+            bytes.clear();
+        }
     }
-    let text = std::str::from_utf8(&bytes).ok()?;
-    let rules = parse_gitignore_rules(text);
+    let rules = parse_gitignore_rules(&bytes, base_rel, budget, stats);
     if rules.is_empty() {
         return None;
     }
@@ -136,24 +147,43 @@ fn load_gitignore_layer(dir: &ConfinedDir, base_rel: &str) -> Option<GitignoreLa
     })
 }
 
-fn parse_gitignore_rules(content: &str) -> Vec<GitignoreRule> {
+fn parse_gitignore_rules(
+    content: &[u8],
+    base_rel: &str,
+    budget: &mut WalkBudget,
+    stats: &mut WalkStats,
+) -> Vec<GitignoreRule> {
     let mut rules = Vec::new();
-    for raw_line in content.lines() {
-        if rules.len() >= MAX_GITIGNORE_RULES_PER_FILE {
+    for (line_idx, raw_line_bytes) in content.split(|&b| b == b'\n').enumerate() {
+        if line_idx.is_multiple_of(64) && !budget.check_deadline() {
             break;
         }
-        if let Some(rule) = parse_gitignore_line(raw_line) {
-            rules.push(rule);
+        let line = String::from_utf8_lossy(raw_line_bytes);
+        match parse_gitignore_line(&line, base_rel) {
+            ParsedGitignoreLine::Skip => {}
+            ParsedGitignoreLine::Invalid => stats.record_gitignore_warning(),
+            ParsedGitignoreLine::Rule(rule) => {
+                if rules.len() >= MAX_GITIGNORE_RULES_PER_FILE {
+                    warn!(
+                        base_rel,
+                        limit_rules = MAX_GITIGNORE_RULES_PER_FILE,
+                        ".gitignore exceeded rule limit; ignoring remaining rules"
+                    );
+                    stats.record_gitignore_warning();
+                    break;
+                }
+                rules.push(rule);
+            }
         }
     }
     rules
 }
 
-fn parse_gitignore_line(raw_line: &str) -> Option<GitignoreRule> {
+fn parse_gitignore_line(raw_line: &str, base_rel: &str) -> ParsedGitignoreLine {
     let without_cr = raw_line.strip_suffix('\r').unwrap_or(raw_line);
     let trimmed = trim_unescaped_trailing_spaces(without_cr);
     if trimmed.is_empty() || trimmed.starts_with('#') {
-        return None;
+        return ParsedGitignoreLine::Skip;
     }
     let (negated, after_bang) = if let Some(rest) = trimmed.strip_prefix('!') {
         (true, rest)
@@ -161,32 +191,41 @@ fn parse_gitignore_line(raw_line: &str) -> Option<GitignoreRule> {
         (false, trimmed)
     };
     if after_bang.is_empty() {
-        return None;
+        return ParsedGitignoreLine::Skip;
     }
     let dir_only = after_bang.ends_with('/');
     let without_trailing_slash = after_bang.trim_end_matches('/');
     if without_trailing_slash.is_empty() {
-        return None;
+        return ParsedGitignoreLine::Skip;
     }
     let anchored = without_trailing_slash.contains('/');
     let pattern = without_trailing_slash
         .strip_prefix('/')
         .unwrap_or(without_trailing_slash);
     if pattern.is_empty() {
-        return None;
+        return ParsedGitignoreLine::Skip;
     }
-    let body = glob_to_regex_body(pattern, false);
+    let Ok(body) = glob_to_regex_body(pattern, false) else {
+        warn!(base_rel, "skipped invalid .gitignore pattern");
+        return ParsedGitignoreLine::Invalid;
+    };
     let expr = if anchored {
         format!("^{body}$")
     } else {
         format!("^(?:.+/)?{body}$")
     };
-    let regex = RegexBuilder::new(&expr)
-        .size_limit(GITIGNORE_REGEX_SIZE_LIMIT)
-        .dfa_size_limit(GITIGNORE_REGEX_SIZE_LIMIT)
+    let Ok(regex) = RegexBuilder::new(&expr)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
         .build()
-        .ok()?;
-    Some(GitignoreRule {
+    else {
+        warn!(
+            base_rel,
+            "skipped .gitignore pattern exceeding regex bounds"
+        );
+        return ParsedGitignoreLine::Invalid;
+    };
+    ParsedGitignoreLine::Rule(GitignoreRule {
         regex,
         negated,
         dir_only,
@@ -209,146 +248,4 @@ fn trim_unescaped_trailing_spaces(line: &str) -> &str {
         end -= 1;
     }
     &line[..end]
-}
-
-fn glob_to_regex_body(pattern: &str, allow_braces: bool) -> String {
-    let chars: Vec<char> = pattern.chars().collect();
-    let mut out = String::with_capacity(pattern.len().saturating_mul(2));
-    let mut idx = 0_usize;
-    while idx < chars.len() {
-        match chars[idx] {
-            '\\' => {
-                idx += 1;
-                if idx < chars.len() {
-                    push_regex_escaped(&mut out, chars[idx]);
-                    idx += 1;
-                } else {
-                    out.push_str(r"\\");
-                }
-            }
-            '*' => {
-                if idx + 1 < chars.len() && chars[idx + 1] == '*' {
-                    idx += 2;
-                    if idx < chars.len() && chars[idx] == '/' {
-                        out.push_str("(?:.+/)?");
-                        idx += 1;
-                    } else {
-                        out.push_str(".*");
-                    }
-                } else {
-                    out.push_str("[^/]*");
-                    idx += 1;
-                }
-            }
-            '?' => {
-                out.push_str("[^/]");
-                idx += 1;
-            }
-            '[' => {
-                if let Some((class_expr, next_idx)) = parse_char_class(&chars, idx) {
-                    out.push_str(&class_expr);
-                    idx = next_idx;
-                } else {
-                    out.push_str(r"\[");
-                    idx += 1;
-                }
-            }
-            '{' if allow_braces => {
-                if let Some((brace_expr, next_idx)) = parse_brace_group(&chars, idx) {
-                    out.push_str(&brace_expr);
-                    idx = next_idx;
-                } else {
-                    out.push_str(r"\{");
-                    idx += 1;
-                }
-            }
-            ch => {
-                push_regex_escaped(&mut out, ch);
-                idx += 1;
-            }
-        }
-    }
-    out
-}
-
-fn parse_char_class(chars: &[char], start: usize) -> Option<(String, usize)> {
-    let mut idx = start + 1;
-    if idx >= chars.len() {
-        return None;
-    }
-    let negated = chars[idx] == '!' || chars[idx] == '^';
-    if negated {
-        idx += 1;
-    }
-    let content_start = idx;
-    while idx < chars.len() {
-        if chars[idx] == ']' && idx > content_start {
-            let mut expr = String::from("[");
-            if negated {
-                expr.push('^');
-                expr.push('/');
-            }
-            for &ch in &chars[content_start..idx] {
-                if ch == '\\' || ch == '[' {
-                    expr.push('\\');
-                }
-                if ch != '/' {
-                    expr.push(ch);
-                }
-            }
-            expr.push(']');
-            return Some((expr, idx + 1));
-        }
-        idx += 1;
-    }
-    None
-}
-
-fn parse_brace_group(chars: &[char], start: usize) -> Option<(String, usize)> {
-    let mut idx = start + 1;
-    let mut alternatives = Vec::new();
-    let mut current = String::new();
-    let mut found_close = false;
-    while idx < chars.len() {
-        match chars[idx] {
-            '}' => {
-                alternatives.push(current);
-                found_close = true;
-                idx += 1;
-                break;
-            }
-            ',' => {
-                alternatives.push(current);
-                current = String::new();
-                idx += 1;
-            }
-            '{' => return None,
-            ch => {
-                current.push(ch);
-                idx += 1;
-            }
-        }
-    }
-    if !found_close || alternatives.len() < 2 {
-        return None;
-    }
-    let mut expr = String::from("(?:");
-    for (pos, alt) in alternatives.iter().enumerate() {
-        if pos > 0 {
-            expr.push('|');
-        }
-        expr.push_str(&glob_to_regex_body(alt, false));
-    }
-    expr.push(')');
-    Some((expr, idx))
-}
-
-fn push_regex_escaped(out: &mut String, ch: char) {
-    if matches!(
-        ch,
-        '.' | '+' | '(' | ')' | '|' | '^' | '$' | '{' | '}' | '[' | ']' | '\\'
-    ) {
-        out.push('\\');
-    }
-    out.push(ch);
 }

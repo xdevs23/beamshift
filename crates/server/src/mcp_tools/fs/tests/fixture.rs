@@ -198,6 +198,20 @@ pub(super) struct FsDirEntryRes {
     pub(super) size_bytes: Option<u64>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct FsWalkOutcomeRes {
+    #[serde(default)]
+    pub(super) timed_out: bool,
+    #[serde(default)]
+    pub(super) hit_visit_cap: bool,
+    #[serde(default)]
+    pub(super) skipped_unreadable: usize,
+    #[serde(default)]
+    pub(super) skipped_non_utf8: usize,
+    #[serde(default)]
+    pub(super) gitignore_warnings: usize,
+}
+
 #[derive(Debug, Deserialize)]
 pub(super) struct FsListDirRes {
     #[serde(default)]
@@ -207,6 +221,8 @@ pub(super) struct FsListDirRes {
     pub(super) offset: usize,
     pub(super) truncated: bool,
     pub(super) next_offset: Option<usize>,
+    #[serde(flatten)]
+    pub(super) outcome: FsWalkOutcomeRes,
 }
 
 #[derive(Debug, Deserialize)]
@@ -216,7 +232,11 @@ pub(super) struct FsGlobRes {
     pub(super) scope_path: String,
     pub(super) pattern: String,
     pub(super) matches: Vec<String>,
+    pub(super) offset: usize,
     pub(super) truncated: bool,
+    pub(super) next_offset: Option<usize>,
+    #[serde(flatten)]
+    pub(super) outcome: FsWalkOutcomeRes,
 }
 
 #[derive(Debug, Deserialize)]
@@ -234,10 +254,14 @@ pub(super) struct FsGrepRes {
     pub(super) pattern: String,
     pub(super) regex: bool,
     pub(super) matches: Vec<FsGrepMatchRes>,
+    pub(super) offset: usize,
     pub(super) files_searched: usize,
     #[serde(default)]
     pub(super) skipped_binary_files: usize,
     #[serde(default)]
     pub(super) skipped_large_files: usize,
     pub(super) truncated: bool,
+    pub(super) next_offset: Option<usize>,
+    #[serde(flatten)]
+    pub(super) outcome: FsWalkOutcomeRes,
 }

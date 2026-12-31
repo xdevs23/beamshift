@@ -153,6 +153,17 @@ async fn fs_tools_enforce_argument_regex_output_and_depth_bounds() -> Result<(),
         .await?;
     assert!(glob_deep.matches.contains(&String::from("top.txt")));
     assert!(!glob_deep.matches.iter().any(|p| p.ends_with("leaf.txt")));
+    assert!(glob_deep.truncated);
+
+    let grep_deep: FsGrepRes = fx
+        .call_ok(
+            &reviewer,
+            BoardTool::FsGrep,
+            json!({ "pattern": "too deep" }),
+        )
+        .await?;
+    assert!(grep_deep.matches.is_empty());
+    assert!(grep_deep.truncated);
 
     let long_line: FsGrepRes = fx
         .call_ok(&reviewer, BoardTool::FsGrep, json!({ "pattern": "xxx" }))

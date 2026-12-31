@@ -4,6 +4,7 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 
+use beamshift_confined_fs::ConfinedPathError;
 use beamshift_core::subagent::{SubagentValidationError, normalize_workspace_subdir};
 use beamshift_store::StoreError;
 use tokio::task;
@@ -23,23 +24,55 @@ pub(in crate::mcp_tools) enum FsToolError {
     SubagentNotFound,
     InvalidWorkspaceSubdir(SubagentValidationError),
     WorkspaceUnavailable(Box<ClaimPathError>),
-    WorkspaceRootUnavailable,
-    InvalidPath { raw: String, reason: &'static str },
-    ForbiddenPath { path: String },
-    PathNotFound { path: String },
-    NotADirectory { path: String },
-    SymlinkRejected { path: String },
-    UnsupportedFileType { path: String },
-    InvalidPattern { reason: &'static str },
-    InvalidRegex { source: regex::Error },
-    InvalidGlob { reason: &'static str },
+    WorkspaceRootUnavailable {
+        source: Box<ConfinedPathError>,
+    },
+    InvalidPath {
+        raw: String,
+        reason: &'static str,
+        source: Option<SubagentValidationError>,
+    },
+    ForbiddenPath {
+        path: String,
+    },
+    IgnoredByGitignore {
+        path: String,
+    },
+    PathNotFound {
+        path: String,
+    },
+    NotADirectory {
+        path: String,
+    },
+    SymlinkRejected {
+        path: String,
+    },
+    UnsupportedFileType {
+        path: String,
+    },
+    InvalidPattern {
+        reason: &'static str,
+    },
+    InvalidRegex {
+        source: regex::Error,
+    },
+    InvalidGlob {
+        reason: &'static str,
+        source: Option<regex::Error>,
+    },
     InvalidMaxDepth,
     InvalidMaxEntries,
     InvalidMaxResults,
     InvalidMaxMatches,
     InvalidMaxBytes,
-    MaxBytesTooSmall { max_bytes: usize },
-    Io { path: String, source: io::Error },
+    MaxBytesTooSmall {
+        max_bytes: usize,
+    },
+    Io {
+        path: String,
+        source: io::Error,
+    },
+    Serialize(serde_json::Error),
     Store(StoreError),
     BlockingTask(task::JoinError),
 }
@@ -65,13 +98,17 @@ impl fmt::Display for FsToolError {
             Self::InvalidWorkspaceSubdir(err) => {
                 write!(f, "Invalid workspace subdirectory: {err}")
             }
-            Self::WorkspaceUnavailable(_) | Self::WorkspaceRootUnavailable => {
+            Self::WorkspaceUnavailable(_) | Self::WorkspaceRootUnavailable { .. } => {
                 f.write_str("Workspace directory is not available for this project.")
             }
-            Self::InvalidPath { raw, reason } => write!(f, "Invalid path '{raw}': {reason}"),
+            Self::InvalidPath { raw, reason, .. } => write!(f, "Invalid path '{raw}': {reason}"),
             Self::ForbiddenPath { path } => {
                 write!(f, "Path '{path}' is not accessible.")
             }
+            Self::IgnoredByGitignore { path } => write!(
+                f,
+                "Path '{path}' is ignored by .gitignore. Pass respect_gitignore=false to inspect it."
+            ),
             Self::PathNotFound { path } => write!(f, "Path '{path}' not found."),
             Self::NotADirectory { path } => write!(f, "Path '{path}' is not a directory."),
             Self::SymlinkRejected { path } => {
@@ -82,7 +119,7 @@ impl fmt::Display for FsToolError {
             }
             Self::InvalidPattern { reason } => write!(f, "Invalid pattern: {reason}"),
             Self::InvalidRegex { source } => write!(f, "Invalid regular expression: {source}"),
-            Self::InvalidGlob { reason } => write!(f, "Invalid glob pattern: {reason}"),
+            Self::InvalidGlob { reason, .. } => write!(f, "Invalid glob pattern: {reason}"),
             Self::InvalidMaxDepth => write!(
                 f,
                 "Invalid tool arguments: max_depth must be between 1 and {MAX_LIST_DEPTH}."
@@ -110,6 +147,7 @@ impl fmt::Display for FsToolError {
             Self::Io { path, source } => {
                 write!(f, "Failed to inspect '{path}': {}", source.kind())
             }
+            Self::Serialize(err) => write!(f, "Failed to serialize filesystem tool output: {err}"),
             Self::Store(err) => write!(f, "Filesystem tool storage lookup failed: {err}"),
             Self::BlockingTask(err) => write!(f, "Filesystem inspection task failed: {err}"),
         }
@@ -119,23 +157,32 @@ impl fmt::Display for FsToolError {
 impl Error for FsToolError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::InvalidWorkspaceSubdir(err) => Some(err),
+            Self::InvalidWorkspaceSubdir(err)
+            | Self::InvalidPath {
+                source: Some(err), ..
+            } => Some(err),
             Self::WorkspaceUnavailable(err) => Some(err.as_ref()),
-            Self::InvalidRegex { source } => Some(source),
+            Self::WorkspaceRootUnavailable { source } => Some(source.as_ref()),
+            Self::InvalidRegex { source }
+            | Self::InvalidGlob {
+                source: Some(source),
+                ..
+            } => Some(source),
             Self::Io { source, .. } => Some(source),
+            Self::Serialize(err) => Some(err),
             Self::Store(err) => Some(err),
             Self::BlockingTask(err) => Some(err),
             Self::ProjectNotFound
             | Self::SubagentNotFound
-            | Self::WorkspaceRootUnavailable
-            | Self::InvalidPath { .. }
+            | Self::InvalidPath { source: None, .. }
             | Self::ForbiddenPath { .. }
+            | Self::IgnoredByGitignore { .. }
             | Self::PathNotFound { .. }
             | Self::NotADirectory { .. }
             | Self::SymlinkRejected { .. }
             | Self::UnsupportedFileType { .. }
             | Self::InvalidPattern { .. }
-            | Self::InvalidGlob { .. }
+            | Self::InvalidGlob { source: None, .. }
             | Self::InvalidMaxDepth
             | Self::InvalidMaxEntries
             | Self::InvalidMaxResults
@@ -154,9 +201,10 @@ pub(super) fn validate_optional_fs_path(raw: Option<&str>) -> Result<String, FsT
     if trimmed.is_empty() || trimmed == "." {
         return Ok(String::new());
     }
-    let normalized = normalize_workspace_subdir(trimmed).map_err(|_| FsToolError::InvalidPath {
+    let normalized = normalize_workspace_subdir(trimmed).map_err(|source| FsToolError::InvalidPath {
         raw: raw_value.to_owned(),
         reason: "path must be a relative path without '..', leading '/', backslashes, or control characters.",
+        source: Some(source),
     })?;
     if normalized.split('/').any(|seg| seg == ".git") {
         return Err(FsToolError::ForbiddenPath { path: normalized });
@@ -169,21 +217,25 @@ pub(super) fn validate_glob_pattern(raw: &str) -> Result<String, FsToolError> {
     if trimmed.is_empty() {
         return Err(FsToolError::InvalidGlob {
             reason: "glob pattern must not be empty.",
+            source: None,
         });
     }
     if trimmed.len() > MAX_PATTERN_BYTES {
         return Err(FsToolError::InvalidGlob {
             reason: "glob pattern exceeds maximum length.",
+            source: None,
         });
     }
-    if trimmed.starts_with('/') || trimmed.contains('\\') || trimmed.chars().any(char::is_control) {
+    if trimmed.starts_with('/') || trimmed.chars().any(char::is_control) {
         return Err(FsToolError::InvalidGlob {
-            reason: "glob pattern must be a relative pattern without leading '/', backslashes, or control characters.",
+            reason: "glob pattern must be a relative pattern without leading '/' or control characters.",
+            source: None,
         });
     }
     if trimmed.split('/').any(|seg| seg == "..") {
         return Err(FsToolError::InvalidGlob {
             reason: "glob pattern must not contain '..' segments.",
+            source: None,
         });
     }
     Ok(trimmed.to_owned())
@@ -203,6 +255,11 @@ pub(super) fn validate_grep_pattern(raw: &str) -> Result<String, FsToolError> {
     if raw.contains('\0') {
         return Err(FsToolError::InvalidPattern {
             reason: "search pattern must not contain NUL bytes.",
+        });
+    }
+    if raw.contains(['\n', '\r']) {
+        return Err(FsToolError::InvalidPattern {
+            reason: "fs_grep matches single lines and does not support newline characters in pattern.",
         });
     }
     Ok(raw.to_owned())

@@ -35,6 +35,7 @@ pub(super) struct FsGlobArgs {
     pub(super) include_hidden: Option<bool>,
     pub(super) respect_gitignore: Option<bool>,
     pub(super) max_results: Option<usize>,
+    pub(super) offset: Option<usize>,
     pub(super) max_bytes: Option<usize>,
 }
 
@@ -49,7 +50,49 @@ pub(super) struct FsGrepArgs {
     pub(super) respect_gitignore: Option<bool>,
     pub(super) include_hidden: Option<bool>,
     pub(super) max_matches: Option<usize>,
+    pub(super) offset: Option<usize>,
     pub(super) max_bytes: Option<usize>,
+}
+
+#[derive(Serialize)]
+pub(super) struct FsWalkOutcomeFields {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) timed_out: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) hit_visit_cap: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) skipped_unreadable: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) skipped_non_utf8: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) gitignore_warnings: Option<usize>,
+}
+
+impl FsWalkOutcomeFields {
+    pub(super) const fn from_walk(
+        budget: &super::confined::WalkBudget,
+        stats: &super::confined::WalkStats,
+    ) -> Self {
+        Self {
+            timed_out: budget.timed_out,
+            hit_visit_cap: budget.hit_visit_cap,
+            skipped_unreadable: if stats.skipped_unreadable > 0 {
+                Some(stats.skipped_unreadable)
+            } else {
+                None
+            },
+            skipped_non_utf8: if stats.skipped_non_utf8 > 0 {
+                Some(stats.skipped_non_utf8)
+            } else {
+                None
+            },
+            gitignore_warnings: if stats.gitignore_warnings > 0 {
+                Some(stats.gitignore_warnings)
+            } else {
+                None
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -79,8 +122,8 @@ pub(super) struct FsListDirOutput {
     pub(super) truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) next_offset: Option<usize>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(super) timed_out: bool,
+    #[serde(flatten)]
+    pub(super) outcome: FsWalkOutcomeFields,
 }
 
 #[derive(Serialize)]
@@ -90,9 +133,12 @@ pub(super) struct FsGlobOutput {
     pub(super) scope_path: String,
     pub(super) pattern: String,
     pub(super) matches: Vec<String>,
+    pub(super) offset: usize,
     pub(super) truncated: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(super) timed_out: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) next_offset: Option<usize>,
+    #[serde(flatten)]
+    pub(super) outcome: FsWalkOutcomeFields,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -110,12 +156,15 @@ pub(super) struct FsGrepOutput {
     pub(super) pattern: String,
     pub(super) regex: bool,
     pub(super) matches: Vec<FsGrepMatchOutput>,
+    pub(super) offset: usize,
     pub(super) files_searched: usize,
     pub(super) skipped_binary_files: usize,
     pub(super) skipped_large_files: usize,
     pub(super) truncated: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(super) timed_out: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) next_offset: Option<usize>,
+    #[serde(flatten)]
+    pub(super) outcome: FsWalkOutcomeFields,
 }
 
 pub(in crate::mcp_tools) fn schema_fs_list_dir() -> Value {
@@ -187,7 +236,12 @@ pub(in crate::mcp_tools) fn schema_fs_glob() -> Value {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": MAX_GLOB_RESULTS,
-                "description": format!("Maximum number of matching file paths to return (default {DEFAULT_MAX_GLOB_RESULTS}, max {MAX_GLOB_RESULTS}).")
+                "description": format!("Maximum number of matching file paths to return per page (default {DEFAULT_MAX_GLOB_RESULTS}, max {MAX_GLOB_RESULTS}).")
+            },
+            "offset": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Optional match offset to continue a previous truncated glob search using next_offset (default 0)."
             },
             "max_bytes": {
                 "type": "integer",
@@ -207,7 +261,7 @@ pub(in crate::mcp_tools) fn schema_fs_grep() -> Value {
         "properties": {
             "pattern": {
                 "type": "string",
-                "description": "Literal text or regular expression pattern to search for in UTF-8 files."
+                "description": "Literal text or regular expression pattern to match against individual lines in UTF-8 files (single-line matching; newline characters are not supported)."
             },
             "path": {
                 "type": "string",
@@ -237,7 +291,12 @@ pub(in crate::mcp_tools) fn schema_fs_grep() -> Value {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": MAX_GREP_MATCHES,
-                "description": format!("Maximum number of matching lines to return (default {DEFAULT_MAX_GREP_MATCHES}, max {MAX_GREP_MATCHES}).")
+                "description": format!("Maximum number of matching lines to return per page (default {DEFAULT_MAX_GREP_MATCHES}, max {MAX_GREP_MATCHES}).")
+            },
+            "offset": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Optional match offset to continue a previous truncated grep search using next_offset (default 0)."
             },
             "max_bytes": {
                 "type": "integer",

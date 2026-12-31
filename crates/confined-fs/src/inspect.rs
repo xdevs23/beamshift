@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::ffi::{OsStr, OsString};
+use std::fs;
 use std::io;
+use std::time::Instant;
 
 use nix::errno::Errno;
 use nix::fcntl::AtFlags;
 use nix::sys::stat::{SFlag, fstatat};
 
+use crate::confined::proc_fd_path;
 use crate::dir::{ConfinedDir, is_single_normal_name};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +31,13 @@ pub struct ConfinedDirEntry {
     pub name: OsString,
     pub kind: ConfinedEntryKind,
     pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfinedListStop {
+    Complete,
+    EntryCapReached,
+    DeadlineExceeded,
 }
 
 impl ConfinedDir {
@@ -74,6 +84,36 @@ impl ConfinedDir {
         }
         Ok(entries)
     }
+
+    pub fn list_entries_nofollow_bounded(
+        &self,
+        max_entries: usize,
+        deadline: Instant,
+    ) -> Result<(Vec<ConfinedDirEntry>, ConfinedListStop), io::Error> {
+        if Instant::now() >= deadline {
+            return Ok((Vec::new(), ConfinedListStop::DeadlineExceeded));
+        }
+        let mut entries = Vec::new();
+        let mut seen = 0_usize;
+        for entry_res in fs::read_dir(proc_fd_path(self.raw_fd()))? {
+            if seen.is_multiple_of(64) && Instant::now() >= deadline {
+                return Ok((entries, ConfinedListStop::DeadlineExceeded));
+            }
+            let name = entry_res?.file_name();
+            seen = seen.saturating_add(1);
+            if entries.len() >= max_entries {
+                return Ok((entries, ConfinedListStop::EntryCapReached));
+            }
+            if let Some(stat) = self.stat_entry_nofollow(&name)? {
+                entries.push(ConfinedDirEntry {
+                    name,
+                    kind: stat.kind,
+                    size_bytes: stat.size_bytes,
+                });
+            }
+        }
+        Ok((entries, ConfinedListStop::Complete))
+    }
 }
 
 #[cfg(test)]
@@ -82,8 +122,9 @@ mod tests {
     use std::ffi::OsStr;
     use std::fs;
     use std::os::unix::fs::symlink;
+    use std::time::{Duration, Instant};
 
-    use crate::{ConfinedDir, ConfinedEntryKind};
+    use crate::{ConfinedDir, ConfinedEntryKind, ConfinedListStop};
 
     #[test]
     fn list_entries_nofollow_classifies_dir_file_and_symlink_without_following()
@@ -125,6 +166,54 @@ mod tests {
         );
         assert_eq!(dir.stat_entry_nofollow(OsStr::new("missing"))?, None);
         assert!(dir.stat_entry_nofollow(OsStr::new("../outside")).is_err());
+
+        fs::remove_dir_all(&base)?;
+        Ok(())
+    }
+
+    #[test]
+    fn list_entries_nofollow_bounded_enforces_entry_cap_and_deadline() -> Result<(), Box<dyn Error>>
+    {
+        let base = std::env::temp_dir().join(format!(
+            "beamshift-confined-inspect-bounded-{}",
+            std::process::id()
+        ));
+        if base.exists() {
+            fs::remove_dir_all(&base)?;
+        }
+        fs::create_dir_all(&base)?;
+        for idx in 0..10 {
+            fs::write(base.join(format!("item_{idx:02}.txt")), "x")?;
+        }
+
+        let dir = ConfinedDir::open_nofollow(&base)?;
+        let future = Instant::now() + Duration::from_secs(10);
+
+        let (capped, stop_cap) = dir.list_entries_nofollow_bounded(4, future)?;
+        assert_eq!(stop_cap, ConfinedListStop::EntryCapReached);
+        assert_eq!(capped.len(), 4);
+
+        let (zero_cap, stop_zero) = dir.list_entries_nofollow_bounded(0, future)?;
+        assert_eq!(stop_zero, ConfinedListStop::EntryCapReached);
+        assert!(zero_cap.is_empty());
+
+        let (exact, stop_exact) = dir.list_entries_nofollow_bounded(10, future)?;
+        assert_eq!(stop_exact, ConfinedListStop::Complete);
+        assert_eq!(exact.len(), 10);
+
+        let past = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        let (expired, stop_expired) = dir.list_entries_nofollow_bounded(10, past)?;
+        assert_eq!(stop_expired, ConfinedListStop::DeadlineExceeded);
+        assert!(expired.is_empty());
+
+        let empty_dir = base.join("empty");
+        fs::create_dir_all(&empty_dir)?;
+        let confined_empty = ConfinedDir::open_nofollow(&empty_dir)?;
+        let (none, stop_empty) = confined_empty.list_entries_nofollow_bounded(0, future)?;
+        assert_eq!(stop_empty, ConfinedListStop::Complete);
+        assert!(none.is_empty());
 
         fs::remove_dir_all(&base)?;
         Ok(())

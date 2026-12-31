@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use beamshift_contracts::{
     HarnessId, ManagerBlockDto, ManagerBlockPayloadDto, ManagerRole, ManagerStatusKind,
@@ -10,6 +10,7 @@ use beamshift_contracts::{
 };
 
 use crate::manager::spine::BlockOutcomeIndex;
+use crate::manager::subagents::build_code_review_group_summary;
 use crate::manager::tool_view::extract_command_from_input;
 
 use super::model::{
@@ -402,11 +403,37 @@ pub fn partition_subagents(
         return SubagentPartition::default();
     }
 
+    let review_group_ids: BTreeSet<i64> = subagents
+        .iter()
+        .filter_map(|item| item.review.as_ref().map(|review| review.review_group_id))
+        .collect();
+    let mut code_reviews = Vec::new();
+    for group_id in review_group_ids {
+        if let Some(summary) = build_code_review_group_summary(subagents, group_id, harness_name)
+            && summary.running_count > 0
+        {
+            code_reviews.push(summary);
+        }
+    }
+    code_reviews.sort_by_key(|group| (group.failed_count == 0, Reverse(group.review_group_id)));
+
+    let non_review: Vec<&ManagerSubagentDto> = subagents
+        .iter()
+        .filter(|item| item.review.is_none())
+        .collect();
+    if non_review.is_empty() {
+        return SubagentPartition {
+            code_reviews,
+            standalone: Vec::new(),
+            workflows: Vec::new(),
+        };
+    }
+
     let by_id: HashMap<i64, &ManagerSubagentDto> =
-        subagents.iter().map(|item| (item.id, item)).collect();
+        non_review.iter().map(|&item| (item.id, item)).collect();
 
     let mut children_by_parent: HashMap<i64, Vec<i64>> = HashMap::new();
-    for item in subagents {
+    for &item in &non_review {
         if let Some(parent_id) = item.parent_subagent_id
             && parent_id != item.id
             && by_id.contains_key(&parent_id)
@@ -425,8 +452,9 @@ pub fn partition_subagents(
         });
     }
 
-    let mut roots: Vec<&ManagerSubagentDto> = subagents
+    let mut roots: Vec<&ManagerSubagentDto> = non_review
         .iter()
+        .copied()
         .filter(|item| {
             item.parent_subagent_id
                 .is_none_or(|parent_id| parent_id == item.id || !by_id.contains_key(&parent_id))
@@ -434,7 +462,7 @@ pub fn partition_subagents(
         .collect();
     roots.sort_by_key(|dto| (dto.created_at, dto.id));
 
-    let mut visited = HashSet::<i64>::with_capacity(subagents.len());
+    let mut visited = HashSet::<i64>::with_capacity(non_review.len());
     let mut standalone = Vec::new();
     let mut workflows = Vec::new();
 
@@ -464,7 +492,7 @@ pub fn partition_subagents(
         }
     }
 
-    for item in subagents {
+    for &item in &non_review {
         if !visited.contains(&item.id) {
             visited.extend(std::iter::once(item.id));
             if item.status == ManagerSubagentStatus::Running {
@@ -477,6 +505,7 @@ pub fn partition_subagents(
     workflows.sort_by_key(|wf| (wf.failed_agents == 0, Reverse(wf.root_id)));
 
     SubagentPartition {
+        code_reviews,
         standalone,
         workflows,
     }

@@ -2,6 +2,7 @@
 
 mod background_drawer;
 mod background_panel;
+mod code_review_panel;
 mod extract;
 mod filter_bar;
 mod model;
@@ -21,7 +22,7 @@ use leptos::prelude::*;
 
 use crate::harness_consent::HarnessConsentCtx;
 use crate::live_clock::use_live_clock;
-use crate::manager::subagents::resolve_subagent_harness_name;
+use crate::manager::subagents::{CodeReviewGroupSummary, resolve_subagent_harness_name};
 
 use background_drawer::BackgroundTaskDrawer;
 use extract::{
@@ -43,11 +44,13 @@ pub struct ActivityViewerCtx {
     pub streaming_tails: Memo<Vec<ManagerStreamingTailDto>>,
     pub has_active_work: Memo<bool>,
     pub stopping_subagent_ids: RwSignal<HashSet<i64>>,
+    pub stopping_review_group_ids: RwSignal<HashSet<i64>>,
     pub tray_state: RwSignal<ActivityTrayState>,
     pub inspected_bg_id: RwSignal<Option<String>>,
     pub higher_layer_open: Memo<bool>,
     pub on_inspect_subagent: Callback<i64>,
     pub on_stop_subagent: Callback<i64>,
+    pub on_stop_review_group: Callback<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -116,6 +119,7 @@ fn setup_activity_effects(
 
 #[derive(Clone, Copy)]
 struct DerivedActivityState {
+    code_reviews: Memo<Vec<CodeReviewGroupSummary>>,
     standalone_subagents: Memo<Vec<model::ActivitySubagentItem>>,
     workflows: Memo<Vec<model::ActivityWorkflow>>,
     background_tasks: Memo<Vec<model::ActivityBackgroundTask>>,
@@ -132,6 +136,7 @@ fn derive_activity_state(
             partition_subagents(list, &|hid| resolve_subagent_harness_name(consent, hid))
         })
     });
+    let code_reviews = Memo::new(move |_| partition.with(|part| part.code_reviews.clone()));
     let standalone_subagents = Memo::new(move |_| partition.with(|part| part.standalone.clone()));
     let workflows = Memo::new(move |_| partition.with(|part| part.workflows.clone()));
     let command_streaming_tails = Memo::new(move |_| {
@@ -171,12 +176,14 @@ fn derive_activity_state(
     });
     let concerns = Memo::new(move |_| {
         active_concerns(
+            code_reviews.with(Vec::len),
             standalone_subagents.with(Vec::len),
             workflows.with(Vec::len),
             background_tasks.with(Vec::len),
         )
     });
     DerivedActivityState {
+        code_reviews,
         standalone_subagents,
         workflows,
         background_tasks,
@@ -229,18 +236,22 @@ pub fn ActivityViewer(ctx: ActivityViewerCtx) -> impl IntoView {
                 <ActivityTray
                     open_concern=open_concern
                     higher_layer_open=higher_layer_open
+                    code_reviews=derived.code_reviews
                     standalone_subagents=derived.standalone_subagents
                     workflows=derived.workflows
                     background_tasks=derived.background_tasks
                     now_ms=now_ms
                     stopping_ids=ctx.stopping_subagent_ids
+                    stopping_review_groups=ctx.stopping_review_group_ids
                     on_inspect_subagent=ctx.on_inspect_subagent
                     on_stop_subagent=ctx.on_stop_subagent
+                    on_stop_review_group=ctx.on_stop_review_group
                     on_inspect_background=on_inspect_background
                     on_close=on_close_tray
                 />
                 <ActivityLiveStrip
                     concerns=derived.concerns
+                    code_reviews=derived.code_reviews
                     standalone_subagents=derived.standalone_subagents
                     workflows=derived.workflows
                     background_tasks=derived.background_tasks

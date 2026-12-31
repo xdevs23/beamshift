@@ -15,37 +15,54 @@ use crate::drawer_shell::trigger_copy_with_feedback;
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
     IconAlertCircle, IconArrowLeft, IconBot, IconCheck, IconChevronRight, IconCircleCheck,
-    IconClose, IconCopy, IconFolder,
+    IconClose, IconCopy, IconFolder, IconShield, IconStop,
 };
 use crate::manager::spine::{ManagerThreadView, SpineCallbacks, SpineUiState};
 use crate::markdown::{MarkdownFileScope, render_markdown};
+use crate::shimmer::ShimmerMode;
 use crate::styles::{ICON_BTN, PROGRESS_BAR_INDETERMINATE, PROGRESS_RAIL, RimTone};
 
 use super::card::{CompactSubagentCard, CompactSubagentDisplay, SubagentStopButton};
+use super::code_review_model::CodeReviewGroupSummary;
 use super::{
     format_subagent_model_badge, format_subagent_status_label, resolve_subagent_harness_name,
     subagent_status_text_class,
 };
 
 #[component]
-pub(super) fn DrawerHeader(
+fn DrawerHeaderTitle(
     subagent: Memo<Option<ManagerSubagentDto>>,
+    review_group: Memo<Option<CodeReviewGroupSummary>>,
     inspected_id: RwSignal<Option<i64>>,
-    stopping_ids: RwSignal<HashSet<i64>>,
-    close_btn_ref: NodeRef<html::Button>,
-    on_stop: Callback<i64>,
 ) -> impl IntoView {
-    let consent = use_context::<HarnessConsentCtx>();
-    let is_stopping = Memo::new(move |_| {
-        inspected_id
-            .get()
-            .is_some_and(|id| stopping_ids.with(|set| set.contains(&id)))
-    });
-
-    view! {
-        <header class="flex-none px-4 py-3 flex flex-col gap-1.5 shadow-[inset_0_-1px_0_0_var(--divider)]">
-            <div class="flex items-center justify-between gap-2 min-w-0">
-                <div class="flex items-center gap-2 min-w-0">
+    move || {
+        if let Some(group) = review_group.get() {
+            let is_rereview = group.is_rereview;
+            let scope_line = group.scope_segments().join(" \u{00b7} ");
+            view! {
+                <div class="flex flex-col gap-0.5 min-w-0 flex-1">
+                    <div class="flex items-center gap-1.5 min-w-0">
+                        <IconShield class="!w-4 !h-4 text-text-muted flex-none max-md:hidden" />
+                        <h2 class="font-display text-[15px] font-semibold tracking-[-0.012em] text-text-strong truncate">
+                            "Code Review"
+                        </h2>
+                        {is_rereview.then(|| view! {
+                            <span class="h-[18px] px-[5.5px] rounded-[4.5px] bg-review-bg text-review shadow-[inset_0_0_0_1px_var(--review-ring)] text-[10.5px] font-semibold inline-flex items-center whitespace-nowrap flex-none">
+                                "Re-review"
+                            </span>
+                        })}
+                    </div>
+                    {(!scope_line.is_empty()).then(|| view! {
+                        <span class="text-[11.5px] text-text-muted font-mono tabular-nums truncate min-w-0">
+                            {scope_line}
+                        </span>
+                    })}
+                </div>
+            }
+            .into_any()
+        } else {
+            view! {
+                <div class="flex items-center gap-2 min-w-0 flex-1">
                     {move || {
                         subagent
                             .get()
@@ -55,7 +72,7 @@ pub(super) fn DrawerHeader(
                                     <button
                                         type="button"
                                         aria-label=format!("Inspect parent subagent #{parent_id}")
-                                        class="h-7 px-2 rounded-[8px] bg-hover hover:bg-active text-[11.5px] font-mono text-text-muted hover:text-text-strong inline-flex items-center gap-1 cursor-pointer flex-none transition-colors"
+                                        class="h-7 max-md:min-h-11 px-2 rounded-[8px] bg-hover hover:bg-active text-[11.5px] font-mono text-text-muted hover:text-text-strong inline-flex items-center gap-1 cursor-pointer flex-none transition-colors"
                                         on:click=move |_| inspected_id.set(Some(parent_id))
                                     >
                                         <IconArrowLeft class="!w-3 !h-3" />
@@ -64,7 +81,7 @@ pub(super) fn DrawerHeader(
                                 }
                             })
                     }}
-                    <IconBot class="!w-4 !h-4 text-text-muted flex-none" />
+                    <IconBot class="!w-4 !h-4 text-text-muted flex-none max-md:hidden" />
                     <h2 class="font-display text-[15px] font-semibold tracking-[-0.012em] text-text-strong truncate min-w-0">
                         {move || {
                             subagent.with(|item| match item {
@@ -83,43 +100,112 @@ pub(super) fn DrawerHeader(
                         })
                     }}
                 </div>
+            }
+            .into_any()
+        }
+    }
+}
+
+#[component]
+pub(super) fn DrawerHeader(
+    subagent: Memo<Option<ManagerSubagentDto>>,
+    review_group: Memo<Option<CodeReviewGroupSummary>>,
+    inspected_id: RwSignal<Option<i64>>,
+    stopping_ids: RwSignal<HashSet<i64>>,
+    close_btn_ref: NodeRef<html::Button>,
+    on_close: Callback<()>,
+    on_stop: Callback<i64>,
+) -> impl IntoView {
+    let consent = use_context::<HarnessConsentCtx>();
+    let is_stopping = Memo::new(move |_| {
+        inspected_id
+            .get()
+            .is_some_and(|id| stopping_ids.with(|set| set.contains(&id)))
+    });
+    let is_review = Memo::new(move |_| review_group.with(Option::is_some));
+
+    view! {
+        <header class="flex-none px-4 max-md:px-2 py-3 max-md:pt-[calc(env(safe-area-inset-top,0px)+8px)] max-md:pb-2.5 flex flex-col gap-1.5 shadow-[inset_0_-1px_0_0_var(--divider)]">
+            <div class="flex items-center gap-2 min-w-0">
+                <button
+                    node_ref=close_btn_ref
+                    type="button"
+                    class=format!(
+                        "{ICON_BTN} order-last max-md:order-first max-md:w-11 max-md:h-11 [@media(pointer:coarse)]:w-11 [@media(pointer:coarse)]:h-11 flex-none"
+                    )
+                    aria-label=move || {
+                        if is_review.get() {
+                            "Close Code Review"
+                        } else {
+                            "Close subagent inspector"
+                        }
+                    }
+                    on:click=move |_| on_close.run(())
+                >
+                    <IconClose class="!w-4 !h-4" />
+                </button>
+                <div class="flex items-center gap-2 min-w-0 flex-1">
+                    <DrawerHeaderTitle
+                        subagent=subagent
+                        review_group=review_group
+                        inspected_id=inspected_id
+                    />
+                </div>
                 <div class="flex items-center gap-1.5 flex-none">
                     {move || {
                         subagent.get().map(|sub| {
                             let is_running = sub.status == ManagerSubagentStatus::Running;
                             let id = sub.id;
-                            let stop_aria = format!("Stop subagent #{}", sub.id);
+                            let stop_aria = if is_review.get() {
+                                format!("Stop reviewer #{id}")
+                            } else {
+                                format!("Stop subagent #{id}")
+                            };
                             view! {
-                                <span class=move || {
-                                    subagent_status_text_class(sub.status, is_stopping.get())
-                                }>
-                                    {format_subagent_status_label(sub.status)}
-                                </span>
+                                <Show when=move || !is_review.get()>
+                                    <span class=move || {
+                                        subagent_status_text_class(sub.status, is_stopping.get())
+                                    }>
+                                        {format_subagent_status_label(sub.status)}
+                                    </span>
+                                </Show>
                                 {is_running.then(|| {
-                                    view! {
-                                        <SubagentStopButton
-                                            subagent_id=id
-                                            aria_label=stop_aria
-                                            is_stopping=is_stopping
-                                            on_stop=on_stop
-                                        />
+                                    if is_review.get() {
+                                        view! {
+                                            <button
+                                                type="button"
+                                                aria-label=stop_aria
+                                                disabled=move || is_stopping.get()
+                                                class="h-[26px] max-md:min-h-11 [@media(pointer:coarse)]:min-h-11 px-2.5 rounded-[7px] text-[11.5px] font-[540] leading-none text-text-muted shadow-[inset_0_0_0_1px_var(--border-strong)] inline-flex items-center gap-1.5 whitespace-nowrap flex-none cursor-pointer transition-colors hover:bg-danger-bg hover:text-danger-text hover:shadow-[inset_0_0_0_1px_var(--danger-ring)] focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 disabled:opacity-45 disabled:cursor-default"
+                                                on:click=move |_| on_stop.run(id)
+                                            >
+                                                <IconStop class="!w-2.5 !h-2.5 fill-current flex-none" />
+                                                <span class=move || if is_stopping.get() { ShimmerMode::Live.text_class() } else { "" }>
+                                                    {move || if is_stopping.get() { "Stopping\u{2026}" } else { "Stop reviewer" }}
+                                                </span>
+                                            </button>
+                                        }
+                                        .into_any()
+                                    } else {
+                                        view! {
+                                            <SubagentStopButton
+                                                subagent_id=id
+                                                aria_label=stop_aria
+                                                is_stopping=is_stopping
+                                                on_stop=on_stop
+                                            />
+                                        }
+                                        .into_any()
                                     }
                                 })}
                             }
                         })
                     }}
-                    <button
-                        node_ref=close_btn_ref
-                        type="button"
-                        class=ICON_BTN
-                        aria-label="Close subagent inspector"
-                        on:click=move |_| inspected_id.set(None)
-                    >
-                        <IconClose class="!w-4 !h-4" />
-                    </button>
                 </div>
             </div>
-            <DrawerHeaderMeta subagent=subagent consent=consent />
+            <Show when=move || !is_review.get()>
+                <DrawerHeaderMeta subagent=subagent consent=consent />
+            </Show>
         </header>
     }
 }

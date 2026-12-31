@@ -970,7 +970,7 @@ mod tests {
     -> Result<(), Box<dyn Error>> {
         let dir = TempDirGuard::new("beamshift-server-drafts-v48")?;
         let store = SqliteStore::open(&dir.path)?;
-        assert_eq!(store.status()?.schema_version, SchemaVersion::new(58));
+        assert_eq!(store.status()?.schema_version, SchemaVersion::new(59));
 
         let project_id = create_project(&store, "proj-drafts")?;
         let owner = store

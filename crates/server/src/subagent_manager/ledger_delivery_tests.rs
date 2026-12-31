@@ -133,6 +133,7 @@ fn create_test_child_subagent(
         model: String::from("claude-opus-5-5"),
         reasoning_effort: ReasoningEffort::Medium,
         depth: 1,
+        review_link: None,
     })?;
     Ok(run.id)
 }

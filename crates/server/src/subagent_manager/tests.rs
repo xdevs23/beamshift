@@ -1458,6 +1458,7 @@ async fn assert_startup_recovery_cleans_stale_running(
         model: String::from("pi-fast"),
         reasoning_effort: ReasoningEffort::Medium,
         depth: 1,
+        review_link: None,
     })?;
     let tail = fx.store.upsert_streaming_tail(
         stale.ledger_conversation_id,
@@ -2541,6 +2542,7 @@ async fn pending_parent_notification_survives_restart_and_flushes_on_fresh_subag
         model: String::from("pi-fast"),
         reasoning_effort: ReasoningEffort::Medium,
         depth: 1,
+        review_link: None,
     })?;
     let completed = store.complete_subagent(run.id, "Survived restart", "Full report")?;
     assert!(completed.parent_notification_pending);
@@ -2626,6 +2628,7 @@ fn create_completed_direct_subagent(
         model: String::from("pi-fast"),
         reasoning_effort: ReasoningEffort::Medium,
         depth: 1,
+        review_link: None,
     })?;
     let completed = fx
         .store
@@ -2925,6 +2928,7 @@ async fn orphaned_child_subagent_falls_back_to_parent_conversation_notification(
         model: String::from("pi-fast"),
         reasoning_effort: ReasoningEffort::Medium,
         depth: 1,
+        review_link: None,
     })?;
     let child_sub = fx.store.create_subagent(&NewSubagentRun {
         parent_conversation_id: fx.conv_id,
@@ -2937,6 +2941,7 @@ async fn orphaned_child_subagent_falls_back_to_parent_conversation_notification(
         model: String::from("pi-fast"),
         reasoning_effort: ReasoningEffort::Medium,
         depth: 2,
+        review_link: None,
     })?;
 
     assert!(
@@ -3232,6 +3237,7 @@ async fn subagent_list_models_and_spawn_respect_model_curation_and_allowlist()
                 workspace_subdir: String::new(),
                 attenuation: SubagentAttenuation::default(),
                 read_only: false,
+                review_link: None,
                 skip_default_skills: false,
                 extra_context_items: Vec::new(),
             },
@@ -3279,6 +3285,7 @@ async fn subagent_list_models_and_spawn_respect_model_curation_and_allowlist()
                 workspace_subdir: String::new(),
                 attenuation: SubagentAttenuation::default(),
                 read_only: false,
+                review_link: None,
                 skip_default_skills: false,
                 extra_context_items: Vec::new(),
             },
@@ -3371,6 +3378,7 @@ async fn startup_recovery_notifies_and_wakes_idle_parent_for_interrupted_subagen
         model: String::from("pi-fast"),
         reasoning_effort: ReasoningEffort::Medium,
         depth: 1,
+        review_link: None,
     })?;
     let second = store.create_subagent(&NewSubagentRun {
         parent_conversation_id: conv.id,
@@ -3383,6 +3391,7 @@ async fn startup_recovery_notifies_and_wakes_idle_parent_for_interrupted_subagen
         model: String::from("pi-fast"),
         reasoning_effort: ReasoningEffort::Medium,
         depth: 1,
+        review_link: None,
     })?;
     let nested_child = store.create_subagent(&NewSubagentRun {
         parent_conversation_id: conv.id,
@@ -3395,6 +3404,7 @@ async fn startup_recovery_notifies_and_wakes_idle_parent_for_interrupted_subagen
         model: String::from("pi-fast"),
         reasoning_effort: ReasoningEffort::Medium,
         depth: 2,
+        review_link: None,
     })?;
 
     let (bus, tabs) = ChangeHub::new();
@@ -3461,6 +3471,7 @@ async fn dead_adopted_vm_failure_notifies_and_wakes_idle_parent() -> Result<(), 
         model: String::from("pi-fast"),
         reasoning_effort: ReasoningEffort::Medium,
         depth: 1,
+        review_link: None,
     })?;
 
     fx.runtime
@@ -3875,6 +3886,7 @@ async fn reviewer_subagent_enforces_read_only_and_uses_code_reviewer_role_chain(
                     kind: InjectedItemKind::ReviewLens,
                     content: String::from("Focus on concurrency hazards."),
                 }],
+                review_link: None,
             },
         )
         .await?;
@@ -4961,6 +4973,7 @@ async fn reviewer_skip_default_skills_omits_default_skills_and_review_protocol()
                 workspace_subdir: String::new(),
                 attenuation: SubagentAttenuation::default(),
                 read_only: true,
+                review_link: None,
                 skip_default_skills: true,
                 extra_context_items: vec![InjectedContextItem {
                     id: String::from("custom-lens"),
@@ -5054,6 +5067,7 @@ async fn read_only_coding_subagent_rejects_missing_subdir_without_creating_it()
                 workspace_subdir: String::from("does/not/exist"),
                 attenuation: SubagentAttenuation::default(),
                 read_only: true,
+                review_link: None,
                 skip_default_skills: false,
                 extra_context_items: Vec::new(),
             },
@@ -5082,6 +5096,7 @@ async fn read_only_coding_subagent_rejects_missing_subdir_without_creating_it()
                 workspace_subdir: String::from("existing/sub"),
                 attenuation: SubagentAttenuation::default(),
                 read_only: true,
+                review_link: None,
                 skip_default_skills: false,
                 extra_context_items: Vec::new(),
             },
@@ -5122,6 +5137,7 @@ async fn read_only_manager_subagent_keeps_workspace_root_without_creating_subdir
                 workspace_subdir: String::from("never-created/nested"),
                 attenuation: SubagentAttenuation::default(),
                 read_only: true,
+                review_link: None,
                 skip_default_skills: false,
                 extra_context_items: Vec::new(),
             },
@@ -5336,6 +5352,7 @@ async fn subagent_sealed_system_prefix_excludes_skills_and_projects_initial_turn
                 workspace_subdir: String::new(),
                 attenuation: SubagentAttenuation::default(),
                 read_only: true,
+                review_link: None,
                 skip_default_skills: false,
                 extra_context_items: sample_sealed_prefix_extra_items(),
             },
@@ -6014,6 +6031,7 @@ async fn spawn_reviewer_for_compaction_test(
                 workspace_subdir: String::new(),
                 attenuation: SubagentAttenuation::default(),
                 read_only: true,
+                review_link: None,
                 skip_default_skills: false,
                 extra_context_items: sample_sealed_prefix_extra_items(),
             },

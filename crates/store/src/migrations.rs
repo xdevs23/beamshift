@@ -2554,4 +2554,39 @@ pub const MIGRATIONS: &[Migration] = &[
             WHERE entry_kind = 'specific';",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(59),
+        name: "add_code_review_groups",
+        sql: "CREATE TABLE code_review_groups (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            parent_conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            base_ref TEXT CHECK (base_ref IS NULL OR length(trim(base_ref)) > 0),
+            workspace_subdir TEXT NOT NULL,
+            board_task_key TEXT CHECK (board_task_key IS NULL OR length(trim(board_task_key)) > 0),
+            touched_file_count INTEGER NOT NULL DEFAULT 0 CHECK (touched_file_count >= 0),
+            is_rereview INTEGER NOT NULL DEFAULT 0 CHECK (is_rereview IN (0, 1)),
+            created_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX idx_code_review_groups_parent_conv
+            ON code_review_groups(parent_conversation_id);
+        CREATE TABLE code_review_group_skipped_lenses (
+            review_group_id INTEGER NOT NULL REFERENCES code_review_groups(id) ON DELETE CASCADE,
+            sort_order INTEGER NOT NULL CHECK (sort_order >= 0),
+            lens_id TEXT NOT NULL CHECK (length(trim(lens_id)) > 0),
+            lens_title TEXT NOT NULL CHECK (length(trim(lens_title)) > 0),
+            reason TEXT NOT NULL,
+            PRIMARY KEY (review_group_id, sort_order)
+        ) STRICT;
+        ALTER TABLE subagents
+            ADD COLUMN review_group_id INTEGER REFERENCES code_review_groups(id) ON DELETE SET NULL;
+        ALTER TABLE subagents
+            ADD COLUMN review_lens_id TEXT CHECK (review_lens_id IS NULL OR length(trim(review_lens_id)) > 0);
+        ALTER TABLE subagents
+            ADD COLUMN review_lens_title TEXT CHECK (review_lens_title IS NULL OR length(trim(review_lens_title)) > 0);
+        CREATE INDEX idx_subagents_review_group
+            ON subagents(review_group_id)
+            WHERE review_group_id IS NOT NULL;",
+        disables_foreign_keys: false,
+    },
 ];

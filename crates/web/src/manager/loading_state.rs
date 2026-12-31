@@ -701,6 +701,7 @@ mod tests {
                 created_at: 1_000,
                 updated_at: 1_010,
                 finished_at: None,
+                review: None,
             }],
             ..empty_snapshot()
         })

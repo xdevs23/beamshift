@@ -811,6 +811,55 @@ impl ManagerRunStatusDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeReviewSkippedLensDto {
+    pub id: String,
+    pub title: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodeReviewVerdictKind {
+    Pending,
+    Clean,
+    Findings,
+    Failed,
+    Stopped,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CodeReviewVerdictDto {
+    #[serde(default)]
+    pub kind: CodeReviewVerdictKind,
+    #[serde(default)]
+    pub finding_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagerSubagentReviewDto {
+    pub review_group_id: i64,
+    pub lens_id: String,
+    pub lens_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    #[serde(default)]
+    pub workspace_subdir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_task_key: Option<String>,
+    #[serde(default)]
+    pub touched_file_count: u32,
+    #[serde(default)]
+    pub is_rereview: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_lenses: Vec<CodeReviewSkippedLensDto>,
+    #[serde(default)]
+    pub verdict: CodeReviewVerdictDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagerSubagentDto {
     pub id: i64,
     pub parent_conversation_id: i64,
@@ -835,6 +884,14 @@ pub struct ManagerSubagentDto {
     pub updated_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ManagerSubagentReviewDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopCodeReviewGroupResponse {
+    pub review_group_id: i64,
+    pub stopped: Vec<ManagerSubagentDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

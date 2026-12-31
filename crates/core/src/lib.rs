@@ -12,6 +12,7 @@ pub mod board_evidence;
 pub mod board_ledger;
 pub mod board_request;
 pub mod change;
+pub mod code_review;
 pub mod harness_consent;
 pub mod host_command;
 #[cfg(not(target_arch = "wasm32"))]

@@ -23,7 +23,9 @@ use beamshift_core::terminal::TabId;
 use beamshift_skills::{all_review_lenses, review_protocol};
 use beamshift_store::SqliteStore;
 
-use super::super::{CodeReviewError, CodeReviewRequest, ReviewerSpawnOutcome, run_code_review};
+use super::super::{
+    CodeReviewError, CodeReviewRequest, CodeReviewResult, ReviewerSpawnOutcome, run_code_review,
+};
 use super::fixture::{CodeReviewFixture, run_isolated_git};
 use crate::subagent_manager::SubagentRuntimeError;
 
@@ -406,6 +408,48 @@ async fn run_code_review_rejects_unauthorized_task_id_and_gates_board_drafts_rea
     fx.finish().await
 }
 
+fn assert_persisted_review_group_and_links(
+    store: &SqliteStore,
+    result: &CodeReviewResult,
+) -> Result<(), Box<dyn Error>> {
+    let stored_group = store
+        .get_code_review_group(result.review_group_id)?
+        .ok_or("missing persisted code review group")?;
+    assert_eq!(stored_group.touched_file_count, 1);
+    assert!(!stored_group.is_rereview);
+    assert!(
+        stored_group
+            .skipped_lenses
+            .iter()
+            .any(|lens| lens.id == "ui-copy")
+    );
+    assert!(result.reviewers.len() >= 2);
+    assert_eq!(result.reviewers.len(), result.selected_lenses.len());
+
+    let mut spawned_ids = BTreeSet::new();
+    for reviewer in &result.reviewers {
+        match &reviewer.outcome {
+            ReviewerSpawnOutcome::Spawned { subagent_id, .. } => {
+                assert!(spawned_ids.insert(*subagent_id));
+                let stored_run = store
+                    .get_subagent(*subagent_id)?
+                    .ok_or("missing spawned reviewer")?;
+                let link = stored_run
+                    .review_link
+                    .as_ref()
+                    .ok_or("expected persisted review_link on reviewer")?;
+                assert_eq!(link.review_group_id, result.review_group_id);
+                assert_eq!(link.lens_id, reviewer.lens_id);
+                assert_eq!(link.lens_title, reviewer.title);
+            }
+            ReviewerSpawnOutcome::Failed { error } => {
+                return Err(format!("unexpected spawn failure: {error}").into());
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn run_code_review_fans_out_parallel_reviewers_without_ui_copy_on_backend_diff()
 -> Result<(), Box<dyn Error>> {
@@ -447,20 +491,7 @@ async fn run_code_review_fans_out_parallel_reviewers_without_ui_copy_on_backend_
             .iter()
             .any(|lens| lens.id == "ui-copy")
     );
-    assert!(result.reviewers.len() >= 2);
-    assert_eq!(result.reviewers.len(), result.selected_lenses.len());
-
-    let mut spawned_ids = BTreeSet::new();
-    for reviewer in &result.reviewers {
-        match &reviewer.outcome {
-            ReviewerSpawnOutcome::Spawned { subagent_id, .. } => {
-                assert!(spawned_ids.insert(*subagent_id));
-            }
-            ReviewerSpawnOutcome::Failed { error } => {
-                return Err(format!("unexpected spawn failure: {error}").into());
-            }
-        }
-    }
+    assert_persisted_review_group_and_links(&fx.store, &result)?;
 
     let sessions = fx
         .collect_started_sessions(&mut ws, result.reviewers.len())

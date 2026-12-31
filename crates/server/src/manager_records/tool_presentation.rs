@@ -381,12 +381,25 @@ fn parse_board_tool(name: &str) -> Option<BoardTool> {
 }
 
 fn strip_beamshift_mcp_prefix(name: &str) -> Option<BoardTool> {
-    let rest = name.strip_prefix("mcp__")?;
-    let (server, tool) = rest.split_once("__")?;
-    if !is_beamshift_mcp_server_name(server.trim()) {
+    if let Some(rest) = name.strip_prefix("mcp__") {
+        let (server, tool) = rest.split_once("__")?;
+        if is_beamshift_mcp_server_name(server.trim()) {
+            return parse_board_tool(tool.trim());
+        }
         return None;
     }
-    parse_board_tool(tool.trim())
+    if let Some(rest) = name.strip_prefix("mcp_") {
+        for (idx, _) in rest.match_indices('_') {
+            let server = rest[..idx].trim();
+            let tool = rest[idx + 1..].trim();
+            if is_beamshift_mcp_server_name(server)
+                && let Some(board_tool) = parse_board_tool(tool)
+            {
+                return Some(board_tool);
+            }
+        }
+    }
+    None
 }
 
 fn extract_legacy_web_search_query(raw_name: &str) -> Option<&str> {

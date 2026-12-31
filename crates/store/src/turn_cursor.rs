@@ -307,6 +307,7 @@ mod tests {
             model: String::from("mock-model"),
             reasoning_effort: ReasoningEffort::High,
             depth: 1,
+            review_link: None,
         })?;
         Ok((
             dir,

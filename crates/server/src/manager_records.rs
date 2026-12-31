@@ -1129,4 +1129,53 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn normalizes_single_and_double_underscore_beamshift_code_review_mcp_tools()
+    -> Result<(), &'static str> {
+        let blocks = vec![
+            make_block(
+                1,
+                BlockPayload::ToolCall {
+                    call_id: String::from("c-1"),
+                    name: String::from("mcp_beamshift_code_review"),
+                    input: String::from("{}"),
+                    interactive: false,
+                },
+            ),
+            make_block(
+                2,
+                BlockPayload::ToolCall {
+                    call_id: String::from("c-2"),
+                    name: String::from("mcp_beamshift_scoped_0123456789abcdef_code_review"),
+                    input: String::from("{}"),
+                    interactive: false,
+                },
+            ),
+            make_block(
+                3,
+                BlockPayload::ToolCall {
+                    call_id: String::from("c-3"),
+                    name: String::from("mcp__beamshift__code_review"),
+                    input: String::from("{}"),
+                    interactive: false,
+                },
+            ),
+        ];
+
+        let dtos = blocks_to_dtos(blocks, &[], &[], false);
+        assert_eq!(dtos.len(), 3);
+        for dto in &dtos {
+            let ManagerBlockPayloadDto::ToolCall {
+                name, presentation, ..
+            } = &dto.payload
+            else {
+                return Err("expected ToolCall DTO");
+            };
+            assert_eq!(name, "code_review");
+            assert_eq!(presentation.label, "Started code review");
+            assert_eq!(presentation.kind, ManagerToolKind::BoardWrite);
+        }
+        Ok(())
+    }
 }

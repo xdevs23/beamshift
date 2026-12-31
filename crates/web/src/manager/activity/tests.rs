@@ -51,6 +51,7 @@ fn subagent_with_depth(
         created_at,
         updated_at: created_at + 10_000,
         finished_at: (status != ManagerSubagentStatus::Running).then_some(created_at + 10_000),
+        review: None,
     })
 }
 
@@ -196,14 +197,28 @@ fn command_stream_tail(
 }
 
 #[test]
-fn active_concerns_reflects_empty_single_and_all_three_concerns() {
-    assert!(active_concerns(0, 0, 0).is_empty());
-    assert_eq!(active_concerns(2, 0, 0), vec![ActivityConcern::Subagents]);
-    assert_eq!(active_concerns(0, 1, 0), vec![ActivityConcern::Workflows]);
-    assert_eq!(active_concerns(0, 0, 3), vec![ActivityConcern::Background]);
+fn active_concerns_reflects_empty_single_and_all_four_concerns() {
+    assert!(active_concerns(0, 0, 0, 0).is_empty());
     assert_eq!(
-        active_concerns(1, 2, 4),
+        active_concerns(1, 0, 0, 0),
+        vec![ActivityConcern::CodeReviews]
+    );
+    assert_eq!(
+        active_concerns(0, 2, 0, 0),
+        vec![ActivityConcern::Subagents]
+    );
+    assert_eq!(
+        active_concerns(0, 0, 1, 0),
+        vec![ActivityConcern::Workflows]
+    );
+    assert_eq!(
+        active_concerns(0, 0, 0, 3),
+        vec![ActivityConcern::Background]
+    );
+    assert_eq!(
+        active_concerns(1, 1, 2, 4),
         vec![
+            ActivityConcern::CodeReviews,
             ActivityConcern::Subagents,
             ActivityConcern::Workflows,
             ActivityConcern::Background,
@@ -535,6 +550,7 @@ fn hierarchical_subagent_trees_form_active_workflows_and_drop_finished_trees()
     assert!(finished_part.workflows.is_empty());
     assert!(
         active_concerns(
+            finished_part.code_reviews.len(),
             finished_part.standalone.len(),
             finished_part.workflows.len(),
             0,
@@ -729,7 +745,7 @@ fn extracts_only_running_background_tasks_respecting_turn_boundaries_and_turn_ru
     let idle_tasks = extract_background_tasks(&blocks, &streaming_tails, false, &stream_starts);
     assert!(idle_tasks.is_empty());
     assert!(reconcile_stream_start_times(&stream_starts, &idle_tasks).is_empty());
-    assert!(active_concerns(0, 0, idle_tasks.len()).is_empty());
+    assert!(active_concerns(0, 0, 0, idle_tasks.len()).is_empty());
 }
 
 #[test]
@@ -1250,4 +1266,107 @@ fn preserves_multiline_command_line_in_full_command_while_keeping_single_line_su
         "claude -p --model claude-opus-5-5 --effort high \\"
     );
     assert_eq!(tasks[0].full_command, multiline);
+}
+
+#[test]
+fn partitions_review_group_subagents_into_single_activity_entry_and_drops_when_done()
+-> Result<(), InvalidHarnessId> {
+    use beamshift_contracts::{
+        CodeReviewVerdictDto, CodeReviewVerdictKind, ManagerSubagentReviewDto,
+    };
+
+    let make_reviewer = |id: i64,
+                         group_id: i64,
+                         lens_id: &str,
+                         lens_title: &str,
+                         status: ManagerSubagentStatus,
+                         verdict_kind: CodeReviewVerdictKind|
+     -> Result<ManagerSubagentDto, InvalidHarnessId> {
+        let mut dto = subagent(
+            id,
+            None,
+            &format!("code-review-{lens_id}"),
+            "opus-5.6",
+            status,
+            Some("Checking diff"),
+            id * 1_000,
+        )?;
+        dto.review = Some(ManagerSubagentReviewDto {
+            review_group_id: group_id,
+            lens_id: lens_id.to_owned(),
+            lens_title: lens_title.to_owned(),
+            base_ref: Some(String::from("main")),
+            workspace_subdir: String::from("crates/web"),
+            board_task_key: Some(String::from("#372")),
+            touched_file_count: 8,
+            is_rereview: false,
+            skipped_lenses: Vec::new(),
+            verdict: CodeReviewVerdictDto {
+                kind: verdict_kind,
+                finding_count: 0,
+            },
+        });
+        Ok(dto)
+    };
+
+    let running_list = vec![
+        make_reviewer(
+            1,
+            44,
+            "correctness",
+            "Correctness",
+            ManagerSubagentStatus::Running,
+            CodeReviewVerdictKind::Pending,
+        )?,
+        make_reviewer(
+            2,
+            44,
+            "security-privacy",
+            "Security & Privacy",
+            ManagerSubagentStatus::Completed,
+            CodeReviewVerdictKind::Clean,
+        )?,
+        subagent(
+            3,
+            None,
+            "Researcher",
+            "neon",
+            ManagerSubagentStatus::Running,
+            Some("Inspecting files"),
+            3_000,
+        )?,
+    ];
+    let part = partition_subagents(&running_list, &|_| String::from("Pi"));
+    assert_eq!(part.code_reviews.len(), 1);
+    assert_eq!(part.code_reviews[0].review_group_id, 44);
+    assert_eq!(part.code_reviews[0].lenses.len(), 2);
+    assert_eq!(part.code_reviews[0].done_count, 1);
+    assert_eq!(part.code_reviews[0].running_count, 1);
+    assert_eq!(part.standalone.len(), 1);
+    assert_eq!(part.standalone[0].id, 3);
+    assert!(part.workflows.is_empty());
+
+    let finished_list = vec![
+        make_reviewer(
+            1,
+            44,
+            "correctness",
+            "Correctness",
+            ManagerSubagentStatus::Completed,
+            CodeReviewVerdictKind::Clean,
+        )?,
+        make_reviewer(
+            2,
+            44,
+            "security-privacy",
+            "Security & Privacy",
+            ManagerSubagentStatus::Completed,
+            CodeReviewVerdictKind::Clean,
+        )?,
+    ];
+    let finished_part = partition_subagents(&finished_list, &|_| String::from("Pi"));
+    assert!(finished_part.code_reviews.is_empty());
+    assert!(finished_part.standalone.is_empty());
+    assert!(finished_part.workflows.is_empty());
+    Ok(())
 }

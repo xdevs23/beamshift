@@ -39,6 +39,7 @@ fn sample_subagent(
         created_at: 100,
         updated_at: 120,
         finished_at: (status != ManagerSubagentStatus::Running).then_some(120),
+        review: None,
     })
 }
 
@@ -289,5 +290,185 @@ fn should_refetch_open_subagent_only_when_missing_running_or_stale() -> Result<(
         Some(&completed_detail),
         Some(&running)
     ));
+    Ok(())
+}
+
+#[test]
+fn code_review_seed_parsing_and_lens_labels() -> Result<(), Box<dyn std::error::Error>> {
+    use super::code_review_lens::is_code_review_tool;
+    use super::code_review_model::{
+        format_skipped_lenses_summary, lens_display_info, parse_code_review_tool_seed,
+    };
+
+    let review_tool = ToolExecution {
+        block_id: 77,
+        call_id: String::from("call-review"),
+        kind: ManagerToolKind::BoardWrite,
+        name: String::from("code_review"),
+        label: String::from("Started code review"),
+        summary: String::new(),
+        input: String::from(
+            r#"{"workspace_subdir":"crates/web","base_ref":"main","previous_findings":"prior"}"#,
+        ),
+        output: Some(String::from(
+            r##"{"review_group_id":19,"board_task_key":"#372","touched_file_count":14,"skipped_lenses":[{"id":"ui-copy","title":"UI, UX & Copywriting","reason":"no UI files"}]}"##,
+        )),
+        status: ToolRunStatus::Done,
+        task_id: None,
+        draft_id: None,
+        draft_kind: None,
+        draft_path: None,
+        status_label: None,
+        description: None,
+        quotes: Vec::new(),
+    };
+    assert!(is_code_review_tool(&review_tool));
+    let seed = parse_code_review_tool_seed(&review_tool).ok_or("expected seed")?;
+    assert_eq!(seed.review_group_id, Some(19));
+    assert_eq!(seed.workspace_subdir, "crates/web");
+    assert_eq!(seed.base_ref.as_deref(), Some("main"));
+    assert_eq!(seed.board_task_key.as_deref(), Some("#372"));
+    assert_eq!(seed.touched_file_count, 14);
+    assert!(seed.is_rereview);
+    assert_eq!(
+        format_skipped_lenses_summary(&seed.skipped_lenses),
+        "1 skipped \u{00b7} UI & Copy"
+    );
+    assert_eq!(
+        lens_display_info("scope-hygiene", "Scope, Rules & Hygiene").full_name,
+        "Scope & Hygiene"
+    );
+    assert_eq!(
+        lens_display_info("security-privacy", "Security & Privacy").tab_name,
+        "Security"
+    );
+    Ok(())
+}
+
+fn sample_review_lens(
+    id: i64,
+    lens_id: &str,
+    status: ManagerSubagentStatus,
+    verdict: beamshift_contracts::CodeReviewVerdictDto,
+) -> Result<ManagerSubagentDto, InvalidHarnessId> {
+    use beamshift_contracts::{CodeReviewSkippedLensDto, ManagerSubagentReviewDto};
+
+    let mut sub = sample_subagent(id, status, Some("Reading diff"), Some("Done"), None)?;
+    sub.review = Some(ManagerSubagentReviewDto {
+        review_group_id: 19,
+        lens_id: lens_id.to_owned(),
+        lens_title: lens_id.to_owned(),
+        base_ref: Some(String::from("main")),
+        workspace_subdir: String::from("crates/web"),
+        board_task_key: Some(String::from("#372")),
+        touched_file_count: 14,
+        is_rereview: false,
+        skipped_lenses: vec![CodeReviewSkippedLensDto {
+            id: String::from("derived-values"),
+            title: String::from("Derived Values & Anti-Limits"),
+            reason: String::from("no tunables touched"),
+        }],
+        verdict,
+    });
+    Ok(sub)
+}
+
+#[test]
+fn code_review_grouping_verdicts_and_sibling_navigation() -> Result<(), Box<dyn std::error::Error>>
+{
+    use beamshift_contracts::{CodeReviewVerdictDto, CodeReviewVerdictKind};
+
+    use super::code_review_model::{
+        CodeReviewAggregateStatus, LensVisualState, build_code_review_group_summary,
+        sibling_review_group_for_subagent, step_sibling_lens_id,
+    };
+
+    let mixed = vec![
+        sample_review_lens(
+            102,
+            "security-privacy",
+            ManagerSubagentStatus::Completed,
+            CodeReviewVerdictDto {
+                kind: CodeReviewVerdictKind::Findings,
+                finding_count: 2,
+            },
+        )?,
+        sample_review_lens(
+            101,
+            "correctness",
+            ManagerSubagentStatus::Running,
+            CodeReviewVerdictDto {
+                kind: CodeReviewVerdictKind::Pending,
+                finding_count: 0,
+            },
+        )?,
+        sample_review_lens(
+            103,
+            "quality",
+            ManagerSubagentStatus::Completed,
+            CodeReviewVerdictDto {
+                kind: CodeReviewVerdictKind::Clean,
+                finding_count: 0,
+            },
+        )?,
+    ];
+    let summary =
+        build_code_review_group_summary(&mixed, 19, &|_| String::from("Pi")).ok_or("group")?;
+    assert_eq!(summary.aggregate, CodeReviewAggregateStatus::Running);
+    assert!(summary.default_open);
+    assert_eq!(summary.done_count, 2);
+    assert_eq!(summary.running_count, 1);
+    assert_eq!(summary.total_findings, 2);
+    assert_eq!(
+        summary
+            .lenses
+            .iter()
+            .map(|lens| lens.lens_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["correctness", "security-privacy", "quality"]
+    );
+    assert_eq!(summary.lenses[1].visual_state, LensVisualState::Findings);
+    assert_eq!(summary.lenses[1].pill_label(), "2 findings");
+    assert_eq!(summary.lenses[2].visual_state, LensVisualState::Clean);
+
+    let sibling = sibling_review_group_for_subagent(&mixed, 102, &|_| String::from("Pi"))
+        .ok_or("siblings")?;
+    assert_eq!(
+        step_sibling_lens_id(&sibling.lenses, 101, "ArrowLeft"),
+        Some(103)
+    );
+    assert_eq!(
+        step_sibling_lens_id(&sibling.lenses, 103, "ArrowRight"),
+        Some(101)
+    );
+    assert_eq!(
+        step_sibling_lens_id(&sibling.lenses, 102, "ArrowRight"),
+        Some(103)
+    );
+
+    let all_clean = vec![
+        sample_review_lens(
+            201,
+            "correctness",
+            ManagerSubagentStatus::Completed,
+            CodeReviewVerdictDto {
+                kind: CodeReviewVerdictKind::Clean,
+                finding_count: 0,
+            },
+        )?,
+        sample_review_lens(
+            202,
+            "architecture",
+            ManagerSubagentStatus::Completed,
+            CodeReviewVerdictDto {
+                kind: CodeReviewVerdictKind::Clean,
+                finding_count: 0,
+            },
+        )?,
+    ];
+    let clean_summary =
+        build_code_review_group_summary(&all_clean, 19, &|_| String::from("Pi")).ok_or("clean")?;
+    assert_eq!(clean_summary.aggregate, CodeReviewAggregateStatus::Clean);
+    assert!(!clean_summary.default_open);
     Ok(())
 }

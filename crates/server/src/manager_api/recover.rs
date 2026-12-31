@@ -1050,6 +1050,7 @@ mod tests {
             model: String::from("pi-default"),
             reasoning_effort: ReasoningEffort::Medium,
             depth: 1,
+            review_link: None,
         })?;
         let non_manager = recover_project_conversation(
             &state,

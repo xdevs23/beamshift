@@ -801,3 +801,20 @@ fn subagent_drawer_expanded_keys_round_trip_and_scope_to_open_subagent() {
     assert_eq!(stage_leave.overlays.subagent_id, None);
     assert!(stage_leave.overlays.subagent_expanded_keys.is_empty());
 }
+
+#[test]
+fn code_review_expand_keys_and_activity_concern_round_trip_in_url() {
+    let parsed = UrlState::parse_url("/p/beamshift/chat/58?activity=code_reviews&exp=K:19,R:19");
+    assert_eq!(
+        parsed.overlays.activity.open_concern,
+        Some(ActivityConcern::CodeReviews)
+    );
+    assert_eq!(
+        parsed.overlays.expanded_keys,
+        vec![ExpandKey::CodeReviewSkipped(19), ExpandKey::CodeReview(19)]
+    );
+    assert_eq!(
+        parsed.to_url(),
+        "/p/beamshift/chat/58?activity=code_reviews&exp=K:19,R:19"
+    );
+}

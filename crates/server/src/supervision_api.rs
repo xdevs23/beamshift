@@ -481,6 +481,7 @@ mod tests {
             model: String::from("claude-opus-4-6"),
             reasoning_effort: ReasoningEffort::High,
             depth,
+            review_link: None,
         })?;
         Ok(run)
     }
@@ -512,6 +513,7 @@ mod tests {
             result: None,
             error_message: None,
             parent_notification_pending: false,
+            review_link: None,
         })
     }
 

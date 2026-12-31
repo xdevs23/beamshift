@@ -7217,6 +7217,7 @@ mod tests {
             model: model.to_owned(),
             reasoning_effort: ReasoningEffort::Medium,
             depth: 1,
+            review_link: None,
         })?;
         if complete {
             let done = store.complete_subagent(run.id, "done", "full result")?;

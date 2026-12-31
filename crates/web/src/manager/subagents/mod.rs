@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod card;
+mod code_review_card;
+mod code_review_lens;
+mod code_review_model;
+mod code_review_rows;
 mod drawer;
 mod drawer_sections;
 mod drawer_state;
+mod review_switcher;
 #[cfg(test)]
 mod tests;
 
@@ -22,15 +27,22 @@ use crate::manager::tool_view::{ToolExecution, ToolRunStatus};
 use crate::styles::RimTone;
 
 pub use card::{CompactSubagentCard, CompactSubagentDisplay, InlineSubagentCard};
-pub use drawer::SubagentInspectDrawer;
+pub use code_review_card::CodeReviewSpineCard;
+pub use code_review_model::{
+    CodeReviewGroupSummary, CodeReviewLensRowState, LensVisualState,
+    build_code_review_group_summary, lens_display_info, parse_code_review_tool_seed,
+};
+pub use drawer::{SubagentInspectDrawer, open_subagent_inspector};
 pub use drawer_state::SubagentDrawerCtx;
 
 #[derive(Clone, Copy)]
 pub struct SubagentSpineContext {
     pub subagents: Memo<Vec<ManagerSubagentDto>>,
     pub stopping_ids: RwSignal<HashSet<i64>>,
+    pub stopping_review_groups: RwSignal<HashSet<i64>>,
     pub on_inspect: Callback<i64>,
     pub on_stop: Callback<i64>,
+    pub on_stop_review_group: Callback<i64>,
 }
 
 #[derive(Deserialize)]

@@ -32,16 +32,16 @@ use beamshift_contracts::{
     SendManagerMessageRequest, SendManagerMessageResponse, SendSlashCommandRequest,
     SendSlashCommandResponse, ServerDraftConflictResponse, SetHarnessConsentRequest,
     SetManagerBoardNotificationsRequest, StartHarnessLoginRequest, StartTaskSessionRequest,
-    StartTaskSessionResponse, StopManagerConversationResponse, StopManagerSubagentResponse,
-    StopVmResponse, SupervisionResponse, TabSummary, TaskCommentRecord, TaskRecord,
-    TaskRelationRecord, TaskRequestRecord, TaskSnippetRecord, TerminalSessionListResponse,
-    TerminalSessionPreviewResponse, TransferManagerConversationRequest,
-    TransferManagerConversationResponse, UpdateAccessLinkRequest, UpdateCustomModelRequest,
-    UpdateDiscoveredModelRequest, UpdateManagerSettingsRequest, UpdateMilestoneRequest,
-    UpdateModelRoleDefaultRequest, UpdateModelsPolicyRequest, UpdateProjectRequest,
-    UpdateRoleRequest, UpdateScheduleRequest, UpdateSessionWorktreeRequest,
-    UpdateSessionWorktreeResponse, UpdateTaskRequest, UpsertCustomModelRequest, VmCatalogResponse,
-    VoiceStatusResponse,
+    StartTaskSessionResponse, StopCodeReviewGroupResponse, StopManagerConversationResponse,
+    StopManagerSubagentResponse, StopVmResponse, SupervisionResponse, TabSummary,
+    TaskCommentRecord, TaskRecord, TaskRelationRecord, TaskRequestRecord, TaskSnippetRecord,
+    TerminalSessionListResponse, TerminalSessionPreviewResponse,
+    TransferManagerConversationRequest, TransferManagerConversationResponse,
+    UpdateAccessLinkRequest, UpdateCustomModelRequest, UpdateDiscoveredModelRequest,
+    UpdateManagerSettingsRequest, UpdateMilestoneRequest, UpdateModelRoleDefaultRequest,
+    UpdateModelsPolicyRequest, UpdateProjectRequest, UpdateRoleRequest, UpdateScheduleRequest,
+    UpdateSessionWorktreeRequest, UpdateSessionWorktreeResponse, UpdateTaskRequest,
+    UpsertCustomModelRequest, VmCatalogResponse, VoiceStatusResponse,
 };
 use http::StatusCode;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -1078,6 +1078,18 @@ pub async fn stop_subagent(
     let base =
         chat_conversation_url(role, project_id, conv_id).ok_or(ClientApiError::RequestBuild)?;
     let url = format!("{base}/subagents/{subagent_id}/stop");
+    request_json_within(RequestTimeout::Long, "POST", &url).await
+}
+
+pub async fn stop_code_review_group(
+    role: ChatSurfaceRole,
+    project_id: Option<&str>,
+    conv_id: i64,
+    review_group_id: i64,
+) -> Result<StopCodeReviewGroupResponse, ClientApiError> {
+    let base =
+        chat_conversation_url(role, project_id, conv_id).ok_or(ClientApiError::RequestBuild)?;
+    let url = format!("{base}/review-groups/{review_group_id}/stop");
     request_json_within(RequestTimeout::Long, "POST", &url).await
 }
 

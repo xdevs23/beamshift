@@ -17,9 +17,12 @@ use std::sync::Arc;
 
 use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
 use beamshift_core::board::{BoardStore, TaskId};
-use beamshift_core::ledger::{ConversationKind, LedgerStore};
+use beamshift_core::code_review::{
+    CodeReviewGroup, NewCodeReviewGroup, ReviewGroupId, SkippedReviewLensRecord, SubagentReviewLink,
+};
+use beamshift_core::ledger::{ConversationId, ConversationKind, LedgerStore};
 use beamshift_core::mcp_auth::{McpPermission as Perm, McpPrincipal, McpSubject};
-use beamshift_core::project::{Project, ProjectStore};
+use beamshift_core::project::{Project, ProjectId, ProjectStore};
 use beamshift_core::subagent::{
     MAX_SUBAGENT_DEPTH, SubagentAttenuation, SubagentId, SubagentStatus, SubagentStore,
 };
@@ -98,6 +101,7 @@ pub struct SpawnedReviewer {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodeReviewResult {
+    pub review_group_id: ReviewGroupId,
     pub selected_lenses: Vec<&'static str>,
     pub skipped_lenses: Vec<SkippedReviewLensResult>,
     pub author_model: Option<String>,
@@ -176,7 +180,7 @@ pub async fn run_code_review(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let (project, board_task, active_model) =
+    let (project, parent_conversation_id, board_task, active_model) =
         load_caller_context(deps.store, deps.principal, request.task_id).await?;
     let root = resolve_project_checkout_context(deps.claim_runtime, &deps.principal.sub, &project)
         .await
@@ -217,34 +221,86 @@ pub async fn run_code_review(
         author_model: author_model.as_deref(),
         author_model_guidance: &guidance,
     };
+    let skipped_lenses: Vec<SkippedReviewLensResult> = selection
+        .skipped
+        .into_iter()
+        .map(|i| SkippedReviewLensResult {
+            id: i.entry.id,
+            title: i.entry.title,
+            reason: i.reason,
+        })
+        .collect();
+    let board_task_key = board_task.as_ref().map(|task| task.key.clone());
+    let is_rereview = request
+        .previous_findings
+        .as_deref()
+        .is_some_and(|text| !text.trim().is_empty());
+    let created_group = persist_code_review_group(
+        deps.store,
+        parent_conversation_id,
+        &deps.principal.project_id,
+        &diff,
+        board_task_key.as_deref(),
+        is_rereview,
+        &skipped_lenses,
+    )
+    .await?;
+
     let reviewers = spawn_reviewers_in_parallel(
         deps.subagents,
         deps.principal,
         &aliases,
         &prompt_ctx,
         &selection.selected,
+        created_group.id,
     )
     .await?;
 
     Ok(CodeReviewResult {
+        review_group_id: created_group.id,
         selected_lenses: selection.selected.iter().map(|i| i.entry.id).collect(),
-        skipped_lenses: selection
-            .skipped
-            .into_iter()
-            .map(|i| SkippedReviewLensResult {
-                id: i.entry.id,
-                title: i.entry.title,
-                reason: i.reason,
-            })
-            .collect(),
+        skipped_lenses,
         author_model,
         author_model_guidance_ids: guidance.iter().map(|e| e.id).collect(),
         detected_language_skills: language_skills.iter().map(|s| s.id).collect(),
-        board_task_key: board_task.map(|task| task.key),
+        board_task_key,
         touched_file_count: diff.touched_paths.len(),
         diff_truncated: diff.diff_truncated,
         reviewers,
     })
+}
+
+async fn persist_code_review_group(
+    store: &Arc<SqliteStore>,
+    parent_conversation_id: ConversationId,
+    project_id: &ProjectId,
+    diff: &WorkspaceDiffSnapshot,
+    board_task_key: Option<&str>,
+    is_rereview: bool,
+    skipped_lenses: &[SkippedReviewLensResult],
+) -> Result<CodeReviewGroup, CodeReviewError> {
+    let new_group = NewCodeReviewGroup {
+        parent_conversation_id,
+        project_id: project_id.clone(),
+        base_ref: diff.base_ref.clone(),
+        workspace_subdir: diff.workspace_subdir.clone(),
+        board_task_key: board_task_key.map(str::to_owned),
+        touched_file_count: u32::try_from(diff.touched_paths.len()).unwrap_or(u32::MAX),
+        is_rereview,
+        skipped_lenses: skipped_lenses
+            .iter()
+            .map(|item| SkippedReviewLensRecord {
+                id: item.id.to_owned(),
+                title: item.title.to_owned(),
+                reason: item.reason.clone(),
+            })
+            .collect(),
+    };
+    let store = Arc::clone(store);
+    task::spawn_blocking(move || store.create_code_review_group(&new_group))
+        .await
+        .map_err(CodeReviewError::BlockingTask)?
+        .map_err(CodeReviewError::Store)
 }
 
 fn enforce_caller_access(principal: &McpPrincipal) -> Result<(), CodeReviewError> {
@@ -291,6 +347,7 @@ fn select_validated_lenses(
 
 type CallerContextTuple = (
     Project,
+    ConversationId,
     Option<BoardTaskContext>,
     Option<(HarnessId, String)>,
 );
@@ -352,6 +409,20 @@ async fn load_caller_context(
         } else {
             None
         };
+        let parent_conversation_id = match &principal.sub {
+            McpSubject::ManagerConversation(cid) | McpSubject::CodingConversation(cid) => *cid,
+            McpSubject::Subagent(sid) => caller_sub
+                .as_ref()
+                .map(|run| run.parent_conversation_id)
+                .ok_or_else(|| {
+                    CodeReviewError::Subagent(Box::new(SubagentRuntimeError::NotFound { id: *sid }))
+                })?,
+            McpSubject::Tab(_) | McpSubject::Vm(_) => {
+                return Err(CodeReviewError::Subagent(Box::new(
+                    SubagentRuntimeError::RequiresManagerOrSubagentSession,
+                )));
+            }
+        };
         let active_model = match &principal.sub {
             McpSubject::ManagerConversation(cid) | McpSubject::CodingConversation(cid) => store
                 .latest_conversation_config(*cid)
@@ -361,7 +432,7 @@ async fn load_caller_context(
             McpSubject::Subagent(_) => caller_sub.map(|r| (r.harness, r.model)),
             McpSubject::Tab(_) | McpSubject::Vm(_) => None,
         };
-        Ok((project, board_task, active_model))
+        Ok((project, parent_conversation_id, board_task, active_model))
     })
     .await
     .map_err(CodeReviewError::BlockingTask)?
@@ -373,6 +444,7 @@ async fn spawn_reviewers_in_parallel(
     aliases: &ModelAliasIndex,
     prompt_ctx: &ReviewPromptContext<'_>,
     selected: &[SelectedReviewLens],
+    review_group_id: ReviewGroupId,
 ) -> Result<Vec<SpawnedReviewer>, CodeReviewError> {
     let attenuation = SubagentAttenuation {
         allowed_permissions: None,
@@ -395,6 +467,11 @@ async fn spawn_reviewers_in_parallel(
                 read_only: true,
                 extra_context_items: built.injected_items,
                 skip_default_skills: true,
+                review_link: Some(SubagentReviewLink {
+                    review_group_id,
+                    lens_id: lens.entry.id.to_owned(),
+                    lens_title: lens.entry.title.to_owned(),
+                }),
             };
             (lens, subagents.spawn_subagent(principal, req).await)
         }

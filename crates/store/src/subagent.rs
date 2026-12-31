@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod error;
+mod review_groups;
 #[cfg(test)]
 mod tests;
 
 use std::str::FromStr;
 
 use beamshift_core::HarnessId;
+use beamshift_core::code_review::{
+    CodeReviewGroup, NewCodeReviewGroup, ReviewGroupId, SubagentReviewLink,
+};
 use beamshift_core::ledger::{
     BlockId, BlockPayload, ConversationId, ConversationKind, NewBlock, ReasoningEffort, StreamId,
 };
@@ -53,10 +57,60 @@ use crate::{SqliteStore, StoreError, unix_millis_now};
 const SUBAGENT_SELECT_COLUMNS: &str = "id, parent_conversation_id, parent_subagent_id, project_id,
     ledger_conversation_id, role, task_prompt, workspace_subdir, harness, model, reasoning_effort,
     status, depth, nudge_count, result_summary, result_content, result_submitted_at, error_message,
-    created_at, updated_at, finished_at, parent_notification_pending";
+    created_at, updated_at, finished_at, parent_notification_pending,
+    review_group_id, review_lens_id, review_lens_title";
 
 impl SubagentStore for SqliteStore {
     type Error = StoreError;
+
+    fn create_code_review_group(
+        &self,
+        new_group: &NewCodeReviewGroup,
+    ) -> Result<CodeReviewGroup, Self::Error> {
+        let validated = new_group.validate().map_err(SubagentStoreError::from)?;
+        let now = unix_millis_now()?;
+        self.transact(move |tx| review_groups::insert_code_review_group(tx, &validated, now))
+    }
+
+    fn get_code_review_group(
+        &self,
+        id: ReviewGroupId,
+    ) -> Result<Option<CodeReviewGroup>, Self::Error> {
+        self.with_connection(move |connection| {
+            review_groups::query_code_review_group(connection, id)
+        })
+    }
+
+    fn list_code_review_groups_for_conversation(
+        &self,
+        parent_conversation_id: ConversationId,
+    ) -> Result<Vec<CodeReviewGroup>, Self::Error> {
+        self.with_connection(move |connection| {
+            review_groups::query_code_review_groups_for_conversation(
+                connection,
+                parent_conversation_id,
+            )
+        })
+    }
+
+    fn list_subagents_for_review_group(
+        &self,
+        review_group_id: ReviewGroupId,
+    ) -> Result<Vec<SubagentRun>, Self::Error> {
+        self.with_connection(move |connection| {
+            query_subagent_list(
+                connection,
+                "list subagents for review group",
+                &format!(
+                    "SELECT {SUBAGENT_SELECT_COLUMNS}
+                     FROM subagents
+                     WHERE review_group_id = ?1
+                     ORDER BY id ASC;"
+                ),
+                params![review_group_id.as_i64()],
+            )
+        })
+    }
 
     fn create_subagent(&self, new_run: &NewSubagentRun) -> Result<SubagentRun, Self::Error> {
         let validated = new_run.validate().map_err(SubagentStoreError::from)?;
@@ -610,6 +664,17 @@ pub(crate) fn move_conversation_subagents(
             actual: moved_ledgers,
         });
     }
+    let moved_groups = review_groups::move_conversation_review_groups(
+        tx,
+        conversation_id,
+        source_project_id,
+        target_project_id,
+    )?;
+    tracing::debug!(
+        conversation_id = conversation_id.as_i64(),
+        moved_groups,
+        "moved conversation code review groups"
+    );
     Ok(moved_subagents)
 }
 
@@ -642,24 +707,12 @@ fn insert_subagent_ledger_conversation(
     Ok(ConversationId::new(tx.last_insert_rowid()))
 }
 
-fn insert_subagent(
+fn execute_insert_subagent_row(
     tx: &Transaction<'_>,
     run: &ValidatedNewSubagentRun,
+    ledger_conversation_id: ConversationId,
     now: i64,
-) -> Result<SubagentRun, StoreError> {
-    verify_parent_conversation(tx, run.parent_conversation_id, &run.project_id)?;
-    if let Some(parent_subagent_id) = run.parent_subagent_id {
-        verify_parent_subagent(
-            tx,
-            parent_subagent_id,
-            run.parent_conversation_id,
-            run.depth,
-        )?;
-    }
-
-    let ledger_conversation_id =
-        insert_subagent_ledger_conversation(tx, &run.project_id, run.parent_conversation_id, now)?;
-
+) -> Result<SubagentId, StoreError> {
     let inserted_subagent = tx
         .execute(
             "INSERT INTO subagents (
@@ -682,10 +735,14 @@ fn insert_subagent(
                 error_message,
                 created_at,
                 updated_at,
-                finished_at
+                finished_at,
+                review_group_id,
+                review_lens_id,
+                review_lens_title
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-                ?11, ?12, 0, NULL, NULL, NULL, NULL, ?13, ?13, NULL
+                ?11, ?12, 0, NULL, NULL, NULL, NULL, ?13, ?13, NULL,
+                ?14, ?15, ?16
             );",
             params![
                 run.parent_conversation_id.as_i64(),
@@ -700,7 +757,14 @@ fn insert_subagent(
                 run.reasoning_effort.spelling(),
                 SubagentStatus::Running.as_str(),
                 i64::from(run.depth),
-                now
+                now,
+                run.review_link
+                    .as_ref()
+                    .map(|link| link.review_group_id.as_i64()),
+                run.review_link.as_ref().map(|link| link.lens_id.as_str()),
+                run.review_link
+                    .as_ref()
+                    .map(|link| link.lens_title.as_str()),
             ],
         )
         .map_err(|source| StoreError::Query {
@@ -708,7 +772,35 @@ fn insert_subagent(
             source,
         })?;
     verify_single_row("insert subagent", inserted_subagent)?;
-    let id = SubagentId::new(tx.last_insert_rowid());
+    Ok(SubagentId::new(tx.last_insert_rowid()))
+}
+
+fn insert_subagent(
+    tx: &Transaction<'_>,
+    run: &ValidatedNewSubagentRun,
+    now: i64,
+) -> Result<SubagentRun, StoreError> {
+    verify_parent_conversation(tx, run.parent_conversation_id, &run.project_id)?;
+    if let Some(parent_subagent_id) = run.parent_subagent_id {
+        verify_parent_subagent(
+            tx,
+            parent_subagent_id,
+            run.parent_conversation_id,
+            run.depth,
+        )?;
+    }
+    if let Some(link) = &run.review_link {
+        review_groups::verify_review_group_ownership(
+            tx,
+            link.review_group_id,
+            run.parent_conversation_id,
+            &run.project_id,
+        )?;
+    }
+
+    let ledger_conversation_id =
+        insert_subagent_ledger_conversation(tx, &run.project_id, run.parent_conversation_id, now)?;
+    let id = execute_insert_subagent_row(tx, run, ledger_conversation_id, now)?;
 
     Ok(SubagentRun {
         id,
@@ -731,6 +823,7 @@ fn insert_subagent(
         updated_at: now,
         finished_at: None,
         parent_notification_pending: false,
+        review_link: run.review_link.clone(),
     })
 }
 
@@ -976,6 +1069,9 @@ struct RawSubagentRow {
     updated_at: i64,
     finished_at: Option<i64>,
     parent_notification_pending: i64,
+    review_group_id: Option<i64>,
+    review_lens_id: Option<String>,
+    review_lens_title: Option<String>,
 }
 
 fn read_raw_subagent_row(row: &Row<'_>) -> rusqlite::Result<RawSubagentRow> {
@@ -1002,6 +1098,9 @@ fn read_raw_subagent_row(row: &Row<'_>) -> rusqlite::Result<RawSubagentRow> {
         updated_at: row.get(19)?,
         finished_at: row.get(20)?,
         parent_notification_pending: row.get(21)?,
+        review_group_id: row.get(22)?,
+        review_lens_id: row.get(23)?,
+        review_lens_title: row.get(24)?,
     })
 }
 
@@ -1061,6 +1160,19 @@ fn parse_raw_subagent(raw: RawSubagentRow) -> Result<SubagentRun, StoreError> {
             .into());
         }
     };
+    let review_link = match (
+        raw.review_group_id,
+        raw.review_lens_id,
+        raw.review_lens_title,
+    ) {
+        (Some(group_id), Some(lens_id), Some(lens_title)) => Some(SubagentReviewLink {
+            review_group_id: ReviewGroupId::new(group_id),
+            lens_id,
+            lens_title,
+        }),
+        (None, None, None) => None,
+        _ => return Err(SubagentStoreError::InvalidStoredReviewLink { id }.into()),
+    };
     Ok(SubagentRun {
         id,
         parent_conversation_id: ConversationId::new(raw.parent_conversation_id),
@@ -1082,6 +1194,7 @@ fn parse_raw_subagent(raw: RawSubagentRow) -> Result<SubagentRun, StoreError> {
         updated_at: raw.updated_at,
         finished_at: raw.finished_at,
         parent_notification_pending,
+        review_link,
     })
 }
 
@@ -1162,6 +1275,7 @@ mod execution_model_tests {
             model: String::from("pi-primary"),
             reasoning_effort: ReasoningEffort::High,
             depth: 1,
+            review_link: None,
         })?;
 
         let blank_err =

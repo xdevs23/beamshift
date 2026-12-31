@@ -60,6 +60,7 @@ struct SpawnedReviewerOutput {
 
 #[derive(Debug, Serialize)]
 struct CodeReviewOutput {
+    review_group_id: i64,
     selected_lenses: Vec<&'static str>,
     skipped_lenses: Vec<SkippedLensOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -115,6 +116,7 @@ impl From<CodeReviewResult> for CodeReviewOutput {
             })
             .collect();
         Self {
+            review_group_id: result.review_group_id.as_i64(),
             selected_lenses: result.selected_lenses,
             skipped_lenses,
             author_model: result.author_model,

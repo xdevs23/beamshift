@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use beamshift_agent_protocol::InvalidSessionKey;
 use beamshift_confined_fs::ConfinedPathError;
+use beamshift_core::code_review::ReviewGroupId;
 use beamshift_core::ledger::ConversationId;
 use beamshift_core::mcp_auth::McpPermission;
 use beamshift_core::subagent::{
@@ -70,6 +71,9 @@ pub enum SubagentRuntimeError {
     },
     NotFound {
         id: SubagentId,
+    },
+    ReviewGroupNotFound {
+        id: ReviewGroupId,
     },
     AlreadyTerminal {
         id: SubagentId,
@@ -157,6 +161,9 @@ impl fmt::Display for SubagentRuntimeError {
                 )
             }
             Self::NotFound { id } => write!(formatter, "Subagent #{id} not found."),
+            Self::ReviewGroupNotFound { id } => {
+                write!(formatter, "Code review group #{id} not found.")
+            }
             Self::AlreadyTerminal { id, status } => write!(
                 formatter,
                 "Subagent #{id} is already in terminal state '{status}' and cannot accept messages or be resumed."
@@ -202,6 +209,7 @@ impl Error for SubagentRuntimeError {
             | Self::HarnessConsentRequired
             | Self::InvalidPathEncoding { .. }
             | Self::NotFound { .. }
+            | Self::ReviewGroupNotFound { .. }
             | Self::AlreadyTerminal { .. }
             | Self::BlankMessage
             | Self::MissingSealedSystemPrefix { .. }

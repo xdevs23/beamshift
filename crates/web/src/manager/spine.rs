@@ -35,8 +35,9 @@ use crate::manager::spine_chains::{
     ThinkingStep, group_trace_entries,
 };
 use crate::manager::subagents::{
-    InlineSubagentCard, SubagentSpineContext, extract_spawned_subagent_id, find_subagent_by_id,
-    format_subagent_status_label,
+    CodeReviewSpineCard, InlineSubagentCard, SubagentSpineContext, extract_spawned_subagent_id,
+    find_subagent_by_id, format_subagent_status_label, lens_display_info,
+    parse_code_review_tool_seed,
 };
 use crate::manager::time_format::{UtcSecondsFormat, format_timestamp_utc};
 use crate::manager::tool_view::{
@@ -802,7 +803,7 @@ fn KeyedTurnSlot(
                         status=status
                         summary=summary
                         notified_at=notified_at
-                        on_inspect=subagents.map(|ctx| ctx.on_inspect)
+                        subagents=subagents
                     />
                 }
                 .into_any(),
@@ -1156,7 +1157,7 @@ fn render_subagent_notification_icon(status: ManagerSubagentStatus) -> AnyView {
 
 fn render_subagent_notification_pill_content(
     status: ManagerSubagentStatus,
-    title: String,
+    title: Memo<String>,
     id_ref: Option<String>,
     status_label: &'static str,
     notified_label: Option<String>,
@@ -1164,7 +1165,7 @@ fn render_subagent_notification_pill_content(
     view! {
         {render_subagent_notification_icon(status)}
         <span class="font-medium text-text-strong truncate min-w-0">
-            {title}
+            {move || title.get()}
         </span>
         {id_ref.map(|id_text| view! {
             <span class="font-mono tabular-nums text-text-muted flex-none">
@@ -1222,26 +1223,46 @@ fn SubagentNotificationDivider(
     status: ManagerSubagentStatus,
     summary: String,
     notified_at: i64,
-    on_inspect: Option<Callback<i64>>,
+    subagents: Option<SubagentSpineContext>,
 ) -> impl IntoView {
     let status_label = format_subagent_status_label(status);
-    let title = if role.trim().is_empty() {
+    let fallback_title = StoredValue::new(if role.trim().is_empty() {
         String::from("Subagent")
     } else {
         role.trim().to_owned()
-    };
+    });
+    let title = Memo::new(move |_| {
+        let review_title = subagent_id.and_then(|sid| {
+            subagents?.subagents.with(|list| {
+                let sub = find_subagent_by_id(list, sid)?;
+                let review = sub.review.as_ref()?;
+                let display = lens_display_info(&review.lens_id, &review.lens_title);
+                Some(format!("Code Review \u{00b7} {}", display.full_name))
+            })
+        });
+        review_title.unwrap_or_else(|| fallback_title.get_value())
+    });
     let id_ref = subagent_id.map(|id| format!("#{id}"));
     let notified_label = format_timestamp_utc(notified_at, UtcSecondsFormat::Always);
     let has_summary = !summary.trim().is_empty();
-    let aria_label = match (&id_ref, &notified_label) {
-        (Some(id_text), Some(time_text)) => {
-            format!("Subagent {title} ({id_text}) {status_label} at {time_text}")
-        }
-        (Some(id_text), None) => format!("Subagent {title} ({id_text}) {status_label}"),
-        (None, Some(time_text)) => format!("Subagent {title} {status_label} at {time_text}"),
-        (None, None) => format!("Subagent {title} {status_label}"),
-    };
-    let inspect_target = subagent_id.zip(on_inspect);
+    let id_ref_for_aria = StoredValue::new(id_ref.clone());
+    let notified_for_aria = StoredValue::new(notified_label.clone());
+    let aria_label = Memo::new(move |_| {
+        let cur_title = title.get();
+        id_ref_for_aria.with_value(|id_opt| {
+            notified_for_aria.with_value(|time_opt| match (id_opt, time_opt) {
+                (Some(id_text), Some(time_text)) => {
+                    format!("Subagent {cur_title} ({id_text}) {status_label} at {time_text}")
+                }
+                (Some(id_text), None) => format!("Subagent {cur_title} ({id_text}) {status_label}"),
+                (None, Some(time_text)) => {
+                    format!("Subagent {cur_title} {status_label} at {time_text}")
+                }
+                (None, None) => format!("Subagent {cur_title} {status_label}"),
+            })
+        })
+    });
+    let inspect_target = subagent_id.zip(subagents.map(|ctx| ctx.on_inspect));
     let pill_content = render_subagent_notification_pill_content(
         status,
         title,
@@ -1254,17 +1275,16 @@ fn SubagentNotificationDivider(
         <div
             class="w-full flex flex-col items-center gap-2 min-w-0 py-0.5"
             role="region"
-            aria-label=aria_label.clone()
+            aria-label=move || aria_label.get()
         >
             <div class="w-full flex items-center gap-3 min-w-0 select-none">
                 <span class="flex-1 h-px bg-divider min-w-[16px]" aria-hidden="true"></span>
                 {match inspect_target {
                     Some((sid, inspect_cb)) => {
-                        let inspect_label = format!("Inspect {aria_label}");
                         view! {
                             <button
                                 type="button"
-                                aria-label=inspect_label
+                                aria-label=move || format!("Inspect {}", aria_label.get())
                                 class=format!("{SUBAGENT_NOTIFICATION_PILL_CLASS} hover:bg-hover hover:text-text-strong cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2")
                                 on:click=move |_| inspect_cb.run(sid)
                             >
@@ -1999,6 +2019,20 @@ fn SpineRun(
                         .into_any(),
                         SpineNode::Milestone(tool) => {
                             if let Some(sub_ctx) = subagents
+                                && let Some(seed) = parse_code_review_tool_seed(&tool)
+                            {
+                                let is_running_tool = tool.status == ToolRunStatus::Running;
+                                view! {
+                                    <CodeReviewSpineCard
+                                        seed=seed
+                                        is_running_tool=is_running_tool
+                                        has_next=has_next
+                                        expanded=expanded
+                                        ctx=sub_ctx
+                                    />
+                                }
+                                .into_any()
+                            } else if let Some(sub_ctx) = subagents
                                 && let Some(subagent_id) = extract_spawned_subagent_id(&tool)
                             {
                                 view! {

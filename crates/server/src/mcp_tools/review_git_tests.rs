@@ -297,6 +297,7 @@ async fn subagent_worktree_subdir_checks_its_own_checkout() -> Result<(), Box<dy
         model: String::from("demo/m1"),
         reasoning_effort: ReasoningEffort::Medium,
         depth: 1,
+        review_link: None,
     })?;
     let sub_principal = McpPrincipal::for_role(
         String::from("jti-subagent"),

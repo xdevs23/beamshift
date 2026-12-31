@@ -1087,7 +1087,7 @@ fn migration_22_upgrades_v21_db_and_enforces_attachment_constraints() -> Result<
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(58));
+    assert_eq!(status.schema_version, SchemaVersion::new(59));
     assert!(status.foreign_keys_enabled);
 
     let conv_id = ConversationId::new(7);
@@ -1211,7 +1211,7 @@ fn migration_26_upgrades_v25_db_and_scheduled_wake_preserves_history_on_schedule
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(58));
+    assert_eq!(status.schema_version, SchemaVersion::new(59));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v25");
@@ -1337,7 +1337,7 @@ fn migration_27_upgrades_v26_db_and_board_notification_block_round_trips_and_cas
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(58));
+    assert_eq!(status.schema_version, SchemaVersion::new(59));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v26");
@@ -1703,6 +1703,7 @@ fn latest_project_conversation_config_returns_most_recent_block_per_project()
         model: String::from("subagent-model"),
         reasoning_effort: ReasoningEffort::Maximum,
         depth: 1,
+        review_link: None,
     })?;
     let subagent_blocks = store.append_blocks(
         subagent.ledger_conversation_id,
@@ -1787,6 +1788,7 @@ fn create_completed_subagent_for_m29(
         model: String::from("claude-sonnet-4-6"),
         reasoning_effort: ReasoningEffort::High,
         depth: 1,
+        review_link: None,
     })?;
     let completed = store.complete_subagent(run.id, "Found 29 migrations", "Full notes")?;
     assert_eq!(completed.status, SubagentStatus::Completed);
@@ -1805,7 +1807,7 @@ fn migration_29_upgrades_v28_db_and_subagent_notification_round_trips_and_nullif
 
     let store = SqliteStore::open(&temp.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(58));
+    assert_eq!(status.schema_version, SchemaVersion::new(59));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v28");
@@ -2202,6 +2204,7 @@ fn list_conversation_summaries_excludes_other_projects_subagents_and_non_chat_bl
         model: String::from("model-alpha"),
         reasoning_effort: ReasoningEffort::Medium,
         depth: 1,
+        review_link: None,
     })?;
     let subagent_blocks = store.append_blocks(
         subagent.ledger_conversation_id,
@@ -2364,7 +2367,7 @@ fn title_block_roundtrip_latest_precedence_and_fork_isolation() -> Result<(), Le
 
     let dir = TempDirGuard::new("title-blocks")?;
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(58));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(59));
 
     let project_id = ProjectId::new("proj-titles");
     let project = store.create_project(&NewProject {
@@ -2686,7 +2689,7 @@ fn migration_v34_preserves_conversations_sequence_and_draft_clear_trigger()
     seed_pre_v34_conversation_db(&db_path)?;
 
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(58));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(59));
 
     let manager = store
         .get_conversation(ConversationId::new(5))?
@@ -3753,7 +3756,7 @@ fn migration_v50_upgrades_existing_data_preserves_sequence_and_enforces_scratch_
     seed_pre_v50_database(&db_path)?;
 
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(58));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(59));
 
     assert_v50_preserved_preexisting_rows(&store, &db_path)?;
 

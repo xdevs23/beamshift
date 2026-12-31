@@ -21,6 +21,7 @@ use beamshift_confined_fs::{ConfinedDir, ConfinedPathError};
 use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
 use beamshift_core::board::MAX_AUTHOR_LABEL_CHARS;
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
+use beamshift_core::code_review::{ReviewGroupId, SubagentReviewLink};
 use beamshift_core::ledger::{
     Block, BlockPayload, ConversationId, ConversationKind, InjectedContextItem, LedgerStore,
     NewBlock, ReasoningEffort, Role, SkillInjectionPhase,
@@ -143,6 +144,7 @@ pub struct SpawnSubagentRequest {
     pub read_only: bool,
     pub skip_default_skills: bool,
     pub extra_context_items: Vec<InjectedContextItem>,
+    pub review_link: Option<SubagentReviewLink>,
 }
 
 pub(super) enum SubagentSteering {
@@ -1176,6 +1178,7 @@ impl SubagentManager {
             model: model_plan.config.model.clone(),
             reasoning_effort: model_plan.config.reasoning_effort,
             depth: caller.child_depth,
+            review_link: request.review_link,
         };
         let validated = new_run
             .validate()
@@ -1460,6 +1463,84 @@ impl SubagentManager {
             ChangeTopic::Ledger,
             project_id.clone(),
         ));
+        Ok(stopped)
+    }
+
+    pub async fn stop_code_review_group_from_ui(
+        self: &Arc<Self>,
+        project_id: &ProjectId,
+        parent_conv_id: ConversationId,
+        review_group_id: ReviewGroupId,
+    ) -> Result<Vec<SubagentRun>, SubagentRuntimeError> {
+        let store = Arc::clone(&self.store);
+        let owned_project = project_id.clone();
+        let running_ids =
+            task::spawn_blocking(move || -> Result<Option<Vec<SubagentId>>, StoreError> {
+                let Some(group) = store.get_code_review_group(review_group_id)? else {
+                    return Ok(None);
+                };
+                if group.project_id != owned_project
+                    || group.parent_conversation_id != parent_conv_id
+                {
+                    return Ok(None);
+                }
+                let runs = store.list_subagents_for_review_group(review_group_id)?;
+                let ids = runs
+                    .into_iter()
+                    .filter(|run| {
+                        run.project_id == owned_project
+                            && run.parent_conversation_id == parent_conv_id
+                            && run.status == SubagentStatus::Running
+                    })
+                    .map(|run| run.id)
+                    .collect();
+                Ok(Some(ids))
+            })
+            .await
+            .map_err(|source| SubagentRuntimeError::BlockingTask { source })?
+            .map_err(SubagentRuntimeError::Store)?;
+
+        let Some(running_ids) = running_ids else {
+            return Err(SubagentRuntimeError::ReviewGroupNotFound {
+                id: review_group_id,
+            });
+        };
+
+        if running_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let outcomes = join_all(
+            running_ids
+                .into_iter()
+                .map(|subagent_id| self.stop_subagent(subagent_id, true)),
+        )
+        .await;
+
+        let mut stopped = Vec::new();
+        let mut first_err: Option<SubagentRuntimeError> = None;
+        for outcome in outcomes {
+            match outcome {
+                Ok(run) => stopped.push(run),
+                Err(SubagentRuntimeError::AlreadyTerminal { .. }) => {}
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if !stopped.is_empty() {
+            self.bus.push(ChangeSignal::for_project(
+                ChangeTopic::Ledger,
+                project_id.clone(),
+            ));
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         Ok(stopped)
     }
 

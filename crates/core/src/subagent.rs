@@ -7,6 +7,10 @@ use std::str::FromStr;
 
 use crate::HarnessId;
 use crate::board::{TaskId, TaskStatus, TaskTrack};
+use crate::code_review::{
+    CodeReviewGroup, CodeReviewGroupValidationError, NewCodeReviewGroup, ReviewGroupId,
+    SubagentReviewLink,
+};
 use crate::ledger::{BlockId, ConversationId, NewBlock, ReasoningEffort, StreamId};
 use crate::manager_session::{TurnId, TurnReplayCursor};
 use crate::mcp_auth::McpPermission;
@@ -132,6 +136,7 @@ pub struct SubagentRun {
     pub updated_at: i64,
     pub finished_at: Option<i64>,
     pub parent_notification_pending: bool,
+    pub review_link: Option<SubagentReviewLink>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +151,7 @@ pub struct NewSubagentRun {
     pub model: String,
     pub reasoning_effort: ReasoningEffort,
     pub depth: u32,
+    pub review_link: Option<SubagentReviewLink>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,6 +166,7 @@ pub struct ValidatedNewSubagentRun {
     pub model: String,
     pub reasoning_effort: ReasoningEffort,
     pub depth: u32,
+    pub review_link: Option<SubagentReviewLink>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,6 +188,7 @@ pub enum SubagentValidationError {
     BlankResultSummary,
     BlankResultContent,
     BlankErrorMessage,
+    InvalidReviewLink(CodeReviewGroupValidationError),
 }
 
 impl fmt::Display for SubagentValidationError {
@@ -219,11 +227,27 @@ impl fmt::Display for SubagentValidationError {
             Self::BlankErrorMessage => {
                 formatter.write_str("subagent error message cannot be blank")
             }
+            Self::InvalidReviewLink(err) => err.fmt(formatter),
         }
     }
 }
 
-impl Error for SubagentValidationError {}
+impl Error for SubagentValidationError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidReviewLink(err) => Some(err),
+            Self::BlankRole
+            | Self::BlankTaskPrompt
+            | Self::BlankModel
+            | Self::InvalidWorkspaceSubdir { .. }
+            | Self::DepthOutOfRange { .. }
+            | Self::ParentSubagentDepthMismatch { .. }
+            | Self::BlankResultSummary
+            | Self::BlankResultContent
+            | Self::BlankErrorMessage => None,
+        }
+    }
+}
 
 impl NewSubagentRun {
     pub fn validate(&self) -> Result<ValidatedNewSubagentRun, SubagentValidationError> {
@@ -249,6 +273,12 @@ impl NewSubagentRun {
                 has_parent_subagent,
             });
         }
+        let review_link = self
+            .review_link
+            .as_ref()
+            .map(SubagentReviewLink::validate)
+            .transpose()
+            .map_err(SubagentValidationError::InvalidReviewLink)?;
         Ok(ValidatedNewSubagentRun {
             parent_conversation_id: self.parent_conversation_id,
             parent_subagent_id: self.parent_subagent_id,
@@ -260,6 +290,7 @@ impl NewSubagentRun {
             model: model.to_owned(),
             reasoning_effort: self.reasoning_effort,
             depth: self.depth,
+            review_link,
         })
     }
 }
@@ -448,6 +479,26 @@ impl Error for SubagentAttenuationError {}
 pub trait SubagentStore: Send + Sync {
     type Error: Error + Send + Sync + 'static;
 
+    fn create_code_review_group(
+        &self,
+        new_group: &NewCodeReviewGroup,
+    ) -> Result<CodeReviewGroup, Self::Error>;
+
+    fn get_code_review_group(
+        &self,
+        id: ReviewGroupId,
+    ) -> Result<Option<CodeReviewGroup>, Self::Error>;
+
+    fn list_code_review_groups_for_conversation(
+        &self,
+        parent_conversation_id: ConversationId,
+    ) -> Result<Vec<CodeReviewGroup>, Self::Error>;
+
+    fn list_subagents_for_review_group(
+        &self,
+        review_group_id: ReviewGroupId,
+    ) -> Result<Vec<SubagentRun>, Self::Error>;
+
     fn create_subagent(&self, new_run: &NewSubagentRun) -> Result<SubagentRun, Self::Error>;
 
     fn get_subagent(&self, id: SubagentId) -> Result<Option<SubagentRun>, Self::Error>;
@@ -565,6 +616,7 @@ mod tests {
             model: String::from("claude-opus-4-6"),
             reasoning_effort: ReasoningEffort::High,
             depth: 1,
+            review_link: None,
         })
     }
 

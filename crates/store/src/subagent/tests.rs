@@ -138,6 +138,7 @@ fn sample_new_subagent(
         model: String::from("claude-opus-4-6"),
         reasoning_effort: ReasoningEffort::High,
         depth: 1,
+        review_link: None,
     })
 }
 
@@ -244,7 +245,7 @@ fn migration_28_upgrades_v27_db_and_enforces_subagent_constraints() -> Result<()
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(58));
+    assert_eq!(status.schema_version, SchemaVersion::new(59));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v27");
@@ -1246,7 +1247,7 @@ fn migration_42_defaults_existing_subagents_to_not_pending_and_adds_partial_inde
     }
 
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(58));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(59));
     let existing = store
         .get_subagent(SubagentId::new(7))?
         .ok_or(SubagentTestError::MissingSubagent(SubagentId::new(7)))?;
@@ -1266,5 +1267,127 @@ fn migration_42_defaults_existing_subagents_to_not_pending_and_adds_partial_inde
         |row| row.get(0),
     )?;
     assert!(index_sql.contains("parent_notification_pending = 1"));
+    Ok(())
+}
+
+fn seed_pre_v59_database(db_path: &std::path::Path) -> Result<(), SubagentTestError> {
+    let mut conn = Connection::open(db_path)?;
+    crate::configure_connection(&conn)?;
+    let pre_v59: Vec<_> = crate::migrations::MIGRATIONS
+        .iter()
+        .copied()
+        .filter(|migration| migration.version < SchemaVersion::new(59))
+        .collect();
+    crate::apply_migrations(&mut conn, &pre_v59, &crate::build_permission_registry()?)?;
+    let statements = [
+        "INSERT INTO projects (id, name, root_path, created_at, updated_at)
+         VALUES ('proj-v59', 'Project v59', '/tmp/proj-v59', 1, 1);",
+        "INSERT INTO conversations
+            (id, project_id, parent_id, inherited_block_count, last_processed_block_id,
+             created_at, board_notifications_enabled, board_notifications_cursor,
+             conversation_kind, owner_conversation_id, worktree_id)
+         VALUES (81, 'proj-v59', NULL, 0, 0, 1, 0, 0, 'manager', NULL, NULL);",
+        "INSERT INTO conversations
+            (id, project_id, parent_id, inherited_block_count, last_processed_block_id,
+             created_at, board_notifications_enabled, board_notifications_cursor,
+             conversation_kind, owner_conversation_id, worktree_id)
+         VALUES (82, 'proj-v59', NULL, 0, 0, 1, 0, 0, 'subagent', 81, NULL);",
+        "INSERT INTO subagents
+            (id, parent_conversation_id, parent_subagent_id, project_id,
+             ledger_conversation_id, role, task_prompt, workspace_subdir, harness,
+             model, reasoning_effort, status, depth, nudge_count,
+             result_summary, result_content, result_submitted_at, error_message,
+             created_at, updated_at, finished_at, parent_notification_pending)
+         VALUES (9, 81, NULL, 'proj-v59', 82, 'legacy-sub', 'Legacy work', '', 'pi',
+                 'pi-fast', 'high', 'completed', 1, 0,
+                 'done', 'body', 10, NULL, 1, 10, 10, 0);",
+    ];
+    for sql in statements {
+        assert_eq!(conn.execute(sql, [])?, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn migration_v59_persists_code_review_groups_and_subagent_links() -> Result<(), SubagentTestError> {
+    use beamshift_core::code_review::{
+        NewCodeReviewGroup, SkippedReviewLensRecord, SubagentReviewLink,
+    };
+
+    let dir = TempDirGuard::new("beamshift-subagent-v59-upgrade")?;
+    seed_pre_v59_database(&dir.path.join("state.db"))?;
+
+    let store = SqliteStore::open(&dir.path)?;
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(59));
+
+    let legacy = store
+        .get_subagent(SubagentId::new(9))?
+        .ok_or(SubagentTestError::MissingSubagent(SubagentId::new(9)))?;
+    assert!(legacy.review_link.is_none());
+
+    let project_id = ProjectId::new("proj-v59");
+    let conv_id = ConversationId::new(81);
+    let other_conv = store.create_conversation(&project_id)?;
+
+    let group = store.create_code_review_group(&NewCodeReviewGroup {
+        parent_conversation_id: conv_id,
+        project_id: project_id.clone(),
+        base_ref: Some(String::from("main")),
+        workspace_subdir: String::from("crates/web"),
+        board_task_key: Some(String::from("#372")),
+        touched_file_count: 14,
+        is_rereview: true,
+        skipped_lenses: vec![
+            SkippedReviewLensRecord {
+                id: String::from("ui-copy"),
+                title: String::from("UI, UX & Copywriting"),
+                reason: String::from("no matching touched files surface"),
+            },
+            SkippedReviewLensRecord {
+                id: String::from("derived-values"),
+                title: String::from("Derived Values & Anti-Limits"),
+                reason: String::from("no matching touched files or context signals"),
+            },
+        ],
+    })?;
+    assert_eq!(group.base_ref.as_deref(), Some("main"));
+    assert_eq!(group.workspace_subdir, "crates/web");
+    assert_eq!(group.board_task_key.as_deref(), Some("#372"));
+    assert_eq!(group.touched_file_count, 14);
+    assert!(group.is_rereview);
+    assert_eq!(group.skipped_lenses.len(), 2);
+
+    let mut reviewer_input = sample_new_subagent(conv_id, &project_id, "code-review-correctness")?;
+    reviewer_input.review_link = Some(SubagentReviewLink {
+        review_group_id: group.id,
+        lens_id: String::from("correctness"),
+        lens_title: String::from("Correctness, Completeness & Performance"),
+    });
+    let reviewer = store.create_subagent(&reviewer_input)?;
+    assert_eq!(reviewer.review_link, reviewer_input.review_link);
+
+    let mut wrong_conv_input =
+        sample_new_subagent(other_conv.id, &project_id, "code-review-security")?;
+    wrong_conv_input.review_link = Some(SubagentReviewLink {
+        review_group_id: group.id,
+        lens_id: String::from("security-privacy"),
+        lens_title: String::from("Security & Privacy"),
+    });
+    assert!(matches!(
+        store.create_subagent(&wrong_conv_input),
+        Err(StoreError::Subagent(
+            SubagentStoreError::ReviewGroupMismatch { .. }
+        ))
+    ));
+
+    let fetched = store.get_code_review_group(group.id)?;
+    assert_eq!(fetched.as_ref(), Some(&group));
+
+    let listed_groups = store.list_code_review_groups_for_conversation(conv_id)?;
+    assert_eq!(listed_groups, vec![group.clone()]);
+
+    let group_subs = store.list_subagents_for_review_group(group.id)?;
+    assert_eq!(group_subs.len(), 1);
+    assert_eq!(group_subs[0].id, reviewer.id);
     Ok(())
 }

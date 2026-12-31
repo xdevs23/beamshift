@@ -5,12 +5,13 @@ use std::cmp::Reverse;
 use beamshift_contracts::{HarnessId, ManagerSubagentDto, ManagerSubagentStatus};
 
 use crate::manager::subagents::{
-    CompactSubagentDisplay, format_subagent_model_badge, format_subagent_subtitle,
-    subagent_role_label,
+    CodeReviewGroupSummary, CompactSubagentDisplay, format_subagent_model_badge,
+    format_subagent_subtitle, subagent_role_label,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActivityConcern {
+    CodeReviews,
     Subagents,
     Workflows,
     Background,
@@ -20,6 +21,7 @@ impl ActivityConcern {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::CodeReviews => "Code Review",
             Self::Subagents => "Subagents",
             Self::Workflows => "Workflows",
             Self::Background => "Background",
@@ -183,6 +185,7 @@ impl ActivityWorkflow {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SubagentPartition {
+    pub code_reviews: Vec<CodeReviewGroupSummary>,
     pub standalone: Vec<ActivitySubagentItem>,
     pub workflows: Vec<ActivityWorkflow>,
 }
@@ -220,11 +223,15 @@ pub(super) fn sort_subagent_items(items: &mut [ActivitySubagentItem]) {
 
 #[must_use]
 pub fn active_concerns(
+    code_review_count: usize,
     standalone_count: usize,
     workflow_count: usize,
     background_count: usize,
 ) -> Vec<ActivityConcern> {
-    let mut concerns = Vec::with_capacity(3);
+    let mut concerns = Vec::with_capacity(4);
+    if code_review_count > 0 {
+        concerns.push(ActivityConcern::CodeReviews);
+    }
     if standalone_count > 0 {
         concerns.push(ActivityConcern::Subagents);
     }

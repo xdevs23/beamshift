@@ -8,8 +8,10 @@ use wasm_bindgen::closure::Closure;
 use web_sys::{EventTarget, KeyboardEvent};
 
 use crate::dom_events::has_open_modal_dialog;
+use crate::manager::subagents::CodeReviewGroupSummary;
 
 use super::background_panel::BackgroundTrayPanel;
+use super::code_review_panel::CodeReviewTrayPanel;
 use super::model::{
     ActivityBackgroundTask, ActivityConcern, ActivitySubagentItem, ActivityWorkflow,
 };
@@ -82,13 +84,16 @@ fn attach_tray_escape_listener(
 pub fn ActivityTray(
     open_concern: Memo<Option<ActivityConcern>>,
     higher_layer_open: Memo<bool>,
+    code_reviews: Memo<Vec<CodeReviewGroupSummary>>,
     standalone_subagents: Memo<Vec<ActivitySubagentItem>>,
     workflows: Memo<Vec<ActivityWorkflow>>,
     background_tasks: Memo<Vec<ActivityBackgroundTask>>,
     now_ms: ReadSignal<i64>,
     stopping_ids: RwSignal<HashSet<i64>>,
+    stopping_review_groups: RwSignal<HashSet<i64>>,
     on_inspect_subagent: Callback<i64>,
     on_stop_subagent: Callback<i64>,
+    on_stop_review_group: Callback<i64>,
     on_inspect_background: Callback<String>,
     on_close: Callback<ActivityConcern>,
 ) -> impl IntoView {
@@ -124,6 +129,18 @@ pub fn ActivityTray(
                     >
                         <div class="flex-[0_1_auto] min-h-0 flex flex-col motion-safe:animate-rise">
                             {match concern {
+                                ActivityConcern::CodeReviews => view! {
+                                    <CodeReviewTrayPanel
+                                        reviews=code_reviews
+                                        now_ms=now_ms
+                                        stopping_ids=stopping_ids
+                                        stopping_review_groups=stopping_review_groups
+                                        on_inspect=on_inspect_subagent
+                                        on_stop=on_stop_subagent
+                                        on_stop_group=on_stop_review_group
+                                    />
+                                }
+                                .into_any(),
                                 ActivityConcern::Subagents => view! {
                                     <SubagentTrayPanel
                                         subagents=standalone_subagents

@@ -4,7 +4,8 @@ use leptos::html;
 use leptos::prelude::*;
 use web_sys::HtmlElement;
 
-use crate::icons::{IconBot, IconChevronDown, IconGitFork, IconTerminal};
+use crate::icons::{IconBot, IconChevronDown, IconGitFork, IconShield, IconTerminal};
+use crate::manager::subagents::CodeReviewGroupSummary;
 use crate::styles::{PROGRESS_BAR_DETERMINATE, PROGRESS_BAR_INDETERMINATE, PROGRESS_RAIL_STRIP};
 
 use super::model::{
@@ -18,6 +19,7 @@ const GAUGE_PILL_DANGER: &str = "inline-flex flex-none items-center justify-cent
 
 #[derive(Clone, Copy)]
 pub(super) struct StripButtonRefs {
+    code_reviews: NodeRef<html::Button>,
     subagents: NodeRef<html::Button>,
     workflows: NodeRef<html::Button>,
     background: NodeRef<html::Button>,
@@ -26,6 +28,7 @@ pub(super) struct StripButtonRefs {
 impl StripButtonRefs {
     pub(super) fn new() -> Self {
         Self {
+            code_reviews: NodeRef::new(),
             subagents: NodeRef::new(),
             workflows: NodeRef::new(),
             background: NodeRef::new(),
@@ -34,6 +37,7 @@ impl StripButtonRefs {
 
     pub(super) fn focus(self, concern: ActivityConcern) {
         let button_ref = match concern {
+            ActivityConcern::CodeReviews => self.code_reviews,
             ActivityConcern::Subagents => self.subagents,
             ActivityConcern::Workflows => self.workflows,
             ActivityConcern::Background => self.background,
@@ -259,9 +263,104 @@ fn BackgroundStripSegment(
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct CodeReviewStripSummary {
+    done_lenses: usize,
+    total_lenses: usize,
+    failed_lenses: usize,
+    pct: u8,
+    preview: Option<String>,
+}
+
+#[component]
+fn CodeReviewStripSegment(
+    reviews: Memo<Vec<CodeReviewGroupSummary>>,
+    open_concern: Memo<Option<ActivityConcern>>,
+    button_ref: NodeRef<html::Button>,
+    on_toggle: Callback<ActivityConcern>,
+) -> impl IntoView {
+    let expanded = Memo::new(move |_| open_concern.get() == Some(ActivityConcern::CodeReviews));
+    let summary = Memo::new(move |_| {
+        reviews.with(|list| {
+            let total_lenses: usize = list.iter().map(|group| group.lenses.len()).sum();
+            let done_lenses: usize = list.iter().map(|group| group.done_count).sum();
+            let failed_lenses: usize = list.iter().map(|group| group.failed_count).sum();
+            let pct = done_lenses
+                .saturating_mul(100)
+                .checked_div(total_lenses)
+                .and_then(|value| u8::try_from(value.min(100)).ok())
+                .unwrap_or(0);
+            let preview = list.iter().find_map(|group| {
+                group
+                    .lenses
+                    .iter()
+                    .find(|lens| lens.status == beamshift_contracts::ManagerSubagentStatus::Running)
+                    .map(|lens| format!("{} \u{00b7} {}", lens.full_name, lens.summary))
+            });
+            CodeReviewStripSummary {
+                done_lenses,
+                total_lenses,
+                failed_lenses,
+                pct,
+                preview,
+            }
+        })
+    });
+
+    view! {
+        <button
+            node_ref=button_ref
+            type="button"
+            aria-expanded=move || if expanded.get() { "true" } else { "false" }
+            aria-controls=move || strip_button_aria_controls(expanded.get())
+            class=move || segment_class(expanded.get())
+            on:click=move |_| on_toggle.run(ActivityConcern::CodeReviews)
+        >
+            <span class="inline-flex flex-none text-info" aria-hidden="true">
+                <IconShield class="!w-3.5 !h-3.5" />
+            </span>
+            <span class="font-display text-[12.4px] font-[590] tracking-[-0.012em] text-text-strong truncate min-w-0">
+                {ActivityConcern::CodeReviews.label()}
+            </span>
+            <span class=GAUGE_PILL_INFO>
+                {move || {
+                    summary.with(|cur| format!("{}/{}", cur.done_lenses, cur.total_lenses))
+                }}
+            </span>
+            <Show when=move || summary.with(|cur| cur.failed_lenses > 0)>
+                <span class=GAUGE_PILL_DANGER>
+                    {move || format!("{} failed", summary.with(|cur| cur.failed_lenses))}
+                </span>
+            </Show>
+            <Show when=move || {
+                should_show_strip_preview(expanded.get(), summary.with(|cur| cur.preview.is_some()))
+            }>
+                <span class="bs-shimmer-live text-[11.5px] truncate flex-1 min-w-0 max-md:hidden">
+                    {move || summary.with(|cur| cur.preview.clone().unwrap_or_default())}
+                </span>
+            </Show>
+            <span class=move || caret_class(expanded.get()) aria-hidden="true">
+                <IconChevronDown class="!w-3.5 !h-3.5" />
+            </span>
+            <span
+                class=move || {
+                    if summary.with(|cur| cur.pct == 0) {
+                        format!("{PROGRESS_RAIL_STRIP} {PROGRESS_BAR_INDETERMINATE}")
+                    } else {
+                        format!("{PROGRESS_RAIL_STRIP} {PROGRESS_BAR_DETERMINATE}")
+                    }
+                }
+                style=move || format!("--progress: {}%;", summary.with(|cur| cur.pct))
+                aria-hidden="true"
+            ></span>
+        </button>
+    }
+}
+
 #[component]
 pub fn ActivityLiveStrip(
     concerns: Memo<Vec<ActivityConcern>>,
+    code_reviews: Memo<Vec<CodeReviewGroupSummary>>,
     standalone_subagents: Memo<Vec<ActivitySubagentItem>>,
     workflows: Memo<Vec<ActivityWorkflow>>,
     background_tasks: Memo<Vec<ActivityBackgroundTask>>,
@@ -269,6 +368,8 @@ pub fn ActivityLiveStrip(
     button_refs: StripButtonRefs,
     on_toggle: Callback<ActivityConcern>,
 ) -> impl IntoView {
+    let has_code_reviews =
+        Memo::new(move |_| concerns.with(|list| list.contains(&ActivityConcern::CodeReviews)));
     let has_subagents =
         Memo::new(move |_| concerns.with(|list| list.contains(&ActivityConcern::Subagents)));
     let has_workflows =
@@ -282,6 +383,20 @@ pub fn ActivityLiveStrip(
             role="region"
             aria-label="Activity status strip"
         >
+            <Show when=move || has_code_reviews.get()>
+                <CodeReviewStripSegment
+                    reviews=code_reviews
+                    open_concern=open_concern
+                    button_ref=button_refs.code_reviews
+                    on_toggle=on_toggle
+                />
+            </Show>
+            <Show when=move || has_code_reviews.get() && (has_subagents.get() || has_workflows.get() || has_background.get())>
+                <span
+                    class="w-px h-3.5 self-center bg-border-strong flex-none"
+                    aria-hidden="true"
+                ></span>
+            </Show>
             <Show when=move || has_subagents.get()>
                 <SubagentsStripSegment
                     items=standalone_subagents

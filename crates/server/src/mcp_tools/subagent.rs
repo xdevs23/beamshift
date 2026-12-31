@@ -239,6 +239,7 @@ pub(super) async fn handle_subagent_spawn(
         read_only: false,
         skip_default_skills: false,
         extra_context_items: Vec::new(),
+        review_link: None,
     };
     let run = ctx
         .subagents

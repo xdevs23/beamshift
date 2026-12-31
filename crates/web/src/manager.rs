@@ -396,6 +396,7 @@ struct ResetTargets {
     inspected_subagent_id: RwSignal<Option<i64>>,
     inspected_subagent_detail: RwSignal<Option<ManagerSubagentDetailResponse>>,
     stopping_subagent_ids: RwSignal<HashSet<i64>>,
+    stopping_review_group_ids: RwSignal<HashSet<i64>>,
     quote_popover: RwSignal<Option<QuoteSelection>>,
     at_bottom_follow: RwSignal<bool>,
     thread_target: RwSignal<ThreadTarget>,
@@ -438,6 +439,7 @@ struct ActionCtx {
     inspected_subagent_id: RwSignal<Option<i64>>,
     inspected_subagent_detail: RwSignal<Option<ManagerSubagentDetailResponse>>,
     stopping_subagent_ids: RwSignal<HashSet<i64>>,
+    stopping_review_group_ids: RwSignal<HashSet<i64>>,
     stopping_vm_ids: RwSignal<HashSet<String>>,
     quote_popover: RwSignal<Option<QuoteSelection>>,
     at_bottom_follow: RwSignal<bool>,
@@ -893,6 +895,7 @@ impl ActionCtx {
             inspected_subagent_id: RwSignal::new(initial_subagent),
             inspected_subagent_detail: RwSignal::new(None),
             stopping_subagent_ids: RwSignal::new(HashSet::new()),
+            stopping_review_group_ids: RwSignal::new(HashSet::new()),
             stopping_vm_ids: RwSignal::new(HashSet::new()),
             quote_popover: RwSignal::new(None),
             at_bottom_follow: RwSignal::new(true),
@@ -949,6 +952,7 @@ impl ActionCtx {
             inspected_subagent_id: self.inspected_subagent_id,
             inspected_subagent_detail: self.inspected_subagent_detail,
             stopping_subagent_ids: self.stopping_subagent_ids,
+            stopping_review_group_ids: self.stopping_review_group_ids,
             quote_popover: self.quote_popover,
             at_bottom_follow: self.at_bottom_follow,
             thread_target: self.thread_target,
@@ -1814,14 +1818,22 @@ fn ChatSessionView(
     let composer_actions = ctx.build_composer_actions(dictation);
     let spine_callbacks = ctx.build_spine_callbacks();
     let on_stop_subagent = ctx.build_stop_subagent_callback();
+    let on_stop_review_group = ctx.build_stop_code_review_group_callback();
+    let mobile_subagent_history_pushed = RwSignal::new(false);
     let on_inspect_subagent = Callback::new(move |subagent_id: i64| {
-        ctx.inspected_subagent_id.set(Some(subagent_id));
+        crate::manager::subagents::open_subagent_inspector(
+            ctx.inspected_subagent_id,
+            mobile_subagent_history_pushed,
+            subagent_id,
+        );
     });
     let subagent_spine_ctx = SubagentSpineContext {
         subagents: ctx.thread.subagents,
         stopping_ids: ctx.stopping_subagent_ids,
+        stopping_review_groups: ctx.stopping_review_group_ids,
         on_inspect: on_inspect_subagent,
         on_stop: on_stop_subagent,
+        on_stop_review_group,
     };
     let active_conv_id = Memo::new(move |_| {
         ctx.thread
@@ -1906,11 +1918,13 @@ fn ChatSessionView(
         streaming_tails: ctx.thread.streaming_tails,
         has_active_work,
         stopping_subagent_ids: ctx.stopping_subagent_ids,
+        stopping_review_group_ids: ctx.stopping_review_group_ids,
         tray_state: activity_tray_state,
         inspected_bg_id,
         higher_layer_open: activity_higher_layer_open,
         on_inspect_subagent,
         on_stop_subagent,
+        on_stop_review_group,
     };
     let busy_queued_blocks = RwSignal::new(HashSet::<i64>::new());
     let on_withdraw_queued = build_queued_action_callback(
@@ -2026,7 +2040,12 @@ fn ChatSessionView(
                 view! { <ConversationTransferModal ctx=modal_ctx /> }
             })}
             {role.supports_subagents().then(|| {
-                view! { <SubagentInspectDrawer ctx=subagent_drawer_ctx /> }
+                view! {
+                    <SubagentInspectDrawer
+                        ctx=subagent_drawer_ctx
+                        mobile_history_pushed=mobile_subagent_history_pushed
+                    />
+                }
             })}
         </div>
     }
@@ -2781,6 +2800,47 @@ fn enter_new_chat(ctx: &ActionCtx, scope: Option<&ChatScope>, worktree: Worktree
     }
 }
 
+fn reset_project_switch_ephemeral_state(
+    ctx: &ActionCtx,
+    dictation: ManagerDictation,
+    targets: &ResetTargets,
+    current_scope: Option<&ChatScope>,
+) {
+    dictation.cancel();
+    targets.set_snapshot.set(None);
+    targets.load_controller.reset_for_project_switch();
+    targets.older_blocks_reset.reset();
+    targets.set_stopping.set(false);
+    targets.awaiting_run_snapshot.maybe_update(|pending| {
+        let had_entries = !pending.is_empty();
+        pending.clear();
+        had_entries
+    });
+    targets.attachments.reset_for_project_switch(current_scope);
+    targets.open_popover.set(ComposerPopover::None);
+    targets.command_error.set(None);
+    targets.schedules_menu_open.set(false);
+    targets.worktree_menu_open.set(false);
+    targets.stop_vm_confirm_open.set(false);
+    targets.transfer_modal_conv_id.set(None);
+    targets.inspected_subagent_id.set(None);
+    targets.inspected_subagent_detail.set(None);
+    targets.stopping_subagent_ids.maybe_update(|pending| {
+        let had = !pending.is_empty();
+        pending.clear();
+        had
+    });
+    targets.stopping_review_group_ids.maybe_update(|pending| {
+        let had = !pending.is_empty();
+        pending.clear();
+        had
+    });
+    targets.quote_popover.set(None);
+    targets.at_bottom_follow.set(true);
+    targets.spine_ui.reset();
+    ctx.model.pending_select_harness.set(None);
+}
+
 fn setup_project_reset_and_launch(
     ctx: &ActionCtx,
     dictation: ManagerDictation,
@@ -2802,36 +2862,7 @@ fn setup_project_reset_and_launch(
             .and_then(|pid| launch_ctx.and_then(|lc| lc.take_for_project(pid)));
 
         if scope_changed {
-            dictation.cancel();
-            targets.set_snapshot.set(None);
-            targets.load_controller.reset_for_project_switch();
-            targets.older_blocks_reset.reset();
-            targets.set_stopping.set(false);
-            targets.awaiting_run_snapshot.maybe_update(|pending| {
-                let had_entries = !pending.is_empty();
-                pending.clear();
-                had_entries
-            });
-            targets
-                .attachments
-                .reset_for_project_switch(current_scope.as_ref());
-            targets.open_popover.set(ComposerPopover::None);
-            targets.command_error.set(None);
-            targets.schedules_menu_open.set(false);
-            targets.worktree_menu_open.set(false);
-            targets.stop_vm_confirm_open.set(false);
-            targets.transfer_modal_conv_id.set(None);
-            targets.inspected_subagent_id.set(None);
-            targets.inspected_subagent_detail.set(None);
-            targets.stopping_subagent_ids.maybe_update(|pending| {
-                let had = !pending.is_empty();
-                pending.clear();
-                had
-            });
-            targets.quote_popover.set(None);
-            targets.at_bottom_follow.set(true);
-            targets.spine_ui.reset();
-            ctx.model.pending_select_harness.set(None);
+            reset_project_switch_ephemeral_state(&ctx, dictation, &targets, current_scope.as_ref());
             if let Some(req) = pending_launch {
                 enter_new_chat(&ctx, current_scope.as_ref(), req.worktree);
                 request_animation_frame(focus_composer_input);
@@ -4548,6 +4579,69 @@ impl ActionCtx {
                     Err(err) => {
                         if !stopping_ids.is_disposed() {
                             stopping_ids.maybe_update(|set| set.remove(&subagent_id));
+                        }
+                        if same_project {
+                            show_toast.run((err.to_string(), true));
+                        }
+                    }
+                }
+            });
+        })
+    }
+
+    fn build_stop_code_review_group_callback(&self) -> Callback<i64> {
+        let role = self.role;
+        let thread = self.thread;
+        let set_snapshot = self.set_snapshot;
+        let inspected_detail = self.inspected_subagent_detail;
+        let stopping_groups = self.stopping_review_group_ids;
+        let set_local_refresh = self.set_local_refresh;
+        let show_toast = self.show_toast;
+        Callback::new(move |review_group_id: i64| {
+            let Some(conv) = thread.active_conversation.get_untracked() else {
+                return;
+            };
+            let pid = thread.project_id.get_untracked();
+            if pid.is_empty()
+                || stopping_groups.with_untracked(|set| set.contains(&review_group_id))
+            {
+                return;
+            }
+            stopping_groups.maybe_update(|set| set.insert(review_group_id));
+            spawn_local(async move {
+                let outcome =
+                    api::stop_code_review_group(role, Some(&pid), conv.id, review_group_id).await;
+                let same_project =
+                    thread.project_id.try_get_untracked().as_deref() == Some(pid.as_str());
+                let same_conversation = same_project
+                    && thread
+                        .active_conversation
+                        .try_with_untracked(|active| {
+                            active.as_ref().is_some_and(|item| item.id == conv.id)
+                        })
+                        .unwrap_or(false);
+                match outcome {
+                    Ok(response) => {
+                        if same_conversation {
+                            for stopped in &response.stopped {
+                                apply_stopped_subagent_locally(
+                                    set_snapshot,
+                                    inspected_detail,
+                                    conv.id,
+                                    stopped,
+                                );
+                            }
+                        }
+                        if !stopping_groups.is_disposed() {
+                            stopping_groups.maybe_update(|set| set.remove(&review_group_id));
+                        }
+                        if same_conversation && !set_local_refresh.is_disposed() {
+                            set_local_refresh.update(|rev| *rev = rev.wrapping_add(1));
+                        }
+                    }
+                    Err(err) => {
+                        if !stopping_groups.is_disposed() {
+                            stopping_groups.maybe_update(|set| set.remove(&review_group_id));
                         }
                         if same_project {
                             show_toast.run((err.to_string(), true));

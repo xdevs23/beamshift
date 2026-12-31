@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::sync::Arc;
 
@@ -13,12 +13,16 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use beamshift_contracts::{
-    ApiErrorResponse, ManagerBlockDto, ManagerBlockPayloadDto, ManagerRole, ManagerStreamKind,
+    ApiErrorResponse, CodeReviewSkippedLensDto, CodeReviewVerdictDto, CodeReviewVerdictKind,
+    ManagerBlockDto, ManagerBlockPayloadDto, ManagerRole, ManagerStreamKind,
     ManagerStreamingTailDto, ManagerSubagentDetailResponse, ManagerSubagentDto,
-    ManagerSubagentListResponse, StopManagerSubagentResponse, first_non_empty_line,
-    progressive_tool_label,
+    ManagerSubagentListResponse, ManagerSubagentReviewDto, StopCodeReviewGroupResponse,
+    StopManagerSubagentResponse, first_non_empty_line, progressive_tool_label,
 };
 use beamshift_core::access::Permission;
+use beamshift_core::code_review::{
+    CodeReviewGroup, ReviewGroupId, ReviewVerdictKind, parse_review_verdict,
+};
 use beamshift_core::ledger::{ConversationId, ConversationKind, LedgerStore};
 use beamshift_core::project::ProjectId;
 use beamshift_core::subagent::{SubagentId, SubagentRun, SubagentStatus, SubagentStore};
@@ -73,6 +77,10 @@ where
             post(stop_subagent),
         )
         .route(
+            "/api/projects/{id}/manager/conversations/{conv_id}/review-groups/{review_group_id}/stop",
+            post(stop_code_review_group),
+        )
+        .route(
             "/api/projects/{id}/sessions/conversations/{conv_id}/subagents",
             get(list_session_subagents),
         )
@@ -84,12 +92,17 @@ where
             "/api/projects/{id}/sessions/conversations/{conv_id}/subagents/{subagent_id}/stop",
             post(stop_session_subagent),
         )
+        .route(
+            "/api/projects/{id}/sessions/conversations/{conv_id}/review-groups/{review_group_id}/stop",
+            post(stop_session_code_review_group),
+        )
 }
 
 #[derive(Debug)]
 pub enum SubagentApiError {
     Manager(ManagerApiError),
     SubagentNotFound { id: i64 },
+    ReviewGroupNotFound { id: i64 },
     SubagentAlreadyTerminal { id: i64, status: SubagentStatus },
     ShuttingDown,
     Storage,
@@ -105,6 +118,9 @@ impl SubagentApiError {
     fn from_runtime(err: &SubagentRuntimeError) -> Self {
         match err {
             SubagentRuntimeError::NotFound { id } => Self::SubagentNotFound { id: id.as_i64() },
+            SubagentRuntimeError::ReviewGroupNotFound { id } => {
+                Self::ReviewGroupNotFound { id: id.as_i64() }
+            }
             SubagentRuntimeError::AlreadyTerminal { id, status } => Self::SubagentAlreadyTerminal {
                 id: id.as_i64(),
                 status: *status,
@@ -130,6 +146,14 @@ impl IntoResponse for SubagentApiError {
                 Json(ApiErrorResponse::new(
                     "subagent_not_found",
                     format!("Subagent #{id} not found."),
+                )),
+            )
+                .into_response(),
+            Self::ReviewGroupNotFound { id } => (
+                StatusCode::NOT_FOUND,
+                Json(ApiErrorResponse::new(
+                    "review_group_not_found",
+                    format!("Code review group #{id} not found."),
                 )),
             )
                 .into_response(),
@@ -296,7 +320,14 @@ async fn get_subagent_detail_for_kind(
             ),
             None => (None, None, None),
         };
-        let subagent = subagent_run_to_dto(&run, latest_activity);
+        let review_group = run
+            .review_link
+            .as_ref()
+            .map(|link| store.get_code_review_group(link.review_group_id))
+            .transpose()
+            .map_err(|err| ManagerApiError::from_store(&err))?
+            .flatten();
+        let subagent = subagent_run_to_dto(&run, latest_activity, review_group.as_ref());
         Ok(Some(ManagerSubagentDetailResponse {
             subagent,
             task_prompt: run.task_prompt,
@@ -376,9 +407,104 @@ async fn stop_subagent_for_kind(
         .await
         .map_err(|err| SubagentApiError::from_runtime(&err))?;
 
+    let review_group = load_review_group_for_run(&state.store, &stopped).await?;
     Ok(Json(StopManagerSubagentResponse {
-        subagent: subagent_run_to_dto(&stopped, None),
+        subagent: subagent_run_to_dto(&stopped, None, review_group.as_ref()),
     }))
+}
+
+pub async fn stop_code_review_group(
+    session: AuthenticatedSession,
+    State(state): State<SubagentApiState>,
+    Path((project_id, raw_conv_id, raw_group_id)): Path<(String, i64, i64)>,
+) -> Result<Json<StopCodeReviewGroupResponse>, SubagentApiError> {
+    let pid = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectManagerWrite, &pid)
+        .map_err(ManagerApiError::Auth)?;
+    stop_code_review_group_for_kind(
+        state,
+        pid,
+        raw_conv_id,
+        raw_group_id,
+        ConversationKind::Manager,
+    )
+    .await
+}
+
+pub async fn stop_session_code_review_group(
+    session: AuthenticatedSession,
+    State(state): State<SubagentApiState>,
+    Path((project_id, raw_conv_id, raw_group_id)): Path<(String, i64, i64)>,
+) -> Result<Json<StopCodeReviewGroupResponse>, SubagentApiError> {
+    let pid = ProjectId::new(project_id);
+    session
+        .require_project(Permission::ProjectVmUse, &pid)
+        .map_err(ManagerApiError::Auth)?;
+    stop_code_review_group_for_kind(
+        state,
+        pid,
+        raw_conv_id,
+        raw_group_id,
+        ConversationKind::Coding,
+    )
+    .await
+}
+
+async fn stop_code_review_group_for_kind(
+    state: SubagentApiState,
+    project_id: ProjectId,
+    raw_conv_id: i64,
+    raw_group_id: i64,
+    kind: ConversationKind,
+) -> Result<Json<StopCodeReviewGroupResponse>, SubagentApiError> {
+    let conv_id = ConversationId::new(raw_conv_id);
+    let group_id = ReviewGroupId::new(raw_group_id);
+
+    let owned_project = project_id.clone();
+    let conv = run_storage(&state.store, move |store| {
+        ensure_project_exists(store, &owned_project)?;
+        load_project_conversation_by_kind(store, &owned_project, kind, conv_id)
+    })
+    .await?;
+
+    let stopped_runs = state
+        .subagents
+        .stop_code_review_group_from_ui(&project_id, conv.id, group_id)
+        .await
+        .map_err(|err| SubagentApiError::from_runtime(&err))?;
+
+    let review_group = run_storage(&state.store, move |store| {
+        store
+            .get_code_review_group(group_id)
+            .map_err(|err| ManagerApiError::from_store(&err))
+    })
+    .await?;
+
+    let stopped = stopped_runs
+        .iter()
+        .map(|run| subagent_run_to_dto(run, None, review_group.as_ref()))
+        .collect();
+    Ok(Json(StopCodeReviewGroupResponse {
+        review_group_id: raw_group_id,
+        stopped,
+    }))
+}
+
+async fn load_review_group_for_run(
+    store: &Arc<SqliteStore>,
+    run: &SubagentRun,
+) -> Result<Option<CodeReviewGroup>, SubagentApiError> {
+    let Some(link) = &run.review_link else {
+        return Ok(None);
+    };
+    let group_id = link.review_group_id;
+    let group = run_storage(store, move |db| {
+        db.get_code_review_group(group_id)
+            .map_err(|err| ManagerApiError::from_store(&err))
+    })
+    .await?;
+    Ok(group)
 }
 
 pub(crate) fn load_conversation_subagent_dtos(
@@ -390,6 +516,13 @@ pub(crate) fn load_conversation_subagent_dtos(
     let runs = store
         .list_subagents_for_conversation(parent_conv_id)
         .map_err(|err| ManagerApiError::from_store(&err))?;
+    let groups: HashMap<ReviewGroupId, CodeReviewGroup> = store
+        .list_code_review_groups_for_conversation(parent_conv_id)
+        .map_err(|err| ManagerApiError::from_store(&err))?
+        .into_iter()
+        .filter(|group| group.project_id == *project_id)
+        .map(|group| (group.id, group))
+        .collect();
     let mut dtos = Vec::with_capacity(runs.len());
     for run in runs
         .into_iter()
@@ -400,14 +533,69 @@ pub(crate) fn load_conversation_subagent_dtos(
         } else {
             None
         };
-        dtos.push(subagent_run_to_dto(&run, latest_activity));
+        let review_group = run
+            .review_link
+            .as_ref()
+            .and_then(|link| groups.get(&link.review_group_id));
+        dtos.push(subagent_run_to_dto(&run, latest_activity, review_group));
     }
     Ok(dtos)
+}
+
+const fn review_verdict_kind_to_wire(kind: ReviewVerdictKind) -> CodeReviewVerdictKind {
+    match kind {
+        ReviewVerdictKind::Pending => CodeReviewVerdictKind::Pending,
+        ReviewVerdictKind::Clean => CodeReviewVerdictKind::Clean,
+        ReviewVerdictKind::Findings => CodeReviewVerdictKind::Findings,
+        ReviewVerdictKind::Failed => CodeReviewVerdictKind::Failed,
+        ReviewVerdictKind::Stopped => CodeReviewVerdictKind::Stopped,
+        ReviewVerdictKind::Unknown => CodeReviewVerdictKind::Unknown,
+    }
+}
+
+fn build_subagent_review_dto(
+    run: &SubagentRun,
+    group: Option<&CodeReviewGroup>,
+) -> Option<ManagerSubagentReviewDto> {
+    let link = run.review_link.as_ref()?;
+    let verdict = parse_review_verdict(
+        run.status,
+        run.result.as_ref().map(|item| item.summary.as_str()),
+        run.result.as_ref().map(|item| item.content.as_str()),
+    );
+    Some(ManagerSubagentReviewDto {
+        review_group_id: link.review_group_id.as_i64(),
+        lens_id: link.lens_id.clone(),
+        lens_title: link.lens_title.clone(),
+        base_ref: group.and_then(|item| item.base_ref.clone()),
+        workspace_subdir: group.map_or_else(
+            || run.workspace_subdir.clone(),
+            |item| item.workspace_subdir.clone(),
+        ),
+        board_task_key: group.and_then(|item| item.board_task_key.clone()),
+        touched_file_count: group.map_or(0, |item| item.touched_file_count),
+        is_rereview: group.is_some_and(|item| item.is_rereview),
+        skipped_lenses: group.map_or_else(Vec::new, |item| {
+            item.skipped_lenses
+                .iter()
+                .map(|skipped| CodeReviewSkippedLensDto {
+                    id: skipped.id.clone(),
+                    title: skipped.title.clone(),
+                    reason: skipped.reason.clone(),
+                })
+                .collect()
+        }),
+        verdict: CodeReviewVerdictDto {
+            kind: review_verdict_kind_to_wire(verdict.kind),
+            finding_count: verdict.finding_count,
+        },
+    })
 }
 
 pub(crate) fn subagent_run_to_dto(
     run: &SubagentRun,
     latest_activity: Option<String>,
+    review_group: Option<&CodeReviewGroup>,
 ) -> ManagerSubagentDto {
     ManagerSubagentDto {
         id: run.id.as_i64(),
@@ -428,6 +616,7 @@ pub(crate) fn subagent_run_to_dto(
         created_at: run.created_at,
         updated_at: run.updated_at,
         finished_at: run.finished_at,
+        review: build_subagent_review_dto(run, review_group),
     }
 }
 

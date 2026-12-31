@@ -5,6 +5,7 @@ use std::fmt;
 use std::num::TryFromIntError;
 
 use beamshift_core::InvalidHarnessId;
+use beamshift_core::code_review::{CodeReviewGroupValidationError, ReviewGroupId};
 use beamshift_core::ledger::ConversationId;
 use beamshift_core::project::ProjectId;
 use beamshift_core::subagent::{
@@ -16,6 +17,29 @@ use crate::ledger::LedgerError;
 #[derive(Debug)]
 pub enum SubagentStoreError {
     Validation(SubagentValidationError),
+    ReviewGroupValidation(CodeReviewGroupValidationError),
+    ReviewGroupNotFound {
+        id: ReviewGroupId,
+    },
+    ReviewGroupMismatch {
+        id: ReviewGroupId,
+        expected_parent_conversation_id: ConversationId,
+        actual_parent_conversation_id: ConversationId,
+    },
+    InvalidStoredReviewGroupCounter {
+        column: &'static str,
+        id: ReviewGroupId,
+        raw: i64,
+        source: TryFromIntError,
+    },
+    InvalidStoredReviewGroupFlag {
+        column: &'static str,
+        id: ReviewGroupId,
+        raw: i64,
+    },
+    InvalidStoredReviewLink {
+        id: SubagentId,
+    },
     NotFound {
         id: SubagentId,
     },
@@ -88,10 +112,53 @@ pub enum SubagentStoreError {
     },
 }
 
+impl SubagentStoreError {
+    fn fmt_review_group_error(&self, formatter: &mut fmt::Formatter<'_>) -> Option<fmt::Result> {
+        match self {
+            Self::ReviewGroupValidation(err) => Some(fmt::Display::fmt(err, formatter)),
+            Self::ReviewGroupNotFound { id } => {
+                Some(write!(formatter, "code review group {id} not found"))
+            }
+            Self::ReviewGroupMismatch {
+                id,
+                expected_parent_conversation_id,
+                actual_parent_conversation_id,
+            } => Some(write!(
+                formatter,
+                "code review group {id} belongs to conversation {actual_parent_conversation_id}, expected {expected_parent_conversation_id}"
+            )),
+            Self::InvalidStoredReviewGroupCounter {
+                column, id, raw, ..
+            } => Some(write!(
+                formatter,
+                "stored code review group {id} has out-of-range {column}: {raw}"
+            )),
+            Self::InvalidStoredReviewGroupFlag { column, id, raw } => Some(write!(
+                formatter,
+                "stored code review group {id} has invalid boolean flag {column}: {raw}"
+            )),
+            Self::InvalidStoredReviewLink { id } => Some(write!(
+                formatter,
+                "stored subagent {id} has partially populated review link columns"
+            )),
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for SubagentStoreError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(result) = self.fmt_review_group_error(formatter) {
+            return result;
+        }
         match self {
             Self::Validation(err) => err.fmt(formatter),
+            Self::ReviewGroupValidation(_)
+            | Self::ReviewGroupNotFound { .. }
+            | Self::ReviewGroupMismatch { .. }
+            | Self::InvalidStoredReviewGroupCounter { .. }
+            | Self::InvalidStoredReviewGroupFlag { .. }
+            | Self::InvalidStoredReviewLink { .. } => Ok(()),
             Self::NotFound { id } => write!(formatter, "subagent {id} not found"),
             Self::AlreadyTerminal { id, status } => {
                 write!(
@@ -186,11 +253,17 @@ impl Error for SubagentStoreError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Validation(source) => Some(source),
+            Self::ReviewGroupValidation(source) => Some(source),
             Self::InvalidStoredStatus { source, .. } => Some(source),
             Self::InvalidStoredHarnessId { source, .. } => Some(source),
             Self::InvalidStoredReasoningEffort { source, .. } => Some(source),
-            Self::InvalidStoredCounter { source, .. } => Some(source),
-            Self::NotFound { .. }
+            Self::InvalidStoredCounter { source, .. }
+            | Self::InvalidStoredReviewGroupCounter { source, .. } => Some(source),
+            Self::ReviewGroupNotFound { .. }
+            | Self::ReviewGroupMismatch { .. }
+            | Self::InvalidStoredReviewGroupFlag { .. }
+            | Self::InvalidStoredReviewLink { .. }
+            | Self::NotFound { .. }
             | Self::AlreadyTerminal { .. }
             | Self::NotTerminal { .. }
             | Self::MissingFinishedAt { .. }
@@ -210,5 +283,11 @@ impl Error for SubagentStoreError {
 impl From<SubagentValidationError> for SubagentStoreError {
     fn from(error: SubagentValidationError) -> Self {
         Self::Validation(error)
+    }
+}
+
+impl From<CodeReviewGroupValidationError> for SubagentStoreError {
+    fn from(error: CodeReviewGroupValidationError) -> Self {
+        Self::ReviewGroupValidation(error)
     }
 }

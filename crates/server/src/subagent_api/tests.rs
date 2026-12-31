@@ -388,6 +388,7 @@ impl TestSubagentApiServer {
             model: String::from("test-model"),
             reasoning_effort: ReasoningEffort::High,
             depth,
+            review_link: None,
         })?;
         Ok(run)
     }
@@ -1191,6 +1192,7 @@ async fn stop_live_parent_subagent_via_ui_route_cancels_parent_and_child()
                 read_only: false,
                 skip_default_skills: false,
                 extra_context_items: Vec::new(),
+                review_link: None,
             },
         )
         .await?;
@@ -1214,6 +1216,7 @@ async fn stop_live_parent_subagent_via_ui_route_cancels_parent_and_child()
                 read_only: false,
                 skip_default_skills: false,
                 extra_context_items: Vec::new(),
+                review_link: None,
             },
         )
         .await?;
@@ -1447,4 +1450,200 @@ fn latest_activity_uses_progressive_tense_for_running_and_streaming_tools() {
         super::latest_activity_from_dtos(&[call_block, result_block], &[]).as_deref(),
         Some("Submitted result")
     );
+}
+
+struct SeededReviewGroup {
+    group_id: beamshift_core::code_review::ReviewGroupId,
+    running_a: SubagentRun,
+    running_b: SubagentRun,
+    completed_clean: SubagentRun,
+    completed_findings: SubagentRun,
+}
+
+fn seed_review_group_runs(
+    server: &TestSubagentApiServer,
+) -> Result<SeededReviewGroup, SubagentApiTestError> {
+    use beamshift_core::code_review::{
+        NewCodeReviewGroup, SkippedReviewLensRecord, SubagentReviewLink,
+    };
+
+    let group = server.store.create_code_review_group(&NewCodeReviewGroup {
+        parent_conversation_id: server.primary_chat,
+        project_id: server.project_a.clone(),
+        base_ref: Some(String::from("main")),
+        workspace_subdir: String::from("crates/web"),
+        board_task_key: Some(String::from("#372")),
+        touched_file_count: 11,
+        is_rereview: false,
+        skipped_lenses: vec![SkippedReviewLensRecord {
+            id: String::from("derived-values"),
+            title: String::from("Derived Values & Anti-Limits"),
+            reason: String::from("no tunables touched"),
+        }],
+    })?;
+
+    let create_reviewer =
+        |lens_id: &str, lens_title: &str| -> Result<SubagentRun, SubagentApiTestError> {
+            let run = server.store.create_subagent(&NewSubagentRun {
+                parent_conversation_id: server.primary_chat,
+                parent_subagent_id: None,
+                project_id: server.project_a.clone(),
+                role: format!("code-review-{lens_id}"),
+                task_prompt: String::from("Review diff"),
+                workspace_subdir: String::from("crates/web"),
+                harness: HarnessId::parse("pi")?,
+                model: String::from("opus-5.6"),
+                reasoning_effort: ReasoningEffort::High,
+                depth: 1,
+                review_link: Some(SubagentReviewLink {
+                    review_group_id: group.id,
+                    lens_id: lens_id.to_owned(),
+                    lens_title: lens_title.to_owned(),
+                }),
+            })?;
+            Ok(run)
+        };
+
+    let running_a = create_reviewer("correctness", "Correctness")?;
+    let running_b = create_reviewer("architecture", "Architecture")?;
+    let completed_clean = create_reviewer("quality", "Code Quality")?;
+    let completed_findings = create_reviewer("security-privacy", "Security & Privacy")?;
+
+    let done_clean = server.store.complete_subagent(
+        completed_clean.id,
+        "Clean pass across 11 files",
+        "## Verdict\n\nClean pass. Inspected all touched files.",
+    )?;
+    assert_eq!(done_clean.status, SubagentStatus::Completed);
+    let done_findings = server.store.complete_subagent(
+        completed_findings.id,
+        "Found 2 auth defects",
+        "## Findings\n\n### Finding 1: Missing guard\n`crates/server/src/subagent_api.rs:10`\n\n### Finding 2: Leaky error\n`crates/server/src/subagent_api.rs:20`\n",
+    )?;
+    assert_eq!(done_findings.status, SubagentStatus::Completed);
+
+    Ok(SeededReviewGroup {
+        group_id: group.id,
+        running_a,
+        running_b,
+        completed_clean,
+        completed_findings,
+    })
+}
+
+fn assert_listed_review_verdicts(
+    listed: &ManagerSubagentListResponse,
+    seeded: &SeededReviewGroup,
+) -> Result<(), SubagentApiTestError> {
+    use beamshift_contracts::CodeReviewVerdictKind;
+
+    assert_eq!(listed.subagents.len(), 4);
+    let clean_dto = listed
+        .subagents
+        .iter()
+        .find(|item| item.id == seeded.completed_clean.id.as_i64())
+        .ok_or(SubagentApiTestError::Http("missing clean reviewer"))?;
+    let clean_review = clean_dto
+        .review
+        .as_ref()
+        .ok_or(SubagentApiTestError::Http("missing clean review metadata"))?;
+    assert_eq!(clean_review.review_group_id, seeded.group_id.as_i64());
+    assert_eq!(clean_review.lens_id, "quality");
+    assert_eq!(clean_review.base_ref.as_deref(), Some("main"));
+    assert_eq!(clean_review.board_task_key.as_deref(), Some("#372"));
+    assert_eq!(clean_review.touched_file_count, 11);
+    assert_eq!(clean_review.skipped_lenses.len(), 1);
+    assert_eq!(clean_review.verdict.kind, CodeReviewVerdictKind::Clean);
+    assert_eq!(clean_review.verdict.finding_count, 0);
+
+    let findings_dto = listed
+        .subagents
+        .iter()
+        .find(|item| item.id == seeded.completed_findings.id.as_i64())
+        .ok_or(SubagentApiTestError::Http("missing findings reviewer"))?;
+    let findings_review = findings_dto
+        .review
+        .as_ref()
+        .ok_or(SubagentApiTestError::Http("missing findings metadata"))?;
+    assert_eq!(
+        findings_review.verdict.kind,
+        CodeReviewVerdictKind::Findings
+    );
+    assert_eq!(findings_review.verdict.finding_count, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn subagent_api_exposes_review_group_metadata_verdicts_and_batch_stop()
+-> Result<(), SubagentApiTestError> {
+    use beamshift_contracts::{CodeReviewVerdictKind, StopCodeReviewGroupResponse};
+
+    let mut server = TestSubagentApiServer::start("beamshift-review-group-api", true).await?;
+    let cookie = server.issue_session_cookie()?;
+    let seeded = seed_review_group_runs(&server)?;
+
+    let list_path = format!(
+        "/api/projects/{}/manager/conversations/{}/subagents",
+        server.project_a.as_str(),
+        server.primary_chat.as_i64()
+    );
+    let (status, listed): (StatusCode, ManagerSubagentListResponse) =
+        server.get_json(&list_path, Some(&cookie)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_listed_review_verdicts(&listed, &seeded)?;
+
+    let stop_group_path = format!(
+        "/api/projects/{}/manager/conversations/{}/review-groups/{}/stop",
+        server.project_a.as_str(),
+        server.primary_chat.as_i64(),
+        seeded.group_id.as_i64()
+    );
+    let (unauth_status, _) = server.request_raw("POST", &stop_group_path, None).await?;
+    assert_eq!(unauth_status, StatusCode::UNAUTHORIZED);
+
+    let foreign_stop_path = format!(
+        "/api/projects/{}/manager/conversations/{}/review-groups/{}/stop",
+        server.project_b.as_str(),
+        server.foreign_chat.as_i64(),
+        seeded.group_id.as_i64()
+    );
+    let (foreign_status, foreign_err): (StatusCode, ApiErrorResponse) =
+        server.post_json(&foreign_stop_path, Some(&cookie)).await?;
+    assert_eq!(foreign_status, StatusCode::NOT_FOUND);
+    assert_eq!(foreign_err.code, "review_group_not_found");
+
+    let (stop_status, stopped_resp): (StatusCode, StopCodeReviewGroupResponse) =
+        server.post_json(&stop_group_path, Some(&cookie)).await?;
+    assert_eq!(stop_status, StatusCode::OK);
+    assert_eq!(stopped_resp.review_group_id, seeded.group_id.as_i64());
+    assert_eq!(stopped_resp.stopped.len(), 2);
+    for item in &stopped_resp.stopped {
+        assert_eq!(item.status, ManagerSubagentStatus::Stopped);
+        let rev = item
+            .review
+            .as_ref()
+            .ok_or(SubagentApiTestError::Http("missing review on stopped item"))?;
+        assert_eq!(rev.verdict.kind, CodeReviewVerdictKind::Stopped);
+    }
+
+    let after_a = server
+        .store
+        .get_subagent(seeded.running_a.id)?
+        .ok_or(SubagentApiTestError::Http("missing running_a"))?;
+    let after_b = server
+        .store
+        .get_subagent(seeded.running_b.id)?
+        .ok_or(SubagentApiTestError::Http("missing running_b"))?;
+    let after_clean = server
+        .store
+        .get_subagent(seeded.completed_clean.id)?
+        .ok_or(SubagentApiTestError::Http("missing completed_clean"))?;
+    assert_eq!(after_a.status, SubagentStatus::Stopped);
+    assert_eq!(after_b.status, SubagentStatus::Stopped);
+    assert_eq!(after_clean.status, SubagentStatus::Completed);
+
+    let topics = server.drain_bus_topics();
+    assert!(topics.contains(&ChangeTopic::Ledger));
+
+    server.finish().await
 }

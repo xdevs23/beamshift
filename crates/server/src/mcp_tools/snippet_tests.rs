@@ -739,6 +739,7 @@ fn create_scoped_subagent_actor(
         model: String::from("test-model"),
         reasoning_effort: ReasoningEffort::High,
         depth: 1,
+        review_link: None,
     })?;
     let actor = pm.attenuate_for_subagent(
         jti.to_owned(),

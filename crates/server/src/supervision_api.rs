@@ -482,6 +482,7 @@ mod tests {
             reasoning_effort: ReasoningEffort::High,
             depth,
             review_link: None,
+            invocation: None,
         })?;
         Ok(run)
     }

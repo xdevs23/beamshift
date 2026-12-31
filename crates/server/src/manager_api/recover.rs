@@ -1051,6 +1051,7 @@ mod tests {
             reasoning_effort: ReasoningEffort::Medium,
             depth: 1,
             review_link: None,
+            invocation: None,
         })?;
         let non_manager = recover_project_conversation(
             &state,

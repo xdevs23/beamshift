@@ -47,6 +47,7 @@ fn sample_detail(subagent: ManagerSubagentDto) -> ManagerSubagentDetailResponse 
     ManagerSubagentDetailResponse {
         subagent,
         task_prompt: String::from("Inspect routes"),
+        invocation: None,
         blocks: Vec::new(),
         streaming_tails: Vec::new(),
         result_summary: None,
@@ -594,4 +595,194 @@ fn explicit_code_review_card_intent_survives_running_to_clean_transition() {
     assert!(expanded.contains(&ExpandKey::CodeReviewOpen(19)));
     assert!(!expanded.contains(&ExpandKey::CodeReviewClosed(19)));
     assert!(is_code_review_card_open(&expanded, 19, false));
+}
+
+fn sample_spawn_invocation_dto()
+-> Result<beamshift_contracts::ManagerSubagentInvocationDto, InvalidHarnessId> {
+    use beamshift_contracts::{
+        ManagerSubagentInvocationDto, ParameterOriginWire, SubagentInvocationSourceWire,
+        SubagentModelSourceWire,
+    };
+
+    Ok(ManagerSubagentInvocationDto {
+        source_tool: SubagentInvocationSourceWire::SubagentSpawn,
+        raw_arguments_json: String::from(
+            r#"{"role":"designer","skill_role":"designer","model":"claude-opus-4-6","scoped_task_id":373,"allow_nested_subagents":false,"prompt":"Polish draft"}"#,
+        ),
+        harness: HarnessId::parse("cc")?,
+        requested_model: Some(String::from("claude-opus-4-6")),
+        resolved_model: String::from("claude-opus-4-6"),
+        model_source: SubagentModelSourceWire::ExplicitOverride,
+        reasoning_effort: ReasoningEffortLevel::High,
+        reasoning_effort_origin: ParameterOriginWire::Defaulted,
+        skill_role: String::from("designer"),
+        skill_role_origin: ParameterOriginWire::Explicit,
+        actions: vec![String::from("design_ui")],
+        explicit_actions: vec![String::from("design_ui")],
+        workspace_subdir: String::new(),
+        workspace_subdir_origin: ParameterOriginWire::Defaulted,
+        read_only: false,
+        allow_nested_subagents: false,
+        allow_nested_subagents_origin: ParameterOriginWire::Explicit,
+        scoped_task_id: Some(373),
+        allowed_permissions: Some(vec![String::from("board:tasks:read")]),
+        allowed_permissions_origin: ParameterOriginWire::Explicit,
+        allowed_tracks: None,
+        allowed_target_statuses: None,
+        allowed_subtask_target_statuses: None,
+        code_review: None,
+    })
+}
+
+fn sample_review_invocation_dto()
+-> Result<beamshift_contracts::ManagerSubagentInvocationDto, InvalidHarnessId> {
+    use beamshift_contracts::{
+        ManagerSubagentCodeReviewInvocationDto, ManagerSubagentInvocationDto, ModelRoleWire,
+        ParameterOriginWire, SubagentInvocationSourceWire, SubagentModelSourceWire,
+    };
+
+    Ok(ManagerSubagentInvocationDto {
+        source_tool: SubagentInvocationSourceWire::CodeReview,
+        raw_arguments_json: String::from(
+            r#"{"base_ref":"main","task_id":356,"focus":"Check sync"}"#,
+        ),
+        harness: HarnessId::parse("cc")?,
+        requested_model: None,
+        resolved_model: String::from("claude-opus-4-6"),
+        model_source: SubagentModelSourceWire::RoleDefault {
+            role: ModelRoleWire::CodeReviewer,
+        },
+        reasoning_effort: ReasoningEffortLevel::High,
+        reasoning_effort_origin: ParameterOriginWire::Defaulted,
+        skill_role: String::from("reviewer"),
+        skill_role_origin: ParameterOriginWire::Defaulted,
+        actions: vec![String::from("writing_rust")],
+        explicit_actions: Vec::new(),
+        workspace_subdir: String::from("crates/web"),
+        workspace_subdir_origin: ParameterOriginWire::Explicit,
+        read_only: true,
+        allow_nested_subagents: false,
+        allow_nested_subagents_origin: ParameterOriginWire::Defaulted,
+        scoped_task_id: None,
+        allowed_permissions: Some(vec![
+            String::from("git:read"),
+            String::from("subagent:submit_result"),
+        ]),
+        allowed_permissions_origin: ParameterOriginWire::Defaulted,
+        allowed_tracks: None,
+        allowed_target_statuses: None,
+        allowed_subtask_target_statuses: None,
+        code_review: Some(ManagerSubagentCodeReviewInvocationDto {
+            lens_id: String::from("correctness"),
+            lens_title: String::from("Correctness, Completeness & Performance"),
+            base_ref: Some(String::from("main")),
+            task_id: Some(356),
+            task_id_origin: ParameterOriginWire::Explicit,
+            requested_lenses: None,
+            author_model: Some(String::from("gemini-4-neon")),
+            author_model_origin: ParameterOriginWire::Defaulted,
+            focus: Some(String::from("Check sync")),
+            has_author_summary: false,
+            has_previous_findings: false,
+        }),
+    })
+}
+
+#[test]
+fn invocation_view_model_handles_spawn_code_review_and_legacy_fallback()
+-> Result<(), Box<dyn std::error::Error>> {
+    use super::invocation_model::{InvocationParamValue, build_invocation_view_model};
+    use super::json_tokens::{JsonTokenKind, tokenize_json};
+
+    let sub = sample_subagent(
+        499,
+        ManagerSubagentStatus::Completed,
+        None,
+        Some("Done"),
+        None,
+    )?;
+
+    let legacy_vm = build_invocation_view_model(&sample_detail(sub.clone()));
+    assert_eq!(legacy_vm.source_tool_label, None);
+    assert_eq!(legacy_vm.raw_json_pretty, None);
+    assert!(legacy_vm.defaults.is_empty());
+    assert!(legacy_vm.params.iter().any(|row| row.key == "role"));
+    assert!(legacy_vm.params.iter().any(|row| row.key == "model"));
+    assert_eq!(legacy_vm.prompt.as_deref(), Some("Inspect routes"));
+
+    let mut spawn_detail = sample_detail(sub.clone());
+    spawn_detail.invocation = Some(sample_spawn_invocation_dto()?);
+    let spawn_vm = build_invocation_view_model(&spawn_detail);
+    assert_eq!(spawn_vm.source_tool_label, Some("subagent_spawn"));
+    assert!(spawn_vm.raw_json_pretty.is_some());
+    assert!(spawn_vm.params.iter().any(|row| {
+        row.key == "scoped_task_id" && row.value == InvocationParamValue::TaskLink(373)
+    }));
+    assert!(
+        spawn_vm
+            .params
+            .iter()
+            .any(|row| { row.key == "model" && row.note.as_deref() == Some("explicit override") })
+    );
+    assert!(
+        spawn_vm
+            .defaults
+            .iter()
+            .any(|row| row.key == "workspace_subdir")
+    );
+    assert!(
+        spawn_vm
+            .defaults
+            .iter()
+            .any(|row| row.key == "reasoning_effort")
+    );
+
+    let mut review_detail = sample_detail(sub);
+    review_detail.invocation = Some(sample_review_invocation_dto()?);
+    let review_vm = build_invocation_view_model(&review_detail);
+    assert_eq!(review_vm.source_tool_label, Some("code_review"));
+    assert!(
+        review_vm
+            .params
+            .iter()
+            .any(|row| { row.key == "read_only" && row.value == InvocationParamValue::LockTrue })
+    );
+    assert!(review_vm.params.iter().any(|row| {
+        row.key == "model" && row.note.as_deref() == Some("via Code Reviewer role default")
+    }));
+    assert!(
+        review_vm.params.iter().any(|row| {
+            row.key == "task_id" && row.value == InvocationParamValue::TaskLink(356)
+        })
+    );
+    assert!(
+        review_vm
+            .defaults
+            .iter()
+            .any(|row| row.key == "author_model")
+    );
+
+    let tokens =
+        tokenize_json("{\n  \"task_id\": 373,\n  \"read_only\": true,\n  \"note\": null\n}");
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == JsonTokenKind::Key && t.text == "\"task_id\"")
+    );
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == JsonTokenKind::Number && t.text == "373")
+    );
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == JsonTokenKind::Bool && t.text == "true")
+    );
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == JsonTokenKind::Null && t.text == "null")
+    );
+    Ok(())
 }

@@ -15,10 +15,16 @@ use beamshift_core::mcp_auth::{McpPermission, McpPermissionParseError, McpPrinci
 use beamshift_core::subagent::{
     SubagentAttenuation, SubagentId, SubagentStatus, SubagentStatusParseError,
 };
+use beamshift_core::subagent_invocation::SubagentInvocationSource;
 use beamshift_skills::{SkillAction, SkillActionParseError, SkillRole, SkillRoleParseError};
 use serde_json::Value;
 
-use crate::subagent_manager::{SpawnSubagentRequest, SubagentRuntimeError};
+use crate::subagent_manager::invocation::{
+    SUBAGENT_SPAWN_ALLOWED_KEYS, extract_allowlisted_json_object, has_json_key,
+};
+use crate::subagent_manager::{
+    SpawnSubagentRequest, SubagentInvocationCapture, SubagentRuntimeError,
+};
 
 use super::media::{MAX_MCP_TEXT_BYTES, StrPageError, paginate_utf8_str};
 use super::types::CallToolResult;
@@ -191,6 +197,11 @@ pub(super) async fn handle_subagent_spawn(
     principal: &McpPrincipal,
     arguments: Option<Value>,
 ) -> Result<CallToolResult, ToolCallError> {
+    let raw_arguments_json =
+        extract_allowlisted_json_object(arguments.as_ref(), SUBAGENT_SPAWN_ALLOWED_KEYS);
+    let workspace_subdir_explicit = has_json_key(arguments.as_ref(), "workspace_subdir");
+    let allow_nested_subagents_explicit =
+        has_json_key(arguments.as_ref(), "allow_nested_subagents");
     let args: SpawnSubagentArgs = parse_args(arguments)?;
     let skill_role = match args.skill_role.as_deref() {
         Some(raw) => {
@@ -240,6 +251,13 @@ pub(super) async fn handle_subagent_spawn(
         skip_default_skills: false,
         extra_context_items: Vec::new(),
         review_link: None,
+        invocation_capture: SubagentInvocationCapture {
+            source_tool: Some(SubagentInvocationSource::SubagentSpawn),
+            raw_arguments_json: Some(raw_arguments_json),
+            workspace_subdir_explicit,
+            allow_nested_subagents_explicit,
+            code_review: None,
+        },
     };
     let run = ctx
         .subagents

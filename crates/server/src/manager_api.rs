@@ -8050,6 +8050,7 @@ mod create_conversation_tests {
             reasoning_effort: ReasoningEffort::High,
             depth: 1,
             review_link: None,
+            invocation: None,
         })?;
         let sub_conv_id = sub.ledger_conversation_id;
 
@@ -13130,6 +13131,7 @@ mod session_routes_tests {
             reasoning_effort: ReasoningEffort::Medium,
             depth: 1,
             review_link: None,
+            invocation: None,
         })?;
         background.set_active(conv.id, true);
         crate::manager_vm::test_support::insert_tracked_vm(&fx.manager_vms, conv.id, true).await;

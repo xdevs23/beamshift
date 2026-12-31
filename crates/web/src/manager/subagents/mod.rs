@@ -8,6 +8,10 @@ mod code_review_rows;
 mod drawer;
 mod drawer_sections;
 mod drawer_state;
+mod invocation_model;
+mod invocation_review_model;
+mod invocation_section;
+mod json_tokens;
 mod review_switcher;
 #[cfg(test)]
 mod tests;

@@ -14,8 +14,8 @@ use crate::dom_events::update_rim_pointer;
 use crate::drawer_shell::trigger_copy_with_feedback;
 use crate::harness_consent::HarnessConsentCtx;
 use crate::icons::{
-    IconAlertCircle, IconArrowLeft, IconBot, IconCheck, IconChevronRight, IconCircleCheck,
-    IconClose, IconCopy, IconFolder, IconShield, IconStop,
+    IconAlertCircle, IconArrowLeft, IconBot, IconCheck, IconCircleCheck, IconClose, IconCopy,
+    IconFolder, IconShield, IconStop,
 };
 use crate::manager::spine::{ManagerThreadView, SpineCallbacks, SpineUiState};
 use crate::markdown::{MarkdownFileScope, render_markdown};
@@ -343,36 +343,6 @@ pub(super) fn DrawerFailureBanner(subagent: Memo<Option<ManagerSubagentDto>>) ->
                         <span class="min-w-0 [overflow-wrap:anywhere]">{message}</span>
                     </div>
                 })
-            })
-        }}
-    }
-}
-
-#[component]
-pub(super) fn DrawerTaskPrompt(
-    detail: RwSignal<Option<ManagerSubagentDetailResponse>>,
-) -> impl IntoView {
-    let prompt_text = Memo::new(move |_| {
-        detail.with(|item| {
-            let trimmed = item.as_ref()?.task_prompt.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-        })
-    });
-
-    view! {
-        {move || {
-            prompt_text.get().map(|prompt| {
-                view! {
-                    <details class="group rounded-[11px] bg-well/60 overflow-hidden">
-                        <summary class="px-3 py-2 text-[12px] font-medium text-text-muted hover:text-text-strong cursor-pointer select-none flex items-center gap-1.5 list-none">
-                            <IconChevronRight class="!w-3 !h-3 transition-transform group-open:rotate-90" />
-                            <span>"Delegated task prompt"</span>
-                        </summary>
-                        <div class="px-3 pb-3 pt-2 text-[12.5px] leading-[1.6] text-text whitespace-pre-wrap [overflow-wrap:anywhere] border-t border-divider">
-                            {prompt}
-                        </div>
-                    </details>
-                }
             })
         }}
     }

@@ -15,6 +15,7 @@ use crate::ledger::{BlockId, ConversationId, NewBlock, ReasoningEffort, StreamId
 use crate::manager_session::{TurnId, TurnReplayCursor};
 use crate::mcp_auth::McpPermission;
 use crate::project::ProjectId;
+use crate::subagent_invocation::{SubagentInvocation, SubagentInvocationValidationError};
 
 pub const MAX_SUBAGENT_DEPTH: u32 = 2;
 
@@ -152,6 +153,7 @@ pub struct NewSubagentRun {
     pub reasoning_effort: ReasoningEffort,
     pub depth: u32,
     pub review_link: Option<SubagentReviewLink>,
+    pub invocation: Option<SubagentInvocation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,6 +169,7 @@ pub struct ValidatedNewSubagentRun {
     pub reasoning_effort: ReasoningEffort,
     pub depth: u32,
     pub review_link: Option<SubagentReviewLink>,
+    pub invocation: Option<SubagentInvocation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,6 +192,7 @@ pub enum SubagentValidationError {
     BlankResultContent,
     BlankErrorMessage,
     InvalidReviewLink(CodeReviewGroupValidationError),
+    InvalidInvocation(SubagentInvocationValidationError),
 }
 
 impl fmt::Display for SubagentValidationError {
@@ -228,6 +232,7 @@ impl fmt::Display for SubagentValidationError {
                 formatter.write_str("subagent error message cannot be blank")
             }
             Self::InvalidReviewLink(err) => err.fmt(formatter),
+            Self::InvalidInvocation(err) => err.fmt(formatter),
         }
     }
 }
@@ -236,6 +241,7 @@ impl Error for SubagentValidationError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::InvalidReviewLink(err) => Some(err),
+            Self::InvalidInvocation(err) => Some(err),
             Self::BlankRole
             | Self::BlankTaskPrompt
             | Self::BlankModel
@@ -279,6 +285,12 @@ impl NewSubagentRun {
             .map(SubagentReviewLink::validate)
             .transpose()
             .map_err(SubagentValidationError::InvalidReviewLink)?;
+        let invocation = self
+            .invocation
+            .as_ref()
+            .map(SubagentInvocation::validate)
+            .transpose()
+            .map_err(SubagentValidationError::InvalidInvocation)?;
         Ok(ValidatedNewSubagentRun {
             parent_conversation_id: self.parent_conversation_id,
             parent_subagent_id: self.parent_subagent_id,
@@ -291,6 +303,7 @@ impl NewSubagentRun {
             reasoning_effort: self.reasoning_effort,
             depth: self.depth,
             review_link,
+            invocation,
         })
     }
 }
@@ -503,6 +516,11 @@ pub trait SubagentStore: Send + Sync {
 
     fn get_subagent(&self, id: SubagentId) -> Result<Option<SubagentRun>, Self::Error>;
 
+    fn get_subagent_invocation(
+        &self,
+        id: SubagentId,
+    ) -> Result<Option<SubagentInvocation>, Self::Error>;
+
     fn list_subagents_for_conversation(
         &self,
         parent_conversation_id: ConversationId,
@@ -617,6 +635,7 @@ mod tests {
             reasoning_effort: ReasoningEffort::High,
             depth: 1,
             review_link: None,
+            invocation: None,
         })
     }
 

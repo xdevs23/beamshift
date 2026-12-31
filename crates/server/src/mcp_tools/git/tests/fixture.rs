@@ -138,6 +138,7 @@ impl GitMcpFixture {
             reasoning_effort: ReasoningEffort::High,
             depth: 1,
             review_link: None,
+            invocation: None,
         })?;
         let parent = McpPrincipal::for_role(
             String::from("jti-parent"),

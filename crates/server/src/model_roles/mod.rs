@@ -46,6 +46,7 @@ pub(crate) enum RoleSkipReason {
 pub(crate) struct ResolvedRoleChain {
     pub(crate) candidates: Vec<ResolvedRoleTarget>,
     pub(crate) skipped: Vec<RoleSkipReason>,
+    pub(crate) primary_from_conversation: bool,
 }
 
 pub(crate) struct RoleResolutionContext<'a> {
@@ -250,6 +251,10 @@ pub(crate) fn resolve_role_chain(
                     || seen_canonical
                         .insert((target.harness.clone(), canonical.as_str().to_owned()));
                 if is_new_wire && is_new_canonical {
+                    if out.candidates.is_empty() {
+                        out.primary_from_conversation =
+                            matches!(entry, RoleModelEntry::SameAsConversation);
+                    }
                     out.candidates.push(target);
                 }
             }

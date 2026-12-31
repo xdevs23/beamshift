@@ -23,12 +23,13 @@ use crate::url_state::{normalize_expanded_keys, sync_hash_set_with_url};
 use super::code_review_model::{CodeReviewGroupSummary, sibling_review_group_for_subagent};
 use super::drawer_sections::{
     DrawerChildSubagents, DrawerFailureBanner, DrawerHeader, DrawerSubmittedResult,
-    DrawerTaskPrompt, DrawerTranscriptSection, subagent_failure_message,
+    DrawerTranscriptSection, subagent_failure_message,
 };
 use super::drawer_state::{
     DetailSignals, DrawerLoaderState, DrawerViewState, SubagentDrawerCtx, derive_drawer_view_state,
     setup_drawer_effects,
 };
+use super::invocation_section::DrawerInvocationSection;
 use super::resolve_subagent_harness_name;
 use super::review_switcher::{
     DrawerReviewLensSwitcher, DrawerReviewVerdictBar, REVIEW_LENS_PANEL_ID, tab_element_id,
@@ -131,7 +132,10 @@ fn DrawerScrollableBody(
                         review_group=review_group
                         now_ms=now_ms
                     />
-                    <DrawerTaskPrompt detail=ctx.detail />
+                    <DrawerInvocationSection
+                        detail=ctx.detail
+                        on_open_task=ctx.on_open_task
+                    />
                     <DrawerChildSubagents
                         children=state.child_subagents
                         stopping_ids=ctx.stopping_ids

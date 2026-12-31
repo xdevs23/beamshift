@@ -134,6 +134,7 @@ fn create_test_child_subagent(
         reasoning_effort: ReasoningEffort::Medium,
         depth: 1,
         review_link: None,
+        invocation: None,
     })?;
     Ok(run.id)
 }

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::attachments::AttachmentBlockDto;
 use crate::harness::HarnessId;
+use crate::subagent_invocation::ManagerSubagentInvocationDto;
 use crate::terminal_import::ImportedSessionOriginDto;
 use crate::{DraftKindWire, ScratchSummary};
 
@@ -903,6 +904,8 @@ pub struct ManagerSubagentListResponse {
 pub struct ManagerSubagentDetailResponse {
     pub subagent: ManagerSubagentDto,
     pub task_prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invocation: Option<ManagerSubagentInvocationDto>,
     pub blocks: Vec<ManagerBlockDto>,
     pub streaming_tails: Vec<ManagerStreamingTailDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -15,9 +15,11 @@ use axum::{Json, Router};
 use beamshift_contracts::{
     ApiErrorResponse, CodeReviewSkippedLensDto, CodeReviewVerdictDto, CodeReviewVerdictKind,
     ManagerBlockDto, ManagerBlockPayloadDto, ManagerRole, ManagerStreamKind,
-    ManagerStreamingTailDto, ManagerSubagentDetailResponse, ManagerSubagentDto,
-    ManagerSubagentListResponse, ManagerSubagentReviewDto, StopCodeReviewGroupResponse,
-    StopManagerSubagentResponse, first_non_empty_line, progressive_tool_label,
+    ManagerStreamingTailDto, ManagerSubagentCodeReviewInvocationDto, ManagerSubagentDetailResponse,
+    ManagerSubagentDto, ManagerSubagentInvocationDto, ManagerSubagentListResponse,
+    ManagerSubagentReviewDto, ParameterOriginWire, StopCodeReviewGroupResponse,
+    StopManagerSubagentResponse, SubagentInvocationSourceWire, SubagentModelSourceWire,
+    first_non_empty_line, progressive_tool_label,
 };
 use beamshift_core::access::Permission;
 use beamshift_core::code_review::{
@@ -26,6 +28,10 @@ use beamshift_core::code_review::{
 use beamshift_core::ledger::{ConversationId, ConversationKind, LedgerStore};
 use beamshift_core::project::ProjectId;
 use beamshift_core::subagent::{SubagentId, SubagentRun, SubagentStatus, SubagentStore};
+use beamshift_core::subagent_invocation::{
+    ParameterOrigin, SubagentCodeReviewInvocation, SubagentInvocation, SubagentInvocationSource,
+    SubagentModelSource,
+};
 use beamshift_store::{SqliteStore, StoreError};
 use tracing::error;
 
@@ -36,6 +42,7 @@ use crate::manager_api::{
 };
 use crate::manager_catalog::{effort_to_wire, load_display_catalog_models};
 use crate::manager_records::{blocks_to_dtos, streaming_tail_to_dto, subagent_status_to_dto};
+use crate::model_roles::role_to_wire;
 use crate::routes::ServerContext;
 use crate::subagent_manager::{SubagentManager, SubagentRuntimeError};
 
@@ -327,10 +334,15 @@ async fn get_subagent_detail_for_kind(
             .transpose()
             .map_err(|err| ManagerApiError::from_store(&err))?
             .flatten();
+        let invocation = store
+            .get_subagent_invocation(run.id)
+            .map_err(|err| ManagerApiError::from_store(&err))?
+            .map(subagent_invocation_to_dto);
         let subagent = subagent_run_to_dto(&run, latest_activity, review_group.as_ref());
         Ok(Some(ManagerSubagentDetailResponse {
             subagent,
             task_prompt: run.task_prompt,
+            invocation,
             blocks,
             streaming_tails,
             result_summary,
@@ -590,6 +602,98 @@ fn build_subagent_review_dto(
             finding_count: verdict.finding_count,
         },
     })
+}
+
+const fn invocation_source_to_wire(
+    source: SubagentInvocationSource,
+) -> SubagentInvocationSourceWire {
+    match source {
+        SubagentInvocationSource::SubagentSpawn => SubagentInvocationSourceWire::SubagentSpawn,
+        SubagentInvocationSource::CodeReview => SubagentInvocationSourceWire::CodeReview,
+    }
+}
+
+const fn model_source_to_wire(source: SubagentModelSource) -> SubagentModelSourceWire {
+    match source {
+        SubagentModelSource::ExplicitOverride => SubagentModelSourceWire::ExplicitOverride,
+        SubagentModelSource::RoleDefault(role) => SubagentModelSourceWire::RoleDefault {
+            role: role_to_wire(role),
+        },
+        SubagentModelSource::InheritedFromParent => SubagentModelSourceWire::InheritedFromParent,
+        SubagentModelSource::CatalogDefault => SubagentModelSourceWire::CatalogDefault,
+    }
+}
+
+const fn origin_to_wire(origin: ParameterOrigin) -> ParameterOriginWire {
+    match origin {
+        ParameterOrigin::Explicit => ParameterOriginWire::Explicit,
+        ParameterOrigin::Defaulted => ParameterOriginWire::Defaulted,
+    }
+}
+
+fn code_review_invocation_to_dto(
+    meta: SubagentCodeReviewInvocation,
+) -> ManagerSubagentCodeReviewInvocationDto {
+    ManagerSubagentCodeReviewInvocationDto {
+        lens_id: meta.lens_id,
+        lens_title: meta.lens_title,
+        base_ref: meta.base_ref,
+        task_id: meta.task_id.map(beamshift_core::board::TaskId::as_i64),
+        task_id_origin: origin_to_wire(meta.task_id_origin),
+        requested_lenses: meta.requested_lenses,
+        author_model: meta.author_model,
+        author_model_origin: origin_to_wire(meta.author_model_origin),
+        focus: meta.focus,
+        has_author_summary: meta.has_author_summary,
+        has_previous_findings: meta.has_previous_findings,
+    }
+}
+
+fn subagent_invocation_to_dto(invocation: SubagentInvocation) -> ManagerSubagentInvocationDto {
+    ManagerSubagentInvocationDto {
+        source_tool: invocation_source_to_wire(invocation.source_tool),
+        raw_arguments_json: invocation.raw_arguments_json,
+        harness: invocation.harness,
+        requested_model: invocation.requested_model,
+        resolved_model: invocation.resolved_model,
+        model_source: model_source_to_wire(invocation.model_source),
+        reasoning_effort: effort_to_wire(invocation.reasoning_effort),
+        reasoning_effort_origin: origin_to_wire(invocation.reasoning_effort_origin),
+        skill_role: invocation.skill_role,
+        skill_role_origin: origin_to_wire(invocation.skill_role_origin),
+        actions: invocation.actions,
+        explicit_actions: invocation.explicit_actions,
+        workspace_subdir: invocation.workspace_subdir,
+        workspace_subdir_origin: origin_to_wire(invocation.workspace_subdir_origin),
+        read_only: invocation.read_only,
+        allow_nested_subagents: invocation.allow_nested_subagents,
+        allow_nested_subagents_origin: origin_to_wire(invocation.allow_nested_subagents_origin),
+        scoped_task_id: invocation
+            .scoped_task_id
+            .map(beamshift_core::board::TaskId::as_i64),
+        allowed_permissions: invocation.allowed_permissions.map(|set| {
+            set.into_iter()
+                .map(|perm| perm.as_str().to_owned())
+                .collect()
+        }),
+        allowed_permissions_origin: origin_to_wire(invocation.allowed_permissions_origin),
+        allowed_tracks: invocation.allowed_tracks.map(|set| {
+            set.into_iter()
+                .map(|track| track.as_str().to_owned())
+                .collect()
+        }),
+        allowed_target_statuses: invocation.allowed_target_statuses.map(|set| {
+            set.into_iter()
+                .map(|status| status.as_str().to_owned())
+                .collect()
+        }),
+        allowed_subtask_target_statuses: invocation.allowed_subtask_target_statuses.map(|set| {
+            set.into_iter()
+                .map(|status| status.as_str().to_owned())
+                .collect()
+        }),
+        code_review: invocation.code_review.map(code_review_invocation_to_dto),
+    }
 }
 
 pub(crate) fn subagent_run_to_dto(

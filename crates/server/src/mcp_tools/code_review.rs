@@ -12,6 +12,9 @@ use serde_json::{Value, json};
 use crate::code_review::{
     CodeReviewDeps, CodeReviewRequest, CodeReviewResult, ReviewerSpawnOutcome, run_code_review,
 };
+use crate::subagent_manager::invocation::{
+    CODE_REVIEW_ALLOWED_KEYS, extract_allowlisted_json_object, has_json_key,
+};
 
 use super::types::CallToolResult;
 use super::{McpToolContext, ToolCallError, encode_json_result, parse_args, require_permission};
@@ -194,6 +197,9 @@ pub(super) async fn handle_code_review(
 ) -> Result<CallToolResult, ToolCallError> {
     require_permission(principal, McpPermission::SubagentsManage)?;
     require_permission(principal, McpPermission::GitRead)?;
+    let raw_arguments_json =
+        extract_allowlisted_json_object(arguments.as_ref(), CODE_REVIEW_ALLOWED_KEYS);
+    let workspace_subdir_explicit = has_json_key(arguments.as_ref(), "workspace_subdir");
     let args: CodeReviewArgs = parse_args(arguments)?;
     let lenses: Option<BTreeSet<String>> = args.lenses.map(|items| {
         items
@@ -212,6 +218,8 @@ pub(super) async fn handle_code_review(
         lenses,
         model: args.model,
         reasoning_effort: args.reasoning_effort,
+        raw_arguments_json: Some(raw_arguments_json),
+        workspace_subdir_explicit,
     };
     let deps = CodeReviewDeps {
         store: ctx.store,

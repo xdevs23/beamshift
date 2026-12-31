@@ -2589,4 +2589,64 @@ pub const MIGRATIONS: &[Migration] = &[
             WHERE review_group_id IS NOT NULL;",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(60),
+        name: "add_subagent_invocation_metadata",
+        sql: "CREATE TABLE subagent_invocations (
+            subagent_id INTEGER PRIMARY KEY REFERENCES subagents(id) ON DELETE CASCADE,
+            source_tool TEXT NOT NULL CHECK (source_tool IN ('subagent_spawn', 'code_review')),
+            raw_arguments_json TEXT NOT NULL CHECK (length(trim(raw_arguments_json)) > 0),
+            harness TEXT NOT NULL CHECK (length(trim(harness)) > 0),
+            requested_model TEXT CHECK (requested_model IS NULL OR length(trim(requested_model)) > 0),
+            resolved_model TEXT NOT NULL CHECK (length(trim(resolved_model)) > 0),
+            model_source TEXT NOT NULL CHECK (model_source IN ('explicit_override', 'role_default', 'inherited_from_parent', 'catalog_default')),
+            model_role TEXT CHECK (model_role IS NULL OR model_role IN (
+                'session_orchestrator',
+                'implementer',
+                'code_reviewer',
+                'security',
+                'designer',
+                'copywriter',
+                'quick_mechanical',
+                'title_generation'
+            )),
+            reasoning_effort TEXT NOT NULL CHECK (reasoning_effort IN ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'maximum')),
+            reasoning_effort_explicit INTEGER NOT NULL CHECK (reasoning_effort_explicit IN (0, 1)),
+            skill_role TEXT NOT NULL CHECK (length(trim(skill_role)) > 0),
+            skill_role_explicit INTEGER NOT NULL CHECK (skill_role_explicit IN (0, 1)),
+            actions_json TEXT NOT NULL DEFAULT '[]',
+            explicit_actions_json TEXT NOT NULL DEFAULT '[]',
+            workspace_subdir TEXT NOT NULL DEFAULT '',
+            workspace_subdir_explicit INTEGER NOT NULL CHECK (workspace_subdir_explicit IN (0, 1)),
+            read_only INTEGER NOT NULL CHECK (read_only IN (0, 1)),
+            allow_nested_subagents INTEGER NOT NULL CHECK (allow_nested_subagents IN (0, 1)),
+            allow_nested_subagents_explicit INTEGER NOT NULL CHECK (allow_nested_subagents_explicit IN (0, 1)),
+            scoped_task_id INTEGER,
+            allowed_permissions_json TEXT,
+            allowed_permissions_explicit INTEGER NOT NULL CHECK (allowed_permissions_explicit IN (0, 1)),
+            allowed_tracks_json TEXT,
+            allowed_target_statuses_json TEXT,
+            allowed_subtask_target_statuses_json TEXT,
+            code_review_lens_id TEXT CHECK (code_review_lens_id IS NULL OR length(trim(code_review_lens_id)) > 0),
+            code_review_lens_title TEXT CHECK (code_review_lens_title IS NULL OR length(trim(code_review_lens_title)) > 0),
+            code_review_base_ref TEXT CHECK (code_review_base_ref IS NULL OR length(trim(code_review_base_ref)) > 0),
+            code_review_task_id INTEGER,
+            code_review_task_id_explicit INTEGER NOT NULL DEFAULT 0 CHECK (code_review_task_id_explicit IN (0, 1)),
+            code_review_requested_lenses_json TEXT,
+            code_review_author_model TEXT CHECK (code_review_author_model IS NULL OR length(trim(code_review_author_model)) > 0),
+            code_review_author_model_explicit INTEGER NOT NULL DEFAULT 0 CHECK (code_review_author_model_explicit IN (0, 1)),
+            code_review_focus TEXT CHECK (code_review_focus IS NULL OR length(trim(code_review_focus)) > 0),
+            code_review_has_author_summary INTEGER NOT NULL DEFAULT 0 CHECK (code_review_has_author_summary IN (0, 1)),
+            code_review_has_previous_findings INTEGER NOT NULL DEFAULT 0 CHECK (code_review_has_previous_findings IN (0, 1)),
+            CHECK (
+                (model_source = 'role_default' AND model_role IS NOT NULL)
+                OR (model_source <> 'role_default' AND model_role IS NULL)
+            ),
+            CHECK (
+                (source_tool = 'code_review' AND code_review_lens_id IS NOT NULL AND code_review_lens_title IS NOT NULL)
+                OR (source_tool <> 'code_review' AND code_review_lens_id IS NULL AND code_review_lens_title IS NULL)
+            )
+        ) STRICT;",
+        disables_foreign_keys: false,
+    },
 ];

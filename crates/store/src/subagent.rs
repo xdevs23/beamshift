@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod error;
+mod invocations;
+mod invocations_read;
 mod review_groups;
 #[cfg(test)]
 mod tests;
@@ -21,6 +23,7 @@ use beamshift_core::subagent::{
     SubagentStore, ValidatedNewSubagentRun, validate_error_message, validate_model,
     validate_result_submission,
 };
+use beamshift_core::subagent_invocation::SubagentInvocation;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 pub use error::SubagentStoreError;
@@ -120,6 +123,15 @@ impl SubagentStore for SqliteStore {
 
     fn get_subagent(&self, id: SubagentId) -> Result<Option<SubagentRun>, Self::Error> {
         self.with_connection(move |connection| query_subagent(connection, id))
+    }
+
+    fn get_subagent_invocation(
+        &self,
+        id: SubagentId,
+    ) -> Result<Option<SubagentInvocation>, Self::Error> {
+        self.with_connection(move |connection| {
+            invocations_read::query_subagent_invocation(connection, id)
+        })
     }
 
     fn list_subagents_for_conversation(
@@ -801,6 +813,9 @@ fn insert_subagent(
     let ledger_conversation_id =
         insert_subagent_ledger_conversation(tx, &run.project_id, run.parent_conversation_id, now)?;
     let id = execute_insert_subagent_row(tx, run, ledger_conversation_id, now)?;
+    if let Some(invocation) = &run.invocation {
+        invocations::insert_subagent_invocation(tx, id, invocation)?;
+    }
 
     Ok(SubagentRun {
         id,
@@ -1276,6 +1291,7 @@ mod execution_model_tests {
             reasoning_effort: ReasoningEffort::High,
             depth: 1,
             review_link: None,
+            invocation: None,
         })?;
 
         let blank_err =

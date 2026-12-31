@@ -35,6 +35,21 @@ impl ModelRoleWire {
             Self::Unknown => "unknown",
         }
     }
+
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::SessionOrchestrator => "Session / Orchestrator",
+            Self::Implementer => "Implementer",
+            Self::CodeReviewer => "Code Reviewer",
+            Self::Security => "Security",
+            Self::Designer => "Designer",
+            Self::Copywriter => "Copywriter",
+            Self::QuickMechanical => "Quick / Mechanical",
+            Self::TitleGeneration => "Title generation",
+            Self::Unknown => "Role",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

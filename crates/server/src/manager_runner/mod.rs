@@ -7284,6 +7284,7 @@ mod tests {
             reasoning_effort: ReasoningEffort::Medium,
             depth: 1,
             review_link: None,
+            invocation: None,
         })?;
         if complete {
             let done = store.complete_subagent(run.id, "done", "full result")?;

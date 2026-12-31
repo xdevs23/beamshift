@@ -31,6 +31,7 @@ pub mod server_draft;
 pub mod session_mutex;
 pub mod store;
 pub mod subagent;
+pub mod subagent_invocation;
 pub mod task_checkout;
 pub mod task_claim;
 pub mod task_snippet;

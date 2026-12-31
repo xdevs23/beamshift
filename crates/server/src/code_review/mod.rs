@@ -26,6 +26,9 @@ use beamshift_core::project::{Project, ProjectId, ProjectStore};
 use beamshift_core::subagent::{
     MAX_SUBAGENT_DEPTH, SubagentAttenuation, SubagentId, SubagentStatus, SubagentStore,
 };
+use beamshift_core::subagent_invocation::{
+    ParameterOrigin, SubagentCodeReviewInvocation, SubagentInvocationSource,
+};
 use beamshift_harness::CanonicalModelSlug;
 use beamshift_skills::{
     ReviewLensSelection, ReviewLensSelectionRequest, SelectedReviewLens, SkillRole,
@@ -39,7 +42,10 @@ use tracing::{error, warn};
 use crate::manager_catalog::effort_to_wire;
 use crate::manager_records::stored_config_to_conversation_config;
 use crate::model_identity::ModelAliasIndex;
-use crate::subagent_manager::{SpawnSubagentRequest, SubagentManager, SubagentRuntimeError};
+use crate::subagent_manager::invocation::synthesize_code_review_raw_json;
+use crate::subagent_manager::{
+    SpawnSubagentRequest, SubagentInvocationCapture, SubagentManager, SubagentRuntimeError,
+};
 use crate::task_claims::{ClaimPathError, ClaimRuntime, resolve_project_checkout_context};
 
 use author_model::resolve_author_model;
@@ -69,6 +75,8 @@ pub struct CodeReviewRequest {
     pub lenses: Option<BTreeSet<String>>,
     pub model: Option<String>,
     pub reasoning_effort: Option<ReasoningEffortLevel>,
+    pub raw_arguments_json: Option<String>,
+    pub workspace_subdir_explicit: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -438,6 +446,65 @@ async fn load_caller_context(
     .map_err(CodeReviewError::BlockingTask)?
 }
 
+fn build_review_invocation_capture(
+    prompt_ctx: &ReviewPromptContext<'_>,
+    raw_arguments_json: String,
+    lens: &SelectedReviewLens,
+) -> SubagentInvocationCapture {
+    let requested_lenses = prompt_ctx
+        .request
+        .lenses
+        .as_ref()
+        .map(|items| items.iter().cloned().collect::<Vec<_>>());
+    let focus = prompt_ctx
+        .request
+        .focus
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let has_author_summary = prompt_ctx
+        .request
+        .author_summary
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty());
+    let has_previous_findings = prompt_ctx
+        .request
+        .previous_findings
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty());
+    let author_model_explicit = prompt_ctx
+        .request
+        .author_model
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty());
+    let task_id = prompt_ctx
+        .board_task
+        .map(|task| TaskId::new(task.id))
+        .or_else(|| prompt_ctx.request.task_id.map(TaskId::new));
+    let workspace_subdir_explicit = prompt_ctx.request.workspace_subdir_explicit
+        || !prompt_ctx.request.workspace_subdir.trim().is_empty();
+    SubagentInvocationCapture {
+        source_tool: Some(SubagentInvocationSource::CodeReview),
+        raw_arguments_json: Some(raw_arguments_json),
+        workspace_subdir_explicit,
+        allow_nested_subagents_explicit: false,
+        code_review: Some(SubagentCodeReviewInvocation {
+            lens_id: lens.entry.id.to_owned(),
+            lens_title: lens.entry.title.to_owned(),
+            base_ref: prompt_ctx.diff.base_ref.clone(),
+            task_id,
+            task_id_origin: ParameterOrigin::from_explicit(prompt_ctx.request.task_id.is_some()),
+            requested_lenses,
+            author_model: prompt_ctx.author_model.map(str::to_owned),
+            author_model_origin: ParameterOrigin::from_explicit(author_model_explicit),
+            focus,
+            has_author_summary,
+            has_previous_findings,
+        }),
+    }
+}
+
 async fn spawn_reviewers_in_parallel(
     subagents: &Arc<SubagentManager>,
     principal: &McpPrincipal,
@@ -451,8 +518,15 @@ async fn spawn_reviewers_in_parallel(
         allow_nested_subagents: false,
         ..SubagentAttenuation::default()
     };
+    let raw_arguments_json = prompt_ctx
+        .request
+        .raw_arguments_json
+        .clone()
+        .unwrap_or_else(|| synthesize_code_review_raw_json(prompt_ctx.request));
     let results = join_all(selected.iter().map(|lens| {
         let attenuation = attenuation.clone();
+        let invocation_capture =
+            build_review_invocation_capture(prompt_ctx, raw_arguments_json.clone(), lens);
         async move {
             let built = prompt_ctx.build_for_lens(lens.entry, &lens.reason);
             let req = SpawnSubagentRequest {
@@ -472,6 +546,7 @@ async fn spawn_reviewers_in_parallel(
                     lens_id: lens.entry.id.to_owned(),
                     lens_title: lens.entry.title.to_owned(),
                 }),
+                invocation_capture,
             };
             (lens, subagents.spawn_subagent(principal, req).await)
         }

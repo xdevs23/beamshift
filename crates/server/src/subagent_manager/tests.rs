@@ -1459,6 +1459,7 @@ async fn assert_startup_recovery_cleans_stale_running(
         reasoning_effort: ReasoningEffort::Medium,
         depth: 1,
         review_link: None,
+        invocation: None,
     })?;
     let tail = fx.store.upsert_streaming_tail(
         stale.ledger_conversation_id,
@@ -2545,6 +2546,7 @@ async fn pending_parent_notification_survives_restart_and_flushes_on_fresh_subag
         reasoning_effort: ReasoningEffort::Medium,
         depth: 1,
         review_link: None,
+        invocation: None,
     })?;
     let completed = store.complete_subagent(run.id, "Survived restart", "Full report")?;
     assert!(completed.parent_notification_pending);
@@ -2631,6 +2633,7 @@ fn create_completed_direct_subagent(
         reasoning_effort: ReasoningEffort::Medium,
         depth: 1,
         review_link: None,
+        invocation: None,
     })?;
     let completed = fx
         .store
@@ -2931,6 +2934,7 @@ async fn orphaned_child_subagent_falls_back_to_parent_conversation_notification(
         reasoning_effort: ReasoningEffort::Medium,
         depth: 1,
         review_link: None,
+        invocation: None,
     })?;
     let child_sub = fx.store.create_subagent(&NewSubagentRun {
         parent_conversation_id: fx.conv_id,
@@ -2944,6 +2948,7 @@ async fn orphaned_child_subagent_falls_back_to_parent_conversation_notification(
         reasoning_effort: ReasoningEffort::Medium,
         depth: 2,
         review_link: None,
+        invocation: None,
     })?;
 
     assert!(
@@ -3242,6 +3247,7 @@ async fn subagent_list_models_and_spawn_respect_model_curation_and_allowlist()
                 review_link: None,
                 skip_default_skills: false,
                 extra_context_items: Vec::new(),
+                invocation_capture: super::SubagentInvocationCapture::default(),
             },
         )
         .await;
@@ -3290,6 +3296,7 @@ async fn subagent_list_models_and_spawn_respect_model_curation_and_allowlist()
                 review_link: None,
                 skip_default_skills: false,
                 extra_context_items: Vec::new(),
+                invocation_capture: super::SubagentInvocationCapture::default(),
             },
         )
         .await;
@@ -3381,6 +3388,7 @@ async fn startup_recovery_notifies_and_wakes_idle_parent_for_interrupted_subagen
         reasoning_effort: ReasoningEffort::Medium,
         depth: 1,
         review_link: None,
+        invocation: None,
     })?;
     let second = store.create_subagent(&NewSubagentRun {
         parent_conversation_id: conv.id,
@@ -3394,6 +3402,7 @@ async fn startup_recovery_notifies_and_wakes_idle_parent_for_interrupted_subagen
         reasoning_effort: ReasoningEffort::Medium,
         depth: 1,
         review_link: None,
+        invocation: None,
     })?;
     let nested_child = store.create_subagent(&NewSubagentRun {
         parent_conversation_id: conv.id,
@@ -3407,6 +3416,7 @@ async fn startup_recovery_notifies_and_wakes_idle_parent_for_interrupted_subagen
         reasoning_effort: ReasoningEffort::Medium,
         depth: 2,
         review_link: None,
+        invocation: None,
     })?;
 
     let (bus, tabs) = ChangeHub::new();
@@ -3474,6 +3484,7 @@ async fn dead_adopted_vm_failure_notifies_and_wakes_idle_parent() -> Result<(), 
         reasoning_effort: ReasoningEffort::Medium,
         depth: 1,
         review_link: None,
+        invocation: None,
     })?;
 
     fx.runtime
@@ -3889,6 +3900,7 @@ async fn reviewer_subagent_enforces_read_only_and_uses_code_reviewer_role_chain(
                     content: String::from("Focus on concurrency hazards."),
                 }],
                 review_link: None,
+                invocation_capture: super::SubagentInvocationCapture::default(),
             },
         )
         .await?;
@@ -4983,6 +4995,7 @@ async fn reviewer_skip_default_skills_omits_default_skills_and_review_protocol()
                     kind: InjectedItemKind::ReviewLens,
                     content: String::from("Custom lens instructions"),
                 }],
+                invocation_capture: super::SubagentInvocationCapture::default(),
             },
         )
         .await?;
@@ -5072,6 +5085,7 @@ async fn read_only_coding_subagent_rejects_missing_subdir_without_creating_it()
                 review_link: None,
                 skip_default_skills: false,
                 extra_context_items: Vec::new(),
+                invocation_capture: super::SubagentInvocationCapture::default(),
             },
         )
         .await;
@@ -5101,6 +5115,7 @@ async fn read_only_coding_subagent_rejects_missing_subdir_without_creating_it()
                 review_link: None,
                 skip_default_skills: false,
                 extra_context_items: Vec::new(),
+                invocation_capture: super::SubagentInvocationCapture::default(),
             },
         )
         .await?;
@@ -5142,6 +5157,7 @@ async fn read_only_manager_subagent_keeps_workspace_root_without_creating_subdir
                 review_link: None,
                 skip_default_skills: false,
                 extra_context_items: Vec::new(),
+                invocation_capture: super::SubagentInvocationCapture::default(),
             },
         )
         .await?;
@@ -5357,6 +5373,7 @@ async fn subagent_sealed_system_prefix_excludes_skills_and_projects_initial_turn
                 review_link: None,
                 skip_default_skills: false,
                 extra_context_items: sample_sealed_prefix_extra_items(),
+                invocation_capture: super::SubagentInvocationCapture::default(),
             },
         )
         .await?;
@@ -6038,6 +6055,7 @@ async fn spawn_reviewer_for_compaction_test(
                 review_link: None,
                 skip_default_skills: false,
                 extra_context_items: sample_sealed_prefix_extra_items(),
+                invocation_capture: super::SubagentInvocationCapture::default(),
             },
         )
         .await?;
@@ -6180,6 +6198,7 @@ fn sample_review_lens_spawn_request(
             lens_id: lens_id.to_owned(),
             lens_title: lens_title.to_owned(),
         }),
+        invocation_capture: super::SubagentInvocationCapture::default(),
     }
 }
 
@@ -6246,6 +6265,7 @@ async fn stopping_review_group_blocks_concurrent_lens_spawn_and_registration()
             lens_id: String::from("quality"),
             lens_title: String::from("Code Quality"),
         }),
+        invocation: None,
     })?;
     let session_key = SessionKey::parse(format!("subagent-{}", in_flight_run.id.as_i64()))
         .map_err(|_| SubagentTestError::Unexpected("invalid session key"))?;

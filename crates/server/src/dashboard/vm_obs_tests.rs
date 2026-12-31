@@ -189,6 +189,7 @@ fn spawn_test_subagent(
         reasoning_effort: ReasoningEffort::Medium,
         depth: 1,
         review_link: None,
+        invocation: None,
     })?)
 }
 

@@ -308,6 +308,7 @@ mod tests {
             reasoning_effort: ReasoningEffort::High,
             depth: 1,
             review_link: None,
+            invocation: None,
         })?;
         Ok((
             dir,

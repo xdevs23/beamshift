@@ -18,6 +18,7 @@ mod model_roles;
 mod models_settings;
 mod realtime;
 mod schedules;
+mod subagent_invocation;
 mod supervision;
 mod terminal_import;
 mod turn_boundaries;
@@ -122,6 +123,10 @@ pub use schedules::{
     ScheduleActionWire, ScheduleDto, ScheduleListResponse, ScheduleOutcomeDto,
     ScheduleOutcomeKindWire, ScheduleOwnerWire, ScheduleStatusChangeWire, ScheduleStatusWire,
     ScheduleTriggerWire, UpdateScheduleRequest,
+};
+pub use subagent_invocation::{
+    ManagerSubagentCodeReviewInvocationDto, ManagerSubagentInvocationDto, ParameterOriginWire,
+    SubagentInvocationSourceWire, SubagentModelSourceWire,
 };
 pub use supervision::{
     SupervisionAgentDto, SupervisionAgentKindWire, SupervisionResponse, SupervisionSubagentDto,

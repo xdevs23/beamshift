@@ -851,6 +851,7 @@ mod tests {
             reasoning_effort: ReasoningEffort::None,
             depth: 1,
             review_link: None,
+            invocation: None,
         })?;
         let sub_path = format!(
             "/api/projects/{}/manager/conversations/{}/title",

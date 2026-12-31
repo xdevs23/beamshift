@@ -139,6 +139,7 @@ fn sample_new_subagent(
         reasoning_effort: ReasoningEffort::High,
         depth: 1,
         review_link: None,
+        invocation: None,
     })
 }
 
@@ -245,7 +246,7 @@ fn migration_28_upgrades_v27_db_and_enforces_subagent_constraints() -> Result<()
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(59));
+    assert_eq!(status.schema_version, SchemaVersion::new(60));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v27");
@@ -1247,7 +1248,7 @@ fn migration_42_defaults_existing_subagents_to_not_pending_and_adds_partial_inde
     }
 
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(59));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(60));
     let existing = store
         .get_subagent(SubagentId::new(7))?
         .ok_or(SubagentTestError::MissingSubagent(SubagentId::new(7)))?;
@@ -1318,7 +1319,7 @@ fn migration_v59_persists_code_review_groups_and_subagent_links() -> Result<(), 
     seed_pre_v59_database(&dir.path.join("state.db"))?;
 
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(59));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(60));
 
     let legacy = store
         .get_subagent(SubagentId::new(9))?
@@ -1389,5 +1390,159 @@ fn migration_v59_persists_code_review_groups_and_subagent_links() -> Result<(), 
     let group_subs = store.list_subagents_for_review_group(group.id)?;
     assert_eq!(group_subs.len(), 1);
     assert_eq!(group_subs[0].id, reviewer.id);
+    Ok(())
+}
+
+fn sample_spawn_invocation()
+-> Result<beamshift_core::subagent_invocation::SubagentInvocation, InvalidHarnessId> {
+    use std::collections::BTreeSet;
+
+    use beamshift_core::board::{TaskId, TaskStatus, TaskTrack};
+    use beamshift_core::mcp_auth::McpPermission;
+    use beamshift_core::subagent_invocation::{
+        ParameterOrigin, SubagentInvocation, SubagentInvocationSource, SubagentModelSource,
+    };
+
+    Ok(SubagentInvocation {
+        source_tool: SubagentInvocationSource::SubagentSpawn,
+        raw_arguments_json: String::from(
+            r#"{"role":"designer","skill_role":"designer","model":"claude-opus-4-6","reasoning_effort":"high","actions":["design_ui","design_drafts"],"scoped_task_id":373,"allowed_permissions":["board:tasks:read","board:drafts:read"],"allow_nested_subagents":false,"prompt":"Polish draft"}"#,
+        ),
+        harness: HarnessId::parse("cc")?,
+        requested_model: Some(String::from("claude-opus-4-6")),
+        resolved_model: String::from("claude-opus-4-6"),
+        model_source: SubagentModelSource::ExplicitOverride,
+        reasoning_effort: ReasoningEffort::High,
+        reasoning_effort_origin: ParameterOrigin::Explicit,
+        skill_role: String::from("designer"),
+        skill_role_origin: ParameterOrigin::Explicit,
+        actions: vec![String::from("design_drafts"), String::from("design_ui")],
+        explicit_actions: vec![String::from("design_drafts"), String::from("design_ui")],
+        workspace_subdir: String::new(),
+        workspace_subdir_origin: ParameterOrigin::Defaulted,
+        read_only: false,
+        allow_nested_subagents: false,
+        allow_nested_subagents_origin: ParameterOrigin::Explicit,
+        scoped_task_id: Some(TaskId::new(373)),
+        allowed_permissions: Some(BTreeSet::from([
+            McpPermission::BoardTasksRead,
+            McpPermission::BoardDraftsRead,
+        ])),
+        allowed_permissions_origin: ParameterOrigin::Explicit,
+        allowed_tracks: Some(BTreeSet::from([TaskTrack::Manual])),
+        allowed_target_statuses: Some(BTreeSet::from([TaskStatus::InReview])),
+        allowed_subtask_target_statuses: Some(BTreeSet::from([TaskStatus::Done])),
+        code_review: None,
+    })
+}
+
+fn sample_review_invocation()
+-> Result<beamshift_core::subagent_invocation::SubagentInvocation, InvalidHarnessId> {
+    use std::collections::BTreeSet;
+
+    use beamshift_core::board::TaskId;
+    use beamshift_core::mcp_auth::McpPermission;
+    use beamshift_core::model_roles::ModelRole;
+    use beamshift_core::subagent_invocation::{
+        ParameterOrigin, SubagentCodeReviewInvocation, SubagentInvocation,
+        SubagentInvocationSource, SubagentModelSource,
+    };
+
+    Ok(SubagentInvocation {
+        source_tool: SubagentInvocationSource::CodeReview,
+        raw_arguments_json: String::from(
+            r#"{"base_ref":"main","task_id":373,"focus":"Verify persistence","workspace_subdir":"crates/store"}"#,
+        ),
+        harness: HarnessId::parse("cc")?,
+        requested_model: None,
+        resolved_model: String::from("claude-opus-4-6"),
+        model_source: SubagentModelSource::RoleDefault(ModelRole::CodeReviewer),
+        reasoning_effort: ReasoningEffort::High,
+        reasoning_effort_origin: ParameterOrigin::Defaulted,
+        skill_role: String::from("reviewer"),
+        skill_role_origin: ParameterOrigin::Defaulted,
+        actions: vec![String::from("writing_rust")],
+        explicit_actions: Vec::new(),
+        workspace_subdir: String::from("crates/store"),
+        workspace_subdir_origin: ParameterOrigin::Explicit,
+        read_only: true,
+        allow_nested_subagents: false,
+        allow_nested_subagents_origin: ParameterOrigin::Defaulted,
+        scoped_task_id: None,
+        allowed_permissions: Some(BTreeSet::from([
+            McpPermission::GitRead,
+            McpPermission::SubagentSubmitResult,
+        ])),
+        allowed_permissions_origin: ParameterOrigin::Defaulted,
+        allowed_tracks: None,
+        allowed_target_statuses: None,
+        allowed_subtask_target_statuses: None,
+        code_review: Some(SubagentCodeReviewInvocation {
+            lens_id: String::from("correctness"),
+            lens_title: String::from("Correctness, Completeness & Performance"),
+            base_ref: Some(String::from("main")),
+            task_id: Some(TaskId::new(373)),
+            task_id_origin: ParameterOrigin::Explicit,
+            requested_lenses: Some(vec![String::from("correctness")]),
+            author_model: Some(String::from("gemini-4-neon")),
+            author_model_origin: ParameterOrigin::Defaulted,
+            focus: Some(String::from("Verify persistence")),
+            has_author_summary: false,
+            has_previous_findings: false,
+        }),
+    })
+}
+
+#[test]
+fn migration_v60_persists_invocations_and_preserves_legacy_rows() -> Result<(), SubagentTestError> {
+    let dir = TempDirGuard::new("beamshift-subagent-v60-upgrade")?;
+    seed_pre_v59_database(&dir.path.join("state.db"))?;
+
+    let store = SqliteStore::open(&dir.path)?;
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(60));
+
+    let legacy_id = SubagentId::new(9);
+    let legacy = store
+        .get_subagent(legacy_id)?
+        .ok_or(SubagentTestError::MissingSubagent(legacy_id))?;
+    assert_eq!(legacy.role, "legacy-sub");
+    assert_eq!(store.get_subagent_invocation(legacy_id)?, None);
+
+    let project_id = ProjectId::new("proj-v59");
+    let conv_id = ConversationId::new(81);
+
+    let spawn_invocation = sample_spawn_invocation()?;
+    let mut spawn_run_input = sample_new_subagent(conv_id, &project_id, "designer")?;
+    spawn_run_input.invocation = Some(spawn_invocation.clone());
+    let spawn_run = store.create_subagent(&spawn_run_input)?;
+    assert_eq!(
+        store.get_subagent_invocation(spawn_run.id)?,
+        Some(spawn_invocation.clone())
+    );
+
+    let review_invocation = sample_review_invocation()?;
+    let mut review_run_input =
+        sample_new_subagent(conv_id, &project_id, "code-review-correctness")?;
+    review_run_input.invocation = Some(review_invocation.clone());
+    let review_run = store.create_subagent(&review_run_input)?;
+    assert_eq!(
+        store.get_subagent_invocation(review_run.id)?,
+        Some(review_invocation)
+    );
+
+    let mut invalid_invocation = spawn_invocation;
+    invalid_invocation.raw_arguments_json = String::from("{not-valid-json}");
+    let mut invalid_json_input = sample_new_subagent(conv_id, &project_id, "bad-json")?;
+    invalid_json_input.invocation = Some(invalid_invocation);
+    assert!(matches!(
+        store.create_subagent(&invalid_json_input),
+        Err(StoreError::Subagent(
+            SubagentStoreError::InvalidInvocationRawJson { .. }
+        ))
+    ));
+
+    assert!(store.delete_conversation(&project_id, conv_id)?);
+    assert_eq!(store.get_subagent_invocation(spawn_run.id)?, None);
+    assert_eq!(store.get_subagent_invocation(review_run.id)?, None);
     Ok(())
 }

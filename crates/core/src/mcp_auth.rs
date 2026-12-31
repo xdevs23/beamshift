@@ -251,13 +251,9 @@ impl FromStr for McpPermission {
 
 const MANUAL_SESSION_PERMISSIONS: &[McpPermission] = &[
     McpPermission::BoardTasksRead,
-    McpPermission::BoardTasksCreate,
-    McpPermission::BoardTasksEditFields,
     McpPermission::BoardTasksMoveStatus,
-    McpPermission::BoardTasksSetTrack,
     McpPermission::BoardTasksClaim,
     McpPermission::BoardMilestonesRead,
-    McpPermission::BoardMilestonesWrite,
     McpPermission::BoardCommentsRead,
     McpPermission::BoardCommentsCreate,
     McpPermission::BoardCommentsReply,
@@ -462,8 +458,8 @@ impl McpRole {
     #[must_use]
     pub const fn default_allowed_create_statuses(self) -> &'static [TaskStatus] {
         match self {
-            Self::ManualSession | Self::ProjectManager => RECORDED_ONLY_CREATE_STATUSES,
-            Self::OrchestratedAgent => &[],
+            Self::ProjectManager => RECORDED_ONLY_CREATE_STATUSES,
+            Self::ManualSession | Self::OrchestratedAgent => &[],
         }
     }
 }
@@ -1078,7 +1074,7 @@ mod tests {
                 .allows_recorded_reparent()
         );
         assert!(
-            manual
+            !manual
                 .task_write_guard(true)
                 .status_guard
                 .allows_recorded_reparent()
@@ -1146,19 +1142,68 @@ mod tests {
 
     #[test]
     fn subtask_create_check_requires_create_role_and_recorded_or_omitted_status() {
-        for role in [McpRole::ProjectManager, McpRole::ManualSession] {
+        let pm = principal_for(McpRole::ProjectManager);
+        assert!(pm.allows_create_status(TaskStatus::Recorded));
+        assert!(!pm.allows_create_status(TaskStatus::Ready));
+        assert!(pm.allows_create_subtask(None));
+        assert!(pm.allows_create_subtask(Some(TaskStatus::Recorded)));
+        assert!(!pm.allows_create_subtask(Some(TaskStatus::Ready)));
+        assert!(!pm.allows_create_subtask(Some(TaskStatus::InProgress)));
+        assert!(!pm.allows_create_subtask(Some(TaskStatus::InReview)));
+        assert!(!pm.allows_create_subtask(Some(TaskStatus::Done)));
+
+        for role in [McpRole::ManualSession, McpRole::OrchestratedAgent] {
             let principal = principal_for(role);
-            assert!(principal.allows_create_subtask(None));
-            assert!(principal.allows_create_subtask(Some(TaskStatus::Recorded)));
-            assert!(!principal.allows_create_subtask(Some(TaskStatus::Ready)));
-            assert!(!principal.allows_create_subtask(Some(TaskStatus::InProgress)));
-            assert!(!principal.allows_create_subtask(Some(TaskStatus::InReview)));
-            assert!(!principal.allows_create_subtask(Some(TaskStatus::Done)));
+            for status in TaskStatus::ALL {
+                assert!(!principal.allows_create_status(*status));
+            }
+            assert!(!principal.allows_create_subtask(None));
+            assert!(!principal.allows_create_subtask(Some(TaskStatus::Recorded)));
+        }
+    }
+
+    #[test]
+    fn task_and_milestone_create_update_permissions_are_exclusive_to_project_manager() {
+        let removed_from_sessions = [
+            McpPermission::BoardTasksCreate,
+            McpPermission::BoardTasksEditFields,
+            McpPermission::BoardTasksSetTrack,
+            McpPermission::BoardMilestonesWrite,
+        ];
+        let kept_for_manual_sessions = [
+            McpPermission::BoardTasksRead,
+            McpPermission::BoardTasksMoveStatus,
+            McpPermission::BoardTasksClaim,
+            McpPermission::BoardMilestonesRead,
+            McpPermission::BoardCommentsRead,
+            McpPermission::BoardCommentsCreate,
+            McpPermission::BoardCommentsReply,
+            McpPermission::BoardEvidenceRead,
+            McpPermission::BoardEvidenceWrite,
+            McpPermission::BoardRequestsRead,
+            McpPermission::BoardRequestsCreate,
+            McpPermission::BoardDraftsRead,
+            McpPermission::GitRead,
+            McpPermission::FilesRead,
+        ];
+
+        let pm = principal_for(McpRole::ProjectManager);
+        for permission in removed_from_sessions {
+            assert!(pm.has_permission(permission));
         }
 
-        let orchestrated = principal_for(McpRole::OrchestratedAgent);
-        assert!(!orchestrated.allows_create_subtask(None));
-        assert!(!orchestrated.allows_create_subtask(Some(TaskStatus::Recorded)));
+        for role in [McpRole::ManualSession, McpRole::OrchestratedAgent] {
+            let principal = principal_for(role);
+            for permission in removed_from_sessions {
+                assert!(!principal.has_permission(permission));
+            }
+        }
+
+        let manual = principal_for(McpRole::ManualSession);
+        for permission in kept_for_manual_sessions {
+            assert!(manual.has_permission(permission));
+        }
+        assert!(!manual.task_write_guard(false).allow_track_change);
     }
 
     #[test]
@@ -1615,6 +1660,26 @@ mod tests {
         assert!(depth1.has_permission(McpPermission::SubagentSubmitResult));
         assert!(depth1.has_permission(McpPermission::BoardEvidenceWrite));
         assert!(!depth1.has_permission(McpPermission::BoardDraftsWrite));
+        for denied in [
+            McpPermission::BoardTasksCreate,
+            McpPermission::BoardTasksEditFields,
+            McpPermission::BoardTasksSetTrack,
+            McpPermission::BoardMilestonesWrite,
+        ] {
+            assert!(!coding.has_permission(denied));
+            assert!(!depth1.has_permission(denied));
+            assert_eq!(
+                attenuate(
+                    &coding,
+                    31,
+                    &SubagentAttenuation {
+                        allowed_permissions: Some(BTreeSet::from([denied])),
+                        ..SubagentAttenuation::default()
+                    },
+                ),
+                Err(SubagentAttenuationError::PermissionEscalation(denied))
+            );
+        }
 
         assert_eq!(
             attenuate(

@@ -82,6 +82,16 @@ pub(super) fn manual_principal(project_id: &ProjectId, conv_id: i64) -> McpPrinc
     )
 }
 
+pub(super) fn manager_principal(project_id: &ProjectId, conv_id: i64) -> McpPrincipal {
+    McpPrincipal::for_role(
+        format!("jti-review-pm-{conv_id}"),
+        McpSubject::ManagerConversation(ConversationId::new(conv_id)),
+        project_id.clone(),
+        McpRole::ProjectManager,
+        format!("Manager #{conv_id}"),
+    )
+}
+
 pub(super) fn text_of(result: &CallToolResult) -> Result<&str, Box<dyn Error>> {
     match result.content.first() {
         Some(ToolContent::Text { text }) => Ok(text.as_str()),

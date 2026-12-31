@@ -2042,3 +2042,186 @@ fn git_read_role_attenuation_requires_project_files_read_for_target_project()
     assert!(!attenuated_p2.contains(&McpPermission::FilesRead));
     Ok(())
 }
+
+const LEGACY_REMOVED_MANUAL_PERMISSIONS: [beamshift_core::mcp_auth::McpPermission; 4] = [
+    beamshift_core::mcp_auth::McpPermission::BoardTasksCreate,
+    beamshift_core::mcp_auth::McpPermission::BoardTasksEditFields,
+    beamshift_core::mcp_auth::McpPermission::BoardTasksSetTrack,
+    beamshift_core::mcp_auth::McpPermission::BoardMilestonesWrite,
+];
+
+#[test]
+fn verify_jwt_clamps_legacy_manual_session_permissions_and_rejects_forged_subagents()
+-> Result<(), SubagentAuthTestError> {
+    use beamshift_core::mcp_auth::McpPermission;
+
+    let key = test_signing_key(0x91);
+
+    for (subject, expects_subagents_manage) in [
+        ("tab:legacy-tab", false),
+        ("vm:legacy-vm", false),
+        ("coding:901", true),
+    ] {
+        let mut claims = sample_claims(JWT_ISSUER);
+        claims.sub = String::from(subject);
+        for perm in LEGACY_REMOVED_MANUAL_PERMISSIONS {
+            claims.perms.push(perm.as_str().to_owned());
+        }
+        if expects_subagents_manage {
+            claims
+                .perms
+                .push(McpPermission::SubagentsManage.as_str().to_owned());
+        }
+        let token = encode(
+            &Header::new(Algorithm::HS256),
+            &claims,
+            &EncodingKey::from_secret(&key.0),
+        )?;
+        let verified = verify_jwt(&key, &token)?;
+        for perm in LEGACY_REMOVED_MANUAL_PERMISSIONS {
+            assert!(!verified.has_permission(perm));
+        }
+        assert_eq!(
+            verified.has_permission(McpPermission::SubagentsManage),
+            expects_subagents_manage
+        );
+        assert!(verified.has_permission(McpPermission::BoardTasksRead));
+        assert!(verified.has_permission(McpPermission::BoardTasksMoveStatus));
+        assert!(verified.has_permission(McpPermission::BoardTasksClaim));
+        assert!(verified.has_permission(McpPermission::BoardCommentsCreate));
+        assert!(verified.has_permission(McpPermission::BoardEvidenceWrite));
+        assert!(verified.has_permission(McpPermission::BoardRequestsCreate));
+    }
+
+    for legacy_perm in LEGACY_REMOVED_MANUAL_PERMISSIONS {
+        let forged_subagent = JwtClaims {
+            iss: String::from(JWT_ISSUER),
+            jti: format!("jti-forged-sub-{}", legacy_perm.as_str()),
+            sub: String::from("subagent:411"),
+            project_id: String::from("proj-1"),
+            role: String::from("manual_session"),
+            role_id: None,
+            link_id: None,
+            author_label: String::from("ForgedSub"),
+            perms: vec![
+                legacy_perm.as_str().to_owned(),
+                McpPermission::SubagentSubmitResult.as_str().to_owned(),
+            ],
+            tracks: vec![String::from("manual")],
+            target_statuses: vec![String::from("in_review")],
+            subtask_target_statuses: Some(vec![String::from("done")]),
+            task_id: None,
+            subagent_depth: 1,
+            iat: 1_700_000_000,
+        };
+        let forged_token = encode(
+            &Header::new(Algorithm::HS256),
+            &forged_subagent,
+            &EncodingKey::from_secret(&key.0),
+        )?;
+        assert!(matches!(
+            verify_jwt(&key, &forged_token),
+            Err(McpAuthError::InvalidClaims)
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn adopt_conversation_clamps_legacy_manual_session_permissions_and_prevents_escalation()
+-> Result<(), SubagentAuthTestError> {
+    use beamshift_core::ledger::ConversationKind;
+    use beamshift_core::mcp_auth::{McpPermission, SubagentMcpBroker, SubagentTokenRequest};
+    use beamshift_core::subagent::{SubagentAttenuation, SubagentAttenuationError, SubagentId};
+
+    let temp = TempDirGuard::new("beamshift-mcp-adopt-legacy-manual")?;
+    let creds_dir = temp.path.join("guest-credentials");
+    let signing_key_dir = temp.path.join("keys");
+    let project_id = ProjectId::new("proj-adopt-legacy");
+    let conv_id = ConversationId::new(902);
+
+    let legacy_token = {
+        let loaded_key = super::load_or_create_signing_key(&signing_key_dir)?;
+        let credentials = GuestCredentials::start(creds_dir.clone()).await?;
+        let broker = McpTokenBroker::new(
+            String::from("http://host.internal:8787/mcp"),
+            loaded_key,
+            credentials.handle(),
+        );
+        let cfg_path = broker
+            .provision_coding_conversation(conv_id, &project_id, None)
+            .await?;
+        let mut cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&cfg_path)?)?;
+
+        let signing_key = super::load_or_create_signing_key(&signing_key_dir)?;
+        let mut legacy_claims = sample_claims(JWT_ISSUER);
+        legacy_claims.jti = String::from("jti-legacy-coding-902");
+        legacy_claims.sub = McpSubject::CodingConversation(conv_id).to_string();
+        legacy_claims.project_id = project_id.as_str().to_owned();
+        legacy_claims
+            .perms
+            .push(McpPermission::SubagentsManage.as_str().to_owned());
+        for perm in LEGACY_REMOVED_MANUAL_PERMISSIONS {
+            legacy_claims.perms.push(perm.as_str().to_owned());
+        }
+        let encoded_legacy = encode(
+            &Header::new(Algorithm::HS256),
+            &legacy_claims,
+            &EncodingKey::from_secret(&signing_key.0),
+        )?;
+        cfg.token = encoded_legacy.clone();
+        fs::write(&cfg_path, serde_json::to_vec(&cfg)?)?;
+        credentials.shutdown().await;
+        encoded_legacy
+    };
+
+    let reloaded_key = super::load_or_create_signing_key(&signing_key_dir)?;
+    let restarted_creds = GuestCredentials::start(creds_dir).await?;
+    let restarted_broker = McpTokenBroker::new(
+        String::from("http://host.internal:8787/mcp"),
+        reloaded_key,
+        restarted_creds.handle(),
+    );
+    assert!(
+        restarted_broker
+            .adopt_conversation(conv_id, &project_id, ConversationKind::Coding)
+            .await?
+    );
+    let adopted = restarted_broker.authenticate(&legacy_token)?;
+    assert_eq!(adopted.role, McpRole::ManualSession);
+    assert_eq!(adopted.sub, McpSubject::CodingConversation(conv_id));
+    for perm in LEGACY_REMOVED_MANUAL_PERMISSIONS {
+        assert!(!adopted.has_permission(perm));
+    }
+    assert!(adopted.has_permission(McpPermission::SubagentsManage));
+    assert!(adopted.has_permission(McpPermission::BoardTasksRead));
+    assert!(adopted.has_permission(McpPermission::BoardCommentsCreate));
+
+    let subagent_dir = temp.path.join("subagent-mcp");
+    let escalation = restarted_broker
+        .provision_subagent_in_dir(
+            &SubagentTokenRequest {
+                parent: adopted,
+                parent_conversation_id: conv_id,
+                subagent_id: SubagentId::new(412),
+                author_label: String::from("Subagent"),
+                attenuation: SubagentAttenuation {
+                    allowed_permissions: Some(std::collections::BTreeSet::from([
+                        McpPermission::BoardTasksCreate,
+                    ])),
+                    ..SubagentAttenuation::default()
+                },
+            },
+            &subagent_dir,
+        )
+        .await;
+    assert!(matches!(
+        escalation,
+        Err(McpAuthError::Attenuation(
+            SubagentAttenuationError::PermissionEscalation(McpPermission::BoardTasksCreate)
+        ))
+    ));
+
+    restarted_creds.shutdown().await;
+    Ok(())
+}

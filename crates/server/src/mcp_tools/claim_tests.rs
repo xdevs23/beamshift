@@ -235,10 +235,6 @@ async fn assert_revoked_writes_blocked(
 ) -> Result<(), Box<dyn Error>> {
     for (tool, args) in [
         (
-            BoardTool::UpdateTask,
-            json!({ "task_id": task_id, "title": "Stale edit" }),
-        ),
-        (
             BoardTool::MoveTaskStatus,
             json!({ "task_id": task_id, "status": "in_review" }),
         ),
@@ -253,10 +249,6 @@ async fn assert_revoked_writes_blocked(
         (
             BoardTool::CreateRequest,
             json!({ "task_id": task_id, "question": "Stale question?" }),
-        ),
-        (
-            BoardTool::CreateTask,
-            json!({ "title": "Stale subtask", "parent_task_id": task_id }),
         ),
     ] {
         let blocked = invoke_with_liveness(
@@ -647,8 +639,8 @@ async fn force_unclaim_releases_dead_session_and_returns_task_to_ready()
         &store,
         &dir.path,
         &session_a,
-        BoardTool::UpdateTask,
-        json!({ "task_id": task.id.as_i64(), "description": "stale" }),
+        BoardTool::MoveTaskStatus,
+        json!({ "task_id": task.id.as_i64(), "status": "in_review" }),
         SubjectLiveness::Alive,
     )
     .await?;

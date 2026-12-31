@@ -2136,7 +2136,7 @@ fn verify_jwt(signing_key: &McpSigningKey, token: &str) -> Result<McpPrincipal, 
         .parse::<McpRole>()
         .map_err(|_| McpAuthError::InvalidClaims)?;
     let (role_id, link_id) = parse_jwt_access_ids(&claims)?;
-    let permissions: BTreeSet<McpPermission> = claims
+    let mut permissions: BTreeSet<McpPermission> = claims
         .perms
         .iter()
         .map(|raw| raw.parse::<McpPermission>())
@@ -2167,38 +2167,15 @@ fn verify_jwt(signing_key: &McpSigningKey, token: &str) -> Result<McpPrincipal, 
         None => role.default_allowed_subtask_target_statuses(),
     };
 
-    if permissions.contains(&McpPermission::SubagentSubmitResult)
-        && !matches!(sub, McpSubject::Subagent(_))
-    {
-        return Err(McpAuthError::InvalidClaims);
-    }
-
-    if permissions.contains(&McpPermission::SubagentsManage) && !role.can_spawn_subagents_for(&sub)
-    {
-        return Err(McpAuthError::InvalidClaims);
-    }
-
-    if matches!(sub, McpSubject::Subagent(_)) {
-        if claims.subagent_depth == 0 || claims.subagent_depth > MAX_SUBAGENT_DEPTH {
-            return Err(McpAuthError::InvalidClaims);
-        }
-        if claims.subagent_depth >= MAX_SUBAGENT_DEPTH
-            && permissions.contains(&McpPermission::SubagentsManage)
-        {
-            return Err(McpAuthError::InvalidClaims);
-        }
-        if !subagent_claims_within_role_bounds(
-            role,
-            &permissions,
-            &allowed_tracks,
-            &allowed_target_statuses,
-            &allowed_subtask_target_statuses,
-        ) {
-            return Err(McpAuthError::InvalidClaims);
-        }
-    } else if claims.subagent_depth != 0 {
-        return Err(McpAuthError::InvalidClaims);
-    }
+    validate_and_clamp_jwt_claims(
+        &sub,
+        role,
+        claims.subagent_depth,
+        &mut permissions,
+        &allowed_tracks,
+        &allowed_target_statuses,
+        &allowed_subtask_target_statuses,
+    )?;
 
     Ok(McpPrincipal {
         jti: claims.jti,
@@ -2215,6 +2192,53 @@ fn verify_jwt(signing_key: &McpSigningKey, token: &str) -> Result<McpPrincipal, 
         allowed_target_statuses,
         allowed_subtask_target_statuses,
     })
+}
+
+fn validate_and_clamp_jwt_claims(
+    sub: &McpSubject,
+    role: McpRole,
+    subagent_depth: u32,
+    permissions: &mut BTreeSet<McpPermission>,
+    allowed_tracks: &BTreeSet<TaskTrack>,
+    allowed_target_statuses: &BTreeSet<TaskStatus>,
+    allowed_subtask_target_statuses: &BTreeSet<TaskStatus>,
+) -> Result<(), McpAuthError> {
+    if permissions.contains(&McpPermission::SubagentSubmitResult)
+        && !matches!(sub, McpSubject::Subagent(_))
+    {
+        return Err(McpAuthError::InvalidClaims);
+    }
+
+    if permissions.contains(&McpPermission::SubagentsManage) && !role.can_spawn_subagents_for(sub) {
+        return Err(McpAuthError::InvalidClaims);
+    }
+
+    if matches!(sub, McpSubject::Subagent(_)) {
+        if subagent_depth == 0 || subagent_depth > MAX_SUBAGENT_DEPTH {
+            return Err(McpAuthError::InvalidClaims);
+        }
+        if subagent_depth >= MAX_SUBAGENT_DEPTH
+            && permissions.contains(&McpPermission::SubagentsManage)
+        {
+            return Err(McpAuthError::InvalidClaims);
+        }
+        if !subagent_claims_within_role_bounds(
+            role,
+            permissions,
+            allowed_tracks,
+            allowed_target_statuses,
+            allowed_subtask_target_statuses,
+        ) {
+            return Err(McpAuthError::InvalidClaims);
+        }
+    } else {
+        if subagent_depth != 0 {
+            return Err(McpAuthError::InvalidClaims);
+        }
+        let role_defaults = role.default_permissions_for(sub);
+        permissions.retain(|permission| role_defaults.contains(permission));
+    }
+    Ok(())
 }
 
 fn parse_jwt_access_ids(

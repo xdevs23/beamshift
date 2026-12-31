@@ -477,7 +477,9 @@ fn move_task_status_schema_exposes_done_for_project_manager_and_manual_sessions(
             expects_recorded
         );
 
-        if let Some(update_tool) = tools.iter().find(|tool| tool.name == "board_update_task") {
+        let update_tool = tools.iter().find(|tool| tool.name == "board_update_task");
+        assert_eq!(update_tool.is_some(), role == McpRole::ProjectManager);
+        if let Some(update_tool) = update_tool {
             let update_schema: MoveStatusSchema =
                 serde_json::from_value(update_tool.input_schema.clone())?;
             assert_eq!(
@@ -849,18 +851,18 @@ async fn project_manager_can_reparent_unstarted_recorded_tasks_without_status_ch
         TaskTrack::Manual,
     )?;
 
-    for (actor, next_parent) in [
-        (&pm, Some(parent_a)),
-        (&pm, Some(parent_b)),
-        (&pm, None),
-        (&manual, Some(parent_a)),
-    ] {
-        let updated = mcp_reparent_ok(&store, actor, task, next_parent).await?;
+    for next_parent in [Some(parent_a), Some(parent_b), None] {
+        let updated = mcp_reparent_ok(&store, &pm, task, next_parent).await?;
         assert_eq!(updated.parent_task_id, next_parent.map(TaskId::as_i64));
         assert_eq!(updated.status, "recorded");
         assert_eq!(updated.stored_status, None);
         assert!(!updated.paused_by_parent);
     }
+
+    assert!(matches!(
+        mcp_reparent(&store, &manual, task, Some(parent_a)).await,
+        Err(ToolCallError::ToolNotAllowed(BoardTool::UpdateTask))
+    ));
 
     let ready_top = create_top_task(
         &store,
@@ -871,13 +873,7 @@ async fn project_manager_can_reparent_unstarted_recorded_tasks_without_status_ch
     )?;
     assert!(matches!(
         mcp_reparent(&store, &manual, ready_top, Some(parent_a)).await,
-        Err(ToolCallError::Store(StoreError::TaskWriteRefused(
-            TaskWriteRefusal::StatusTransitionNotAllowed {
-                from: TaskStatus::Ready,
-                to: TaskStatus::Recorded,
-                ..
-            }
-        )))
+        Err(ToolCallError::ToolNotAllowed(BoardTool::UpdateTask))
     ));
 
     Ok(())
@@ -1191,7 +1187,7 @@ async fn manual_session_and_orchestrated_agent_cannot_shelve_tasks_to_recorded()
             Some(json!({ "task_id": ready_top.as_i64(), "status": "recorded" })),
         )
         .await,
-        Err(ToolCallError::TargetStatusNotAllowed(TaskStatus::Recorded))
+        Err(ToolCallError::ToolNotAllowed(BoardTool::UpdateTask))
     ));
 
     Ok(())
@@ -1250,13 +1246,7 @@ async fn status_free_promote_of_done_and_paused_subtasks_is_rejected() -> Result
     let manual_promote_done = handle_update_task(&store, &manual, Some(promote_args.clone())).await;
     assert!(matches!(
         manual_promote_done,
-        Err(ToolCallError::Store(StoreError::TaskWriteRefused(
-            TaskWriteRefusal::StatusTransitionNotAllowed {
-                from: TaskStatus::Done,
-                to: TaskStatus::Done,
-                ..
-            }
-        )))
+        Err(ToolCallError::ToolNotAllowed(BoardTool::UpdateTask))
     ));
 
     let shelved_parent = store.update_task(
@@ -2124,7 +2114,7 @@ async fn mcp_track_restricted_principal_cannot_bypass_via_subtask_inheritance()
 -> Result<(), TrackMcpTestError> {
     let fixture = setup_track_fixture("beamshift-mcp-sub-track-guard")?;
     assert!(fixture.dir.path.is_dir());
-    let mut manual_only = principal(&fixture.project_id, McpRole::ManualSession);
+    let mut manual_only = principal(&fixture.project_id, McpRole::ProjectManager);
     manual_only.allowed_tracks = BTreeSet::from([TaskTrack::Manual]);
 
     let bypass_attempt = handle_create_task(
@@ -2385,7 +2375,7 @@ async fn task_relation_tools_enforce_role_visibility_and_schema() -> Result<(), 
 
     for (role, expects_visible) in [
         (McpRole::ProjectManager, true),
-        (McpRole::ManualSession, true),
+        (McpRole::ManualSession, false),
         (McpRole::OrchestratedAgent, false),
     ] {
         let actor = principal(&fixture.project_id, role);
@@ -2412,30 +2402,32 @@ async fn task_relation_tools_enforce_role_visibility_and_schema() -> Result<(), 
         }
     }
 
-    let orch = principal(&fixture.project_id, McpRole::OrchestratedAgent);
-    let create_denied = call_board_tool_error(
-        &fixture.store,
-        &fixture.dir,
-        &orch,
-        BoardTool::CreateTaskRelation.as_str(),
-        json!({
-            "from_task_id": fixture.orch_parent_id.as_i64(),
-            "to_task_id": fixture.manual_parent_id.as_i64(),
-            "kind": TaskRelationKind::DependsOn.as_str()
-        }),
-    )
-    .await?;
-    assert!(create_denied.contains("Permission denied"));
+    for role in [McpRole::ManualSession, McpRole::OrchestratedAgent] {
+        let actor = principal(&fixture.project_id, role);
+        let create_denied = call_board_tool_error(
+            &fixture.store,
+            &fixture.dir,
+            &actor,
+            BoardTool::CreateTaskRelation.as_str(),
+            json!({
+                "from_task_id": fixture.orch_parent_id.as_i64(),
+                "to_task_id": fixture.manual_parent_id.as_i64(),
+                "kind": TaskRelationKind::DependsOn.as_str()
+            }),
+        )
+        .await?;
+        assert!(create_denied.contains("Permission denied"));
 
-    let delete_denied = call_board_tool_error(
-        &fixture.store,
-        &fixture.dir,
-        &orch,
-        BoardTool::DeleteTaskRelation.as_str(),
-        json!({ "relation_id": 1 }),
-    )
-    .await?;
-    assert!(delete_denied.contains("Permission denied"));
+        let delete_denied = call_board_tool_error(
+            &fixture.store,
+            &fixture.dir,
+            &actor,
+            BoardTool::DeleteTaskRelation.as_str(),
+            json!({ "relation_id": 1 }),
+        )
+        .await?;
+        assert!(delete_denied.contains("Permission denied"));
+    }
 
     Ok(())
 }
@@ -2780,7 +2772,7 @@ async fn task_relation_tools_report_self_duplicate_and_cycle_errors()
 async fn task_relation_tools_refuse_cross_track_endpoints_for_restricted_principal()
 -> Result<(), TrackMcpTestError> {
     let fixture = setup_track_fixture("beamshift-mcp-rel-track")?;
-    let mut manual_only = principal(&fixture.project_id, McpRole::ManualSession);
+    let mut manual_only = principal(&fixture.project_id, McpRole::ProjectManager);
     manual_only.allowed_tracks = BTreeSet::from([TaskTrack::Manual]);
 
     let orch_sub = fixture.store.create_task(
@@ -3577,5 +3569,384 @@ async fn mcp_board_tools_reject_invalid_task_type_and_enforce_edit_fields_permis
     )
     .await?;
     assert!(denied_edit.contains("Permission denied"));
+    Ok(())
+}
+
+fn assert_manual_session_tool_visibility(actor: &McpPrincipal) {
+    let hidden = [
+        BoardTool::CreateTask,
+        BoardTool::UpdateTask,
+        BoardTool::CreateTaskRelation,
+        BoardTool::DeleteTaskRelation,
+        BoardTool::CreateMilestone,
+        BoardTool::UpdateMilestone,
+    ];
+    let kept = [
+        BoardTool::MoveTaskStatus,
+        BoardTool::ClaimTask,
+        BoardTool::ReleaseClaim,
+        BoardTool::ForceUnclaimTask,
+        BoardTool::AddComment,
+        BoardTool::AddEvidence,
+        BoardTool::CreateRequest,
+    ];
+    let visible: BTreeSet<&str> = list_tools(actor).into_iter().map(|t| t.name).collect();
+    for tool in hidden {
+        assert!(
+            !visible.contains(tool.as_str()),
+            "unexpected tool {}",
+            tool.as_str()
+        );
+    }
+    for tool in kept {
+        assert!(
+            visible.contains(tool.as_str()),
+            "missing tool {}",
+            tool.as_str()
+        );
+    }
+}
+
+#[test]
+fn manual_session_subjects_hide_task_and_milestone_create_update_tools_while_keeping_session_tools()
+-> Result<(), Box<dyn Error>> {
+    use beamshift_core::subagent::{SubagentAttenuation, SubagentId};
+
+    let project_id = ProjectId::new("proj-manual-visibility");
+    let tab = McpPrincipal::for_role(
+        String::from("jti-tab"),
+        McpSubject::Tab(TabId::new("tab-1")),
+        project_id.clone(),
+        McpRole::ManualSession,
+        String::from("Tab"),
+    );
+    let vm = McpPrincipal::for_role(
+        String::from("jti-vm"),
+        McpSubject::Vm(String::from("vm-1")),
+        project_id.clone(),
+        McpRole::ManualSession,
+        String::from("VM"),
+    );
+    let coding = McpPrincipal::for_role(
+        String::from("jti-coding"),
+        McpSubject::CodingConversation(ConversationId::new(11)),
+        project_id.clone(),
+        McpRole::ManualSession,
+        String::from("Session"),
+    );
+    let spawned_subagent = coding.attenuate_for_subagent(
+        String::from("jti-sub"),
+        SubagentId::new(22),
+        "Worker",
+        &SubagentAttenuation::default(),
+    )?;
+
+    for actor in [&tab, &vm, &coding, &spawned_subagent] {
+        assert_manual_session_tool_visibility(actor);
+    }
+
+    let pm = principal(&project_id, McpRole::ProjectManager);
+    let pm_visible: BTreeSet<&str> = list_tools(&pm).into_iter().map(|t| t.name).collect();
+    for tool in [
+        BoardTool::CreateTask,
+        BoardTool::UpdateTask,
+        BoardTool::CreateTaskRelation,
+        BoardTool::DeleteTaskRelation,
+        BoardTool::CreateMilestone,
+        BoardTool::UpdateMilestone,
+    ] {
+        assert!(pm_visible.contains(tool.as_str()));
+    }
+    Ok(())
+}
+
+async fn assert_board_create_update_tools_denied(
+    store: &Arc<SqliteStore>,
+    dir: &TempDirGuard,
+    actor: &McpPrincipal,
+    task_a: TaskId,
+    task_b: TaskId,
+    milestone_id: i64,
+    relation_id: i64,
+) -> Result<(), Box<dyn Error>> {
+    for (tool, args) in [
+        (BoardTool::CreateTask, json!({ "title": "Denied task" })),
+        (
+            BoardTool::UpdateTask,
+            json!({ "task_id": task_a.as_i64(), "title": "Denied edit" }),
+        ),
+        (
+            BoardTool::CreateTaskRelation,
+            json!({
+                "from_task_id": task_a.as_i64(),
+                "to_task_id": task_b.as_i64(),
+                "kind": TaskRelationKind::DependsOn.as_str(),
+            }),
+        ),
+        (
+            BoardTool::DeleteTaskRelation,
+            json!({ "relation_id": relation_id }),
+        ),
+        (
+            BoardTool::CreateMilestone,
+            json!({ "title": "Denied milestone" }),
+        ),
+        (
+            BoardTool::UpdateMilestone,
+            json!({ "milestone_id": milestone_id, "title": "Denied rename" }),
+        ),
+    ] {
+        let denied = call_board_tool_error(store, dir, actor, tool.as_str(), args).await?;
+        assert!(
+            denied.contains("Permission denied"),
+            "expected permission denied for {}, got: {denied}",
+            tool.as_str()
+        );
+    }
+    Ok(())
+}
+
+async fn write_legacy_manual_coding_jwt(
+    creds_dir: &std::path::Path,
+    keys_dir: &std::path::Path,
+    conv_id: ConversationId,
+    project_id: &ProjectId,
+) -> Result<String, Box<dyn Error>> {
+    use beamshift_guest_wire::McpBridgeConfig;
+    use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+    use serde::Serialize;
+
+    #[derive(Serialize)]
+    struct LegacyManualClaims<'a> {
+        iss: &'a str,
+        jti: &'a str,
+        sub: String,
+        project_id: &'a str,
+        role: &'a str,
+        author_label: &'a str,
+        perms: Vec<&'a str>,
+        tracks: Vec<&'a str>,
+        target_statuses: Vec<&'a str>,
+        subtask_target_statuses: Vec<&'a str>,
+        subagent_depth: u32,
+        iat: i64,
+    }
+
+    let key = crate::mcp_auth::load_or_create_signing_key(keys_dir)?;
+    let credentials =
+        crate::guest_credentials::GuestCredentials::start(creds_dir.to_path_buf()).await?;
+    let broker = crate::mcp_auth::McpTokenBroker::new(
+        String::from("http://host.internal:8787/mcp"),
+        key,
+        credentials.handle(),
+    );
+    let cfg_path = broker
+        .provision_coding_conversation(conv_id, project_id, None)
+        .await?;
+    let mut cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(&cfg_path)?)?;
+
+    let raw_hex = fs::read_to_string(keys_dir.join("mcp-signing-key"))?;
+    let (pairs, remainder) = raw_hex.trim().as_bytes().as_chunks::<2>();
+    assert!(remainder.is_empty());
+    let mut secret = Vec::with_capacity(pairs.len());
+    for chunk in pairs {
+        secret.push(u8::from_str_radix(std::str::from_utf8(chunk)?, 16)?);
+    }
+    let claims = LegacyManualClaims {
+        iss: "beamshift",
+        jti: "jti-legacy-402",
+        sub: McpSubject::CodingConversation(conv_id).to_string(),
+        project_id: project_id.as_str(),
+        role: "manual_session",
+        author_label: "Session",
+        perms: vec![
+            "board:tasks:read",
+            "board:tasks:create",
+            "board:tasks:edit_fields",
+            "board:tasks:move_status",
+            "board:tasks:set_track",
+            "board:tasks:claim",
+            "board:milestones:read",
+            "board:milestones:write",
+            "board:comments:read",
+            "board:comments:create",
+            "board:comments:reply",
+            "board:evidence:read",
+            "board:evidence:write",
+            "board:requests:read",
+            "board:requests:create",
+            "board:drafts:read",
+            "subagents:manage",
+            "git:read",
+            "files:read",
+        ],
+        tracks: vec!["manual", "orchestrated"],
+        target_statuses: vec!["ready", "in_progress", "in_review"],
+        subtask_target_statuses: vec!["ready", "in_progress", "in_review", "done"],
+        subagent_depth: 0,
+        iat: 1_700_000_000,
+    };
+    let encoded = encode(
+        &Header::new(Algorithm::HS256),
+        &claims,
+        &EncodingKey::from_secret(&secret),
+    )?;
+    cfg.token = encoded.clone();
+    fs::write(&cfg_path, serde_json::to_vec(&cfg)?)?;
+    credentials.shutdown().await;
+    Ok(encoded)
+}
+
+async fn assert_project_manager_board_create_update_works(
+    store: &Arc<SqliteStore>,
+    dir: &TempDirGuard,
+    project_id: &ProjectId,
+) -> Result<(), Box<dyn Error>> {
+    let pm = principal(project_id, McpRole::ProjectManager);
+    let created_ms: serde_json::Value = call_board_tool_ok(
+        store,
+        dir,
+        &pm,
+        BoardTool::CreateMilestone.as_str(),
+        json!({ "title": "PM Milestone" }),
+    )
+    .await?;
+    let pm_ms_id = created_ms["id"].as_i64().ok_or("missing milestone id")?;
+    let updated_ms: serde_json::Value = call_board_tool_ok(
+        store,
+        dir,
+        &pm,
+        BoardTool::UpdateMilestone.as_str(),
+        json!({ "milestone_id": pm_ms_id, "title": "PM Milestone Updated" }),
+    )
+    .await?;
+    assert_eq!(updated_ms["title"], "PM Milestone Updated");
+
+    let created_task: TaskPayload = call_board_tool_ok(
+        store,
+        dir,
+        &pm,
+        BoardTool::CreateTask.as_str(),
+        json!({ "title": "PM Task", "milestone_id": pm_ms_id }),
+    )
+    .await?;
+    let updated_task: TaskPayload = call_board_tool_ok(
+        store,
+        dir,
+        &pm,
+        BoardTool::UpdateTask.as_str(),
+        json!({ "task_id": created_task.id, "title": "PM Task Updated" }),
+    )
+    .await?;
+    assert_eq!(updated_task.id, created_task.id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_session_and_adopted_legacy_jwt_reject_board_create_update_while_pm_retains_access()
+-> Result<(), Box<dyn Error>> {
+    use beamshift_core::ledger::ConversationKind;
+
+    let (dir, store, project_id) = setup_store("beamshift-mcp-manual-board-perms")?;
+    let task_a = create_top_task(
+        &store,
+        &project_id,
+        "Task A",
+        TaskStatus::Ready,
+        TaskTrack::Manual,
+    )?;
+    let task_b = create_top_task(
+        &store,
+        &project_id,
+        "Task B",
+        TaskStatus::Ready,
+        TaskTrack::Manual,
+    )?;
+    let milestone = store.create_milestone(
+        &beamshift_core::board::NewMilestone {
+            project_id: project_id.clone(),
+            title: String::from("M1"),
+            description: String::new(),
+        },
+        &BoardEventActor::user(),
+    )?;
+    let relation = store.create_task_relation(
+        &NewTaskRelation {
+            project_id: project_id.clone(),
+            from_task_id: task_a,
+            to_task_id: task_b,
+            kind: TaskRelationKind::RelatedTo,
+        },
+        None,
+    )?;
+
+    let fresh_manual = McpPrincipal::for_role(
+        String::from("jti-fresh-manual"),
+        McpSubject::CodingConversation(ConversationId::new(401)),
+        project_id.clone(),
+        McpRole::ManualSession,
+        String::from("Session"),
+    );
+    assert_board_create_update_tools_denied(
+        &store,
+        &dir,
+        &fresh_manual,
+        task_a,
+        task_b,
+        milestone.id.as_i64(),
+        relation.id.as_i64(),
+    )
+    .await?;
+
+    let creds_dir = dir.path.join("guest-credentials");
+    let keys_dir = dir.path.join("keys");
+    let conv_id = ConversationId::new(402);
+    let legacy_token =
+        write_legacy_manual_coding_jwt(&creds_dir, &keys_dir, conv_id, &project_id).await?;
+    let reloaded_key = crate::mcp_auth::load_or_create_signing_key(&keys_dir)?;
+    let restarted_creds = crate::guest_credentials::GuestCredentials::start(creds_dir).await?;
+    let restarted_broker = crate::mcp_auth::McpTokenBroker::new(
+        String::from("http://host.internal:8787/mcp"),
+        reloaded_key,
+        restarted_creds.handle(),
+    );
+    assert!(
+        restarted_broker
+            .adopt_conversation(conv_id, &project_id, ConversationKind::Coding)
+            .await?
+    );
+    let adopted = restarted_broker.authenticate(&legacy_token)?;
+    assert_manual_session_tool_visibility(&adopted);
+    assert_board_create_update_tools_denied(
+        &store,
+        &dir,
+        &adopted,
+        task_a,
+        task_b,
+        milestone.id.as_i64(),
+        relation.id.as_i64(),
+    )
+    .await?;
+    let overview: OverviewPayload = call_board_tool_ok(
+        &store,
+        &dir,
+        &adopted,
+        BoardTool::GetOverview.as_str(),
+        json!({}),
+    )
+    .await?;
+    assert_eq!(overview.tasks.len(), 2);
+    let comment: serde_json::Value = call_board_tool_ok(
+        &store,
+        &dir,
+        &adopted,
+        BoardTool::AddComment.as_str(),
+        json!({ "task_id": task_a.as_i64(), "body": "Still works after upgrade" }),
+    )
+    .await?;
+    assert!(comment["id"].as_i64().is_some());
+
+    assert_project_manager_board_create_update_works(&store, &dir, &project_id).await?;
+    restarted_creds.shutdown().await;
     Ok(())
 }

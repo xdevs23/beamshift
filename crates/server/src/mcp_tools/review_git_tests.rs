@@ -21,7 +21,8 @@ use uuid::Uuid;
 use super::BoardTool;
 use super::review_git::parse_porcelain_v1_z;
 use fixture::{
-    RepoFixture, TempDir, assert_err, assert_ok, invoke_tool, manual_principal, run_git,
+    RepoFixture, TempDir, assert_err, assert_ok, invoke_tool, manager_principal, manual_principal,
+    run_git,
 };
 
 #[test]
@@ -64,11 +65,11 @@ async fn clean_committed_worktree_allows_in_review_via_move_and_update()
     let moved_json: Value = serde_json::from_str(assert_ok(&moved)?)?;
     assert_eq!(moved_json["status"], "in_review");
 
+    let pm = manager_principal(&fx.project_id, 100);
     let task_update = fx.create_task(None, TaskStatus::Ready, "Update task")?;
-    fx.claim(&actor, task_update, "worktree", Some(&fx.wt))
-        .await?;
+    fx.claim(&pm, task_update, "worktree", Some(&fx.wt)).await?;
     let updated = fx
-        .set_status(&actor, BoardTool::UpdateTask, task_update, "in_review")
+        .set_status(&pm, BoardTool::UpdateTask, task_update, "in_review")
         .await?;
     let updated_json: Value = serde_json::from_str(assert_ok(&updated)?)?;
     assert_eq!(updated_json["status"], "in_review");
@@ -79,7 +80,7 @@ async fn clean_committed_worktree_allows_in_review_via_move_and_update()
 async fn dirty_modified_and_staged_changes_reject_in_review_on_move_and_update()
 -> Result<(), Box<dyn Error>> {
     let fx = RepoFixture::new("beamshift-review-git-dirty-tracked")?;
-    let actor = manual_principal(&fx.project_id, 11);
+    let actor = manager_principal(&fx.project_id, 11);
     let task_id = fx.create_task(None, TaskStatus::Ready, "Original title")?;
     fx.claim(&actor, task_id, "worktree", Some(&fx.wt)).await?;
 
@@ -194,10 +195,11 @@ async fn non_git_project_directory_allows_in_review_unaffected() -> Result<(), B
     })?;
     assert_eq!(created.id, project_id);
 
-    let actor = manual_principal(&project_id, 14);
-    for (tool, title) in [
-        (BoardTool::MoveTaskStatus, "Plain move"),
-        (BoardTool::UpdateTask, "Plain update"),
+    let manual = manual_principal(&project_id, 14);
+    let pm = manager_principal(&project_id, 114);
+    for (actor, tool, title) in [
+        (&manual, BoardTool::MoveTaskStatus, "Plain move"),
+        (&pm, BoardTool::UpdateTask, "Plain update"),
     ] {
         let task = store.create_task(
             &NewTask {
@@ -215,7 +217,7 @@ async fn non_git_project_directory_allows_in_review_unaffected() -> Result<(), B
         let res = invoke_tool(
             &store,
             &dir.0,
-            &actor,
+            actor,
             tool,
             json!({ "task_id": task.id.as_i64(), "status": "in_review" }),
         )
@@ -324,7 +326,7 @@ async fn subagent_worktree_subdir_checks_its_own_checkout() -> Result<(), Box<dy
     let rej_dirty = fx
         .set_status(
             &sub_principal,
-            BoardTool::UpdateTask,
+            BoardTool::MoveTaskStatus,
             sub_dirty,
             "in_review",
         )
@@ -387,8 +389,9 @@ async fn associated_task_checkout_worktree_enforces_cleanliness_without_active_c
 
     run_git(&fx.wt, &["add", "checkout-wip.rs"])?;
     run_git(&fx.wt, &["commit", "-m", "Commit checkout work"])?;
+    let pm = manager_principal(&fx.project_id, 117);
     let allowed = fx
-        .set_status(&actor, BoardTool::UpdateTask, task_id, "in_review")
+        .set_status(&pm, BoardTool::UpdateTask, task_id, "in_review")
         .await?;
     assert!(!assert_ok(&allowed)?.is_empty());
     Ok(())
@@ -398,7 +401,7 @@ async fn associated_task_checkout_worktree_enforces_cleanliness_without_active_c
 async fn combined_reparent_and_in_review_checks_new_parents_dirty_worktree()
 -> Result<(), Box<dyn Error>> {
     let fx = RepoFixture::new("beamshift-review-git-reparent")?;
-    let actor = manual_principal(&fx.project_id, 18);
+    let actor = manager_principal(&fx.project_id, 18);
     let parent_id = fx.create_task(None, TaskStatus::Ready, "Parent")?;
     fx.claim(&actor, parent_id, "worktree", Some(&fx.wt))
         .await?;

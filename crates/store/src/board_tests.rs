@@ -2330,18 +2330,22 @@ fn recorded_reparent_guard_allows_status_preserving_moves() -> Result<(), TrackT
     assert_eq!(promoted.stored_status, None);
     assert!(!promoted.paused_by_parent);
 
-    let manual_nested = store.update_task(
-        recorded_top.id,
-        &TaskPatch {
-            parent_task_id: FieldPatch::Set(recorded_parent_a.id),
-            ..TaskPatch::default()
-        },
-        Some(&manual_guard),
-    )?;
-    assert_eq!(manual_nested.parent_task_id, Some(recorded_parent_a.id));
-    assert_eq!(manual_nested.status, TaskStatus::Recorded);
-    assert_eq!(manual_nested.stored_status, None);
-    assert!(!manual_nested.paused_by_parent);
+    assert!(matches!(
+        store.update_task(
+            recorded_top.id,
+            &TaskPatch {
+                parent_task_id: FieldPatch::Set(recorded_parent_a.id),
+                ..TaskPatch::default()
+            },
+            Some(&manual_guard),
+        ),
+        Err(StoreError::TaskWriteRefused(
+            TaskWriteRefusal::StatusNotAllowed {
+                status: TaskStatus::Recorded,
+                ..
+            }
+        ))
+    ));
     Ok(())
 }
 

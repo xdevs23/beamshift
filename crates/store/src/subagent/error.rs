@@ -14,7 +14,10 @@ use beamshift_core::project::ProjectId;
 use beamshift_core::subagent::{
     SubagentId, SubagentStatus, SubagentStatusParseError, SubagentValidationError,
 };
-use beamshift_core::subagent_invocation::SubagentInvocationSourceParseError;
+use beamshift_core::subagent_invocation::{
+    CodeReviewTaskSourceParseError, ParameterProvenanceParseError, SubagentEffortSourceParseError,
+    SubagentInvocationSourceParseError,
+};
 
 use crate::ledger::LedgerError;
 
@@ -129,6 +132,19 @@ pub enum SubagentStoreError {
         id: SubagentId,
         source: InvalidModelRole,
     },
+    InvalidStoredInvocationEffortSource {
+        id: SubagentId,
+        source: SubagentEffortSourceParseError,
+    },
+    InvalidStoredInvocationProvenance {
+        id: SubagentId,
+        column: &'static str,
+        source: ParameterProvenanceParseError,
+    },
+    InvalidStoredInvocationTaskSource {
+        id: SubagentId,
+        source: CodeReviewTaskSourceParseError,
+    },
     InvalidStoredInvocationJson {
         id: SubagentId,
         column: &'static str,
@@ -201,6 +217,18 @@ impl SubagentStoreError {
             Self::InvalidStoredInvocationModelRole { id, source } => Some(write!(
                 formatter,
                 "stored subagent {id} invocation has invalid model role: {source}"
+            )),
+            Self::InvalidStoredInvocationEffortSource { id, source } => Some(write!(
+                formatter,
+                "stored subagent {id} invocation has invalid reasoning effort source: {source}"
+            )),
+            Self::InvalidStoredInvocationProvenance { id, column, source } => Some(write!(
+                formatter,
+                "stored subagent {id} invocation column {column} has invalid provenance: {source}"
+            )),
+            Self::InvalidStoredInvocationTaskSource { id, source } => Some(write!(
+                formatter,
+                "stored subagent {id} invocation has invalid code review task source: {source}"
             )),
             Self::InvalidStoredInvocationJson { id, column, source } => Some(write!(
                 formatter,
@@ -336,6 +364,9 @@ impl fmt::Display for SubagentStoreError {
             | Self::InvalidStoredInvocationSource { .. }
             | Self::InvalidStoredInvocationModelSource { .. }
             | Self::InvalidStoredInvocationModelRole { .. }
+            | Self::InvalidStoredInvocationEffortSource { .. }
+            | Self::InvalidStoredInvocationProvenance { .. }
+            | Self::InvalidStoredInvocationTaskSource { .. }
             | Self::InvalidStoredInvocationJson { .. }
             | Self::InvalidStoredInvocationPermission { .. }
             | Self::InvalidStoredInvocationTrack { .. }
@@ -365,6 +396,9 @@ impl Error for SubagentStoreError {
             | Self::InvalidStoredInvocationJson { source, .. } => Some(source),
             Self::InvalidStoredInvocationSource { source, .. } => Some(source),
             Self::InvalidStoredInvocationModelRole { source, .. } => Some(source),
+            Self::InvalidStoredInvocationEffortSource { source, .. } => Some(source),
+            Self::InvalidStoredInvocationProvenance { source, .. } => Some(source),
+            Self::InvalidStoredInvocationTaskSource { source, .. } => Some(source),
             Self::InvalidStoredInvocationPermission { source, .. } => Some(source),
             Self::InvalidStoredInvocationTrack { source, .. } => Some(source),
             Self::InvalidStoredInvocationStatus { source, .. } => Some(source),

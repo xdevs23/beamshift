@@ -2596,9 +2596,8 @@ pub const MIGRATIONS: &[Migration] = &[
             subagent_id INTEGER PRIMARY KEY REFERENCES subagents(id) ON DELETE CASCADE,
             source_tool TEXT NOT NULL CHECK (source_tool IN ('subagent_spawn', 'code_review')),
             raw_arguments_json TEXT NOT NULL CHECK (length(trim(raw_arguments_json)) > 0),
-            harness TEXT NOT NULL CHECK (length(trim(harness)) > 0),
             requested_model TEXT CHECK (requested_model IS NULL OR length(trim(requested_model)) > 0),
-            resolved_model TEXT NOT NULL CHECK (length(trim(resolved_model)) > 0),
+            initial_resolved_model TEXT NOT NULL CHECK (length(trim(initial_resolved_model)) > 0),
             model_source TEXT NOT NULL CHECK (model_source IN ('explicit_override', 'role_default', 'inherited_from_parent', 'catalog_default')),
             model_role TEXT CHECK (model_role IS NULL OR model_role IN (
                 'session_orchestrator',
@@ -2610,28 +2609,47 @@ pub const MIGRATIONS: &[Migration] = &[
                 'quick_mechanical',
                 'title_generation'
             )),
-            reasoning_effort TEXT NOT NULL CHECK (reasoning_effort IN ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'maximum')),
-            reasoning_effort_explicit INTEGER NOT NULL CHECK (reasoning_effort_explicit IN (0, 1)),
+            reasoning_effort_source TEXT NOT NULL CHECK (reasoning_effort_source IN (
+                'explicit_override',
+                'adjusted_for_model',
+                'role_default',
+                'inherited_from_parent',
+                'model_default'
+            )),
+            requested_reasoning_effort TEXT CHECK (requested_reasoning_effort IS NULL OR requested_reasoning_effort IN (
+                'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'maximum'
+            )),
             skill_role TEXT NOT NULL CHECK (length(trim(skill_role)) > 0),
             skill_role_explicit INTEGER NOT NULL CHECK (skill_role_explicit IN (0, 1)),
             actions_json TEXT NOT NULL DEFAULT '[]',
             explicit_actions_json TEXT NOT NULL DEFAULT '[]',
-            workspace_subdir TEXT NOT NULL DEFAULT '',
             workspace_subdir_explicit INTEGER NOT NULL CHECK (workspace_subdir_explicit IN (0, 1)),
             read_only INTEGER NOT NULL CHECK (read_only IN (0, 1)),
             allow_nested_subagents INTEGER NOT NULL CHECK (allow_nested_subagents IN (0, 1)),
-            allow_nested_subagents_explicit INTEGER NOT NULL CHECK (allow_nested_subagents_explicit IN (0, 1)),
+            allow_nested_subagents_provenance TEXT NOT NULL CHECK (allow_nested_subagents_provenance IN (
+                'explicit',
+                'defaulted',
+                'enforced_read_only',
+                'overridden_read_only'
+            )),
             scoped_task_id INTEGER,
+            scoped_task_id_explicit INTEGER NOT NULL DEFAULT 0 CHECK (scoped_task_id_explicit IN (0, 1)),
             allowed_permissions_json TEXT,
-            allowed_permissions_explicit INTEGER NOT NULL CHECK (allowed_permissions_explicit IN (0, 1)),
+            allowed_permissions_provenance TEXT NOT NULL CHECK (allowed_permissions_provenance IN (
+                'explicit',
+                'defaulted',
+                'enforced_read_only',
+                'overridden_read_only'
+            )),
             allowed_tracks_json TEXT,
             allowed_target_statuses_json TEXT,
             allowed_subtask_target_statuses_json TEXT,
-            code_review_lens_id TEXT CHECK (code_review_lens_id IS NULL OR length(trim(code_review_lens_id)) > 0),
-            code_review_lens_title TEXT CHECK (code_review_lens_title IS NULL OR length(trim(code_review_lens_title)) > 0),
-            code_review_base_ref TEXT CHECK (code_review_base_ref IS NULL OR length(trim(code_review_base_ref)) > 0),
             code_review_task_id INTEGER,
-            code_review_task_id_explicit INTEGER NOT NULL DEFAULT 0 CHECK (code_review_task_id_explicit IN (0, 1)),
+            code_review_task_source TEXT CHECK (code_review_task_source IS NULL OR code_review_task_source IN (
+                'explicit',
+                'active_claim',
+                'parent_scoped_task'
+            )),
             code_review_requested_lenses_json TEXT,
             code_review_author_model TEXT CHECK (code_review_author_model IS NULL OR length(trim(code_review_author_model)) > 0),
             code_review_author_model_explicit INTEGER NOT NULL DEFAULT 0 CHECK (code_review_author_model_explicit IN (0, 1)),
@@ -2642,9 +2660,24 @@ pub const MIGRATIONS: &[Migration] = &[
                 (model_source = 'role_default' AND model_role IS NOT NULL)
                 OR (model_source <> 'role_default' AND model_role IS NULL)
             ),
+            CHECK (reasoning_effort_source <> 'adjusted_for_model' OR requested_reasoning_effort IS NOT NULL),
+            CHECK (scoped_task_id IS NOT NULL OR scoped_task_id_explicit = 0),
             CHECK (
-                (source_tool = 'code_review' AND code_review_lens_id IS NOT NULL AND code_review_lens_title IS NOT NULL)
-                OR (source_tool <> 'code_review' AND code_review_lens_id IS NULL AND code_review_lens_title IS NULL)
+                (code_review_task_id IS NULL AND code_review_task_source IS NULL)
+                OR (code_review_task_id IS NOT NULL AND code_review_task_source IS NOT NULL)
+            ),
+            CHECK (
+                source_tool = 'code_review'
+                OR (
+                    code_review_task_id IS NULL
+                    AND code_review_task_source IS NULL
+                    AND code_review_requested_lenses_json IS NULL
+                    AND code_review_author_model IS NULL
+                    AND code_review_author_model_explicit = 0
+                    AND code_review_focus IS NULL
+                    AND code_review_has_author_summary = 0
+                    AND code_review_has_previous_findings = 0
+                )
             )
         ) STRICT;",
         disables_foreign_keys: false,

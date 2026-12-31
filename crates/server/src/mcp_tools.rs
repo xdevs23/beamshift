@@ -674,6 +674,7 @@ enum ToolCallError {
     Store(StoreError),
     StorageJoin(task::JoinError),
     SerializeOutput(serde_json::Error),
+    SerializeInvocationArgs(serde_json::Error),
 }
 
 impl ToolCallError {
@@ -684,6 +685,9 @@ impl ToolCallError {
             }
             Self::SerializeOutput(err) => {
                 error!(%err, "failed to serialize MCP tool output");
+            }
+            Self::SerializeInvocationArgs(err) => {
+                error!(%err, "failed to serialize MCP tool invocation arguments");
             }
             Self::DraftFile(attach_draft::DraftFileError::ReadIo(err)) => {
                 error!(%err, "failed to read draft source file");
@@ -840,7 +844,8 @@ impl fmt::Display for ToolCallError {
             | Self::SnippetNotFound
             | Self::Store(_)
             | Self::StorageJoin(_)
-            | Self::SerializeOutput(_) => self.format_policy_or_store_error(formatter),
+            | Self::SerializeOutput(_)
+            | Self::SerializeInvocationArgs(_) => self.format_policy_or_store_error(formatter),
         }
     }
 }
@@ -884,6 +889,9 @@ impl ToolCallError {
             Self::Store(err) => format_store_error(err, formatter),
             Self::StorageJoin(_) => formatter.write_str("Storage task failed."),
             Self::SerializeOutput(_) => formatter.write_str("Failed to format tool output."),
+            Self::SerializeInvocationArgs(_) => {
+                formatter.write_str("Failed to serialize tool invocation arguments.")
+            }
             _ => Ok(()),
         }
     }
@@ -996,7 +1004,9 @@ fn format_text_rejection(
 impl Error for ToolCallError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::InvalidArgs(err) | Self::SerializeOutput(err) => Some(err),
+            Self::InvalidArgs(err)
+            | Self::SerializeOutput(err)
+            | Self::SerializeInvocationArgs(err) => Some(err),
             Self::InvalidStatus(err) => Some(err),
             Self::InvalidTrack(err) => Some(err),
             Self::InvalidTaskType(err) => Some(err),

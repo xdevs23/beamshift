@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    ManagerSubagentDetailResponse, ManagerSubagentInvocationDto, SubagentInvocationSourceWire,
-    SubagentModelSourceWire,
+    ManagerSubagentDetailResponse, ManagerSubagentInvocationDto, ParameterProvenanceWire,
+    SubagentEffortSourceWire, SubagentInvocationSourceWire, SubagentModelSourceWire,
 };
 
 use super::invocation_review_model::build_code_review_view_model;
@@ -73,6 +73,11 @@ pub(super) struct InvocationViewModel {
     pub(super) raw_json_pretty: Option<String>,
 }
 
+#[must_use]
+pub(super) fn empty_chips_placeholder(items: &[String]) -> Option<&'static str> {
+    items.is_empty().then_some("[]")
+}
+
 pub(super) fn model_source_note(source: SubagentModelSourceWire) -> Option<String> {
     match source {
         SubagentModelSourceWire::ExplicitOverride => Some(String::from("explicit override")),
@@ -82,6 +87,75 @@ pub(super) fn model_source_note(source: SubagentModelSourceWire) -> Option<Strin
         SubagentModelSourceWire::InheritedFromParent => Some(String::from("inherited from parent")),
         SubagentModelSourceWire::CatalogDefault => Some(String::from("catalog default")),
         SubagentModelSourceWire::Unknown => None,
+    }
+}
+
+pub(super) fn model_row_note(inv: &ManagerSubagentInvocationDto) -> Option<String> {
+    let base = model_source_note(inv.model_source);
+    let fallback = inv
+        .initial_resolved_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|initial| !initial.is_empty() && *initial != inv.resolved_model);
+    match (base, fallback) {
+        (Some(note), Some(initial)) => Some(format!("{note}, fell back from {initial}")),
+        (None, Some(initial)) => Some(format!("fell back from {initial}")),
+        (note, None) => note,
+    }
+}
+
+pub(super) fn append_reasoning_effort_row(
+    inv: &ManagerSubagentInvocationDto,
+    params: &mut Vec<InvocationParamRow>,
+    defaults: &mut Vec<InvocationParamRow>,
+) {
+    let effort_str = inv.reasoning_effort.as_str().to_owned();
+    match inv.reasoning_effort_source {
+        SubagentEffortSourceWire::ExplicitOverride => {
+            params.push(InvocationParamRow::with_note(
+                "reasoning_effort",
+                InvocationParamValue::Chip(effort_str),
+                "explicit override",
+            ));
+        }
+        SubagentEffortSourceWire::AdjustedForModel => {
+            let note = match inv.requested_reasoning_effort {
+                Some(req) => format!("adjusted for model, requested {}", req.as_str()),
+                None => String::from("adjusted for model"),
+            };
+            params.push(InvocationParamRow::with_note(
+                "reasoning_effort",
+                InvocationParamValue::Chip(effort_str),
+                note,
+            ));
+        }
+        SubagentEffortSourceWire::RoleDefault => {
+            defaults.push(InvocationParamRow::with_note(
+                "reasoning_effort",
+                InvocationParamValue::Text(effort_str),
+                "role default",
+            ));
+        }
+        SubagentEffortSourceWire::InheritedFromParent => {
+            defaults.push(InvocationParamRow::with_note(
+                "reasoning_effort",
+                InvocationParamValue::Text(effort_str),
+                "inherited from parent",
+            ));
+        }
+        SubagentEffortSourceWire::ModelDefault => {
+            defaults.push(InvocationParamRow::with_note(
+                "reasoning_effort",
+                InvocationParamValue::Text(effort_str),
+                "model default",
+            ));
+        }
+        SubagentEffortSourceWire::Unknown => {
+            defaults.push(InvocationParamRow::plain(
+                "reasoning_effort",
+                InvocationParamValue::Text(effort_str),
+            ));
+        }
     }
 }
 
@@ -129,42 +203,91 @@ fn build_spawn_glance_chips(inv: &ManagerSubagentInvocationDto) -> Vec<Invocatio
     glance_chips
 }
 
+fn append_spawn_permissions_and_nesting_rows(
+    inv: &ManagerSubagentInvocationDto,
+    params: &mut Vec<InvocationParamRow>,
+    defaults: &mut Vec<InvocationParamRow>,
+) {
+    if let Some(perms) = &inv.allowed_permissions {
+        match inv.allowed_permissions_provenance {
+            ParameterProvenanceWire::Explicit => {
+                params.push(InvocationParamRow::plain(
+                    "allowed_permissions",
+                    InvocationParamValue::Chips(perms.clone()),
+                ));
+            }
+            ParameterProvenanceWire::OverriddenReadOnly => {
+                params.push(InvocationParamRow::with_note(
+                    "allowed_permissions",
+                    InvocationParamValue::Chips(perms.clone()),
+                    "filtered for read-only",
+                ));
+            }
+            ParameterProvenanceWire::EnforcedReadOnly => {
+                defaults.push(InvocationParamRow::with_note(
+                    "allowed_permissions",
+                    InvocationParamValue::Chips(perms.clone()),
+                    "enforced read-only",
+                ));
+            }
+            ParameterProvenanceWire::Defaulted | ParameterProvenanceWire::Unknown => {
+                defaults.push(InvocationParamRow::plain(
+                    "allowed_permissions",
+                    InvocationParamValue::Chips(perms.clone()),
+                ));
+            }
+        }
+    }
+    match inv.allow_nested_subagents_provenance {
+        ParameterProvenanceWire::Explicit => {
+            params.push(InvocationParamRow::plain(
+                "allow_nested_subagents",
+                InvocationParamValue::Bool(inv.allow_nested_subagents),
+            ));
+        }
+        ParameterProvenanceWire::OverriddenReadOnly => {
+            params.push(InvocationParamRow::with_note(
+                "allow_nested_subagents",
+                InvocationParamValue::Bool(inv.allow_nested_subagents),
+                "enforced read-only, requested true",
+            ));
+        }
+        ParameterProvenanceWire::EnforcedReadOnly => {
+            defaults.push(InvocationParamRow::with_note(
+                "allow_nested_subagents",
+                InvocationParamValue::Bool(inv.allow_nested_subagents),
+                "enforced read-only",
+            ));
+        }
+        ParameterProvenanceWire::Defaulted | ParameterProvenanceWire::Unknown => {
+            defaults.push(InvocationParamRow::plain(
+                "allow_nested_subagents",
+                InvocationParamValue::Bool(inv.allow_nested_subagents),
+            ));
+        }
+    }
+}
+
 fn append_spawn_attenuation_rows(
     inv: &ManagerSubagentInvocationDto,
     params: &mut Vec<InvocationParamRow>,
     defaults: &mut Vec<InvocationParamRow>,
 ) {
     if let Some(task_id) = inv.scoped_task_id {
-        params.push(InvocationParamRow::plain(
-            "scoped_task_id",
-            InvocationParamValue::TaskLink(task_id),
-        ));
-    }
-    if let Some(perms) = &inv.allowed_permissions {
-        if inv.allowed_permissions_origin.is_explicit() {
+        if inv.scoped_task_id_origin.is_explicit() {
             params.push(InvocationParamRow::plain(
-                "allowed_permissions",
-                InvocationParamValue::Chips(perms.clone()),
+                "scoped_task_id",
+                InvocationParamValue::TaskLink(task_id),
             ));
         } else {
             defaults.push(InvocationParamRow::with_note(
-                "allowed_permissions",
-                InvocationParamValue::Chips(perms.clone()),
-                "enforced read-only",
+                "scoped_task_id",
+                InvocationParamValue::TaskLink(task_id),
+                "inherited from parent",
             ));
         }
     }
-    if inv.allow_nested_subagents_origin.is_explicit() {
-        params.push(InvocationParamRow::plain(
-            "allow_nested_subagents",
-            InvocationParamValue::Bool(inv.allow_nested_subagents),
-        ));
-    } else {
-        defaults.push(InvocationParamRow::plain(
-            "allow_nested_subagents",
-            InvocationParamValue::Bool(inv.allow_nested_subagents),
-        ));
-    }
+    append_spawn_permissions_and_nesting_rows(inv, params, defaults);
     if let Some(tracks) = &inv.allowed_tracks {
         params.push(InvocationParamRow::plain(
             "allowed_tracks",
@@ -230,7 +353,7 @@ fn build_spawn_view_model(
     let model_row = InvocationParamRow {
         key: "model",
         value: InvocationParamValue::Text(inv.resolved_model.clone()),
-        note: model_source_note(inv.model_source),
+        note: model_row_note(inv),
     };
     if inv.requested_model.is_some() {
         params.push(model_row);
@@ -238,32 +361,24 @@ fn build_spawn_view_model(
         defaults.push(model_row);
     }
 
-    if inv.reasoning_effort_origin.is_explicit() {
-        params.push(InvocationParamRow::plain(
-            "reasoning_effort",
-            InvocationParamValue::Chip(inv.reasoning_effort.as_str().to_owned()),
-        ));
-    } else {
-        let effort_note = match inv.model_source {
-            SubagentModelSourceWire::RoleDefault { .. } => "role default",
-            _ => "model default",
-        };
-        defaults.push(InvocationParamRow::with_note(
-            "reasoning_effort",
-            InvocationParamValue::Text(inv.reasoning_effort.as_str().to_owned()),
-            effort_note,
-        ));
-    }
+    append_reasoning_effort_row(inv, &mut params, &mut defaults);
 
     if !inv.explicit_actions.is_empty() {
         params.push(InvocationParamRow::plain(
             "actions",
             InvocationParamValue::Chips(inv.explicit_actions.clone()),
         ));
-    } else if !inv.actions.is_empty() {
+    }
+    let inferred_actions: Vec<String> = inv
+        .actions
+        .iter()
+        .filter(|action| !inv.explicit_actions.contains(action))
+        .cloned()
+        .collect();
+    if !inferred_actions.is_empty() {
         defaults.push(InvocationParamRow::with_note(
             "actions",
-            InvocationParamValue::Chips(inv.actions.clone()),
+            InvocationParamValue::Chips(inferred_actions),
             "inferred from role",
         ));
     }

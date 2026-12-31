@@ -134,6 +134,7 @@ fn DrawerScrollableBody(
                     />
                     <DrawerInvocationSection
                         detail=ctx.detail
+                        expanded=spine_ui.expanded
                         on_open_task=ctx.on_open_task
                     />
                     <DrawerChildSubagents

@@ -7,7 +7,7 @@ use std::error::Error;
 use std::fmt;
 use std::str::FromStr;
 
-use beamshift_contracts::normalize_custom_model_slug;
+use beamshift_contracts::{ModelRoleWire, normalize_custom_model_slug};
 
 use crate::HarnessId;
 use crate::ledger::ReasoningEffort;
@@ -42,31 +42,27 @@ impl ModelRole {
     ];
 
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub const fn as_wire(self) -> ModelRoleWire {
         match self {
-            Self::SessionOrchestrator => "session_orchestrator",
-            Self::Implementer => "implementer",
-            Self::CodeReviewer => "code_reviewer",
-            Self::Security => "security",
-            Self::Designer => "designer",
-            Self::Copywriter => "copywriter",
-            Self::QuickMechanical => "quick_mechanical",
-            Self::TitleGeneration => "title_generation",
+            Self::SessionOrchestrator => ModelRoleWire::SessionOrchestrator,
+            Self::Implementer => ModelRoleWire::Implementer,
+            Self::CodeReviewer => ModelRoleWire::CodeReviewer,
+            Self::Security => ModelRoleWire::Security,
+            Self::Designer => ModelRoleWire::Designer,
+            Self::Copywriter => ModelRoleWire::Copywriter,
+            Self::QuickMechanical => ModelRoleWire::QuickMechanical,
+            Self::TitleGeneration => ModelRoleWire::TitleGeneration,
         }
     }
 
     #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        self.as_wire().as_str()
+    }
+
+    #[must_use]
     pub const fn display_name(self) -> &'static str {
-        match self {
-            Self::SessionOrchestrator => "Session / Orchestrator",
-            Self::Implementer => "Implementer",
-            Self::CodeReviewer => "Code Reviewer",
-            Self::Security => "Security",
-            Self::Designer => "Designer",
-            Self::Copywriter => "Copywriter",
-            Self::QuickMechanical => "Quick / Mechanical",
-            Self::TitleGeneration => "Title generation",
-        }
+        self.as_wire().display_name()
     }
 
     #[must_use]

@@ -1400,7 +1400,8 @@ fn sample_spawn_invocation()
     use beamshift_core::board::{TaskId, TaskStatus, TaskTrack};
     use beamshift_core::mcp_auth::McpPermission;
     use beamshift_core::subagent_invocation::{
-        ParameterOrigin, SubagentInvocation, SubagentInvocationSource, SubagentModelSource,
+        ParameterOrigin, ParameterProvenance, SubagentEffortSource, SubagentInvocation,
+        SubagentInvocationSource, SubagentModelSource,
     };
 
     Ok(SubagentInvocation {
@@ -1411,9 +1412,11 @@ fn sample_spawn_invocation()
         harness: HarnessId::parse("cc")?,
         requested_model: Some(String::from("claude-opus-4-6")),
         resolved_model: String::from("claude-opus-4-6"),
+        initial_resolved_model: None,
         model_source: SubagentModelSource::ExplicitOverride,
         reasoning_effort: ReasoningEffort::High,
-        reasoning_effort_origin: ParameterOrigin::Explicit,
+        reasoning_effort_source: SubagentEffortSource::ExplicitOverride,
+        requested_reasoning_effort: Some(ReasoningEffort::High),
         skill_role: String::from("designer"),
         skill_role_origin: ParameterOrigin::Explicit,
         actions: vec![String::from("design_drafts"), String::from("design_ui")],
@@ -1422,13 +1425,14 @@ fn sample_spawn_invocation()
         workspace_subdir_origin: ParameterOrigin::Defaulted,
         read_only: false,
         allow_nested_subagents: false,
-        allow_nested_subagents_origin: ParameterOrigin::Explicit,
+        allow_nested_subagents_provenance: ParameterProvenance::Explicit,
         scoped_task_id: Some(TaskId::new(373)),
+        scoped_task_id_origin: ParameterOrigin::Explicit,
         allowed_permissions: Some(BTreeSet::from([
             McpPermission::BoardTasksRead,
             McpPermission::BoardDraftsRead,
         ])),
-        allowed_permissions_origin: ParameterOrigin::Explicit,
+        allowed_permissions_provenance: ParameterProvenance::Explicit,
         allowed_tracks: Some(BTreeSet::from([TaskTrack::Manual])),
         allowed_target_statuses: Some(BTreeSet::from([TaskStatus::InReview])),
         allowed_subtask_target_statuses: Some(BTreeSet::from([TaskStatus::Done])),
@@ -1444,8 +1448,8 @@ fn sample_review_invocation()
     use beamshift_core::mcp_auth::McpPermission;
     use beamshift_core::model_roles::ModelRole;
     use beamshift_core::subagent_invocation::{
-        ParameterOrigin, SubagentCodeReviewInvocation, SubagentInvocation,
-        SubagentInvocationSource, SubagentModelSource,
+        CodeReviewTaskSource, ParameterOrigin, ParameterProvenance, SubagentCodeReviewInvocation,
+        SubagentEffortSource, SubagentInvocation, SubagentInvocationSource, SubagentModelSource,
     };
 
     Ok(SubagentInvocation {
@@ -1456,9 +1460,11 @@ fn sample_review_invocation()
         harness: HarnessId::parse("cc")?,
         requested_model: None,
         resolved_model: String::from("claude-opus-4-6"),
+        initial_resolved_model: None,
         model_source: SubagentModelSource::RoleDefault(ModelRole::CodeReviewer),
         reasoning_effort: ReasoningEffort::High,
-        reasoning_effort_origin: ParameterOrigin::Defaulted,
+        reasoning_effort_source: SubagentEffortSource::RoleDefault,
+        requested_reasoning_effort: None,
         skill_role: String::from("reviewer"),
         skill_role_origin: ParameterOrigin::Defaulted,
         actions: vec![String::from("writing_rust")],
@@ -1467,13 +1473,14 @@ fn sample_review_invocation()
         workspace_subdir_origin: ParameterOrigin::Explicit,
         read_only: true,
         allow_nested_subagents: false,
-        allow_nested_subagents_origin: ParameterOrigin::Defaulted,
+        allow_nested_subagents_provenance: ParameterProvenance::EnforcedReadOnly,
         scoped_task_id: None,
+        scoped_task_id_origin: ParameterOrigin::Defaulted,
         allowed_permissions: Some(BTreeSet::from([
             McpPermission::GitRead,
             McpPermission::SubagentSubmitResult,
         ])),
-        allowed_permissions_origin: ParameterOrigin::Defaulted,
+        allowed_permissions_provenance: ParameterProvenance::EnforcedReadOnly,
         allowed_tracks: None,
         allowed_target_statuses: None,
         allowed_subtask_target_statuses: None,
@@ -1482,7 +1489,7 @@ fn sample_review_invocation()
             lens_title: String::from("Correctness, Completeness & Performance"),
             base_ref: Some(String::from("main")),
             task_id: Some(TaskId::new(373)),
-            task_id_origin: ParameterOrigin::Explicit,
+            task_id_source: Some(CodeReviewTaskSource::Explicit),
             requested_lenses: Some(vec![String::from("correctness")]),
             author_model: Some(String::from("gemini-4-neon")),
             author_model_origin: ParameterOrigin::Defaulted,
@@ -1494,7 +1501,10 @@ fn sample_review_invocation()
 }
 
 #[test]
-fn migration_v60_persists_invocations_and_preserves_legacy_rows() -> Result<(), SubagentTestError> {
+fn migration_v60_persists_invocations_joins_live_fallback_and_preserves_legacy_rows()
+-> Result<(), SubagentTestError> {
+    use beamshift_core::code_review::{NewCodeReviewGroup, SubagentReviewLink};
+
     let dir = TempDirGuard::new("beamshift-subagent-v60-upgrade")?;
     seed_pre_v59_database(&dir.path.join("state.db"))?;
 
@@ -1513,6 +1523,10 @@ fn migration_v60_persists_invocations_and_preserves_legacy_rows() -> Result<(), 
 
     let spawn_invocation = sample_spawn_invocation()?;
     let mut spawn_run_input = sample_new_subagent(conv_id, &project_id, "designer")?;
+    spawn_run_input.harness = HarnessId::parse("cc")?;
+    spawn_run_input.model = String::from("claude-opus-4-6");
+    spawn_run_input.reasoning_effort = ReasoningEffort::High;
+    spawn_run_input.workspace_subdir = String::new();
     spawn_run_input.invocation = Some(spawn_invocation.clone());
     let spawn_run = store.create_subagent(&spawn_run_input)?;
     assert_eq!(
@@ -1520,9 +1534,47 @@ fn migration_v60_persists_invocations_and_preserves_legacy_rows() -> Result<(), 
         Some(spawn_invocation.clone())
     );
 
+    let pi = HarnessId::parse("pi")?;
+    let updated_run = store.update_subagent_execution_model(
+        spawn_run.id,
+        &pi,
+        "claude-sonnet-4-6",
+        ReasoningEffort::Medium,
+    )?;
+    assert_eq!(updated_run.model, "claude-sonnet-4-6");
+    let fallback_inv = store
+        .get_subagent_invocation(spawn_run.id)?
+        .ok_or(SubagentTestError::MissingSubagent(spawn_run.id))?;
+    assert_eq!(fallback_inv.harness, pi);
+    assert_eq!(fallback_inv.resolved_model, "claude-sonnet-4-6");
+    assert_eq!(
+        fallback_inv.initial_resolved_model.as_deref(),
+        Some("claude-opus-4-6")
+    );
+    assert_eq!(fallback_inv.reasoning_effort, ReasoningEffort::Medium);
+
+    let review_group = store.create_code_review_group(&NewCodeReviewGroup {
+        parent_conversation_id: conv_id,
+        project_id: project_id.clone(),
+        base_ref: Some(String::from("main")),
+        workspace_subdir: String::from("crates/store"),
+        board_task_key: Some(String::from("#373")),
+        touched_file_count: 2,
+        is_rereview: false,
+        skipped_lenses: Vec::new(),
+    })?;
     let review_invocation = sample_review_invocation()?;
     let mut review_run_input =
         sample_new_subagent(conv_id, &project_id, "code-review-correctness")?;
+    review_run_input.harness = HarnessId::parse("cc")?;
+    review_run_input.model = String::from("claude-opus-4-6");
+    review_run_input.reasoning_effort = ReasoningEffort::High;
+    review_run_input.workspace_subdir = String::from("crates/store");
+    review_run_input.review_link = Some(SubagentReviewLink {
+        review_group_id: review_group.id,
+        lens_id: String::from("correctness"),
+        lens_title: String::from("Correctness, Completeness & Performance"),
+    });
     review_run_input.invocation = Some(review_invocation.clone());
     let review_run = store.create_subagent(&review_run_input)?;
     assert_eq!(

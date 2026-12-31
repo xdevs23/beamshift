@@ -27,7 +27,7 @@ use beamshift_core::subagent::{
     MAX_SUBAGENT_DEPTH, SubagentAttenuation, SubagentId, SubagentStatus, SubagentStore,
 };
 use beamshift_core::subagent_invocation::{
-    ParameterOrigin, SubagentCodeReviewInvocation, SubagentInvocationSource,
+    CodeReviewTaskSource, ParameterOrigin, SubagentCodeReviewInvocation, SubagentInvocationSource,
 };
 use beamshift_harness::CanonicalModelSlug;
 use beamshift_skills::{
@@ -42,7 +42,6 @@ use tracing::{error, warn};
 use crate::manager_catalog::effort_to_wire;
 use crate::manager_records::stored_config_to_conversation_config;
 use crate::model_identity::ModelAliasIndex;
-use crate::subagent_manager::invocation::synthesize_code_review_raw_json;
 use crate::subagent_manager::{
     SpawnSubagentRequest, SubagentInvocationCapture, SubagentManager, SubagentRuntimeError,
 };
@@ -188,7 +187,7 @@ pub async fn run_code_review(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let (project, parent_conversation_id, board_task, active_model) =
+    let (project, parent_conversation_id, board_task, task_id_source, active_model) =
         load_caller_context(deps.store, deps.principal, request.task_id).await?;
     let root = resolve_project_checkout_context(deps.claim_runtime, &deps.principal.sub, &project)
         .await
@@ -259,6 +258,7 @@ pub async fn run_code_review(
         deps.principal,
         &aliases,
         &prompt_ctx,
+        task_id_source,
         &selection.selected,
         created_group.id,
     )
@@ -357,6 +357,7 @@ type CallerContextTuple = (
     Project,
     ConversationId,
     Option<BoardTaskContext>,
+    Option<CodeReviewTaskSource>,
     Option<(HarnessId, String)>,
 );
 
@@ -384,15 +385,16 @@ async fn load_caller_context(
         } else {
             None
         };
-        let board_task = if principal.has_permission(Perm::BoardTasksRead) {
+        let (board_task, task_id_source) = if principal.has_permission(Perm::BoardTasksRead) {
             let board = store
                 .load_board(&principal.project_id)
                 .map_err(CodeReviewError::Store)?;
             let target = if let Some(id) = requested_task_id {
-                Some(
+                Some((
                     find_authorized_task(&board, TaskId::new(id), &principal)
                         .ok_or(CodeReviewError::TaskNotFound(id))?,
-                )
+                    CodeReviewTaskSource::Explicit,
+                ))
             } else {
                 let claims = store
                     .list_project_claims(&principal.project_id)
@@ -411,11 +413,20 @@ async fn load_caller_context(
                 select_claimed_or_scoped_task(&board, &claims, &principal, parent.as_ref())
             };
             let drafts = principal.has_permission(Perm::BoardDraftsRead);
-            target.map(|t| {
-                BoardTaskContext::from_board_task(&board, t, &principal.project_id, drafts)
-            })
+            match target {
+                Some((task, source)) => (
+                    Some(BoardTaskContext::from_board_task(
+                        &board,
+                        task,
+                        &principal.project_id,
+                        drafts,
+                    )),
+                    Some(source),
+                ),
+                None => (None, None),
+            }
         } else {
-            None
+            (None, None)
         };
         let parent_conversation_id = match &principal.sub {
             McpSubject::ManagerConversation(cid) | McpSubject::CodingConversation(cid) => *cid,
@@ -440,7 +451,13 @@ async fn load_caller_context(
             McpSubject::Subagent(_) => caller_sub.map(|r| (r.harness, r.model)),
             McpSubject::Tab(_) | McpSubject::Vm(_) => None,
         };
-        Ok((project, parent_conversation_id, board_task, active_model))
+        Ok((
+            project,
+            parent_conversation_id,
+            board_task,
+            task_id_source,
+            active_model,
+        ))
     })
     .await
     .map_err(CodeReviewError::BlockingTask)?
@@ -448,6 +465,7 @@ async fn load_caller_context(
 
 fn build_review_invocation_capture(
     prompt_ctx: &ReviewPromptContext<'_>,
+    task_id_source: Option<CodeReviewTaskSource>,
     raw_arguments_json: String,
     lens: &SelectedReviewLens,
 ) -> SubagentInvocationCapture {
@@ -478,15 +496,15 @@ fn build_review_invocation_capture(
         .author_model
         .as_deref()
         .is_some_and(|value| !value.trim().is_empty());
-    let task_id = prompt_ctx
-        .board_task
-        .map(|task| TaskId::new(task.id))
-        .or_else(|| prompt_ctx.request.task_id.map(TaskId::new));
+    let (task_id, task_id_source) = match (prompt_ctx.board_task, task_id_source) {
+        (Some(task), Some(source)) => (Some(TaskId::new(task.id)), Some(source)),
+        _ => (None, None),
+    };
     let workspace_subdir_explicit = prompt_ctx.request.workspace_subdir_explicit
         || !prompt_ctx.request.workspace_subdir.trim().is_empty();
     SubagentInvocationCapture {
-        source_tool: Some(SubagentInvocationSource::CodeReview),
-        raw_arguments_json: Some(raw_arguments_json),
+        source_tool: SubagentInvocationSource::CodeReview,
+        raw_arguments_json,
         workspace_subdir_explicit,
         allow_nested_subagents_explicit: false,
         code_review: Some(SubagentCodeReviewInvocation {
@@ -494,7 +512,7 @@ fn build_review_invocation_capture(
             lens_title: lens.entry.title.to_owned(),
             base_ref: prompt_ctx.diff.base_ref.clone(),
             task_id,
-            task_id_origin: ParameterOrigin::from_explicit(prompt_ctx.request.task_id.is_some()),
+            task_id_source,
             requested_lenses,
             author_model: prompt_ctx.author_model.map(str::to_owned),
             author_model_origin: ParameterOrigin::from_explicit(author_model_explicit),
@@ -510,6 +528,7 @@ async fn spawn_reviewers_in_parallel(
     principal: &McpPrincipal,
     aliases: &ModelAliasIndex,
     prompt_ctx: &ReviewPromptContext<'_>,
+    task_id_source: Option<CodeReviewTaskSource>,
     selected: &[SelectedReviewLens],
     review_group_id: ReviewGroupId,
 ) -> Result<Vec<SpawnedReviewer>, CodeReviewError> {
@@ -518,15 +537,11 @@ async fn spawn_reviewers_in_parallel(
         allow_nested_subagents: false,
         ..SubagentAttenuation::default()
     };
-    let raw_arguments_json = prompt_ctx
-        .request
-        .raw_arguments_json
-        .clone()
-        .unwrap_or_else(|| synthesize_code_review_raw_json(prompt_ctx.request));
     let results = join_all(selected.iter().map(|lens| {
         let attenuation = attenuation.clone();
-        let invocation_capture =
-            build_review_invocation_capture(prompt_ctx, raw_arguments_json.clone(), lens);
+        let invocation_capture = prompt_ctx.request.raw_arguments_json.as_ref().map(|raw| {
+            build_review_invocation_capture(prompt_ctx, task_id_source, raw.clone(), lens)
+        });
         async move {
             let built = prompt_ctx.build_for_lens(lens.entry, &lens.reason);
             let req = SpawnSubagentRequest {

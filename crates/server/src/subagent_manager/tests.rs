@@ -3247,7 +3247,7 @@ async fn subagent_list_models_and_spawn_respect_model_curation_and_allowlist()
                 review_link: None,
                 skip_default_skills: false,
                 extra_context_items: Vec::new(),
-                invocation_capture: super::SubagentInvocationCapture::default(),
+                invocation_capture: None,
             },
         )
         .await;
@@ -3296,7 +3296,7 @@ async fn subagent_list_models_and_spawn_respect_model_curation_and_allowlist()
                 review_link: None,
                 skip_default_skills: false,
                 extra_context_items: Vec::new(),
-                invocation_capture: super::SubagentInvocationCapture::default(),
+                invocation_capture: None,
             },
         )
         .await;
@@ -3900,7 +3900,7 @@ async fn reviewer_subagent_enforces_read_only_and_uses_code_reviewer_role_chain(
                     content: String::from("Focus on concurrency hazards."),
                 }],
                 review_link: None,
-                invocation_capture: super::SubagentInvocationCapture::default(),
+                invocation_capture: None,
             },
         )
         .await?;
@@ -4995,7 +4995,7 @@ async fn reviewer_skip_default_skills_omits_default_skills_and_review_protocol()
                     kind: InjectedItemKind::ReviewLens,
                     content: String::from("Custom lens instructions"),
                 }],
-                invocation_capture: super::SubagentInvocationCapture::default(),
+                invocation_capture: None,
             },
         )
         .await?;
@@ -5085,7 +5085,7 @@ async fn read_only_coding_subagent_rejects_missing_subdir_without_creating_it()
                 review_link: None,
                 skip_default_skills: false,
                 extra_context_items: Vec::new(),
-                invocation_capture: super::SubagentInvocationCapture::default(),
+                invocation_capture: None,
             },
         )
         .await;
@@ -5115,7 +5115,7 @@ async fn read_only_coding_subagent_rejects_missing_subdir_without_creating_it()
                 review_link: None,
                 skip_default_skills: false,
                 extra_context_items: Vec::new(),
-                invocation_capture: super::SubagentInvocationCapture::default(),
+                invocation_capture: None,
             },
         )
         .await?;
@@ -5157,7 +5157,7 @@ async fn read_only_manager_subagent_keeps_workspace_root_without_creating_subdir
                 review_link: None,
                 skip_default_skills: false,
                 extra_context_items: Vec::new(),
-                invocation_capture: super::SubagentInvocationCapture::default(),
+                invocation_capture: None,
             },
         )
         .await?;
@@ -5373,7 +5373,7 @@ async fn subagent_sealed_system_prefix_excludes_skills_and_projects_initial_turn
                 review_link: None,
                 skip_default_skills: false,
                 extra_context_items: sample_sealed_prefix_extra_items(),
-                invocation_capture: super::SubagentInvocationCapture::default(),
+                invocation_capture: None,
             },
         )
         .await?;
@@ -6055,7 +6055,7 @@ async fn spawn_reviewer_for_compaction_test(
                 review_link: None,
                 skip_default_skills: false,
                 extra_context_items: sample_sealed_prefix_extra_items(),
-                invocation_capture: super::SubagentInvocationCapture::default(),
+                invocation_capture: None,
             },
         )
         .await?;
@@ -6198,7 +6198,7 @@ fn sample_review_lens_spawn_request(
             lens_id: lens_id.to_owned(),
             lens_title: lens_title.to_owned(),
         }),
-        invocation_capture: super::SubagentInvocationCapture::default(),
+        invocation_capture: None,
     }
 }
 
@@ -6516,6 +6516,196 @@ async fn reattached_background_waiting_subagent_delivers_steering_persisted_befo
 
     reattached_shutdown.cancel();
     reattached.shutdown(false).await;
+    drop(ws);
+    fx.finish().await
+}
+
+fn seed_invocation_provenance_catalog(fx: &SubagentFixture) -> Result<(), SubagentTestError> {
+    use beamshift_core::model_roles::{ModelRole, ModelRolesStore, RoleModelEntry};
+
+    let pi = fx.harness.clone();
+    assert!(fx.store.replace_harness_models_if_allowed(
+        &pi,
+        CatalogWriteGate::Unconditional,
+        &[
+            CatalogModel {
+                harness: pi.clone(),
+                id: String::from("pi-fast"),
+                name: String::from("Pi Fast"),
+                provider: None,
+                context: Some(String::from("128k")),
+                default_effort: ReasoningEffort::Medium,
+                supported_efforts: vec![ReasoningEffort::Low, ReasoningEffort::Medium],
+            },
+            CatalogModel {
+                harness: pi.clone(),
+                id: String::from("pi-high-only"),
+                name: String::from("Pi High Only"),
+                provider: None,
+                context: Some(String::from("128k")),
+                default_effort: ReasoningEffort::High,
+                supported_efforts: vec![ReasoningEffort::High],
+            },
+        ],
+    )?);
+    fx.store.set_model_role_default(
+        ModelRole::CodeReviewer,
+        &[RoleModelEntry::Specific {
+            harness: pi,
+            model_id: String::from("pi-fast"),
+            reasoning_effort: ReasoningEffort::Medium,
+        }],
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn invocation_records_read_only_overrides_and_adjusted_effort()
+-> Result<(), SubagentTestError> {
+    use beamshift_core::mcp_auth::McpPermission;
+    use beamshift_core::subagent_invocation::{ParameterProvenance, SubagentEffortSource};
+
+    let fx = SubagentFixture::new("beamshift-invocation-ro-override").await?;
+    let pm = fx.provision_manager_principal(fx.conv_id).await?;
+    let mut ws = fx.connect_mock_peer(fx.conv_id).await?;
+    seed_invocation_provenance_catalog(&fx)?;
+
+    let reviewer_out: SpawnOutput = fx
+        .call_ok(
+            &pm,
+            BoardTool::SubagentSpawn,
+            json!({
+                "role": "reviewer-audit",
+                "skill_role": "reviewer",
+                "prompt": "Audit read-only attenuation",
+                "reasoning_effort": "xhigh",
+                "allow_nested_subagents": true,
+                "allowed_permissions": ["board:tasks:create", "git:read"]
+            }),
+        )
+        .await?;
+    let reviewer_id = SubagentId::new(reviewer_out.subagent_id);
+    let reviewer_started = accept_started_session(&fx, &mut ws, "sess-ro-inv").await?;
+    let (reviewer_turn, _) = accept_turn(&mut ws, &reviewer_started.session_key).await?;
+    assert!(!reviewer_turn.is_empty());
+
+    let reviewer_inv = fx
+        .store
+        .get_subagent_invocation(reviewer_id)?
+        .ok_or(SubagentTestError::Unexpected("missing reviewer invocation"))?;
+    assert!(reviewer_inv.read_only);
+    assert!(!reviewer_inv.allow_nested_subagents);
+    assert_eq!(
+        reviewer_inv.allow_nested_subagents_provenance,
+        ParameterProvenance::OverriddenReadOnly
+    );
+    assert_eq!(
+        reviewer_inv.allowed_permissions,
+        Some(std::collections::BTreeSet::from([McpPermission::GitRead]))
+    );
+    assert_eq!(
+        reviewer_inv.allowed_permissions_provenance,
+        ParameterProvenance::OverriddenReadOnly
+    );
+    assert_eq!(reviewer_inv.reasoning_effort, ReasoningEffort::Medium);
+    assert_eq!(
+        reviewer_inv.reasoning_effort_source,
+        SubagentEffortSource::AdjustedForModel
+    );
+    assert_eq!(
+        reviewer_inv.requested_reasoning_effort,
+        Some(ReasoningEffort::XHigh)
+    );
+
+    drop(ws);
+    fx.finish().await
+}
+
+#[tokio::test]
+async fn invocation_records_effort_sources_and_inherited_scoped_task()
+-> Result<(), SubagentTestError> {
+    use beamshift_core::board::TaskId;
+    use beamshift_core::subagent_invocation::{ParameterOrigin, SubagentEffortSource};
+
+    let fx = SubagentFixture::new("beamshift-invocation-effort-scope").await?;
+    let pm = fx.provision_manager_principal(fx.conv_id).await?;
+    let mut ws = fx.connect_mock_peer(fx.conv_id).await?;
+    seed_invocation_provenance_catalog(&fx)?;
+
+    let model_default_out: SpawnOutput = fx
+        .call_ok(
+            &pm,
+            BoardTool::SubagentSpawn,
+            json!({
+                "role": "worker-model-default",
+                "prompt": "Check model default effort",
+                "model": "pi-high-only"
+            }),
+        )
+        .await?;
+    let model_default_id = SubagentId::new(model_default_out.subagent_id);
+    let md_started = accept_started_session(&fx, &mut ws, "sess-md-inv").await?;
+    let (md_turn, _) = accept_turn(&mut ws, &md_started.session_key).await?;
+    assert!(!md_turn.is_empty());
+    let model_default_inv = fx
+        .store
+        .get_subagent_invocation(model_default_id)?
+        .ok_or(SubagentTestError::Unexpected("missing model default inv"))?;
+    assert_eq!(model_default_inv.reasoning_effort, ReasoningEffort::High);
+    assert_eq!(
+        model_default_inv.reasoning_effort_source,
+        SubagentEffortSource::ModelDefault
+    );
+    assert_eq!(model_default_inv.requested_reasoning_effort, None);
+
+    let parent_out: SpawnOutput = fx
+        .call_ok(
+            &pm,
+            BoardTool::SubagentSpawn,
+            json!({
+                "role": "scoped-coordinator",
+                "prompt": "Coordinate task 42",
+                "allow_nested_subagents": true,
+                "scoped_task_id": 42
+            }),
+        )
+        .await?;
+    let parent_id = SubagentId::new(parent_out.subagent_id);
+    let parent_started = accept_started_session(&fx, &mut ws, "sess-scoped-parent").await?;
+    let (parent_turn, _) = accept_turn(&mut ws, &parent_started.session_key).await?;
+    assert!(!parent_turn.is_empty());
+    let parent_inv = fx
+        .store
+        .get_subagent_invocation(parent_id)?
+        .ok_or(SubagentTestError::Unexpected("missing parent invocation"))?;
+    assert_eq!(parent_inv.scoped_task_id, Some(TaskId::new(42)));
+    assert_eq!(parent_inv.scoped_task_id_origin, ParameterOrigin::Explicit);
+    assert_eq!(
+        parent_inv.reasoning_effort_source,
+        SubagentEffortSource::InheritedFromParent
+    );
+
+    let child_out: SpawnOutput = fx
+        .call_ok(
+            &parent_started.principal,
+            BoardTool::SubagentSpawn,
+            json!({
+                "role": "nested-leaf",
+                "prompt": "Inherit parent scope"
+            }),
+        )
+        .await?;
+    let child_id = SubagentId::new(child_out.subagent_id);
+    let child_started = accept_started_session(&fx, &mut ws, "sess-scoped-child").await?;
+    let (child_turn, _) = accept_turn(&mut ws, &child_started.session_key).await?;
+    assert!(!child_turn.is_empty());
+    let child_inv = fx
+        .store
+        .get_subagent_invocation(child_id)?
+        .ok_or(SubagentTestError::Unexpected("missing child invocation"))?;
+    assert_eq!(child_inv.scoped_task_id, Some(TaskId::new(42)));
+    assert_eq!(child_inv.scoped_task_id_origin, ParameterOrigin::Defaulted);
+
     drop(ws);
     fx.finish().await
 }

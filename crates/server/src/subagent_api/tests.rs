@@ -1179,7 +1179,7 @@ fn live_spawn_request(
         skip_default_skills: false,
         extra_context_items: Vec::new(),
         review_link: None,
-        invocation_capture: crate::subagent_manager::SubagentInvocationCapture::default(),
+        invocation_capture: None,
     }
 }
 
@@ -1653,7 +1653,8 @@ fn sample_api_spawn_invocation()
     use beamshift_core::board::{TaskId, TaskStatus, TaskTrack};
     use beamshift_core::mcp_auth::McpPermission;
     use beamshift_core::subagent_invocation::{
-        ParameterOrigin, SubagentInvocation, SubagentInvocationSource, SubagentModelSource,
+        ParameterOrigin, ParameterProvenance, SubagentEffortSource, SubagentInvocation,
+        SubagentInvocationSource, SubagentModelSource,
     };
 
     Ok(SubagentInvocation {
@@ -1664,9 +1665,11 @@ fn sample_api_spawn_invocation()
         harness: HarnessId::parse("cc")?,
         requested_model: Some(String::from("claude-opus-4-6")),
         resolved_model: String::from("claude-opus-4-6"),
+        initial_resolved_model: None,
         model_source: SubagentModelSource::ExplicitOverride,
         reasoning_effort: ReasoningEffort::High,
-        reasoning_effort_origin: ParameterOrigin::Explicit,
+        reasoning_effort_source: SubagentEffortSource::ExplicitOverride,
+        requested_reasoning_effort: Some(ReasoningEffort::High),
         skill_role: String::from("designer"),
         skill_role_origin: ParameterOrigin::Explicit,
         actions: vec![String::from("design_drafts"), String::from("design_ui")],
@@ -1675,13 +1678,14 @@ fn sample_api_spawn_invocation()
         workspace_subdir_origin: ParameterOrigin::Defaulted,
         read_only: false,
         allow_nested_subagents: false,
-        allow_nested_subagents_origin: ParameterOrigin::Explicit,
+        allow_nested_subagents_provenance: ParameterProvenance::Explicit,
         scoped_task_id: Some(TaskId::new(373)),
+        scoped_task_id_origin: ParameterOrigin::Explicit,
         allowed_permissions: Some(BTreeSet::from([
             McpPermission::BoardTasksRead,
             McpPermission::BoardDraftsRead,
         ])),
-        allowed_permissions_origin: ParameterOrigin::Explicit,
+        allowed_permissions_provenance: ParameterProvenance::Explicit,
         allowed_tracks: Some(BTreeSet::from([TaskTrack::Manual])),
         allowed_target_statuses: Some(BTreeSet::from([TaskStatus::InReview])),
         allowed_subtask_target_statuses: Some(BTreeSet::from([TaskStatus::Done])),
@@ -1697,8 +1701,8 @@ fn sample_api_review_invocation()
     use beamshift_core::mcp_auth::McpPermission;
     use beamshift_core::model_roles::ModelRole;
     use beamshift_core::subagent_invocation::{
-        ParameterOrigin, SubagentCodeReviewInvocation, SubagentInvocation,
-        SubagentInvocationSource, SubagentModelSource,
+        CodeReviewTaskSource, ParameterOrigin, ParameterProvenance, SubagentCodeReviewInvocation,
+        SubagentEffortSource, SubagentInvocation, SubagentInvocationSource, SubagentModelSource,
     };
 
     Ok(SubagentInvocation {
@@ -1709,9 +1713,11 @@ fn sample_api_review_invocation()
         harness: HarnessId::parse("cc")?,
         requested_model: None,
         resolved_model: String::from("claude-opus-4-6"),
+        initial_resolved_model: None,
         model_source: SubagentModelSource::RoleDefault(ModelRole::CodeReviewer),
         reasoning_effort: ReasoningEffort::High,
-        reasoning_effort_origin: ParameterOrigin::Defaulted,
+        reasoning_effort_source: SubagentEffortSource::RoleDefault,
+        requested_reasoning_effort: None,
         skill_role: String::from("reviewer"),
         skill_role_origin: ParameterOrigin::Defaulted,
         actions: vec![String::from("writing_rust")],
@@ -1720,13 +1726,14 @@ fn sample_api_review_invocation()
         workspace_subdir_origin: ParameterOrigin::Explicit,
         read_only: true,
         allow_nested_subagents: false,
-        allow_nested_subagents_origin: ParameterOrigin::Defaulted,
+        allow_nested_subagents_provenance: ParameterProvenance::EnforcedReadOnly,
         scoped_task_id: None,
+        scoped_task_id_origin: ParameterOrigin::Defaulted,
         allowed_permissions: Some(BTreeSet::from([
             McpPermission::GitRead,
             McpPermission::SubagentSubmitResult,
         ])),
-        allowed_permissions_origin: ParameterOrigin::Defaulted,
+        allowed_permissions_provenance: ParameterProvenance::EnforcedReadOnly,
         allowed_tracks: None,
         allowed_target_statuses: None,
         allowed_subtask_target_statuses: None,
@@ -1735,7 +1742,7 @@ fn sample_api_review_invocation()
             lens_title: String::from("Correctness, Completeness & Performance"),
             base_ref: Some(String::from("main")),
             task_id: Some(TaskId::new(373)),
-            task_id_origin: ParameterOrigin::Explicit,
+            task_id_source: Some(CodeReviewTaskSource::Explicit),
             requested_lenses: None,
             author_model: Some(String::from("gemini-4-neon")),
             author_model_origin: ParameterOrigin::Defaulted,
@@ -1751,8 +1758,9 @@ async fn fetch_invocation_detail(
     role: &str,
     prompt: &str,
     subdir: &str,
+    review_link: Option<beamshift_core::code_review::SubagentReviewLink>,
     invocation: Option<beamshift_core::subagent_invocation::SubagentInvocation>,
-) -> Result<ManagerSubagentDetailResponse, SubagentApiTestError> {
+) -> Result<(SubagentRun, ManagerSubagentDetailResponse), SubagentApiTestError> {
     let run = server.store.create_subagent(&NewSubagentRun {
         parent_conversation_id: server.primary_chat,
         parent_subagent_id: None,
@@ -1764,7 +1772,7 @@ async fn fetch_invocation_detail(
         model: String::from("claude-opus-4-6"),
         reasoning_effort: ReasoningEffort::High,
         depth: 1,
-        review_link: None,
+        review_link,
         invocation,
     })?;
     let path = format!(
@@ -1776,36 +1784,23 @@ async fn fetch_invocation_detail(
     let (status, detail): (StatusCode, ManagerSubagentDetailResponse) =
         server.get_json(&path, None).await?;
     assert_eq!(status, StatusCode::OK);
-    Ok(detail)
+    Ok((run, detail))
 }
 
-#[tokio::test]
-async fn subagent_detail_returns_invocation_metadata_and_legacy_fallback()
--> Result<(), SubagentApiTestError> {
+async fn assert_spawn_and_fallback_invocation_detail(
+    server: &TestSubagentApiServer,
+) -> Result<(), SubagentApiTestError> {
     use beamshift_contracts::{
-        ModelRoleWire, ParameterOriginWire, ReasoningEffortLevel, SubagentInvocationSourceWire,
-        SubagentModelSourceWire,
+        ParameterOriginWire, ParameterProvenanceWire, ReasoningEffortLevel,
+        SubagentEffortSourceWire, SubagentInvocationSourceWire, SubagentModelSourceWire,
     };
 
-    let server = TestSubagentApiServer::start("beamshift-invocation-api", false).await?;
-
-    let legacy_detail = fetch_invocation_detail(
-        &server,
-        "legacy-worker",
-        "Legacy delegated prompt",
-        "legacy/sub",
-        None,
-    )
-    .await?;
-    assert_eq!(legacy_detail.invocation, None);
-    assert_eq!(legacy_detail.task_prompt, "Legacy delegated prompt");
-    assert_eq!(legacy_detail.subagent.workspace_subdir, "legacy/sub");
-
-    let spawn_detail = fetch_invocation_detail(
-        &server,
+    let (spawn_run, spawn_detail) = fetch_invocation_detail(
+        server,
         "designer",
         "Polish subagent invocation drawer",
         "",
+        None,
         Some(sample_api_spawn_invocation()?),
     )
     .await?;
@@ -1821,24 +1816,101 @@ async fn subagent_detail_returns_invocation_metadata_and_legacy_fallback()
         spawn_inv.model_source,
         SubagentModelSourceWire::ExplicitOverride
     );
+    assert_eq!(spawn_inv.initial_resolved_model, None);
     assert_eq!(spawn_inv.reasoning_effort, ReasoningEffortLevel::High);
     assert_eq!(
-        spawn_inv.reasoning_effort_origin,
-        ParameterOriginWire::Explicit
+        spawn_inv.reasoning_effort_source,
+        SubagentEffortSourceWire::ExplicitOverride
     );
     assert_eq!(spawn_inv.skill_role_origin, ParameterOriginWire::Explicit);
     assert_eq!(spawn_inv.scoped_task_id, Some(373));
     assert_eq!(
-        spawn_inv.allow_nested_subagents_origin,
+        spawn_inv.scoped_task_id_origin,
         ParameterOriginWire::Explicit
+    );
+    assert_eq!(
+        spawn_inv.allow_nested_subagents_provenance,
+        ParameterProvenanceWire::Explicit
     );
     assert!(!spawn_inv.allow_nested_subagents);
 
-    let review_detail = fetch_invocation_detail(
+    let pi = HarnessId::parse("pi")?;
+    let updated = server.store.update_subagent_execution_model(
+        spawn_run.id,
+        &pi,
+        "claude-sonnet-4-6",
+        ReasoningEffort::Medium,
+    )?;
+    assert_eq!(updated.model, "claude-sonnet-4-6");
+    let fallback_path = format!(
+        "/api/projects/{}/manager/conversations/{}/subagents/{}",
+        server.project_a.as_str(),
+        server.primary_chat.as_i64(),
+        spawn_run.id.as_i64()
+    );
+    let (fb_status, fb_detail): (StatusCode, ManagerSubagentDetailResponse) =
+        server.get_json(&fallback_path, None).await?;
+    assert_eq!(fb_status, StatusCode::OK);
+    let fb_inv = fb_detail
+        .invocation
+        .as_ref()
+        .ok_or(SubagentApiTestError::Http("expected fallback invocation"))?;
+    assert_eq!(fb_inv.harness, pi);
+    assert_eq!(fb_inv.resolved_model, "claude-sonnet-4-6");
+    assert_eq!(
+        fb_inv.initial_resolved_model.as_deref(),
+        Some("claude-opus-4-6")
+    );
+    assert_eq!(fb_inv.reasoning_effort, ReasoningEffortLevel::Medium);
+    Ok(())
+}
+
+#[tokio::test]
+async fn subagent_detail_returns_invocation_metadata_live_fallback_and_legacy_fallback()
+-> Result<(), SubagentApiTestError> {
+    use beamshift_contracts::{
+        CodeReviewTaskSourceWire, ModelRoleWire, SubagentInvocationSourceWire,
+        SubagentModelSourceWire,
+    };
+    use beamshift_core::code_review::{NewCodeReviewGroup, SubagentReviewLink};
+
+    let server = TestSubagentApiServer::start("beamshift-invocation-api", false).await?;
+
+    let (_, legacy_detail) = fetch_invocation_detail(
+        &server,
+        "legacy-worker",
+        "Legacy delegated prompt",
+        "legacy/sub",
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(legacy_detail.invocation, None);
+    assert_eq!(legacy_detail.task_prompt, "Legacy delegated prompt");
+    assert_eq!(legacy_detail.subagent.workspace_subdir, "legacy/sub");
+
+    assert_spawn_and_fallback_invocation_detail(&server).await?;
+
+    let review_group = server.store.create_code_review_group(&NewCodeReviewGroup {
+        parent_conversation_id: server.primary_chat,
+        project_id: server.project_a.clone(),
+        base_ref: Some(String::from("main")),
+        workspace_subdir: String::from("crates/web"),
+        board_task_key: Some(String::from("#373")),
+        touched_file_count: 3,
+        is_rereview: false,
+        skipped_lenses: Vec::new(),
+    })?;
+    let (_, review_detail) = fetch_invocation_detail(
         &server,
         "code-review-correctness",
         "Code review assignment",
         "crates/web",
+        Some(SubagentReviewLink {
+            review_group_id: review_group.id,
+            lens_id: String::from("correctness"),
+            lens_title: String::from("Correctness, Completeness & Performance"),
+        }),
         Some(sample_api_review_invocation()?),
     )
     .await?;
@@ -1862,8 +1934,9 @@ async fn subagent_detail_returns_invocation_metadata_and_legacy_fallback()
         .as_ref()
         .ok_or(SubagentApiTestError::Http("expected code review metadata"))?;
     assert_eq!(cr.lens_id, "correctness");
+    assert_eq!(cr.base_ref.as_deref(), Some("main"));
     assert_eq!(cr.task_id, Some(373));
-    assert_eq!(cr.task_id_origin, ParameterOriginWire::Explicit);
+    assert_eq!(cr.task_id_source, Some(CodeReviewTaskSourceWire::Explicit));
     assert_eq!(cr.focus.as_deref(), Some("Verify invocation UI"));
 
     server.finish().await

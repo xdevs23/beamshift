@@ -4,8 +4,10 @@ use std::collections::BTreeSet;
 
 use beamshift_core::board::TaskId;
 use beamshift_core::model_roles::ModelRole;
-use beamshift_core::subagent::SubagentId;
-use beamshift_core::subagent_invocation::{SubagentInvocation, SubagentInvocationValidationError};
+use beamshift_core::subagent::{SubagentId, ValidatedNewSubagentRun};
+use beamshift_core::subagent_invocation::{
+    CodeReviewTaskSource, SubagentInvocation, SubagentInvocationValidationError,
+};
 use rusqlite::{Transaction, params};
 
 use crate::ledger::StoredSpelling;
@@ -14,23 +16,23 @@ use crate::{StoreError, SubagentStoreError};
 use super::verify_single_row;
 
 const INSERT_INVOCATION_SQL: &str = "INSERT INTO subagent_invocations (
-        subagent_id, source_tool, raw_arguments_json, harness,
-        requested_model, resolved_model, model_source, model_role,
-        reasoning_effort, reasoning_effort_explicit,
+        subagent_id, source_tool, raw_arguments_json,
+        requested_model, initial_resolved_model, model_source, model_role,
+        reasoning_effort_source, requested_reasoning_effort,
         skill_role, skill_role_explicit, actions_json, explicit_actions_json,
-        workspace_subdir, workspace_subdir_explicit,
-        read_only, allow_nested_subagents, allow_nested_subagents_explicit,
-        scoped_task_id, allowed_permissions_json, allowed_permissions_explicit,
+        workspace_subdir_explicit,
+        read_only, allow_nested_subagents, allow_nested_subagents_provenance,
+        scoped_task_id, scoped_task_id_explicit,
+        allowed_permissions_json, allowed_permissions_provenance,
         allowed_tracks_json, allowed_target_statuses_json, allowed_subtask_target_statuses_json,
-        code_review_lens_id, code_review_lens_title, code_review_base_ref,
-        code_review_task_id, code_review_task_id_explicit, code_review_requested_lenses_json,
+        code_review_task_id, code_review_task_source, code_review_requested_lenses_json,
         code_review_author_model, code_review_author_model_explicit, code_review_focus,
         code_review_has_author_summary, code_review_has_previous_findings
     ) VALUES (
         ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
         ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
         ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30,
-        ?31, ?32, ?33, ?34, ?35, ?36
+        ?31, ?32
     );";
 
 fn validate_raw_json_object(raw: &str) -> Result<(), StoreError> {
@@ -131,11 +133,16 @@ impl SerializedInvocationJson {
 pub(super) fn insert_subagent_invocation(
     tx: &Transaction<'_>,
     subagent_id: SubagentId,
+    run: &ValidatedNewSubagentRun,
     invocation: &SubagentInvocation,
 ) -> Result<(), StoreError> {
     validate_raw_json_object(&invocation.raw_arguments_json)?;
     let encoded = SerializedInvocationJson::encode(subagent_id, invocation)?;
     let cr = invocation.code_review.as_ref();
+    let initial_resolved_model = invocation
+        .initial_resolved_model
+        .as_deref()
+        .unwrap_or(run.model.as_str());
 
     let inserted = tx
         .execute(
@@ -144,33 +151,31 @@ pub(super) fn insert_subagent_invocation(
                 subagent_id.as_i64(),
                 invocation.source_tool.as_str(),
                 invocation.raw_arguments_json.as_str(),
-                invocation.harness.as_str(),
                 invocation.requested_model.as_deref(),
-                invocation.resolved_model.as_str(),
+                initial_resolved_model,
                 invocation.model_source.kind_str(),
                 invocation.model_source.role().map(ModelRole::as_str),
-                invocation.reasoning_effort.spelling(),
-                i64::from(invocation.reasoning_effort_origin.is_explicit()),
+                invocation.reasoning_effort_source.as_str(),
+                invocation
+                    .requested_reasoning_effort
+                    .map(StoredSpelling::spelling),
                 invocation.skill_role.as_str(),
                 i64::from(invocation.skill_role_origin.is_explicit()),
                 encoded.actions,
                 encoded.explicit_actions,
-                invocation.workspace_subdir.as_str(),
                 i64::from(invocation.workspace_subdir_origin.is_explicit()),
                 i64::from(invocation.read_only),
                 i64::from(invocation.allow_nested_subagents),
-                i64::from(invocation.allow_nested_subagents_origin.is_explicit()),
+                invocation.allow_nested_subagents_provenance.as_str(),
                 invocation.scoped_task_id.map(TaskId::as_i64),
+                i64::from(invocation.scoped_task_id_origin.is_explicit()),
                 encoded.allowed_permissions,
-                i64::from(invocation.allowed_permissions_origin.is_explicit()),
+                invocation.allowed_permissions_provenance.as_str(),
                 encoded.allowed_tracks,
                 encoded.allowed_target_statuses,
                 encoded.allowed_subtask_target_statuses,
-                cr.map(|meta| meta.lens_id.as_str()),
-                cr.map(|meta| meta.lens_title.as_str()),
-                cr.and_then(|meta| meta.base_ref.as_deref()),
                 cr.and_then(|meta| meta.task_id.map(TaskId::as_i64)),
-                i64::from(cr.is_some_and(|meta| meta.task_id_origin.is_explicit())),
+                cr.and_then(|meta| meta.task_id_source.map(CodeReviewTaskSource::as_str)),
                 encoded.cr_requested_lenses,
                 cr.and_then(|meta| meta.author_model.as_deref()),
                 i64::from(cr.is_some_and(|meta| meta.author_model_origin.is_explicit())),

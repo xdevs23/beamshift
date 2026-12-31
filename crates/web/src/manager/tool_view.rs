@@ -54,6 +54,9 @@ pub enum ExpandKey {
     CodeReviewOpen(i64),
     CodeReviewClosed(i64),
     CodeReviewSkipped(i64),
+    InvocationClosed(i64),
+    InvocationRawJson(i64),
+    InvocationDefaults(i64),
 }
 
 pub fn toggle_expand_set(set: &mut HashSet<ExpandKey>, key: &ExpandKey) {

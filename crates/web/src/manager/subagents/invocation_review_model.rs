@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    ManagerSubagentCodeReviewInvocationDto, ManagerSubagentDetailResponse,
-    ManagerSubagentInvocationDto,
+    CodeReviewTaskSourceWire, ManagerSubagentCodeReviewInvocationDto,
+    ManagerSubagentDetailResponse, ManagerSubagentInvocationDto,
 };
 
 use super::invocation_model::{
     GlanceTone, InvocationGlanceChip, InvocationParamRow, InvocationParamValue,
-    InvocationViewModel, model_source_note, non_empty_trimmed,
+    InvocationViewModel, append_reasoning_effort_row, model_row_note, non_empty_trimmed,
 };
 use super::json_tokens::pretty_print_json;
 
@@ -41,17 +41,33 @@ fn append_code_review_scope_rows(
         ));
     }
     if let Some(task_id) = cr.task_id {
-        if cr.task_id_origin.is_explicit() {
-            params.push(InvocationParamRow::plain(
-                "task_id",
-                InvocationParamValue::TaskLink(task_id),
-            ));
-        } else {
-            defaults.push(InvocationParamRow::with_note(
-                "task_id",
-                InvocationParamValue::TaskLink(task_id),
-                "from active claim",
-            ));
+        match cr.task_id_source {
+            Some(CodeReviewTaskSourceWire::Explicit) => {
+                params.push(InvocationParamRow::plain(
+                    "task_id",
+                    InvocationParamValue::TaskLink(task_id),
+                ));
+            }
+            Some(CodeReviewTaskSourceWire::ActiveClaim) => {
+                defaults.push(InvocationParamRow::with_note(
+                    "task_id",
+                    InvocationParamValue::TaskLink(task_id),
+                    "from active claim",
+                ));
+            }
+            Some(CodeReviewTaskSourceWire::ParentScopedTask) => {
+                defaults.push(InvocationParamRow::with_note(
+                    "task_id",
+                    InvocationParamValue::TaskLink(task_id),
+                    "from parent scoped task",
+                ));
+            }
+            Some(CodeReviewTaskSourceWire::Unknown) | None => {
+                defaults.push(InvocationParamRow::plain(
+                    "task_id",
+                    InvocationParamValue::TaskLink(task_id),
+                ));
+            }
         }
     }
     if let Some(lenses) = &cr.requested_lenses {
@@ -132,29 +148,23 @@ pub(super) fn build_code_review_view_model(
         InvocationParamRow {
             key: "model",
             value: InvocationParamValue::Text(inv.resolved_model.clone()),
-            note: model_source_note(inv.model_source),
-        },
-        InvocationParamRow {
-            key: "reasoning_effort",
-            value: InvocationParamValue::Chip(inv.reasoning_effort.as_str().to_owned()),
-            note: inv
-                .reasoning_effort_origin
-                .is_explicit()
-                .then(|| String::from("explicit override")),
+            note: model_row_note(inv),
         },
     ];
     let mut defaults = Vec::new();
+    append_reasoning_effort_row(inv, &mut params, &mut defaults);
     append_code_review_scope_rows(inv, cr, &mut params, &mut defaults);
 
     defaults.push(InvocationParamRow::with_note(
         "allow_nested_subagents",
         InvocationParamValue::Bool(inv.allow_nested_subagents),
-        "enforced for reviewer",
+        "enforced read-only",
     ));
     if let Some(perms) = &inv.allowed_permissions {
-        defaults.push(InvocationParamRow::plain(
+        defaults.push(InvocationParamRow::with_note(
             "allowed_permissions",
             InvocationParamValue::Chips(perms.clone()),
+            "enforced read-only",
         ));
     }
     if !inv.actions.is_empty() {

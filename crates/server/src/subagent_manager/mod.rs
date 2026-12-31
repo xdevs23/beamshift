@@ -40,7 +40,9 @@ use beamshift_core::subagent::{
     SubagentRun, SubagentStatus, SubagentStore, SubagentValidationError,
     normalize_workspace_subdir, validate_result_submission,
 };
-use beamshift_core::subagent_invocation::SubagentModelSource;
+use beamshift_core::subagent_invocation::{
+    ParameterOrigin, ParameterProvenance, SubagentEffortSource, SubagentModelSource,
+};
 use beamshift_harness::CanonicalModelSlug;
 use beamshift_skills::{SkillAction, SkillRole};
 use beamshift_store::{
@@ -60,8 +62,8 @@ use crate::harness_policy::HarnessPolicy;
 use crate::ledger_projection::{SealedSystemPrefix, build_skill_injection_items};
 use crate::manager_catalog::{
     CatalogCurationData, CatalogSelectionContext, CatalogSelectionError, ConversationConfig,
-    config_block, effort_to_wire, filter_allowed_models, load_catalog_curation_data,
-    resolve_config, wire_to_effort,
+    ResolvedEffortOrigin, config_block, effort_to_wire, filter_allowed_models,
+    load_catalog_curation_data, resolve_config_with_effort_source, wire_to_effort,
 };
 use crate::manager_records::active_conversation_config;
 use crate::manager_runner::{
@@ -150,7 +152,7 @@ pub struct SpawnSubagentRequest {
     pub skip_default_skills: bool,
     pub extra_context_items: Vec<InjectedContextItem>,
     pub review_link: Option<SubagentReviewLink>,
-    pub invocation_capture: SubagentInvocationCapture,
+    pub invocation_capture: Option<SubagentInvocationCapture>,
 }
 
 pub(super) enum SubagentSteering {
@@ -1240,10 +1242,13 @@ impl SubagentManager {
         actions.extend(SkillAction::inferred_from_subagent_role(&request.role));
         let effective_read_only = resolved_skill_role == SkillRole::Reviewer || request.read_only;
         let explicit_allowed_permissions = request.attenuation.allowed_permissions.is_some();
+        let requested_scoped_task_id = request.attenuation.scoped_task_id;
         let mut attenuation = request.attenuation.clone();
-        if effective_read_only {
-            enforce_read_only_attenuation(principal, &mut attenuation);
-        }
+        let ro_outcome = if effective_read_only {
+            enforce_read_only_attenuation(principal, &mut attenuation)
+        } else {
+            ReadOnlyEnforcementOutcome::default()
+        };
         let target_model_role = resolve_subagent_model_role(resolved_skill_role, &actions);
         let model_plan = self
             .resolve_subagent_config(
@@ -1256,32 +1261,22 @@ impl SubagentManager {
 
         let skip_default_skills = request.skip_default_skills;
         let extra_context_items = request.extra_context_items.clone();
-        let new_run = build_planned_subagent_run(PlannedSubagentRunInput {
-            principal,
-            caller: &caller,
-            request,
-            normalized_subdir: &normalized_subdir,
-            resolved_skill_role,
-            explicit_actions: &explicit_actions,
-            resolved_actions: &actions,
-            effective_read_only,
-            explicit_allowed_permissions,
-            effective_attenuation: &attenuation,
-            model_plan: &model_plan,
-        });
-        let validated = new_run
-            .validate()
-            .map_err(SubagentRuntimeError::Validation)?;
-        let preview_label = build_author_label(SubagentId::new(0), &validated.role);
-        let preview_principal = principal
-            .attenuate_for_subagent(
-                String::from("preview"),
-                SubagentId::new(0),
-                &preview_label,
-                &attenuation,
-            )
-            .map_err(SubagentRuntimeError::Attenuation)?;
-        let can_spawn_nested = preview_principal.has_permission(McpPermission::SubagentsManage);
+        let (new_run, can_spawn_nested) =
+            build_validated_new_run_and_preview(PlannedRunAssembly {
+                principal,
+                caller: &caller,
+                request,
+                normalized_subdir: &normalized_subdir,
+                resolved_skill_role,
+                explicit_actions: &explicit_actions,
+                resolved_actions: &actions,
+                effective_read_only,
+                ro_outcome,
+                explicit_allowed_permissions,
+                requested_scoped_task_id,
+                attenuation: &attenuation,
+                model_plan: &model_plan,
+            })?;
 
         let Some(peer_id) = self
             .agentd
@@ -2472,14 +2467,17 @@ impl SubagentManager {
                 };
 
                 if let Some(raw_model) = req_model.as_deref() {
-                    let config =
+                    let requested_effort = reasoning_effort
+                        .map(wire_to_effort)
+                        .transpose()
+                        .map_err(|source| SubagentRuntimeError::ConfigSelection { source })?;
+                    let (config, effort_origin) =
                         resolve_canonical_subagent_model(&model_ctx, raw_model, reasoning_effort)?;
-                    let resolved_model =
-                        aliases.resolve_canonical_slug(&harnesses, &config.harness, &config.model);
                     return Ok(ResolvedSubagentModelPlan {
                         config,
-                        resolved_model,
                         model_source: SubagentModelSource::ExplicitOverride,
+                        effort_source: effort_origin_to_source(effort_origin),
+                        requested_effort,
                         fallback_candidates: Vec::new(),
                         model_role: None,
                     });
@@ -3218,8 +3216,9 @@ struct ReconnectSubagentPartition {
 
 struct ResolvedSubagentModelPlan {
     config: ConversationConfig,
-    resolved_model: CanonicalModelSlug,
     model_source: SubagentModelSource,
+    effort_source: SubagentEffortSource,
+    requested_effort: Option<ReasoningEffort>,
     fallback_candidates: Vec<ResolvedRoleTarget>,
     model_role: Option<ModelRole>,
 }
@@ -3268,7 +3267,13 @@ enum ChildToParentDeliveryOutcome {
     Aborted,
 }
 
-struct PlannedSubagentRunInput<'a> {
+#[derive(Debug, Clone, Copy, Default)]
+struct ReadOnlyEnforcementOutcome {
+    allow_nested_overridden: bool,
+    permissions_filtered: bool,
+}
+
+struct PlannedRunAssembly<'a> {
     principal: &'a McpPrincipal,
     caller: &'a SpawnCallerContext,
     request: SpawnSubagentRequest,
@@ -3277,32 +3282,20 @@ struct PlannedSubagentRunInput<'a> {
     explicit_actions: &'a BTreeSet<SkillAction>,
     resolved_actions: &'a BTreeSet<SkillAction>,
     effective_read_only: bool,
+    ro_outcome: ReadOnlyEnforcementOutcome,
     explicit_allowed_permissions: bool,
-    effective_attenuation: &'a SubagentAttenuation,
+    requested_scoped_task_id: Option<beamshift_core::board::TaskId>,
+    attenuation: &'a SubagentAttenuation,
     model_plan: &'a ResolvedSubagentModelPlan,
 }
 
-fn build_planned_subagent_run(input: PlannedSubagentRunInput<'_>) -> NewSubagentRun {
-    let invocation = build_subagent_invocation(InvocationBuildInput {
-        role: &input.request.role,
-        prompt: &input.request.prompt,
-        explicit_skill_role: input.request.skill_role,
-        resolved_skill_role: input.resolved_skill_role,
-        explicit_actions: input.explicit_actions,
-        resolved_actions: input.resolved_actions,
-        requested_model: input.request.model.as_deref(),
-        requested_reasoning_effort: input.request.reasoning_effort,
-        harness: &input.model_plan.config.harness,
-        resolved_model: input.model_plan.resolved_model.as_str(),
-        model_source: input.model_plan.model_source,
-        resolved_reasoning_effort: input.model_plan.config.reasoning_effort,
-        normalized_subdir: input.normalized_subdir,
-        effective_read_only: input.effective_read_only,
-        explicit_allowed_permissions: input.explicit_allowed_permissions,
-        effective_attenuation: input.effective_attenuation,
-        capture: input.request.invocation_capture,
-    });
-    NewSubagentRun {
+fn build_validated_new_run_and_preview(
+    input: PlannedRunAssembly<'_>,
+) -> Result<(NewSubagentRun, bool), SubagentRuntimeError> {
+    let requested_model = input.request.model.clone();
+    let explicit_skill_role = input.request.skill_role;
+    let invocation_capture = input.request.invocation_capture;
+    let mut new_run = NewSubagentRun {
         parent_conversation_id: input.caller.parent_conversation_id,
         parent_subagent_id: input.caller.parent_subagent_id,
         project_id: input.principal.project_id.clone(),
@@ -3314,7 +3307,151 @@ fn build_planned_subagent_run(input: PlannedSubagentRunInput<'_>) -> NewSubagent
         reasoning_effort: input.model_plan.config.reasoning_effort,
         depth: input.caller.child_depth,
         review_link: input.request.review_link,
-        invocation: Some(invocation),
+        invocation: None,
+    };
+    let validated = new_run
+        .validate()
+        .map_err(SubagentRuntimeError::Validation)?;
+    let preview_label = build_author_label(SubagentId::new(0), &validated.role);
+    let preview_principal = input
+        .principal
+        .attenuate_for_subagent(
+            String::from("preview"),
+            SubagentId::new(0),
+            &preview_label,
+            input.attenuation,
+        )
+        .map_err(SubagentRuntimeError::Attenuation)?;
+    let can_spawn_nested = preview_principal.has_permission(McpPermission::SubagentsManage);
+
+    if let Some(capture) = invocation_capture {
+        let invocation = build_validated_spawn_invocation(ValidatedInvocationInput {
+            explicit_skill_role,
+            resolved_skill_role: input.resolved_skill_role,
+            explicit_actions: input.explicit_actions,
+            resolved_actions: input.resolved_actions,
+            requested_model: requested_model.as_deref(),
+            model_plan: input.model_plan,
+            normalized_subdir: input.normalized_subdir,
+            effective_read_only: input.effective_read_only,
+            ro_outcome: input.ro_outcome,
+            explicit_allowed_permissions: input.explicit_allowed_permissions,
+            requested_scoped_task_id: input.requested_scoped_task_id,
+            effective_scoped_task_id: preview_principal.scoped_task_id,
+            effective_attenuation: input.attenuation,
+            capture,
+        })?;
+        new_run.invocation = Some(invocation);
+    }
+    Ok((new_run, can_spawn_nested))
+}
+
+struct ValidatedInvocationInput<'a> {
+    explicit_skill_role: Option<SkillRole>,
+    resolved_skill_role: SkillRole,
+    explicit_actions: &'a BTreeSet<SkillAction>,
+    resolved_actions: &'a BTreeSet<SkillAction>,
+    requested_model: Option<&'a str>,
+    model_plan: &'a ResolvedSubagentModelPlan,
+    normalized_subdir: &'a str,
+    effective_read_only: bool,
+    ro_outcome: ReadOnlyEnforcementOutcome,
+    explicit_allowed_permissions: bool,
+    requested_scoped_task_id: Option<beamshift_core::board::TaskId>,
+    effective_scoped_task_id: Option<beamshift_core::board::TaskId>,
+    effective_attenuation: &'a SubagentAttenuation,
+    capture: SubagentInvocationCapture,
+}
+
+fn build_validated_spawn_invocation(
+    input: ValidatedInvocationInput<'_>,
+) -> Result<beamshift_core::subagent_invocation::SubagentInvocation, SubagentRuntimeError> {
+    let allow_nested_subagents_provenance = resolve_allow_nested_provenance(
+        input.effective_read_only,
+        input.capture.allow_nested_subagents_explicit,
+        input.ro_outcome.allow_nested_overridden,
+    );
+    let allowed_permissions_provenance = resolve_allowed_permissions_provenance(
+        input.effective_read_only,
+        input.explicit_allowed_permissions,
+        input.ro_outcome.permissions_filtered,
+    );
+    let scoped_task_id_origin = ParameterOrigin::from_explicit(
+        input.effective_scoped_task_id.is_some() && input.requested_scoped_task_id.is_some(),
+    );
+    let invocation = build_subagent_invocation(InvocationBuildInput {
+        explicit_skill_role: input.explicit_skill_role,
+        resolved_skill_role: input.resolved_skill_role,
+        explicit_actions: input.explicit_actions,
+        resolved_actions: input.resolved_actions,
+        requested_model: input.requested_model,
+        harness: &input.model_plan.config.harness,
+        resolved_model: &input.model_plan.config.model,
+        model_source: input.model_plan.model_source,
+        resolved_reasoning_effort: input.model_plan.config.reasoning_effort,
+        reasoning_effort_source: input.model_plan.effort_source,
+        requested_reasoning_effort: input.model_plan.requested_effort,
+        normalized_subdir: input.normalized_subdir,
+        effective_read_only: input.effective_read_only,
+        allow_nested_subagents_provenance,
+        effective_scoped_task_id: input.effective_scoped_task_id,
+        scoped_task_id_origin,
+        allowed_permissions_provenance,
+        effective_attenuation: input.effective_attenuation,
+        capture: input.capture,
+    });
+    invocation.validate().map_err(|err| {
+        SubagentRuntimeError::Validation(SubagentValidationError::InvalidInvocation(err))
+    })
+}
+
+const fn effort_origin_to_source(origin: ResolvedEffortOrigin) -> SubagentEffortSource {
+    match origin {
+        ResolvedEffortOrigin::Explicit => SubagentEffortSource::ExplicitOverride,
+        ResolvedEffortOrigin::Inherited => SubagentEffortSource::InheritedFromParent,
+        ResolvedEffortOrigin::ModelDefault => SubagentEffortSource::ModelDefault,
+    }
+}
+
+const fn resolve_allow_nested_provenance(
+    effective_read_only: bool,
+    explicit: bool,
+    overridden: bool,
+) -> ParameterProvenance {
+    if effective_read_only {
+        if overridden {
+            ParameterProvenance::OverriddenReadOnly
+        } else if explicit {
+            ParameterProvenance::Explicit
+        } else {
+            ParameterProvenance::EnforcedReadOnly
+        }
+    } else if explicit {
+        ParameterProvenance::Explicit
+    } else {
+        ParameterProvenance::Defaulted
+    }
+}
+
+const fn resolve_allowed_permissions_provenance(
+    effective_read_only: bool,
+    explicit: bool,
+    filtered: bool,
+) -> ParameterProvenance {
+    if effective_read_only {
+        if explicit {
+            if filtered {
+                ParameterProvenance::OverriddenReadOnly
+            } else {
+                ParameterProvenance::Explicit
+            }
+        } else {
+            ParameterProvenance::EnforcedReadOnly
+        }
+    } else if explicit {
+        ParameterProvenance::Explicit
+    } else {
+        ParameterProvenance::Defaulted
     }
 }
 
@@ -3336,21 +3473,35 @@ fn resolve_subagent_model_role(
     }
 }
 
-fn enforce_read_only_attenuation(principal: &McpPrincipal, attenuation: &mut SubagentAttenuation) {
+fn enforce_read_only_attenuation(
+    principal: &McpPrincipal,
+    attenuation: &mut SubagentAttenuation,
+) -> ReadOnlyEnforcementOutcome {
+    let allow_nested_overridden = attenuation.allow_nested_subagents;
     attenuation.allow_nested_subagents = false;
-    let read_only_permissions = match attenuation.allowed_permissions.take() {
+    let (read_only_permissions, permissions_filtered) = match attenuation.allowed_permissions.take()
+    {
         Some(mut requested) => {
+            let before_len = requested.len();
             requested.retain(|permission| permission.is_read_only_for_subagent());
-            requested
+            let filtered = requested.len() != before_len;
+            (requested, filtered)
         }
-        None => principal
-            .permissions
-            .iter()
-            .copied()
-            .filter(|permission| permission.is_read_only_for_subagent())
-            .collect(),
+        None => (
+            principal
+                .permissions
+                .iter()
+                .copied()
+                .filter(|permission| permission.is_read_only_for_subagent())
+                .collect(),
+            false,
+        ),
     };
     attenuation.allowed_permissions = Some(read_only_permissions);
+    ReadOnlyEnforcementOutcome {
+        allow_nested_overridden,
+        permissions_filtered,
+    }
 }
 
 fn resolve_default_subagent_config(
@@ -3361,6 +3512,10 @@ fn resolve_default_subagent_config(
     if let Some(parent) = ctx.parent_config {
         ensure_harness_usable(ctx.harnesses, ctx.allowed, &parent.harness)?;
     }
+    let requested_effort = reasoning_effort
+        .map(wire_to_effort)
+        .transpose()
+        .map_err(|source| SubagentRuntimeError::ConfigSelection { source })?;
     let selection_ctx = CatalogSelectionContext {
         harnesses: ctx.harnesses,
         models: ctx.allowed_models,
@@ -3376,13 +3531,13 @@ fn resolve_default_subagent_config(
             &parent.model,
         )
     });
-    let resolved = if parent_disabled {
+    let (resolved, effort_origin) = if parent_disabled {
         let Some(parent) = ctx.parent_config else {
             return Err(SubagentRuntimeError::ConfigSelection {
                 source: CatalogSelectionError::ModelNotAllowed,
             });
         };
-        resolve_config(
+        resolve_config_with_effort_source(
             &selection_ctx,
             None,
             Some(&parent.harness),
@@ -3398,16 +3553,16 @@ fn resolve_default_subagent_config(
             SubagentRuntimeError::ConfigSelection { source: mapped }
         })?
     } else {
-        match resolve_config(
+        match resolve_config_with_effort_source(
             &selection_ctx,
             ctx.parent_config,
             None,
             None,
             reasoning_effort,
         ) {
-            Ok(config) => config,
+            Ok(outcome) => outcome,
             Err(CatalogSelectionError::ModelNotAllowed) if let Some(parent) = ctx.parent_config => {
-                resolve_config(
+                resolve_config_with_effort_source(
                     &selection_ctx,
                     None,
                     Some(&parent.harness),
@@ -3440,13 +3595,11 @@ fn resolve_default_subagent_config(
     } else {
         SubagentModelSource::CatalogDefault
     };
-    let resolved_model =
-        ctx.aliases
-            .resolve_canonical_slug(ctx.harnesses, &resolved.harness, &resolved.model);
     Ok(ResolvedSubagentModelPlan {
         config: resolved,
-        resolved_model,
         model_source,
+        effort_source: effort_origin_to_source(effort_origin),
+        requested_effort,
         fallback_candidates: Vec::new(),
         model_role,
     })
@@ -3484,7 +3637,7 @@ fn resolve_role_subagent_plan(
         reasoning_effort: override_effort.unwrap_or(parent.reasoning_effort),
     });
     let chain = resolve_role_chain(role, role_ctx, &entries, parent_target.as_ref());
-    build_plan_from_role_chain(role, chain, role_ctx).map(Some)
+    build_plan_from_role_chain(role, chain, role_ctx, override_effort, has_stored_entries).map(Some)
 }
 
 fn apply_effort_override_to_entries(
@@ -3513,8 +3666,11 @@ fn build_plan_from_role_chain(
     role: ModelRole,
     chain: ResolvedRoleChain,
     role_ctx: &RoleResolutionContext<'_>,
+    override_effort: Option<ReasoningEffort>,
+    has_stored_entries: bool,
 ) -> Result<ResolvedSubagentModelPlan, SubagentRuntimeError> {
     let primary_from_conversation = chain.primary_from_conversation;
+    let primary_effort_adjusted = chain.primary_effort_adjusted;
     let mut candidates = chain.candidates.into_iter();
     let Some(first) = candidates.next() else {
         return Err(map_skipped_role_chain_error(
@@ -3523,15 +3679,18 @@ fn build_plan_from_role_chain(
             role_ctx.allowed_models,
         ));
     };
-    let resolved_model = role_ctx.aliases.resolve_canonical_slug(
-        role_ctx.harnesses,
-        &first.harness,
-        &first.model_id,
-    );
     let model_source = if primary_from_conversation {
         SubagentModelSource::InheritedFromParent
     } else {
         SubagentModelSource::RoleDefault(role)
+    };
+    let effort_source = match override_effort {
+        Some(_) if primary_effort_adjusted => SubagentEffortSource::AdjustedForModel,
+        Some(_) => SubagentEffortSource::ExplicitOverride,
+        None if primary_effort_adjusted => SubagentEffortSource::ModelDefault,
+        None if primary_from_conversation => SubagentEffortSource::InheritedFromParent,
+        None if has_stored_entries => SubagentEffortSource::RoleDefault,
+        None => SubagentEffortSource::ModelDefault,
     };
     Ok(ResolvedSubagentModelPlan {
         config: ConversationConfig {
@@ -3539,8 +3698,9 @@ fn build_plan_from_role_chain(
             model: first.model_id,
             reasoning_effort: first.reasoning_effort,
         },
-        resolved_model,
         model_source,
+        effort_source,
+        requested_effort: override_effort,
         fallback_candidates: candidates.collect(),
         model_role: Some(role),
     })
@@ -3921,7 +4081,7 @@ fn resolve_canonical_subagent_model(
     ctx: &CanonicalSubagentModelContext<'_>,
     raw_model: &str,
     reasoning_effort: Option<ReasoningEffortLevel>,
-) -> Result<ConversationConfig, SubagentRuntimeError> {
+) -> Result<(ConversationConfig, ResolvedEffortOrigin), SubagentRuntimeError> {
     let trimmed = raw_model.trim();
     if trimmed.is_empty() {
         return Err(SubagentRuntimeError::ConfigSelection {
@@ -3937,7 +4097,7 @@ fn resolve_canonical_subagent_model(
     let graph =
         ModelIdentityGraph::from_allowed_models(ctx.harnesses, ctx.allowed_models, ctx.aliases);
     if let Some(target) = graph.resolve(trimmed) {
-        return resolve_config(
+        return resolve_config_with_effort_source(
             &selection_ctx,
             ctx.parent_config,
             Some(&target.harness),

@@ -1,21 +1,65 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::HashSet;
+
 use beamshift_contracts::ManagerSubagentDetailResponse;
 use leptos::prelude::*;
 
 use crate::drawer_shell::trigger_copy_with_feedback;
 use crate::icons::{IconCheck, IconChevronRight, IconCopy, IconLock};
+use crate::manager::tool_view::ExpandKey;
 
 use super::invocation_model::{
     GlanceTone, InvocationGlanceChip, InvocationParamRow, InvocationParamValue,
-    InvocationViewModel, build_invocation_view_model,
+    InvocationViewModel, build_invocation_view_model, empty_chips_placeholder,
 };
 use super::json_tokens::{JsonTokenKind, tokenize_json};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InvocationMode {
-    Parameters,
-    RawJson,
+#[must_use]
+pub(super) fn is_invocation_open(expanded: &HashSet<ExpandKey>, subagent_id: i64) -> bool {
+    !expanded.contains(&ExpandKey::InvocationClosed(subagent_id))
+}
+
+pub(super) fn set_invocation_open(expanded: &mut HashSet<ExpandKey>, subagent_id: i64, open: bool) {
+    let closed_key = ExpandKey::InvocationClosed(subagent_id);
+    if open {
+        expanded.retain(|key| key != &closed_key);
+    } else {
+        expanded.extend(std::iter::once(closed_key));
+    }
+}
+
+#[must_use]
+pub(super) fn is_invocation_raw_json(expanded: &HashSet<ExpandKey>, subagent_id: i64) -> bool {
+    expanded.contains(&ExpandKey::InvocationRawJson(subagent_id))
+}
+
+pub(super) fn set_invocation_raw_json(
+    expanded: &mut HashSet<ExpandKey>,
+    subagent_id: i64,
+    raw_json: bool,
+) {
+    let raw_key = ExpandKey::InvocationRawJson(subagent_id);
+    if raw_json {
+        expanded.extend(std::iter::once(raw_key));
+    } else {
+        expanded.retain(|key| key != &raw_key);
+    }
+    set_invocation_open(expanded, subagent_id, true);
+}
+
+#[must_use]
+pub(super) fn is_invocation_defaults_open(expanded: &HashSet<ExpandKey>, subagent_id: i64) -> bool {
+    expanded.contains(&ExpandKey::InvocationDefaults(subagent_id))
+}
+
+pub(super) fn toggle_invocation_defaults(expanded: &mut HashSet<ExpandKey>, subagent_id: i64) {
+    let key = ExpandKey::InvocationDefaults(subagent_id);
+    if expanded.contains(&key) {
+        expanded.retain(|item| item != &key);
+    } else {
+        expanded.extend(std::iter::once(key));
+    }
 }
 
 const SEG_BTN_CLASS: &str = "h-5 max-md:min-h-11 max-md:h-auto [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:h-auto px-2 max-md:px-2.5 rounded-[5px] text-[11px] max-md:text-[12px] font-[520] text-text-muted hover:text-text-strong whitespace-nowrap cursor-pointer transition-colors aria-pressed:bg-active aria-pressed:text-text-strong aria-pressed:shadow-[inset_0_0_0_1px_var(--border-strong)] focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-0";
@@ -24,7 +68,7 @@ const COPY_BTN_CLASS: &str = "h-6 max-md:min-h-11 max-md:h-auto [@media(pointer:
 
 const CHIP_CLASS: &str = "h-[19px] px-1.5 rounded-[4.5px] bg-surface shadow-[inset_0_0_0_1px_var(--border-strong)] font-mono text-[11px] text-text-strong inline-flex items-center";
 
-const TASK_CHIP_BTN_CLASS: &str = "h-[19px] max-md:min-h-11 max-md:h-auto [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:h-auto px-1.5 max-md:px-2.5 rounded-[4.5px] bg-info-bg text-info shadow-[inset_0_0_0_1px_var(--info-ring)] font-mono text-[11px] max-md:text-[12px] inline-flex items-center hover:opacity-90 cursor-pointer transition-opacity focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
+const TASK_CHIP_BTN_CLASS: &str = "h-[19px] max-md:min-h-11 max-md:min-w-11 max-md:h-auto [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:min-w-11 [@media(pointer:coarse)]:h-auto px-1.5 max-md:px-2.5 rounded-[4.5px] bg-info-bg text-info shadow-[inset_0_0_0_1px_var(--info-ring)] font-mono text-[11px] max-md:text-[12px] inline-flex items-center justify-center hover:opacity-90 cursor-pointer transition-opacity focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
 
 fn glance_chip_class(tone: GlanceTone) -> &'static str {
     match tone {
@@ -45,9 +89,8 @@ fn json_token_class(kind: JsonTokenKind) -> &'static str {
         JsonTokenKind::Key => "text-info",
         JsonTokenKind::String => "text-text-strong",
         JsonTokenKind::Bool => "text-done",
-        JsonTokenKind::Number => "text-warn",
-        JsonTokenKind::Null => "text-text-faint",
-        JsonTokenKind::Punct => "text-text-muted",
+        JsonTokenKind::Number => "text-review",
+        JsonTokenKind::Null | JsonTokenKind::Punct => "text-text-muted",
     }
 }
 
@@ -76,7 +119,7 @@ fn render_param_row(
     };
     let row_pad = if muted { "py-[5px]" } else { "py-1.5" };
     let row_class = format!(
-        "grid grid-cols-[170px_minmax(0,1fr)] max-sm:grid-cols-1 max-sm:gap-y-0.5 items-baseline gap-x-2.5 px-2.5 {row_pad} border-b border-divider/70 last:border-b-0 text-[12px]"
+        "grid grid-cols-[224px_minmax(0,1fr)] max-sm:grid-cols-1 max-sm:gap-y-0.5 items-baseline gap-x-2.5 px-2.5 {row_pad} border-b border-divider/70 last:border-b-0 text-[12px]"
     );
 
     let value_view = match row.value {
@@ -86,15 +129,21 @@ fn render_param_row(
         InvocationParamValue::Chip(label) => {
             view! { <span class=CHIP_CLASS>{label}</span> }.into_any()
         }
-        InvocationParamValue::Chips(items) => view! {
-            <>
-                {items
-                    .into_iter()
-                    .map(|item| view! { <span class=CHIP_CLASS>{item}</span> })
-                    .collect_view()}
-            </>
+        InvocationParamValue::Chips(items) => {
+            if let Some(empty_label) = empty_chips_placeholder(&items) {
+                view! { <span class="font-mono text-text-muted">{empty_label}</span> }.into_any()
+            } else {
+                view! {
+                    <>
+                        {items
+                            .into_iter()
+                            .map(|item| view! { <span class=CHIP_CLASS>{item}</span> })
+                            .collect_view()}
+                    </>
+                }
+                .into_any()
+            }
         }
-        .into_any(),
         InvocationParamValue::Bool(flag) => {
             let cls = if flag {
                 "text-done"
@@ -126,7 +175,7 @@ fn render_param_row(
 
     view! {
         <div class=row_class>
-            <span class="font-mono text-[11.5px] text-text-muted truncate">{row.key}</span>
+            <span class="font-mono text-[11.5px] text-text-muted min-w-0 [overflow-wrap:anywhere]">{row.key}</span>
             <span class=val_class>
                 {value_view}
                 {row.note.map(|note| view! {
@@ -147,7 +196,6 @@ fn InvocationPromptWell(prompt: String) -> impl IntoView {
                 <span class="font-mono text-[11.2px] text-text-muted">"prompt"</span>
                 <button
                     type="button"
-                    aria-label="Copy task prompt"
                     class=COPY_BTN_CLASS
                     on:click=move |_| trigger_copy_with_feedback(copied, copy_text.get_value())
                 >
@@ -191,10 +239,10 @@ fn InvocationRawJsonWell(pretty_json: String) -> impl IntoView {
 #[component]
 fn InvocationBody(
     model: InvocationViewModel,
-    mode: RwSignal<InvocationMode>,
-    defaults_open: RwSignal<bool>,
+    expanded: RwSignal<HashSet<ExpandKey>>,
     on_open_task: Callback<i64>,
 ) -> impl IntoView {
+    let subagent_id = model.subagent_id;
     let has_raw_json = model.raw_json_pretty.is_some();
     let raw_json = model.raw_json_pretty.clone();
     let params = model.params;
@@ -202,10 +250,16 @@ fn InvocationBody(
     let prompt = model.prompt;
     let defaults_count = defaults.len();
 
+    let is_raw = Memo::new(move |_| {
+        has_raw_json && expanded.with(|set| is_invocation_raw_json(set, subagent_id))
+    });
+    let defaults_open =
+        Memo::new(move |_| expanded.with(|set| is_invocation_defaults_open(set, subagent_id)));
+
     view! {
         <div class="border-t border-border p-[5px] flex flex-col gap-[5px]">
             {move || {
-                if has_raw_json && mode.get() == InvocationMode::RawJson {
+                if is_raw.get() {
                     let pretty = raw_json.clone().unwrap_or_default();
                     view! { <InvocationRawJsonWell pretty_json=pretty /> }.into_any()
                 } else {
@@ -230,8 +284,10 @@ fn InvocationBody(
                                         <button
                                             type="button"
                                             aria-expanded=move || if defaults_open.get() { "true" } else { "false" }
-                                            class="inline-flex items-center gap-1.5 text-[11.2px] text-text-faint hover:text-text-muted hover:bg-hover px-1 py-0.5 max-md:min-h-11 [@media(pointer:coarse)]:min-h-11 rounded-[5px] cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
-                                            on:click=move |_| defaults_open.update(|open| *open = !*open)
+                                            class="inline-flex items-center gap-1.5 text-[11.2px] text-text-muted hover:text-text-strong hover:bg-hover px-1 py-0.5 max-md:min-h-11 [@media(pointer:coarse)]:min-h-11 rounded-[5px] cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                                            on:click=move |_| {
+                                                expanded.update(|set| toggle_invocation_defaults(set, subagent_id));
+                                            }
                                         >
                                             <span class=move || {
                                                 if defaults_open.get() {
@@ -267,13 +323,14 @@ fn InvocationBody(
 
 #[component]
 fn InvocationHeaderControls(
-    inv_open: RwSignal<bool>,
-    mode: RwSignal<InvocationMode>,
+    subagent_id: i64,
+    expanded: RwSignal<HashSet<ExpandKey>>,
     copied_json: RwSignal<bool>,
     copy_store: StoredValue<String>,
 ) -> impl IntoView {
+    let is_raw = Memo::new(move |_| expanded.with(|set| is_invocation_raw_json(set, subagent_id)));
     view! {
-        <div class="inline-flex items-center gap-1.5 flex-none">
+        <div class="inline-flex items-center gap-1.5 flex-wrap flex-none max-w-full">
             <div
                 class="inline-flex items-center gap-0.5 p-0.5 rounded-[7px] bg-well shadow-[inset_0_0_0_1px_var(--border)]"
                 role="group"
@@ -281,22 +338,20 @@ fn InvocationHeaderControls(
             >
                 <button
                     type="button"
-                    aria-pressed=move || if mode.get() == InvocationMode::Parameters { "true" } else { "false" }
+                    aria-pressed=move || if is_raw.get() { "false" } else { "true" }
                     class=SEG_BTN_CLASS
                     on:click=move |_| {
-                        mode.set(InvocationMode::Parameters);
-                        inv_open.set(true);
+                        expanded.update(|set| set_invocation_raw_json(set, subagent_id, false));
                     }
                 >
                     "Parameters"
                 </button>
                 <button
                     type="button"
-                    aria-pressed=move || if mode.get() == InvocationMode::RawJson { "true" } else { "false" }
+                    aria-pressed=move || if is_raw.get() { "true" } else { "false" }
                     class=SEG_BTN_CLASS
                     on:click=move |_| {
-                        mode.set(InvocationMode::RawJson);
-                        inv_open.set(true);
+                        expanded.update(|set| set_invocation_raw_json(set, subagent_id, true));
                     }
                 >
                     "Raw JSON"
@@ -304,8 +359,6 @@ fn InvocationHeaderControls(
             </div>
             <button
                 type="button"
-                aria-label="Copy exact invocation JSON"
-                title="Copy exact invocation JSON"
                 class=COPY_BTN_CLASS
                 on:click=move |_| trigger_copy_with_feedback(copied_json, copy_store.get_value())
             >
@@ -327,11 +380,9 @@ fn InvocationHeaderControls(
 #[component]
 pub(super) fn DrawerInvocationSection(
     detail: RwSignal<Option<ManagerSubagentDetailResponse>>,
+    expanded: RwSignal<HashSet<ExpandKey>>,
     on_open_task: Callback<i64>,
 ) -> impl IntoView {
-    let inv_open = RwSignal::new(true);
-    let mode = RwSignal::new(InvocationMode::Parameters);
-    let defaults_open = RwSignal::new(false);
     let copied_json = RwSignal::new(false);
 
     let view_model =
@@ -340,13 +391,7 @@ pub(super) fn DrawerInvocationSection(
     let reset_on_subagent_switch = Effect::new(move |prev_id: Option<Option<i64>>| {
         let current_id = view_model.with(|item| item.as_ref().map(|vm| vm.subagent_id));
         if prev_id.flatten() != current_id {
-            defaults_open.set(false);
             copied_json.set(false);
-            if view_model
-                .with_untracked(|item| item.as_ref().is_some_and(|vm| vm.raw_json_pretty.is_none()))
-            {
-                mode.set(InvocationMode::Parameters);
-            }
         }
         current_id
     });
@@ -355,23 +400,29 @@ pub(super) fn DrawerInvocationSection(
     view! {
         {move || {
             view_model.get().map(|model| {
+                let subagent_id = model.subagent_id;
                 let source_tool = model.source_tool_label;
                 let glance = model.glance_chips.clone();
                 let copy_json_payload = model.raw_json_pretty.clone();
                 let has_raw_json = copy_json_payload.is_some();
                 let copy_store = StoredValue::new(copy_json_payload.unwrap_or_default());
+                let inv_open =
+                    Memo::new(move |_| expanded.with(|set| is_invocation_open(set, subagent_id)));
 
                 view! {
                     <section
                         class="rounded-[11px] bg-surface/70 shadow-[inset_0_0_0_1px_var(--border-strong)] overflow-hidden min-w-0 flex-none"
                         aria-label="Exact invocation parameters"
                     >
-                        <div class="min-h-9 px-2.5 py-1.5 flex items-center gap-2 flex-wrap min-w-0">
+                        <div class="min-h-9 px-2.5 py-1.5 flex items-center justify-between gap-x-2 gap-y-1.5 flex-wrap min-w-0">
                             <button
                                 type="button"
                                 aria-expanded=move || if inv_open.get() { "true" } else { "false" }
-                                class="flex items-center gap-1.5 min-w-0 flex-1 text-left py-0.5 max-md:min-h-11 [@media(pointer:coarse)]:min-h-11 rounded-[6px] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
-                                on:click=move |_| inv_open.update(|open| *open = !*open)
+                                class="flex items-center flex-wrap gap-1.5 min-w-fit max-w-full flex-auto text-left py-0.5 max-md:min-h-11 [@media(pointer:coarse)]:min-h-11 rounded-[6px] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                                on:click=move |_| {
+                                    let next = !inv_open.get_untracked();
+                                    expanded.update(|set| set_invocation_open(set, subagent_id, next));
+                                }
                             >
                                 <span class=move || {
                                     if inv_open.get() {
@@ -395,8 +446,8 @@ pub(super) fn DrawerInvocationSection(
 
                             {has_raw_json.then(|| view! {
                                 <InvocationHeaderControls
-                                    inv_open=inv_open
-                                    mode=mode
+                                    subagent_id=subagent_id
+                                    expanded=expanded
                                     copied_json=copied_json
                                     copy_store=copy_store
                                 />
@@ -406,8 +457,7 @@ pub(super) fn DrawerInvocationSection(
                         <Show when=move || inv_open.get()>
                             <InvocationBody
                                 model=model.clone()
-                                mode=mode
-                                defaults_open=defaults_open
+                                expanded=expanded
                                 on_open_task=on_open_task
                             />
                         </Show>

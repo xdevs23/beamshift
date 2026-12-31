@@ -198,7 +198,8 @@ pub(super) async fn handle_subagent_spawn(
     arguments: Option<Value>,
 ) -> Result<CallToolResult, ToolCallError> {
     let raw_arguments_json =
-        extract_allowlisted_json_object(arguments.as_ref(), SUBAGENT_SPAWN_ALLOWED_KEYS);
+        extract_allowlisted_json_object(arguments.as_ref(), SUBAGENT_SPAWN_ALLOWED_KEYS)
+            .map_err(ToolCallError::SerializeInvocationArgs)?;
     let workspace_subdir_explicit = has_json_key(arguments.as_ref(), "workspace_subdir");
     let allow_nested_subagents_explicit =
         has_json_key(arguments.as_ref(), "allow_nested_subagents");
@@ -251,13 +252,13 @@ pub(super) async fn handle_subagent_spawn(
         skip_default_skills: false,
         extra_context_items: Vec::new(),
         review_link: None,
-        invocation_capture: SubagentInvocationCapture {
-            source_tool: Some(SubagentInvocationSource::SubagentSpawn),
-            raw_arguments_json: Some(raw_arguments_json),
+        invocation_capture: Some(SubagentInvocationCapture {
+            source_tool: SubagentInvocationSource::SubagentSpawn,
+            raw_arguments_json,
             workspace_subdir_explicit,
             allow_nested_subagents_explicit,
             code_review: None,
-        },
+        }),
     };
     let run = ctx
         .subagents

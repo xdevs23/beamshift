@@ -5,6 +5,7 @@ use beamshift_core::board_draft::{DraftStatus, DraftTarget};
 use beamshift_core::ledger::{InjectedContextItem, InjectedItemKind};
 use beamshift_core::mcp_auth::{McpPrincipal, McpSubject};
 use beamshift_core::project::ProjectId;
+use beamshift_core::subagent_invocation::CodeReviewTaskSource;
 use beamshift_core::task_claim::TaskClaim;
 use beamshift_skills::{
     ModelGuidanceEntry, ReviewLensEntry, SkillEntry, SkillResolutionRequest, SkillRole, SkillTier,
@@ -24,7 +25,7 @@ pub(crate) fn select_claimed_or_scoped_task<'a>(
     claims: &[TaskClaim],
     principal: &McpPrincipal,
     parent_subject: Option<&McpSubject>,
-) -> Option<&'a Task> {
+) -> Option<(&'a Task, CodeReviewTaskSource)> {
     let tasks_by_id = index_task_scopes(&board.tasks, &principal.project_id);
     let subjects = [Some(&principal.sub), parent_subject];
     for subject in subjects.into_iter().flatten() {
@@ -46,20 +47,24 @@ pub(crate) fn select_claimed_or_scoped_task<'a>(
                     .map(|task| ((c.claimed_at, c.task_id), task))
             })
             .max_by_key(|(key, _)| *key)
-            .map(|(_, task)| task);
+            .map(|(_, task)| (task, CodeReviewTaskSource::ActiveClaim));
         if claimed.is_some() {
             return claimed;
         }
     }
     principal.scoped_task_id.and_then(|scoped_id| {
-        board.tasks.iter().find(|t| {
-            t.id == scoped_id
-                && is_task_authorized_in_snapshot(
-                    TaskScopeInfo::from_task(t, &principal.project_id),
-                    principal,
-                    &tasks_by_id,
-                )
-        })
+        board
+            .tasks
+            .iter()
+            .find(|t| {
+                t.id == scoped_id
+                    && is_task_authorized_in_snapshot(
+                        TaskScopeInfo::from_task(t, &principal.project_id),
+                        principal,
+                        &tasks_by_id,
+                    )
+            })
+            .map(|task| (task, CodeReviewTaskSource::ParentScopedTask))
     })
 }
 

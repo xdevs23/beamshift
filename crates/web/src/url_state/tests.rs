@@ -830,3 +830,32 @@ fn code_review_expand_keys_and_activity_concern_round_trip_in_url() {
     );
     assert_eq!(legacy.to_url(), "/p/beamshift/chat/58?exp=RO:19");
 }
+
+#[test]
+fn subagent_invocation_expand_keys_round_trip_in_url() {
+    let mut state = UrlState::parse_url("/p/beamshift/chat/58");
+    state.overlays.subagent_id = Some(91);
+    let keys = HashSet::from([
+        ExpandKey::InvocationClosed(91),
+        ExpandKey::InvocationRawJson(91),
+        ExpandKey::InvocationDefaults(91),
+    ]);
+    state.overlays.subagent_expanded_keys = normalize_expanded_keys(&keys);
+
+    let encoded = state.to_url();
+    assert_eq!(
+        encoded,
+        "/p/beamshift/chat/58?sexp=IC:91,ID:91,IJ:91&subagent=91"
+    );
+
+    let reparsed = UrlState::parse_url(&encoded);
+    assert_eq!(reparsed, state);
+    assert_eq!(
+        reparsed.overlays.subagent_expanded_keys,
+        vec![
+            ExpandKey::InvocationClosed(91),
+            ExpandKey::InvocationDefaults(91),
+            ExpandKey::InvocationRawJson(91),
+        ]
+    );
+}

@@ -47,6 +47,7 @@ pub(crate) struct ResolvedRoleChain {
     pub(crate) candidates: Vec<ResolvedRoleTarget>,
     pub(crate) skipped: Vec<RoleSkipReason>,
     pub(crate) primary_from_conversation: bool,
+    pub(crate) primary_effort_adjusted: bool,
 }
 
 pub(crate) struct RoleResolutionContext<'a> {
@@ -59,16 +60,7 @@ pub(crate) struct RoleResolutionContext<'a> {
 
 #[must_use]
 pub(crate) const fn role_to_wire(role: ModelRole) -> ModelRoleWire {
-    match role {
-        ModelRole::SessionOrchestrator => ModelRoleWire::SessionOrchestrator,
-        ModelRole::Implementer => ModelRoleWire::Implementer,
-        ModelRole::CodeReviewer => ModelRoleWire::CodeReviewer,
-        ModelRole::Security => ModelRoleWire::Security,
-        ModelRole::Designer => ModelRoleWire::Designer,
-        ModelRole::Copywriter => ModelRoleWire::Copywriter,
-        ModelRole::QuickMechanical => ModelRoleWire::QuickMechanical,
-        ModelRole::TitleGeneration => ModelRoleWire::TitleGeneration,
-    }
+    role.as_wire()
 }
 
 #[must_use]
@@ -239,7 +231,7 @@ pub(crate) fn resolve_role_chain(
             } => resolve_concrete_target(role, ctx, harness, model_id, *reasoning_effort),
         };
         match resolved {
-            Ok(target) => {
+            Ok((target, effort_adjusted)) => {
                 let canonical = ctx.aliases.resolve_canonical_slug(
                     ctx.harnesses,
                     &target.harness,
@@ -254,6 +246,7 @@ pub(crate) fn resolve_role_chain(
                     if out.candidates.is_empty() {
                         out.primary_from_conversation =
                             matches!(entry, RoleModelEntry::SameAsConversation);
+                        out.primary_effort_adjusted = effort_adjusted;
                     }
                     out.candidates.push(target);
                 }
@@ -298,7 +291,7 @@ fn resolve_concrete_target(
     harness: &HarnessId,
     model_id: &str,
     desired_effort: ReasoningEffort,
-) -> Result<ResolvedRoleTarget, RoleSkipReason> {
+) -> Result<(ResolvedRoleTarget, bool), RoleSkipReason> {
     if !ctx.harnesses.is_registered(harness) {
         return Err(RoleSkipReason::UnknownHarness {
             harness: harness.clone(),
@@ -323,11 +316,15 @@ fn resolve_concrete_target(
         .iter()
         .find(|model| model.harness == *harness && model.id == model_id)
     {
-        return Ok(ResolvedRoleTarget {
-            harness: exact.harness.clone(),
-            model_id: exact.id.clone(),
-            reasoning_effort: resolve_effort_for_model(role, exact, desired_effort),
-        });
+        let (reasoning_effort, adjusted) = resolve_effort_for_model(role, exact, desired_effort);
+        return Ok((
+            ResolvedRoleTarget {
+                harness: exact.harness.clone(),
+                model_id: exact.id.clone(),
+                reasoning_effort,
+            },
+            adjusted,
+        ));
     }
 
     let canonical_slug = ctx
@@ -342,21 +339,29 @@ fn resolve_concrete_target(
                     == canonical_slug
         })
     {
-        return Ok(ResolvedRoleTarget {
-            harness: canonical_match.harness.clone(),
-            model_id: canonical_match.id.clone(),
-            reasoning_effort: resolve_effort_for_model(role, canonical_match, desired_effort),
-        });
+        let (reasoning_effort, adjusted) =
+            resolve_effort_for_model(role, canonical_match, desired_effort);
+        return Ok((
+            ResolvedRoleTarget {
+                harness: canonical_match.harness.clone(),
+                model_id: canonical_match.id.clone(),
+                reasoning_effort,
+            },
+            adjusted,
+        ));
     }
 
     if !ctx.curation.enforce_allowlist
         && let Some(normalized_slug) = normalize_custom_model_slug(model_id)
     {
-        return Ok(ResolvedRoleTarget {
-            harness: harness.clone(),
-            model_id: normalized_slug.to_owned(),
-            reasoning_effort: desired_effort,
-        });
+        return Ok((
+            ResolvedRoleTarget {
+                harness: harness.clone(),
+                model_id: normalized_slug.to_owned(),
+                reasoning_effort: desired_effort,
+            },
+            false,
+        ));
     }
 
     Err(RoleSkipReason::ModelNotAllowed {
@@ -369,19 +374,18 @@ fn resolve_effort_for_model(
     role: ModelRole,
     model: &CatalogModel,
     desired: ReasoningEffort,
-) -> ReasoningEffort {
+) -> (ReasoningEffort, bool) {
     if model.supported_efforts.is_empty() || model.supported_efforts.contains(&desired) {
-        return desired;
+        return (desired, false);
     }
-    if role.prefers_lowest_effort() {
-        return model
+    let resolved = if role.prefers_lowest_effort() {
+        model
             .supported_efforts
             .iter()
             .copied()
             .min_by_key(|effort| effort_to_wire(*effort).rank())
-            .unwrap_or(model.default_effort);
-    }
-    if model.supported_efforts.contains(&model.default_effort) {
+            .unwrap_or(model.default_effort)
+    } else if model.supported_efforts.contains(&model.default_effort) {
         model.default_effort
     } else {
         model
@@ -389,7 +393,8 @@ fn resolve_effort_for_model(
             .first()
             .copied()
             .unwrap_or(model.default_effort)
-    }
+    };
+    (resolved, resolved != desired)
 }
 
 pub(crate) async fn execute_role_chain<T, E, Fut, F, C>(

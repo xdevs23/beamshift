@@ -198,7 +198,8 @@ pub(super) async fn handle_code_review(
     require_permission(principal, McpPermission::SubagentsManage)?;
     require_permission(principal, McpPermission::GitRead)?;
     let raw_arguments_json =
-        extract_allowlisted_json_object(arguments.as_ref(), CODE_REVIEW_ALLOWED_KEYS);
+        extract_allowlisted_json_object(arguments.as_ref(), CODE_REVIEW_ALLOWED_KEYS)
+            .map_err(ToolCallError::SerializeInvocationArgs)?;
     let workspace_subdir_explicit = has_json_key(arguments.as_ref(), "workspace_subdir");
     let args: CodeReviewArgs = parse_args(arguments)?;
     let lenses: Option<BTreeSet<String>> = args.lenses.map(|items| {

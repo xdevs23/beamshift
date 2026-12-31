@@ -125,7 +125,8 @@ pub use schedules::{
     ScheduleTriggerWire, UpdateScheduleRequest,
 };
 pub use subagent_invocation::{
-    ManagerSubagentCodeReviewInvocationDto, ManagerSubagentInvocationDto, ParameterOriginWire,
+    CodeReviewTaskSourceWire, ManagerSubagentCodeReviewInvocationDto, ManagerSubagentInvocationDto,
+    ParameterOriginWire, ParameterProvenanceWire, SubagentEffortSourceWire,
     SubagentInvocationSourceWire, SubagentModelSourceWire,
 };
 pub use supervision::{

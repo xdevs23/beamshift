@@ -600,8 +600,8 @@ fn explicit_code_review_card_intent_survives_running_to_clean_transition() {
 fn sample_spawn_invocation_dto()
 -> Result<beamshift_contracts::ManagerSubagentInvocationDto, InvalidHarnessId> {
     use beamshift_contracts::{
-        ManagerSubagentInvocationDto, ParameterOriginWire, SubagentInvocationSourceWire,
-        SubagentModelSourceWire,
+        ManagerSubagentInvocationDto, ParameterOriginWire, ParameterProvenanceWire,
+        SubagentEffortSourceWire, SubagentInvocationSourceWire, SubagentModelSourceWire,
     };
 
     Ok(ManagerSubagentInvocationDto {
@@ -612,9 +612,11 @@ fn sample_spawn_invocation_dto()
         harness: HarnessId::parse("cc")?,
         requested_model: Some(String::from("claude-opus-4-6")),
         resolved_model: String::from("claude-opus-4-6"),
+        initial_resolved_model: None,
         model_source: SubagentModelSourceWire::ExplicitOverride,
         reasoning_effort: ReasoningEffortLevel::High,
-        reasoning_effort_origin: ParameterOriginWire::Defaulted,
+        reasoning_effort_source: SubagentEffortSourceWire::ModelDefault,
+        requested_reasoning_effort: None,
         skill_role: String::from("designer"),
         skill_role_origin: ParameterOriginWire::Explicit,
         actions: vec![String::from("design_ui")],
@@ -623,10 +625,11 @@ fn sample_spawn_invocation_dto()
         workspace_subdir_origin: ParameterOriginWire::Defaulted,
         read_only: false,
         allow_nested_subagents: false,
-        allow_nested_subagents_origin: ParameterOriginWire::Explicit,
+        allow_nested_subagents_provenance: ParameterProvenanceWire::Explicit,
         scoped_task_id: Some(373),
+        scoped_task_id_origin: ParameterOriginWire::Explicit,
         allowed_permissions: Some(vec![String::from("board:tasks:read")]),
-        allowed_permissions_origin: ParameterOriginWire::Explicit,
+        allowed_permissions_provenance: ParameterProvenanceWire::Explicit,
         allowed_tracks: None,
         allowed_target_statuses: None,
         allowed_subtask_target_statuses: None,
@@ -637,8 +640,9 @@ fn sample_spawn_invocation_dto()
 fn sample_review_invocation_dto()
 -> Result<beamshift_contracts::ManagerSubagentInvocationDto, InvalidHarnessId> {
     use beamshift_contracts::{
-        ManagerSubagentCodeReviewInvocationDto, ManagerSubagentInvocationDto, ModelRoleWire,
-        ParameterOriginWire, SubagentInvocationSourceWire, SubagentModelSourceWire,
+        CodeReviewTaskSourceWire, ManagerSubagentCodeReviewInvocationDto,
+        ManagerSubagentInvocationDto, ModelRoleWire, ParameterOriginWire, ParameterProvenanceWire,
+        SubagentEffortSourceWire, SubagentInvocationSourceWire, SubagentModelSourceWire,
     };
 
     Ok(ManagerSubagentInvocationDto {
@@ -649,11 +653,13 @@ fn sample_review_invocation_dto()
         harness: HarnessId::parse("cc")?,
         requested_model: None,
         resolved_model: String::from("claude-opus-4-6"),
+        initial_resolved_model: None,
         model_source: SubagentModelSourceWire::RoleDefault {
             role: ModelRoleWire::CodeReviewer,
         },
         reasoning_effort: ReasoningEffortLevel::High,
-        reasoning_effort_origin: ParameterOriginWire::Defaulted,
+        reasoning_effort_source: SubagentEffortSourceWire::RoleDefault,
+        requested_reasoning_effort: None,
         skill_role: String::from("reviewer"),
         skill_role_origin: ParameterOriginWire::Defaulted,
         actions: vec![String::from("writing_rust")],
@@ -662,13 +668,14 @@ fn sample_review_invocation_dto()
         workspace_subdir_origin: ParameterOriginWire::Explicit,
         read_only: true,
         allow_nested_subagents: false,
-        allow_nested_subagents_origin: ParameterOriginWire::Defaulted,
+        allow_nested_subagents_provenance: ParameterProvenanceWire::EnforcedReadOnly,
         scoped_task_id: None,
+        scoped_task_id_origin: ParameterOriginWire::Defaulted,
         allowed_permissions: Some(vec![
             String::from("git:read"),
             String::from("subagent:submit_result"),
         ]),
-        allowed_permissions_origin: ParameterOriginWire::Defaulted,
+        allowed_permissions_provenance: ParameterProvenanceWire::EnforcedReadOnly,
         allowed_tracks: None,
         allowed_target_statuses: None,
         allowed_subtask_target_statuses: None,
@@ -677,7 +684,7 @@ fn sample_review_invocation_dto()
             lens_title: String::from("Correctness, Completeness & Performance"),
             base_ref: Some(String::from("main")),
             task_id: Some(356),
-            task_id_origin: ParameterOriginWire::Explicit,
+            task_id_source: Some(CodeReviewTaskSourceWire::Explicit),
             requested_lenses: None,
             author_model: Some(String::from("gemini-4-neon")),
             author_model_origin: ParameterOriginWire::Defaulted,
@@ -730,12 +737,9 @@ fn invocation_view_model_handles_spawn_code_review_and_legacy_fallback()
             .iter()
             .any(|row| row.key == "workspace_subdir")
     );
-    assert!(
-        spawn_vm
-            .defaults
-            .iter()
-            .any(|row| row.key == "reasoning_effort")
-    );
+    assert!(spawn_vm.defaults.iter().any(|row| {
+        row.key == "reasoning_effort" && row.note.as_deref() == Some("model default")
+    }));
 
     let mut review_detail = sample_detail(sub);
     review_detail.invocation = Some(sample_review_invocation_dto()?);
@@ -749,6 +753,15 @@ fn invocation_view_model_handles_spawn_code_review_and_legacy_fallback()
     );
     assert!(review_vm.params.iter().any(|row| {
         row.key == "model" && row.note.as_deref() == Some("via Code Reviewer role default")
+    }));
+    assert!(
+        !review_vm
+            .params
+            .iter()
+            .any(|row| row.key == "reasoning_effort")
+    );
+    assert!(review_vm.defaults.iter().any(|row| {
+        row.key == "reasoning_effort" && row.note.as_deref() == Some("role default")
     }));
     assert!(
         review_vm.params.iter().any(|row| {
@@ -785,4 +798,137 @@ fn invocation_view_model_handles_spawn_code_review_and_legacy_fallback()
             .any(|t| t.kind == JsonTokenKind::Null && t.text == "null")
     );
     Ok(())
+}
+
+#[test]
+fn invocation_view_model_shows_fallback_read_only_overrides_inferred_actions_and_empty_lists()
+-> Result<(), Box<dyn std::error::Error>> {
+    use beamshift_contracts::{
+        CodeReviewTaskSourceWire, ParameterOriginWire, ParameterProvenanceWire,
+        SubagentEffortSourceWire,
+    };
+
+    use super::invocation_model::{
+        InvocationParamValue, build_invocation_view_model, empty_chips_placeholder,
+    };
+
+    let sub = sample_subagent(
+        501,
+        ManagerSubagentStatus::Completed,
+        None,
+        Some("Done"),
+        None,
+    )?;
+
+    let mut inv = sample_spawn_invocation_dto()?;
+    inv.resolved_model = String::from("claude-sonnet-4-6");
+    inv.initial_resolved_model = Some(String::from("claude-opus-4-6"));
+    inv.reasoning_effort = ReasoningEffortLevel::Medium;
+    inv.reasoning_effort_source = SubagentEffortSourceWire::AdjustedForModel;
+    inv.requested_reasoning_effort = Some(ReasoningEffortLevel::XHigh);
+    inv.read_only = true;
+    inv.allow_nested_subagents = false;
+    inv.allow_nested_subagents_provenance = ParameterProvenanceWire::OverriddenReadOnly;
+    inv.allowed_permissions = Some(Vec::new());
+    inv.allowed_permissions_provenance = ParameterProvenanceWire::OverriddenReadOnly;
+    inv.scoped_task_id = Some(42);
+    inv.scoped_task_id_origin = ParameterOriginWire::Defaulted;
+    inv.explicit_actions = vec![String::from("writing_rust")];
+    inv.actions = vec![
+        String::from("security_and_privacy"),
+        String::from("writing_rust"),
+    ];
+
+    let mut detail = sample_detail(sub.clone());
+    detail.invocation = Some(inv);
+    let vm = build_invocation_view_model(&detail);
+
+    assert!(vm.params.iter().any(|row| {
+        row.key == "model"
+            && row.value == InvocationParamValue::Text(String::from("claude-sonnet-4-6"))
+            && row.note.as_deref() == Some("explicit override, fell back from claude-opus-4-6")
+    }));
+    assert!(vm.params.iter().any(|row| {
+        row.key == "reasoning_effort"
+            && row.value == InvocationParamValue::Chip(String::from("medium"))
+            && row.note.as_deref() == Some("adjusted for model, requested xhigh")
+    }));
+    assert!(vm.params.iter().any(|row| {
+        row.key == "allow_nested_subagents"
+            && row.value == InvocationParamValue::Bool(false)
+            && row.note.as_deref() == Some("enforced read-only, requested true")
+    }));
+    assert!(vm.params.iter().any(|row| {
+        row.key == "allowed_permissions"
+            && row.value == InvocationParamValue::Chips(Vec::new())
+            && row.note.as_deref() == Some("filtered for read-only")
+    }));
+    assert_eq!(empty_chips_placeholder(&[]), Some("[]"));
+    assert_eq!(empty_chips_placeholder(&[String::from("git:read")]), None);
+
+    assert!(vm.defaults.iter().any(|row| {
+        row.key == "scoped_task_id"
+            && row.value == InvocationParamValue::TaskLink(42)
+            && row.note.as_deref() == Some("inherited from parent")
+    }));
+    assert!(vm.params.iter().any(|row| {
+        row.key == "actions"
+            && row.value == InvocationParamValue::Chips(vec![String::from("writing_rust")])
+    }));
+    assert!(vm.defaults.iter().any(|row| {
+        row.key == "actions"
+            && row.value == InvocationParamValue::Chips(vec![String::from("security_and_privacy")])
+            && row.note.as_deref() == Some("inferred from role")
+    }));
+
+    let mut review_inv = sample_review_invocation_dto()?;
+    review_inv.reasoning_effort_source = SubagentEffortSourceWire::InheritedFromParent;
+    if let Some(ref mut cr) = review_inv.code_review {
+        cr.task_id_source = Some(CodeReviewTaskSourceWire::ParentScopedTask);
+    }
+    let mut review_detail = sample_detail(sub);
+    review_detail.invocation = Some(review_inv);
+    let review_vm = build_invocation_view_model(&review_detail);
+    assert!(review_vm.defaults.iter().any(|row| {
+        row.key == "task_id"
+            && row.value == InvocationParamValue::TaskLink(356)
+            && row.note.as_deref() == Some("from parent scoped task")
+    }));
+    assert!(review_vm.defaults.iter().any(|row| {
+        row.key == "reasoning_effort" && row.note.as_deref() == Some("inherited from parent")
+    }));
+    Ok(())
+}
+
+#[test]
+fn invocation_url_state_helpers_toggle_open_raw_json_and_defaults() {
+    use std::collections::HashSet;
+
+    use crate::manager::tool_view::ExpandKey;
+
+    use super::invocation_section::{
+        is_invocation_defaults_open, is_invocation_open, is_invocation_raw_json,
+        set_invocation_open, set_invocation_raw_json, toggle_invocation_defaults,
+    };
+
+    let mut expanded = HashSet::<ExpandKey>::new();
+    assert!(is_invocation_open(&expanded, 501));
+    assert!(!is_invocation_raw_json(&expanded, 501));
+    assert!(!is_invocation_defaults_open(&expanded, 501));
+
+    set_invocation_open(&mut expanded, 501, false);
+    assert!(!is_invocation_open(&expanded, 501));
+    assert!(expanded.contains(&ExpandKey::InvocationClosed(501)));
+
+    set_invocation_raw_json(&mut expanded, 501, true);
+    assert!(is_invocation_open(&expanded, 501));
+    assert!(is_invocation_raw_json(&expanded, 501));
+    assert!(expanded.contains(&ExpandKey::InvocationRawJson(501)));
+    assert!(!expanded.contains(&ExpandKey::InvocationClosed(501)));
+
+    toggle_invocation_defaults(&mut expanded, 501);
+    assert!(is_invocation_defaults_open(&expanded, 501));
+    assert!(expanded.contains(&ExpandKey::InvocationDefaults(501)));
+    toggle_invocation_defaults(&mut expanded, 501);
+    assert!(!is_invocation_defaults_open(&expanded, 501));
 }

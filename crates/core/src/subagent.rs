@@ -15,7 +15,9 @@ use crate::ledger::{BlockId, ConversationId, NewBlock, ReasoningEffort, StreamId
 use crate::manager_session::{TurnId, TurnReplayCursor};
 use crate::mcp_auth::McpPermission;
 use crate::project::ProjectId;
-use crate::subagent_invocation::{SubagentInvocation, SubagentInvocationValidationError};
+use crate::subagent_invocation::{
+    SubagentInvocation, SubagentInvocationSource, SubagentInvocationValidationError,
+};
 
 pub const MAX_SUBAGENT_DEPTH: u32 = 2;
 
@@ -291,6 +293,14 @@ impl NewSubagentRun {
             .map(SubagentInvocation::validate)
             .transpose()
             .map_err(SubagentValidationError::InvalidInvocation)?;
+        if let Some(inv) = &invocation
+            && inv.source_tool == SubagentInvocationSource::CodeReview
+            && review_link.is_none()
+        {
+            return Err(SubagentValidationError::InvalidInvocation(
+                SubagentInvocationValidationError::MissingCodeReviewMetadata,
+            ));
+        }
         Ok(ValidatedNewSubagentRun {
             parent_conversation_id: self.parent_conversation_id,
             parent_subagent_id: self.parent_subagent_id,

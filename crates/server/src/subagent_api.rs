@@ -13,13 +13,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use beamshift_contracts::{
-    ApiErrorResponse, CodeReviewSkippedLensDto, CodeReviewVerdictDto, CodeReviewVerdictKind,
-    ManagerBlockDto, ManagerBlockPayloadDto, ManagerRole, ManagerStreamKind,
+    ApiErrorResponse, CodeReviewSkippedLensDto, CodeReviewTaskSourceWire, CodeReviewVerdictDto,
+    CodeReviewVerdictKind, ManagerBlockDto, ManagerBlockPayloadDto, ManagerRole, ManagerStreamKind,
     ManagerStreamingTailDto, ManagerSubagentCodeReviewInvocationDto, ManagerSubagentDetailResponse,
     ManagerSubagentDto, ManagerSubagentInvocationDto, ManagerSubagentListResponse,
-    ManagerSubagentReviewDto, ParameterOriginWire, StopCodeReviewGroupResponse,
-    StopManagerSubagentResponse, SubagentInvocationSourceWire, SubagentModelSourceWire,
-    first_non_empty_line, progressive_tool_label,
+    ManagerSubagentReviewDto, ParameterOriginWire, ParameterProvenanceWire,
+    StopCodeReviewGroupResponse, StopManagerSubagentResponse, SubagentEffortSourceWire,
+    SubagentInvocationSourceWire, SubagentModelSourceWire, first_non_empty_line,
+    progressive_tool_label,
 };
 use beamshift_core::access::Permission;
 use beamshift_core::code_review::{
@@ -29,8 +30,8 @@ use beamshift_core::ledger::{ConversationId, ConversationKind, LedgerStore};
 use beamshift_core::project::ProjectId;
 use beamshift_core::subagent::{SubagentId, SubagentRun, SubagentStatus, SubagentStore};
 use beamshift_core::subagent_invocation::{
-    ParameterOrigin, SubagentCodeReviewInvocation, SubagentInvocation, SubagentInvocationSource,
-    SubagentModelSource,
+    CodeReviewTaskSource, ParameterOrigin, ParameterProvenance, SubagentCodeReviewInvocation,
+    SubagentEffortSource, SubagentInvocation, SubagentInvocationSource, SubagentModelSource,
 };
 use beamshift_store::{SqliteStore, StoreError};
 use tracing::error;
@@ -631,6 +632,33 @@ const fn origin_to_wire(origin: ParameterOrigin) -> ParameterOriginWire {
     }
 }
 
+const fn provenance_to_wire(provenance: ParameterProvenance) -> ParameterProvenanceWire {
+    match provenance {
+        ParameterProvenance::Explicit => ParameterProvenanceWire::Explicit,
+        ParameterProvenance::Defaulted => ParameterProvenanceWire::Defaulted,
+        ParameterProvenance::EnforcedReadOnly => ParameterProvenanceWire::EnforcedReadOnly,
+        ParameterProvenance::OverriddenReadOnly => ParameterProvenanceWire::OverriddenReadOnly,
+    }
+}
+
+const fn effort_source_to_wire(source: SubagentEffortSource) -> SubagentEffortSourceWire {
+    match source {
+        SubagentEffortSource::ExplicitOverride => SubagentEffortSourceWire::ExplicitOverride,
+        SubagentEffortSource::AdjustedForModel => SubagentEffortSourceWire::AdjustedForModel,
+        SubagentEffortSource::RoleDefault => SubagentEffortSourceWire::RoleDefault,
+        SubagentEffortSource::InheritedFromParent => SubagentEffortSourceWire::InheritedFromParent,
+        SubagentEffortSource::ModelDefault => SubagentEffortSourceWire::ModelDefault,
+    }
+}
+
+const fn code_review_task_source_to_wire(source: CodeReviewTaskSource) -> CodeReviewTaskSourceWire {
+    match source {
+        CodeReviewTaskSource::Explicit => CodeReviewTaskSourceWire::Explicit,
+        CodeReviewTaskSource::ActiveClaim => CodeReviewTaskSourceWire::ActiveClaim,
+        CodeReviewTaskSource::ParentScopedTask => CodeReviewTaskSourceWire::ParentScopedTask,
+    }
+}
+
 fn code_review_invocation_to_dto(
     meta: SubagentCodeReviewInvocation,
 ) -> ManagerSubagentCodeReviewInvocationDto {
@@ -639,7 +667,7 @@ fn code_review_invocation_to_dto(
         lens_title: meta.lens_title,
         base_ref: meta.base_ref,
         task_id: meta.task_id.map(beamshift_core::board::TaskId::as_i64),
-        task_id_origin: origin_to_wire(meta.task_id_origin),
+        task_id_source: meta.task_id_source.map(code_review_task_source_to_wire),
         requested_lenses: meta.requested_lenses,
         author_model: meta.author_model,
         author_model_origin: origin_to_wire(meta.author_model_origin),
@@ -656,9 +684,11 @@ fn subagent_invocation_to_dto(invocation: SubagentInvocation) -> ManagerSubagent
         harness: invocation.harness,
         requested_model: invocation.requested_model,
         resolved_model: invocation.resolved_model,
+        initial_resolved_model: invocation.initial_resolved_model,
         model_source: model_source_to_wire(invocation.model_source),
         reasoning_effort: effort_to_wire(invocation.reasoning_effort),
-        reasoning_effort_origin: origin_to_wire(invocation.reasoning_effort_origin),
+        reasoning_effort_source: effort_source_to_wire(invocation.reasoning_effort_source),
+        requested_reasoning_effort: invocation.requested_reasoning_effort.map(effort_to_wire),
         skill_role: invocation.skill_role,
         skill_role_origin: origin_to_wire(invocation.skill_role_origin),
         actions: invocation.actions,
@@ -667,16 +697,21 @@ fn subagent_invocation_to_dto(invocation: SubagentInvocation) -> ManagerSubagent
         workspace_subdir_origin: origin_to_wire(invocation.workspace_subdir_origin),
         read_only: invocation.read_only,
         allow_nested_subagents: invocation.allow_nested_subagents,
-        allow_nested_subagents_origin: origin_to_wire(invocation.allow_nested_subagents_origin),
+        allow_nested_subagents_provenance: provenance_to_wire(
+            invocation.allow_nested_subagents_provenance,
+        ),
         scoped_task_id: invocation
             .scoped_task_id
             .map(beamshift_core::board::TaskId::as_i64),
+        scoped_task_id_origin: origin_to_wire(invocation.scoped_task_id_origin),
         allowed_permissions: invocation.allowed_permissions.map(|set| {
             set.into_iter()
                 .map(|perm| perm.as_str().to_owned())
                 .collect()
         }),
-        allowed_permissions_origin: origin_to_wire(invocation.allowed_permissions_origin),
+        allowed_permissions_provenance: provenance_to_wire(
+            invocation.allowed_permissions_provenance,
+        ),
         allowed_tracks: invocation.allowed_tracks.map(|set| {
             set.into_iter()
                 .map(|track| track.as_str().to_owned())

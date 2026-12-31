@@ -814,7 +814,7 @@ fn insert_subagent(
         insert_subagent_ledger_conversation(tx, &run.project_id, run.parent_conversation_id, now)?;
     let id = execute_insert_subagent_row(tx, run, ledger_conversation_id, now)?;
     if let Some(invocation) = &run.invocation {
-        invocations::insert_subagent_invocation(tx, id, invocation)?;
+        invocations::insert_subagent_invocation(tx, id, run, invocation)?;
     }
 
     Ok(SubagentRun {

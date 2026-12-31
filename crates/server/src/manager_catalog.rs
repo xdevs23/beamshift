@@ -56,6 +56,13 @@ pub struct ConversationConfig {
     pub reasoning_effort: ReasoningEffort,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedEffortOrigin {
+    Explicit,
+    Inherited,
+    ModelDefault,
+}
+
 #[must_use]
 pub fn filter_allowed_models(
     harnesses: &HarnessPolicy,
@@ -415,6 +422,17 @@ pub fn resolve_config(
     model: Option<&str>,
     reasoning_effort: Option<ReasoningEffortLevel>,
 ) -> Result<ConversationConfig, CatalogSelectionError> {
+    resolve_config_with_effort_source(ctx, existing, harness, model, reasoning_effort)
+        .map(|(config, _)| config)
+}
+
+pub fn resolve_config_with_effort_source(
+    ctx: &CatalogSelectionContext<'_>,
+    existing: Option<&ConversationConfig>,
+    harness: Option<&HarnessId>,
+    model: Option<&str>,
+    reasoning_effort: Option<ReasoningEffortLevel>,
+) -> Result<(ConversationConfig, ResolvedEffortOrigin), CatalogSelectionError> {
     validate_selection(ctx, harness, model, reasoning_effort)?;
     let spec = match (model, harness) {
         (Some(model_id), req_harness) => resolve_model_spec(ctx, req_harness, model_id)?,
@@ -435,21 +453,27 @@ pub fn resolve_config(
                 .ok_or_else(|| empty_catalog_error(ctx, None))?,
         },
     };
-    let effort = match reasoning_effort {
-        Some(requested) => wire_to_effort(requested)?,
-        None => existing
+    let (effort, effort_origin) = match reasoning_effort {
+        Some(requested) => (wire_to_effort(requested)?, ResolvedEffortOrigin::Explicit),
+        None => match existing
             .map(|current| current.reasoning_effort)
             .filter(|current| spec.supported_efforts.contains(current))
-            .unwrap_or(spec.default_effort),
+        {
+            Some(inherited) => (inherited, ResolvedEffortOrigin::Inherited),
+            None => (spec.default_effort, ResolvedEffortOrigin::ModelDefault),
+        },
     };
     if !spec.supported_efforts.contains(&effort) {
         return Err(CatalogSelectionError::UnsupportedReasoningEffort);
     }
-    Ok(ConversationConfig {
-        harness: spec.harness,
-        model: spec.id,
-        reasoning_effort: effort,
-    })
+    Ok((
+        ConversationConfig {
+            harness: spec.harness,
+            model: spec.id,
+            reasoning_effort: effort,
+        },
+        effort_origin,
+    ))
 }
 
 #[must_use]

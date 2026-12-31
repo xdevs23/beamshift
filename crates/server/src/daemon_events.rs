@@ -446,6 +446,13 @@ impl DaemonEventHandler {
                 }
                 self.trigger_rollout_check();
             }
+            DaemonEvent::TabClosed { tab_id, owner } => {
+                drop(lock_unpoison(&self.tab_snapshots).remove(&tab_id));
+                self.bus.push(ChangeSignal::scoped(
+                    ChangeTopic::Tabs,
+                    scope_for_tab_owner(&owner),
+                ));
+            }
             DaemonEvent::TabExited { meta } => {
                 if let Some(vm_id) = meta.vm_id.as_deref() {
                     let check_vm = vm_id.to_owned();

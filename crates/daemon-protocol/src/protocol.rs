@@ -216,6 +216,10 @@ define_wire_enum! {
             #[wire(default, skip_if = Option::is_none)]
             owner: Option<TabOwnerWire>,
         },
+        TabClosed {
+            tab_id: String,
+            owner: TabOwnerWire,
+        },
         TabExited {
             meta: Box<TabMetaWire>,
         },

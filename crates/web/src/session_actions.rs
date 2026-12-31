@@ -246,7 +246,6 @@ enum CloseTabResolution {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CloseTabSideEffects {
     reconcile_url: bool,
-    refresh_tabs: bool,
     error_toast: Option<String>,
 }
 
@@ -258,6 +257,12 @@ fn resolve_close_tab_outcome(result: Result<(), ClientApiError>) -> CloseTabReso
             message: err.to_string(),
         },
     }
+}
+
+fn url_targets_tab(url: &UrlState, tab_id: &str) -> bool {
+    url.project_tab() == Some(tab_id)
+        || url.scratch_tab() == Some(tab_id)
+        || url.host_login_tab() == Some(tab_id)
 }
 
 pub fn prune_closed_tab_ids(closed_tab_ids: &mut HashSet<String>, all_tabs: &[TabSummary]) {
@@ -292,15 +297,19 @@ fn apply_close_tab_resolution_to_state(
     closed_tab_ids: &mut HashSet<String>,
     update_project_ui: impl FnMut(&str, &mut dyn FnMut(&mut ProjectUiState)),
 ) -> CloseTabSideEffects {
+    let tab_still_present = all_tabs.iter().any(|tab| tab.id == tab_id);
     match resolution {
         CloseTabResolution::ConfirmedClosed => {
             all_tabs.retain(|tab| tab.id != tab_id);
             CloseTabSideEffects {
                 reconcile_url: true,
-                refresh_tabs: true,
                 error_toast: None,
             }
         }
+        CloseTabResolution::Failed { .. } if !tab_still_present => CloseTabSideEffects {
+            reconcile_url: false,
+            error_toast: None,
+        },
         CloseTabResolution::Failed { message } => {
             rollback_reopened_tabs_state(
                 closed_tab_ids,
@@ -310,27 +319,10 @@ fn apply_close_tab_resolution_to_state(
             );
             CloseTabSideEffects {
                 reconcile_url: false,
-                refresh_tabs: true,
                 error_toast: Some(message),
             }
         }
     }
-}
-
-fn remove_tab_and_reconcile(
-    deps: SessionActionDeps,
-    harness_auth: HarnessAuthCtx,
-    active_project: Memo<Option<ProjectRecord>>,
-    tab_id: &str,
-) {
-    if deps.all_tabs.is_disposed() {
-        return;
-    }
-    deps.all_tabs.update(|tabs| {
-        tabs.retain(|tab| tab.id != tab_id);
-    });
-    reconcile_url_with_tabs(deps, harness_auth, active_project.get_untracked());
-    deps.set_tabs_rev.update(|rev| *rev = rev.wrapping_add(1));
 }
 
 fn apply_close_tab_resolution(
@@ -347,7 +339,6 @@ fn apply_close_tab_resolution(
     }
     let mut effects = CloseTabSideEffects {
         reconcile_url: false,
-        refresh_tabs: false,
         error_toast: None,
     };
     deps.all_tabs.update(|all_tabs| {
@@ -363,15 +354,17 @@ fn apply_close_tab_resolution(
             );
         });
     });
-    if effects.reconcile_url {
+    if effects.reconcile_url
+        && deps
+            .url_state
+            .with_untracked(|url| url_targets_tab(url, tab_id))
+    {
         reconcile_url_with_tabs(deps, harness_auth, active_project.get_untracked());
     }
     if let Some(message) = effects.error_toast {
         deps.show_toast.run((message, true));
     }
-    if effects.refresh_tabs {
-        deps.set_tabs_rev.update(|rev| *rev = rev.wrapping_add(1));
-    }
+    deps.set_tabs_rev.update(|rev| *rev = rev.wrapping_add(1));
 }
 
 pub fn build_terminal_closed_callback(
@@ -387,7 +380,15 @@ pub fn build_terminal_closed_callback(
         if !closing.is_empty() {
             forget_closed_tabs(deps, &closing);
         }
-        remove_tab_and_reconcile(deps, harness_auth, active_project, &tab_id);
+        apply_close_tab_resolution(
+            deps,
+            harness_auth,
+            active_project,
+            &tab_id,
+            &closing,
+            &[],
+            CloseTabResolution::ConfirmedClosed,
+        );
     })
 }
 
@@ -990,7 +991,6 @@ mod tests {
             effects,
             CloseTabSideEffects {
                 reconcile_url: true,
-                refresh_tabs: true,
                 error_toast: None,
             }
         );
@@ -1053,7 +1053,6 @@ mod tests {
             effects,
             CloseTabSideEffects {
                 reconcile_url: false,
-                refresh_tabs: true,
                 error_toast: Some(ClientApiError::Network.to_string()),
             }
         );
@@ -1064,6 +1063,65 @@ mod tests {
                 .map(|state| state.open_vm_ids().to_vec()),
             Some(vec![String::from("vm-1")])
         );
+    }
+
+    #[test]
+    fn close_tab_failed_response_after_confirmed_closure_skips_rollback_and_toast() {
+        let closing_tab = sample_tab("tab-1", "proj-1", Some("vm-1"));
+        let mut all_tabs = Vec::new();
+        let mut closed_tab_ids = HashSet::from([String::from("tab-1")]);
+        let mut project_states = HashMap::<String, ProjectUiState>::new();
+        let mut initial_state = ProjectUiState::default();
+        initial_state.remember_open_vm("vm-1");
+        initial_state.remember_active_tab(&closing_tab);
+        let previous_active = vec![(String::from("proj-1"), initial_state.active_tab_memory())];
+        initial_state.forget_tab(&closing_tab);
+        drop(project_states.insert(String::from("proj-1"), initial_state));
+
+        let effects = apply_close_tab_resolution_to_state(
+            "tab-1",
+            &[closing_tab],
+            &previous_active,
+            CloseTabResolution::Failed {
+                message: ClientApiError::Network.to_string(),
+            },
+            &mut all_tabs,
+            &mut closed_tab_ids,
+            |project_id, mutate| {
+                mutate(project_states.entry(project_id.to_owned()).or_default());
+            },
+        );
+        assert_eq!(
+            effects,
+            CloseTabSideEffects {
+                reconcile_url: false,
+                error_toast: None,
+            }
+        );
+        assert!(closed_tab_ids.contains("tab-1"));
+        assert!(
+            project_states
+                .get("proj-1")
+                .is_some_and(|state| state.open_vm_ids().is_empty())
+        );
+    }
+
+    #[test]
+    fn url_targets_tab_matches_only_selected_terminal_tab() {
+        let mut project_url = UrlState::parse_path("/");
+        project_url.open_project_terminal(String::from("proj-1"), Some(String::from("tab-2")));
+        assert!(!super::url_targets_tab(&project_url, "tab-1"));
+        assert!(super::url_targets_tab(&project_url, "tab-2"));
+
+        let mut scratch_url = UrlState::parse_path("/");
+        scratch_url.open_scratch_terminal(String::from("scratch-2"));
+        assert!(!super::url_targets_tab(&scratch_url, "scratch-1"));
+        assert!(super::url_targets_tab(&scratch_url, "scratch-2"));
+
+        let mut login_url = UrlState::parse_path("/");
+        login_url.open_host_login_terminal(String::from("login-2"));
+        assert!(!super::url_targets_tab(&login_url, "login-1"));
+        assert!(super::url_targets_tab(&login_url, "login-2"));
     }
 
     #[test]
@@ -1091,7 +1149,6 @@ mod tests {
             effects,
             CloseTabSideEffects {
                 reconcile_url: true,
-                refresh_tabs: true,
                 error_toast: None,
             }
         );

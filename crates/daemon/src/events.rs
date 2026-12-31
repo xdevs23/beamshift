@@ -200,4 +200,11 @@ impl TabExitHook for ServerEventRelay {
             meta: Box::new(meta.clone().into()),
         });
     }
+
+    fn tab_closed(&self, tab_id: &TabId, owner: &TabOwner) {
+        self.relay_if_attached(ServerEvent::TabClosed {
+            tab_id: tab_id.as_str().to_owned(),
+            owner: owner.clone().into(),
+        });
+    }
 }

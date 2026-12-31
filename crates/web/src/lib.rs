@@ -776,6 +776,9 @@ fn App() -> impl IntoView {
     let on_close_tab = build_close_tab_callback(session_deps, harness_auth, active_project);
     let on_terminal_closed =
         build_terminal_closed_callback(session_deps, harness_auth, active_project);
+    let on_terminal_handshake_failed = Callback::new(move |()| {
+        set_tabs_rev.update(|rev| *rev = rev.wrapping_add(1));
+    });
 
     let on_stop_vm = build_stop_vm_callback(session_deps, stopping_vm, set_stopping_vm);
 
@@ -969,6 +972,7 @@ fn App() -> impl IntoView {
         on_switch_to_headless_chat,
         on_active_scratch_change,
         on_terminal_closed,
+        on_terminal_handshake_failed,
         toggle_new_tab,
         show_toast,
     };
@@ -1077,6 +1081,7 @@ struct WorkspaceStageDeps {
     on_switch_to_headless_chat: Callback<()>,
     on_active_scratch_change: Callback<Option<ScratchSummary>>,
     on_terminal_closed: Callback<String>,
+    on_terminal_handshake_failed: Callback<()>,
     toggle_new_tab: Callback<()>,
     show_toast: Callback<(String, bool)>,
 }
@@ -1348,6 +1353,7 @@ fn ActiveWorkspaceStage(deps: WorkspaceStageDeps) -> impl IntoView {
                                 reconnect_rev=deps.terminal_sync_rev
                                 on_backdrop_click=deps.close_popovers
                                 on_tab_closed=deps.on_terminal_closed
+                                on_tab_handshake_failed=deps.on_terminal_handshake_failed
                                 on_toast=deps.show_toast
                                 voice=deps.voice
                                 attachments=deps.attachments

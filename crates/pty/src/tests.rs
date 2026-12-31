@@ -486,6 +486,7 @@ async fn close_tab_notifies_active_subscriber_and_releases_clipboard_with_owner(
 
     struct RecordingHooks {
         released: Mutex<Vec<(TabId, TabOwner)>>,
+        closed: Mutex<Vec<(TabId, TabOwner)>>,
     }
 
     impl ChangeBus for RecordingHooks {
@@ -505,10 +506,18 @@ async fn close_tab_notifies_active_subscriber_and_releases_clipboard_with_owner(
 
     impl TabExitHook for RecordingHooks {
         fn tab_exited(&self, _meta: &TabMeta) {}
+
+        fn tab_closed(&self, tab_id: &TabId, owner: &TabOwner) {
+            self.closed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((tab_id.clone(), owner.clone()));
+        }
     }
 
     let hooks = Arc::new(RecordingHooks {
         released: Mutex::new(Vec::new()),
+        closed: Mutex::new(Vec::new()),
     });
     let runtime = PtyRuntime::new(
         sample_toolchain(),
@@ -553,6 +562,15 @@ async fn close_tab_notifies_active_subscriber_and_releases_clipboard_with_owner(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    assert_eq!(released, vec![(tab_id, TabOwner::Project(project_id))]);
+    assert_eq!(
+        released,
+        vec![(tab_id.clone(), TabOwner::Project(project_id.clone()))]
+    );
+    let closed = hooks
+        .closed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(closed, vec![(tab_id, TabOwner::Project(project_id))]);
     Ok(())
 }

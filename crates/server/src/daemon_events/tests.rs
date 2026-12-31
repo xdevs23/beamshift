@@ -97,6 +97,24 @@ async fn tab_released_absent_from_snapshots_still_emits_scoped_tabs_signal()
         ChangeSignal::scoped(ChangeTopic::Tabs, ChangeScope::HostHarnesses)
     );
 
+    let booting_project = ProjectId::new("proj-booting-close");
+    handler
+        .apply(
+            &fixture.context.daemon,
+            DaemonEvent::TabClosed {
+                tab_id: TabId::new("tab-booting-close"),
+                owner: TabOwner::Project(booting_project.clone()),
+            },
+        )
+        .await;
+    let booting_signal = timeout(Duration::from_secs(2), rx.recv())
+        .await?
+        .ok_or("expected TabClosed scoped Tabs change signal")?;
+    assert_eq!(
+        booting_signal.event,
+        ChangeSignal::scoped(ChangeTopic::Tabs, ChangeScope::Project(booting_project))
+    );
+
     fixture.shutdown_context().await;
     Ok(())
 }

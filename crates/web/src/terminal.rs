@@ -496,12 +496,6 @@ impl TermReconnectState {
         self.pending_pastes.clear();
     }
 
-    fn stop_retries(&mut self) {
-        self.clear_timers();
-        self.attempts = 0;
-        self.pending_pastes.clear();
-    }
-
     fn teardown(&mut self) {
         self.alive = false;
         self.clear_timers();
@@ -518,6 +512,7 @@ struct TermUiSignals {
     link_context_menu: RwSignal<Option<LinkContextMenuState>>,
     on_toast: Callback<(String, bool)>,
     on_tab_closed: Callback<String>,
+    on_tab_handshake_failed: Callback<()>,
 }
 
 #[component]
@@ -527,6 +522,7 @@ pub fn TerminalStage(
     reconnect_rev: ReadSignal<u64>,
     on_backdrop_click: Callback<()>,
     on_tab_closed: Callback<String>,
+    on_tab_handshake_failed: Callback<()>,
     on_toast: Callback<(String, bool)>,
     voice: VoiceController,
     attachments: AttachmentController,
@@ -540,7 +536,12 @@ pub fn TerminalStage(
     let link_context_menu = RwSignal::new(Option::<LinkContextMenuState>::None);
     let grid = TermGridState::new_shared(touch_selection_layout);
     let conn = StoredValue::new_local(Rc::new(RefCell::new(Option::<LiveTermConn>::None)));
-    let ui = TermStageUi::new(link_context_menu, on_toast, on_tab_closed);
+    let ui = TermStageUi::new(
+        link_context_menu,
+        on_toast,
+        on_tab_closed,
+        on_tab_handshake_failed,
+    );
     let (reconnect, path_scanner) = setup_terminal_effects(
         tab_id,
         theme,
@@ -647,6 +648,7 @@ impl TermStageUi {
         link_context_menu: RwSignal<Option<LinkContextMenuState>>,
         on_toast: Callback<(String, bool)>,
         on_tab_closed: Callback<String>,
+        on_tab_handshake_failed: Callback<()>,
     ) -> Self {
         let (exited_code, set_exited_code) = signal(Option::<i32>::None);
         let (hovered_url, set_hovered_url) = signal(Option::<String>::None);
@@ -662,6 +664,7 @@ impl TermStageUi {
                 link_context_menu,
                 on_toast,
                 on_tab_closed,
+                on_tab_handshake_failed,
             },
         }
     }
@@ -2624,11 +2627,14 @@ fn connect_terminal_socket(
         touch_selection::publish_layout(&guard);
     }
 
+    let opened_once = Rc::new(Cell::new(false));
+    let open_opened_once = Rc::clone(&opened_once);
     let open_grid = Rc::clone(grid_rc);
     let open_reconnect = Rc::clone(reconnect_rc);
     let open_sock = socket.clone();
     let is_reconnect = options.is_reconnect;
     let on_open = Closure::<dyn FnMut()>::new(move || {
+        open_opened_once.set(true);
         {
             let mut state = open_reconnect.borrow_mut();
             state.clear_timers();
@@ -2669,12 +2675,16 @@ fn connect_terminal_socket(
 
     let close_grid = Rc::clone(grid_rc);
     let close_reconnect = Rc::clone(reconnect_rc);
+    let on_handshake_failed = options.ui.on_tab_handshake_failed;
     let on_close = Closure::<dyn FnMut(CloseEvent)>::new(move |_event: CloseEvent| {
         close_auto_scroller.borrow_mut().stop();
         close_grid.borrow_mut().clear_history_request_in_flight();
         close_reconnect.borrow_mut().clear_connect_timer();
         if !close_grid.borrow().lifecycle.should_reconnect() {
             return;
+        }
+        if !opened_once.get() {
+            on_handshake_failed.run(());
         }
         schedule_term_retry(&close_reconnect);
     });
@@ -2726,7 +2736,7 @@ fn handle_terminal_socket_message(event: &MessageEvent, ctx: &TermMessageHandler
                 message,
                 TermServerMessage::Exited { .. } | TermServerMessage::Closed
             ) {
-                ctx.reconnect.borrow_mut().stop_retries();
+                ctx.reconnect.borrow_mut().reset_for_tab();
                 ctx.auto_scroller.borrow_mut().stop();
             }
             match apply_server_message(&ctx.grid, message, ctx.ui) {
@@ -4006,6 +4016,7 @@ mod tests {
                 link_context_menu,
                 on_toast: Callback::new(|_: (String, bool)| {}),
                 on_tab_closed: Callback::new(|_: String| {}),
+                on_tab_handshake_failed: Callback::new(|()| {}),
             };
             let reconnect = TermReconnectState::new_shared(None, Rc::clone(&grid), set_retry_rev);
 

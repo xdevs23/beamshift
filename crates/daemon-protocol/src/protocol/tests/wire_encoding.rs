@@ -532,5 +532,17 @@ fn tab_released_event_roundtrips_with_owner_and_accepts_legacy_payload()
             owner: None,
         }
     );
+
+    let closed = ServerEvent::TabClosed {
+        tab_id: String::from("tab-43"),
+        owner: TabOwnerWire::Project {
+            project_id: String::from("proj-43"),
+        },
+    };
+    let encoded_closed = serde_json::to_string(&closed)?;
+    assert_eq!(
+        serde_json::from_str::<ServerEvent>(&encoded_closed)?,
+        closed
+    );
     Ok(())
 }

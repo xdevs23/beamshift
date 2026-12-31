@@ -202,4 +202,6 @@ pub trait ClipboardLifecycle: Send + Sync {
 
 pub trait TabExitHook: Send + Sync {
     fn tab_exited(&self, meta: &TabMeta);
+
+    fn tab_closed(&self, _tab_id: &TabId, _owner: &TabOwner) {}
 }

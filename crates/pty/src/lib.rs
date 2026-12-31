@@ -96,9 +96,19 @@ impl PtyRuntime {
     }
 
     pub fn subscribe(&self, id: &TabId) -> Result<TermSubscription, PtyError> {
-        let session = self.get_session(id)?;
-        let updates = session.tx.subscribe();
-        let clipboard_stores = session.clipboard_stores.subscribe();
+        let (session, updates, clipboard_stores) = {
+            let tabs = lock_unpoison(&self.tabs);
+            let session = tabs
+                .sessions
+                .get(id)
+                .cloned()
+                .ok_or_else(|| PtyError::TabNotFound {
+                    id: id.as_str().to_owned(),
+                })?;
+            let updates = session.tx.subscribe();
+            let clipboard_stores = session.clipboard_stores.subscribe();
+            (session, updates, clipboard_stores)
+        };
         let snapshot = {
             let guard = lock_unpoison(&session.inner);
             let frame = capture_frame(&guard.term, guard.scrollback.history_base());
@@ -172,6 +182,7 @@ impl PtyRuntime {
         for (tab_id, session) in drained {
             let owner = lock_unpoison(&session.inner).meta.owner.clone();
             session.notify_closed();
+            self.exit_hook.tab_closed(&tab_id, &owner);
             session.terminate_child();
             self.release_clipboard(&tab_id, &owner);
         }
@@ -581,6 +592,7 @@ impl TerminalBackend for PtyRuntime {
 
         let owner = lock_unpoison(&session.inner).meta.owner.clone();
         session.notify_closed();
+        self.exit_hook.tab_closed(id, &owner);
 
         let keep_booting = parked
             && {

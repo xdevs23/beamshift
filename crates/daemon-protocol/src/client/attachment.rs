@@ -34,6 +34,10 @@ pub enum DaemonEvent {
         tab_id: TabId,
         owner: Option<TabOwner>,
     },
+    TabClosed {
+        tab_id: TabId,
+        owner: TabOwner,
+    },
     TabExited {
         meta: Box<TabMeta>,
     },
@@ -109,6 +113,10 @@ impl ServerEventStream {
                 ServerEvent::TabReleased { tab_id, owner } => DaemonEvent::TabReleased {
                     tab_id: TabId::new(tab_id),
                     owner: owner.map(TabOwner::from),
+                },
+                ServerEvent::TabClosed { tab_id, owner } => DaemonEvent::TabClosed {
+                    tab_id: TabId::new(tab_id),
+                    owner: TabOwner::from(owner),
                 },
                 ServerEvent::TabExited { meta } => DaemonEvent::TabExited {
                     meta: Box::new((*meta).into()),

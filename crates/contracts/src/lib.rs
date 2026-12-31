@@ -433,6 +433,15 @@ pub struct ScratchSummary {
     pub path: String,
 }
 
+#[must_use]
+pub fn is_headless_vm_entrypoint(entrypoint: Option<&str>) -> bool {
+    let Some(raw) = entrypoint.map(str::trim).filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    let basename = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    basename.eq_ignore_ascii_case("beamshift-agentd") || basename.eq_ignore_ascii_case("agentd")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunningVmSummary {
     pub id: String,
@@ -441,6 +450,13 @@ pub struct RunningVmSummary {
     pub uptime_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scratch: Option<ScratchSummary>,
+}
+
+impl RunningVmSummary {
+    #[must_use]
+    pub fn is_headless_entrypoint(&self) -> bool {
+        is_headless_vm_entrypoint(self.entrypoint.as_deref())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

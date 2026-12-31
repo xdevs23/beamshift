@@ -79,6 +79,43 @@ pub(super) fn remove_detached_booting_record(
     Ok(())
 }
 
+pub(super) fn read_detached_booting_records_readonly(data_dir: &Path) -> Vec<DetachedBootingEntry> {
+    let root = booting_records_root_for(data_dir);
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Vec::new(),
+        Err(err) => {
+            warn!(
+                path = %root.display(),
+                %err,
+                "failed to read detached booting VM records directory"
+            );
+            return Vec::new();
+        }
+    };
+    let mut parsed = Vec::new();
+    for entry_result in entries {
+        let Ok(entry) = entry_result else {
+            continue;
+        };
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        let Some(conv_id) = name_str
+            .strip_suffix(RECORD_FILE_SUFFIX)
+            .and_then(parse_conversation_dir_id)
+        else {
+            continue;
+        };
+        if let Some(record) = read_record(&entry.path(), conv_id) {
+            parsed.push(record);
+        }
+    }
+    parsed.sort_by_key(|entry| entry.conv_id);
+    parsed
+}
+
 pub(super) fn scan_detached_booting_records(
     data_dir: &Path,
 ) -> io::Result<Vec<DetachedBootingEntry>> {

@@ -325,17 +325,7 @@ async fn collect_raw_dashboard_inputs(
     vitals: BaseHostVitals,
     tasks: &TaskTracker,
 ) -> Result<RawDashboardInputs, StatusCode> {
-    let vm_conversations: HashMap<String, i64> = context
-        .manager_vms
-        .live_vm_snapshots()
-        .await
-        .into_iter()
-        .filter_map(|(conv_id, snapshot)| {
-            snapshot
-                .vm_id
-                .map(|vm_id| (vm_id.into_inner(), conv_id.as_i64()))
-        })
-        .collect();
+    let vm_conversations = context.manager_vms.vm_conversation_map().await;
     let workspaces_root = context.manager_vms.workspaces_root();
     let store = Arc::clone(&context.store);
     let vm_conversations_for_store = vm_conversations.clone();

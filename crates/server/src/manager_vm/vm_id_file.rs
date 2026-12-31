@@ -249,6 +249,57 @@ pub(super) struct ScannedHostVmIdFile {
     pub(super) vm_id: VmId,
 }
 
+pub(super) fn read_host_vm_id_files_readonly(vm_ids_root: &Path) -> Vec<(ConversationId, VmId)> {
+    let dir = match ConfinedDir::open_nofollow(vm_ids_root) {
+        Ok(dir) => dir,
+        Err(ConfinedPathError::NotFound) => return Vec::new(),
+        Err(err) => {
+            warn!(
+                path = %vm_ids_root.display(),
+                %err,
+                "failed to open host VM id directory for read-only inspection"
+            );
+            return Vec::new();
+        }
+    };
+    let mut names = match dir.list_entry_names() {
+        Ok(names) => names,
+        Err(err) => {
+            warn!(
+                path = %vm_ids_root.display(),
+                %err,
+                "failed to list host VM id directory for read-only inspection"
+            );
+            return Vec::new();
+        }
+    };
+    names.sort();
+
+    let mut parsed = Vec::new();
+    for name in names {
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(conv_id) = parse_vm_id_file_name(name_str) else {
+            continue;
+        };
+        let path = vm_ids_root.join(&name);
+        match read_host_vm_id_from_dir(&dir, &name, &path) {
+            Ok(Some(vm_id)) => parsed.push((conv_id, vm_id)),
+            Ok(None) => {}
+            Err(err) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    path = %path.display(),
+                    error = &err as &dyn Error,
+                    "ignoring invalid host VM id file during read-only inspection"
+                );
+            }
+        }
+    }
+    parsed
+}
+
 pub(super) fn scan_host_vm_id_files(
     vm_ids_root: &Path,
 ) -> Result<Vec<ScannedHostVmIdFile>, HostVmIdReadError> {

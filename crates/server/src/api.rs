@@ -903,12 +903,16 @@ pub async fn list_vms(
         let project_roots = ProjectRoots::from_root_paths(
             projects.iter().map(|project| project.root_path.as_str()),
         );
-        let mut catalog =
-            vms::discover_catalog(allowed_paths.as_deref(), &project_roots, &harnesses);
+        let mut catalog = vms::discover_terminal_catalog(
+            allowed_paths.as_deref(),
+            &project_roots,
+            &harnesses,
+            &owned_vm_ids,
+            &workspaces_root,
+        );
         if !allow_host_shell {
             catalog.host_shell = None;
         }
-        vms::exclude_managed_vms(&mut catalog.running, &owned_vm_ids, &workspaces_root);
         let can_use_scratch = permissions.allows_untargeted(Permission::HostScratchUse);
         catalog.running.retain(|vm| {
             if vm.scratch.is_some() {
@@ -1676,67 +1680,105 @@ pub(crate) async fn stop_manager_vm_if_owned(
     }
 }
 
+fn headless_vm_attach_error() -> ApiError {
+    ApiError::conflict(
+        "headless_vm_not_attachable",
+        "Headless session VMs cannot be attached as terminal tabs.",
+    )
+}
+
 async fn verify_project_vm(
     context: &ServerContext,
     vm_id: &str,
     project: &Project,
 ) -> Result<(), ApiError> {
+    let owned_vm_ids = context.manager_vms.owned_vm_ids().await;
+    let owner_conv_id = context.manager_vms.conversation_for_vm(vm_id).await;
+    let workspaces_root = context.manager_vms.workspaces_root();
     let store = Arc::clone(&context.store);
     let lookup_id = vm_id.to_owned();
     let project_owned = project.clone();
     task::spawn_blocking(move || -> Result<(), ApiError> {
+        if let Some(conv_id) = owner_conv_id {
+            let matches_project = store
+                .get_conversation(conv_id)
+                .map_err(ApiError::from_store)?
+                .is_some_and(|conv| conv.project_id.as_ref() == Some(&project_owned.id));
+            return Err(if matches_project {
+                headless_vm_attach_error()
+            } else {
+                ApiError::not_found("vm_not_found", "VM is not running.")
+            });
+        }
         let project_roots = load_project_roots(&store).map_err(ApiError::from_store)?;
-        let vm = vms::find_running_vm(&lookup_id, &project_roots)
+        let resolved_workspaces_root = resolve_existing_path(&workspaces_root).ok();
+        let vm = vms::find_running_vm_record(&lookup_id, &project_roots)
             .ok_or_else(|| ApiError::not_found("vm_not_found", "VM is not running."))?;
         if vm.scratch.is_some() {
             return Err(ApiError::not_found("vm_not_found", "VM is not running."));
         }
-        let Some(vm_path) = vm.project_path else {
+        let Some(vm_path) = vm.project_path.as_deref() else {
             return Err(ApiError::not_found("vm_not_found", "VM is not running."));
         };
-        let resolved_vm = resolve_existing_path(FsPath::new(&vm_path))
+        if vms::is_path_under_dir(
+            vm_path,
+            &workspaces_root,
+            resolved_workspaces_root.as_deref(),
+        ) {
+            return Err(ApiError::not_found("vm_not_found", "VM is not running."));
+        }
+        let resolved_vm = resolve_existing_path(FsPath::new(vm_path))
             .map_err(|_| ApiError::not_found("vm_not_found", "VM is not running."))?;
-        match project_owned.source_kind {
+        let matched_worktree = match project_owned.source_kind {
             ProjectSourceKind::Local => {
                 let matches_primary = resolve_existing_path(FsPath::new(&project_owned.root_path))
                     .is_ok_and(|resolved_project| resolved_vm == resolved_project);
-                if !matches_primary {
+                if matches_primary {
+                    None
+                } else {
                     let worktrees = store
                         .list_worktrees(&project_owned.id)
                         .map_err(ApiError::from_store)?;
-                    let matched = worktrees.into_iter().find(|worktree| {
+                    let Some(worktree) = worktrees.into_iter().find(|worktree| {
                         paths_equivalent_with_resolved(
-                            FsPath::new(&vm_path),
+                            FsPath::new(vm_path),
                             Some(&resolved_vm),
                             FsPath::new(&worktree.path),
                         )
-                    });
-                    let Some(worktree) = matched else {
+                    }) else {
                         return Err(ApiError::not_found("vm_not_found", "VM is not running."));
                     };
-                    if let Err(err) = store.touch_worktree(&worktree.id) {
-                        warn!(worktree_id = %worktree.id, %err, "failed to touch attached worktree");
-                    }
+                    Some(worktree.id)
                 }
             }
             ProjectSourceKind::ManagedGit => {
                 let worktrees = store
                     .list_worktrees(&project_owned.id)
                     .map_err(ApiError::from_store)?;
-                let matched = worktrees.into_iter().find(|worktree| {
+                let Some(worktree) = worktrees.into_iter().find(|worktree| {
                     paths_equivalent_with_resolved(
-                        FsPath::new(&vm_path),
+                        FsPath::new(vm_path),
                         Some(&resolved_vm),
                         FsPath::new(&worktree.path),
                     )
-                });
-                let Some(worktree) = matched else {
+                }) else {
                     return Err(ApiError::not_found("vm_not_found", "VM is not running."));
                 };
-                if let Err(err) = store.touch_worktree(&worktree.id) {
-                    warn!(worktree_id = %worktree.id, %err, "failed to touch attached worktree");
-                }
+                Some(worktree.id)
             }
+        };
+        if vms::is_headless_managed_record(
+            &vm,
+            &owned_vm_ids,
+            &workspaces_root,
+            resolved_workspaces_root.as_deref(),
+        ) {
+            return Err(headless_vm_attach_error());
+        }
+        if let Some(worktree_id) = matched_worktree
+            && let Err(err) = store.touch_worktree(&worktree_id)
+        {
+            warn!(worktree_id = %worktree_id, %err, "failed to touch attached worktree");
         }
         Ok(())
     })
@@ -1749,18 +1791,42 @@ async fn attach_scratch_vm(
     vm_id: String,
     size: TerminalSize,
 ) -> Result<TabMeta, ApiError> {
+    let owned_vm_ids = context.manager_vms.owned_vm_ids().await;
+    let owner_conv_id = context.manager_vms.conversation_for_vm(&vm_id).await;
+    let workspaces_root = context.manager_vms.workspaces_root();
     let store = Arc::clone(&context.store);
     let lookup_id = vm_id.clone();
-    let vm = task::spawn_blocking(move || -> Result<_, ApiError> {
+    let scratch = task::spawn_blocking(move || -> Result<ScratchSummary, ApiError> {
+        if let Some(conv_id) = owner_conv_id {
+            let is_scratch = store
+                .get_conversation(conv_id)
+                .map_err(ApiError::from_store)?
+                .is_some_and(|conv| conv.kind == ConversationKind::Scratch);
+            return Err(if is_scratch {
+                headless_vm_attach_error()
+            } else {
+                ApiError::not_found("vm_not_found", "VM is not running.")
+            });
+        }
         let project_roots = load_project_roots(&store).map_err(ApiError::from_store)?;
-        Ok(vms::find_running_vm(&lookup_id, &project_roots))
+        let resolved_workspaces_root = resolve_existing_path(&workspaces_root).ok();
+        let vm = vms::find_running_vm_record(&lookup_id, &project_roots)
+            .ok_or_else(|| ApiError::not_found("vm_not_found", "VM is not running."))?;
+        let Some(scratch) = vm.scratch.clone() else {
+            return Err(ApiError::not_found("vm_not_found", "VM is not running."));
+        };
+        if vms::is_headless_managed_record(
+            &vm,
+            &owned_vm_ids,
+            &workspaces_root,
+            resolved_workspaces_root.as_deref(),
+        ) {
+            return Err(headless_vm_attach_error());
+        }
+        Ok(scratch)
     })
     .await
-    .map_err(|_| ApiError::internal("VM lookup task failed"))??
-    .ok_or_else(|| ApiError::not_found("vm_not_found", "VM is not running."))?;
-    let scratch = vm
-        .scratch
-        .ok_or_else(|| ApiError::not_found("vm_not_found", "VM is not running."))?;
+    .map_err(|_| ApiError::internal("VM lookup task failed"))??;
     let label = short_vm_label(&vm_id);
     let spec = LaunchSpec::AttachVm {
         owner: TabOwner::Scratch(ScratchSession {

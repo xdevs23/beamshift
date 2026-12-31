@@ -220,9 +220,10 @@ pub fn current_unix_secs() -> u64 {
 }
 
 pub fn is_vm_detached(vm: &RunningVmSummary, tabs: &[TabSummary]) -> bool {
-    !tabs
-        .iter()
-        .any(|tab| tab.vm_id.as_deref() == Some(vm.id.as_str()))
+    !vm.is_headless_entrypoint()
+        && !tabs
+            .iter()
+            .any(|tab| tab.vm_id.as_deref() == Some(vm.id.as_str()))
 }
 
 pub fn collect_sessions(
@@ -694,6 +695,65 @@ mod tests {
         assert_eq!(entries[6].uptime_secs, None);
         assert_eq!(entries[6].runtime, SessionRuntime::Headless);
         assert_eq!(entries[6].label(), "headless");
+        Ok(())
+    }
+
+    #[test]
+    fn collect_sessions_never_classifies_headless_entrypoint_vm_as_detached_terminal()
+    -> Result<(), InvalidHarnessId> {
+        let projects = vec![sample_project("proj-a", "Alpha", "/work/alpha")];
+        let vms = vec![
+            RunningVmSummary {
+                id: String::from("vm-agentd-short"),
+                project_path: Some(String::from("/work/alpha")),
+                entrypoint: Some(String::from("beamshift-agentd")),
+                uptime_secs: Some(10),
+                scratch: None,
+            },
+            RunningVmSummary {
+                id: String::from("vm-agentd-store-path"),
+                project_path: Some(String::from("/work/alpha")),
+                entrypoint: Some(String::from(
+                    "/nix/store/0123456789abcdef-beamshift-agentd/bin/beamshift-agentd",
+                )),
+                uptime_secs: Some(12),
+                scratch: None,
+            },
+            RunningVmSummary {
+                id: String::from("vm-terminal-shell"),
+                project_path: Some(String::from("/work/alpha")),
+                entrypoint: Some(String::from("beamshift-agentic-vm")),
+                uptime_secs: Some(25),
+                scratch: None,
+            },
+        ];
+        let headless = vec![HeadlessSessionSummary {
+            conversation_id: 77,
+            project_id: Some(String::from("proj-a")),
+            scratch: None,
+            title: Some(String::from("Stopping headless session")),
+            harness: Some(HarnessId::parse("codex")?),
+            worktree_branch: None,
+            task_id: None,
+            task_key: None,
+            status: AgentSessionStatusWire::Unknown,
+            uptime_secs: Some(10),
+            updated_at: 9_990_000,
+        }];
+
+        assert!(!super::is_vm_detached(&vms[0], &[]));
+        assert!(!super::is_vm_detached(&vms[1], &[]));
+        assert!(super::is_vm_detached(&vms[2], &[]));
+
+        let entries = collect_sessions(&[], &vms, &headless, &projects, &HashMap::new(), 10_000);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].target, SessionTarget::Headless(77));
+        assert_eq!(entries[0].runtime, SessionRuntime::Headless);
+        assert_eq!(
+            entries[1].target,
+            SessionTarget::DetachedVm(String::from("vm-terminal-shell"))
+        );
+        assert_eq!(entries[1].runtime, SessionRuntime::Vm);
         Ok(())
     }
 }

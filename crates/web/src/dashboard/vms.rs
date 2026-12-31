@@ -303,6 +303,9 @@ pub(super) fn resolve_jump_action(
         }
         return None;
     }
+    if beamshift_contracts::is_headless_vm_entrypoint(record.entrypoint.as_deref()) {
+        return None;
+    }
     record.project_id.as_ref().map(|project_id| {
         (
             "Attach",
@@ -1410,5 +1413,9 @@ mod tests {
                 }
             ))
         );
+
+        let mut headless_entrypoint_vm = sample_vm(Some("alpha"), None);
+        headless_entrypoint_vm.entrypoint = Some(String::from("beamshift-agentd"));
+        assert_eq!(resolve_jump_action(&headless_entrypoint_vm), None);
     }
 }

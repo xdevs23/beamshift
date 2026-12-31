@@ -959,12 +959,19 @@ impl ManagerVmPool {
                 }
             }
         }
+        let vm_ids_vec: Vec<VmId> = vm_ids.into_iter().collect();
+        let retiring = self.retiring_vms.begin(None, &vm_ids_vec);
         let mut all_stopped = true;
-        for vm_id in vm_ids {
-            if !self.stop_running_vm(None, &vm_id).await {
+        let mut failed_vm_ids = std::collections::HashSet::new();
+        for vm_id in &vm_ids_vec {
+            if !self.stop_running_vm(None, vm_id).await {
                 all_stopped = false;
+                failed_vm_ids.extend([vm_id.as_str().to_owned()]);
             }
         }
+        let mut still_running = self.collect_still_running_vm_ids(&vm_ids_vec).await;
+        still_running.extend(failed_vm_ids);
+        retiring.finish(&still_running);
 
         if !registry_verified || !all_stopped {
             warn!(

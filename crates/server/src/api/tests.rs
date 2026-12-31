@@ -8,10 +8,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use beamshift_confined_fs::resolve_or_keep;
-use beamshift_contracts::{HarnessId, InvalidHarnessId, RunningVmSummary};
+use beamshift_contracts::{
+    HarnessId, InvalidHarnessId, OpenScratchTabRequest, OpenTabRequest, RunningVmSummary,
+};
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{ConversationKind, LedgerStore};
 use beamshift_core::manager_session::{ManagerSessionStore, VmId, VmIdError};
@@ -37,8 +40,8 @@ use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
 use super::{
-    ApiError, VmCatalogQuery, create_init_git_project_blocking, list_vms, persist_managed_project,
-    persist_managed_project_with_worktree_id, stop_vm,
+    ApiError, VmCatalogQuery, create_init_git_project_blocking, list_vms, open_scratch_tab,
+    open_tab, persist_managed_project, persist_managed_project_with_worktree_id, stop_vm,
 };
 use crate::agentd_bridge::{AgentdBridgeError, AgentdBroker};
 use crate::board_attachments::BoardAttachmentStore;
@@ -53,7 +56,7 @@ use crate::harness_policy::test_support::test_harness_policy;
 use crate::local_attachments::{LocalAttachmentError, LocalAttachmentStore};
 use crate::manager_attachments::{ManagerAttachmentOpenError, ManagerAttachmentStore};
 use crate::manager_runner::{ManagerRunner, ManagerRunnerConfig};
-use crate::manager_vm::test_support::insert_tracked_vm_with_id;
+use crate::manager_vm::test_support::{insert_evicting_vm, insert_tracked_vm_with_id};
 use crate::manager_vm::{ManagerVmPool, ManagerVmPoolConfig};
 use crate::mcp_auth::{McpAuthError, McpTokenBroker, load_or_create_signing_key};
 use crate::opening_tabs::OpeningTabs;
@@ -799,21 +802,51 @@ async fn stop_vm_route_evicts_manager_vm_revokes_credentials_and_publishes_topic
     Ok(())
 }
 
-#[tokio::test]
-async fn list_vms_excludes_manager_pool_and_workspace_vms() -> Result<(), ApiTestError> {
-    let (fixture, defer_signal) = StopVmRouteFixture::new("beamshift-api-list-vms").await?;
-    drop(defer_signal);
-    let project_id = ProjectId::new("proj-list-vms");
-    let project_root = fixture.dir.path.join("project-root");
-    fs::create_dir_all(&project_root)?;
+fn create_local_project_fixture(
+    fixture: &StopVmRouteFixture,
+    id: &str,
+    name: &str,
+    dir_name: &str,
+) -> Result<(ProjectId, PathBuf), ApiTestError> {
+    let project_id = ProjectId::new(id);
+    let root = fixture.dir.path.join(dir_name);
+    fs::create_dir_all(&root)?;
     let created = fixture.context.store.create_project(&NewProject {
         id: project_id.clone(),
-        name: String::from("List VMs Project"),
-        root_path: project_root.to_string_lossy().into_owned(),
+        name: name.to_owned(),
+        root_path: root.to_string_lossy().into_owned(),
         source_kind: ProjectSourceKind::Local,
         remote_url: None,
     })?;
     assert_eq!(created.id, project_id);
+    Ok((project_id, root))
+}
+
+fn sample_running_vm(
+    id: &str,
+    project_path: &Path,
+    entrypoint: &str,
+    uptime_secs: u64,
+) -> RunningVmSummary {
+    RunningVmSummary {
+        id: id.to_owned(),
+        project_path: Some(project_path.to_string_lossy().into_owned()),
+        entrypoint: Some(entrypoint.to_owned()),
+        uptime_secs: Some(uptime_secs),
+        scratch: None,
+    }
+}
+
+#[tokio::test]
+async fn list_vms_excludes_manager_pool_and_workspace_vms() -> Result<(), ApiTestError> {
+    let (fixture, defer_signal) = StopVmRouteFixture::new("beamshift-api-list-vms").await?;
+    drop(defer_signal);
+    let (project_id, project_root) = create_local_project_fixture(
+        &fixture,
+        "proj-list-vms",
+        "List VMs Project",
+        "project-root",
+    )?;
 
     let coding_conv = fixture.context.store.create_conversation_for_kind(
         &project_id,
@@ -821,6 +854,11 @@ async fn list_vms_excludes_manager_pool_and_workspace_vms() -> Result<(), ApiTes
         None,
     )?;
     let manager_conv = fixture.context.store.create_conversation(&project_id)?;
+    let evicting_conv = fixture.context.store.create_conversation_for_kind(
+        &project_id,
+        ConversationKind::Coding,
+        None,
+    )?;
 
     let owned_in_mem = VmId::parse("vm-headless-in-mem")?;
     insert_tracked_vm_with_id(
@@ -844,43 +882,40 @@ async fn list_vms_excludes_manager_pool_and_workspace_vms() -> Result<(), ApiTes
         Some(owned_persisted.as_str())
     );
 
+    let owned_evicting = VmId::parse("vm-headless-evicting")?;
+    insert_evicting_vm(
+        &fixture.context.manager_vms,
+        evicting_conv.id,
+        owned_evicting.clone(),
+    )
+    .await;
+
     let owned_ids = fixture.context.manager_vms.owned_vm_ids().await;
     assert!(owned_ids.contains(owned_in_mem.as_str()));
     assert!(owned_ids.contains(owned_persisted.as_str()));
+    assert!(owned_ids.contains(owned_evicting.as_str()));
 
     let workspaces_root = fixture.context.manager_vms.workspaces_root();
     let booting_workspace = workspaces_root.join("conv-99");
     fs::create_dir_all(&booting_workspace)?;
 
     let mut running = vec![
-        RunningVmSummary {
-            id: owned_in_mem.as_str().to_owned(),
-            project_path: Some(project_root.to_string_lossy().into_owned()),
-            entrypoint: Some(String::from("codex")),
-            uptime_secs: Some(12),
-            scratch: None,
-        },
-        RunningVmSummary {
-            id: owned_persisted.as_str().to_owned(),
-            project_path: Some(project_root.to_string_lossy().into_owned()),
-            entrypoint: Some(String::from("codex")),
-            uptime_secs: Some(20),
-            scratch: None,
-        },
-        RunningVmSummary {
-            id: String::from("vm-booting-workspace"),
-            project_path: Some(booting_workspace.to_string_lossy().into_owned()),
-            entrypoint: Some(String::from("beamshift-agentic-vm")),
-            uptime_secs: Some(3),
-            scratch: None,
-        },
-        RunningVmSummary {
-            id: String::from("vm-terminal-detached"),
-            project_path: Some(project_root.to_string_lossy().into_owned()),
-            entrypoint: Some(String::from("claude")),
-            uptime_secs: Some(45),
-            scratch: None,
-        },
+        sample_running_vm(owned_in_mem.as_str(), &project_root, "codex", 12),
+        sample_running_vm(owned_persisted.as_str(), &project_root, "codex", 20),
+        sample_running_vm(owned_evicting.as_str(), &project_root, "codex", 18),
+        sample_running_vm(
+            "vm-headless-entrypoint",
+            &project_root,
+            "beamshift-agentd",
+            7,
+        ),
+        sample_running_vm(
+            "vm-booting-workspace",
+            &booting_workspace,
+            "beamshift-agentic-vm",
+            3,
+        ),
+        sample_running_vm("vm-terminal-detached", &project_root, "claude", 45),
     ];
 
     crate::vms::exclude_managed_vms(&mut running, &owned_ids, &workspaces_root);
@@ -895,7 +930,173 @@ async fn list_vms_excludes_manager_pool_and_workspace_vms() -> Result<(), ApiTes
     )
     .await?
     .0;
-    assert!(catalog.running.iter().all(|vm| !owned_ids.contains(&vm.id)));
+    assert!(
+        catalog
+            .running
+            .iter()
+            .all(|vm| !owned_ids.contains(&vm.id) && !vm.is_headless_entrypoint())
+    );
+
+    fixture.shutdown_context().await;
+    Ok(())
+}
+
+async fn assert_project_attach_error(
+    fixture: &StopVmRouteFixture,
+    project_id: &ProjectId,
+    vm_id: &VmId,
+    expected_status: StatusCode,
+    expected_code: &str,
+) -> Result<(), ApiTestError> {
+    let owner = crate::auth_test_support::owner_session(&fixture.context.store)?;
+    let result = open_tab(
+        owner,
+        State(Arc::clone(&fixture.context)),
+        AxumPath(project_id.as_str().to_owned()),
+        Json(OpenTabRequest::Attach {
+            vm_id: vm_id.as_str().to_owned(),
+            cols: 120,
+            rows: 34,
+        }),
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(ref err)
+            if err.status_code() == expected_status && err.error_code() == expected_code
+    ));
+    Ok(())
+}
+
+async fn assert_scratch_attach_error(
+    fixture: &StopVmRouteFixture,
+    vm_id: &VmId,
+    expected_status: StatusCode,
+    expected_code: &str,
+) -> Result<(), ApiTestError> {
+    let owner = crate::auth_test_support::owner_session(&fixture.context.store)?;
+    let result = open_scratch_tab(
+        owner,
+        State(Arc::clone(&fixture.context)),
+        Json(OpenScratchTabRequest::Attach {
+            vm_id: vm_id.as_str().to_owned(),
+            cols: 120,
+            rows: 34,
+        }),
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(ref err)
+            if err.status_code() == expected_status && err.error_code() == expected_code
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn open_tab_attach_rejects_headless_managed_vms_defensively() -> Result<(), ApiTestError> {
+    let (fixture, defer_signal) = StopVmRouteFixture::new("beamshift-api-reject-attach").await?;
+    drop(defer_signal);
+
+    let (primary_project, _) =
+        create_local_project_fixture(&fixture, "proj-attach-primary", "Primary", "primary")?;
+    let (secondary_project, _) =
+        create_local_project_fixture(&fixture, "proj-attach-other", "Secondary", "secondary")?;
+
+    let active_coding = fixture.context.store.create_conversation_for_kind(
+        &primary_project,
+        ConversationKind::Coding,
+        None,
+    )?;
+    let evicting_coding = fixture.context.store.create_conversation_for_kind(
+        &primary_project,
+        ConversationKind::Coding,
+        None,
+    )?;
+    let manager_conv = fixture
+        .context
+        .store
+        .create_conversation(&primary_project)?;
+    let other_coding = fixture.context.store.create_conversation_for_kind(
+        &secondary_project,
+        ConversationKind::Coding,
+        None,
+    )?;
+    let scratch_dir = fixture.dir.path.join("scratch-headless");
+    fs::create_dir_all(&scratch_dir)?;
+    let (scratch_conv, _) = fixture.context.store.create_scratch_conversation(
+        "scratch-headless-1",
+        &scratch_dir.to_string_lossy(),
+        &[],
+    )?;
+
+    let active_vm = VmId::parse("vm-attach-reject-active")?;
+    let evicting_vm = VmId::parse("vm-attach-reject-evicting")?;
+    let manager_vm = VmId::parse("vm-attach-reject-manager")?;
+    let other_vm = VmId::parse("vm-attach-reject-other")?;
+    let scratch_vm = VmId::parse("vm-attach-reject-scratch")?;
+
+    insert_tracked_vm_with_id(
+        &fixture.context.manager_vms,
+        active_coding.id,
+        active_vm.clone(),
+        true,
+    )
+    .await;
+    insert_evicting_vm(
+        &fixture.context.manager_vms,
+        evicting_coding.id,
+        evicting_vm.clone(),
+    )
+    .await;
+    insert_tracked_vm_with_id(
+        &fixture.context.manager_vms,
+        manager_conv.id,
+        manager_vm.clone(),
+        false,
+    )
+    .await;
+    insert_tracked_vm_with_id(
+        &fixture.context.manager_vms,
+        other_coding.id,
+        other_vm.clone(),
+        false,
+    )
+    .await;
+    insert_evicting_vm(
+        &fixture.context.manager_vms,
+        scratch_conv.id,
+        scratch_vm.clone(),
+    )
+    .await;
+
+    for target_vm in [&active_vm, &evicting_vm, &manager_vm] {
+        assert_project_attach_error(
+            &fixture,
+            &primary_project,
+            target_vm,
+            StatusCode::CONFLICT,
+            "headless_vm_not_attachable",
+        )
+        .await?;
+    }
+    assert_project_attach_error(
+        &fixture,
+        &primary_project,
+        &other_vm,
+        StatusCode::NOT_FOUND,
+        "vm_not_found",
+    )
+    .await?;
+    assert_scratch_attach_error(
+        &fixture,
+        &scratch_vm,
+        StatusCode::CONFLICT,
+        "headless_vm_not_attachable",
+    )
+    .await?;
+    assert_scratch_attach_error(&fixture, &active_vm, StatusCode::NOT_FOUND, "vm_not_found")
+        .await?;
 
     fixture.shutdown_context().await;
     Ok(())

@@ -23,7 +23,7 @@ const COPY_BTN_CLASS: &str = "min-h-7 max-md:min-h-11 [@media(pointer:coarse)]:m
 pub(crate) const fn category_label(category: ManagerSystemNoticeCategory) -> &'static str {
     match category {
         ManagerSystemNoticeCategory::VmCpu => "VM CPU notice",
-        ManagerSystemNoticeCategory::VmMemory => "VM memory pressure",
+        ManagerSystemNoticeCategory::VmMemory => "VM memory notice",
         ManagerSystemNoticeCategory::VmStorage => "VM storage notice",
         ManagerSystemNoticeCategory::VmRescue => "VM rescue notice",
         ManagerSystemNoticeCategory::VmCleanup => "VM cleanup notice",
@@ -74,26 +74,71 @@ pub(crate) const fn card_ring_class(category: ManagerSystemNoticeCategory) -> &'
 }
 
 #[must_use]
-pub(crate) const fn label_text_class(category: ManagerSystemNoticeCategory) -> &'static str {
+pub(crate) const fn label_text_class(_category: ManagerSystemNoticeCategory) -> &'static str {
+    "text-[13px] font-medium text-text-strong flex-none whitespace-nowrap"
+}
+
+#[must_use]
+pub(crate) const fn secondary_header_text_class(
+    category: ManagerSystemNoticeCategory,
+) -> &'static str {
     match category {
-        ManagerSystemNoticeCategory::VmRescue => {
-            "text-[13px] font-medium text-danger-text flex-none whitespace-nowrap"
+        ManagerSystemNoticeCategory::System | ManagerSystemNoticeCategory::Unknown => {
+            "text-text-muted"
         }
         ManagerSystemNoticeCategory::VmCpu
         | ManagerSystemNoticeCategory::VmMemory
         | ManagerSystemNoticeCategory::VmStorage
-        | ManagerSystemNoticeCategory::VmCleanup
-        | ManagerSystemNoticeCategory::System
-        | ManagerSystemNoticeCategory::Unknown => {
-            "text-[13px] font-medium text-text-strong flex-none whitespace-nowrap"
+        | ManagerSystemNoticeCategory::VmRescue
+        | ManagerSystemNoticeCategory::VmCleanup => "text-text",
+    }
+}
+
+fn line_matches_category(line: &str, category: ManagerSystemNoticeCategory) -> bool {
+    let starts_with_disk =
+        line.starts_with("The disk of this VM ") || line.starts_with("The host disk with ");
+    match category {
+        ManagerSystemNoticeCategory::VmRescue => {
+            line.starts_with("The host was about to run out of memory, so this VM stopped ")
         }
+        ManagerSystemNoticeCategory::VmMemory => {
+            line.starts_with("Host memory is ")
+                || line.starts_with("The host has been under memory pressure for ")
+                || line.starts_with(
+                    "The VM dropped its caches, but the host could take back no memory",
+                )
+                || (line.starts_with("The host took back ")
+                    && line.contains("of memory this VM was not using"))
+        }
+        ManagerSystemNoticeCategory::VmStorage => {
+            (starts_with_disk && line.contains(" is almost full: ") && line.contains(" GiB left."))
+                || line.starts_with("Files kept in memory on tmpfs and ramfs in this VM take ")
+        }
+        ManagerSystemNoticeCategory::VmCleanup => {
+            (starts_with_disk && line.contains("so this VM ran a garbage collection"))
+                || (line.starts_with("Files kept in memory on tmpfs and ramfs in this VM took ")
+                    && line.contains("so this VM deleted its largest files"))
+        }
+        ManagerSystemNoticeCategory::VmCpu => {
+            line.starts_with("Over the last ")
+                && line.contains("processes in this VM have kept ")
+                && line.contains(" cores busy.")
+        }
+        ManagerSystemNoticeCategory::System | ManagerSystemNoticeCategory::Unknown => false,
     }
 }
 
 #[must_use]
-pub(crate) fn format_notice_preview(content: &str) -> Option<String> {
-    let first = first_non_empty_line(content)?;
-    let collapsed: String = first.split_whitespace().collect::<Vec<_>>().join(" ");
+pub(crate) fn format_notice_preview(
+    category: ManagerSystemNoticeCategory,
+    content: &str,
+) -> Option<String> {
+    let matched_line = content
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && line_matches_category(line, category));
+    let raw = matched_line.or_else(|| first_non_empty_line(content))?;
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     (!collapsed.is_empty()).then_some(collapsed)
 }
 
@@ -101,11 +146,16 @@ pub(crate) fn format_notice_preview(content: &str) -> Option<String> {
 pub(crate) fn normalize_source_label(source: String) -> Option<String> {
     let trimmed = source.trim();
     if trimmed.is_empty() {
-        None
-    } else if trimmed.len() == source.len() {
-        Some(source)
-    } else {
-        Some(trimmed.to_owned())
+        return None;
+    }
+    match trimmed {
+        "claude-plugin" => Some(String::from("Claude plugin")),
+        "claude-hook" => Some(String::from("Claude hook")),
+        "pi-extension" => Some(String::from("Pi extension")),
+        "agy-hook" => Some(String::from("agy hook")),
+        "vm-host-reports" => Some(String::from("VM host reports")),
+        _ if trimmed.len() == source.len() => Some(source),
+        _ => Some(trimmed.to_owned()),
     }
 }
 
@@ -158,11 +208,15 @@ pub(super) fn SystemNoticeSpineRow(
     let expand_key = StoredValue::new(ExpandKey::SystemNotice(block_id));
     let copied = RwSignal::new(false);
     let label = category_label(category);
-    let preview = format_notice_preview(&content);
+    let secondary_tone = secondary_header_text_class(category);
+    let preview_class =
+        format!("text-[12px] {secondary_tone} truncate min-w-0 flex-1 max-sm:hidden");
+    let source_class = format!("text-[11.5px] {secondary_tone} whitespace-nowrap max-sm:hidden");
+    let preview = format_notice_preview(category, &content);
     let source_label = normalize_source_label(source);
     let aria_label = build_notice_aria_label(label, source_label.as_deref(), preview.as_deref());
     let title_attr = aria_label.clone();
-    let copy_aria = format!("Copy {label}");
+    let copy_label = StoredValue::new(label);
     let body_text = StoredValue::new(content);
     let expanded_source = StoredValue::new(source_label.clone());
     let is_row_expanded = Memo::new(move |_| expand_key.with_value(|k| is_expanded(expanded, k)));
@@ -186,13 +240,13 @@ pub(super) fn SystemNoticeSpineRow(
                             {label}
                         </span>
                         {preview.map(|text| view! {
-                            <span class="text-[12px] text-text-muted truncate min-w-0 flex-1 max-sm:hidden">
+                            <span class=preview_class>
                                 {text}
                             </span>
                         })}
                         <span class="ml-auto inline-flex items-center gap-2 flex-none">
                             {source_label.map(|src| view! {
-                                <span class="text-[11.5px] text-text-muted whitespace-nowrap max-sm:hidden">
+                                <span class=source_class>
                                     {src}
                                 </span>
                             })}
@@ -213,7 +267,14 @@ pub(super) fn SystemNoticeSpineRow(
                                 </span>
                                 <button
                                     type="button"
-                                    aria-label=copy_aria.clone()
+                                    aria-label=move || {
+                                        let name = copy_label.get_value();
+                                        if copied.get() {
+                                            format!("Copied {name}")
+                                        } else {
+                                            format!("Copy {name}")
+                                        }
+                                    }
                                     class=COPY_BTN_CLASS
                                     on:click=move |_| {
                                         trigger_copy_with_feedback(copied, body_text.get_value());
@@ -230,6 +291,9 @@ pub(super) fn SystemNoticeSpineRow(
                                         <span class="text-done">"Copied"</span>
                                     </Show>
                                 </button>
+                                <span class="sr-only" role="status" aria-live="polite">
+                                    {move || if copied.get() { "Copied notice to clipboard" } else { "" }}
+                                </span>
                             </div>
                             <pre class="m-0 bg-well rounded-[7px] shadow-[inset_0_0_0_1px_var(--border)] px-3 py-2.5 font-mono text-[12px] leading-[1.6] tabular-nums text-text whitespace-pre-wrap [overflow-wrap:anywhere] max-w-full overflow-x-auto">
                                 {move || body_text.get_value()}
@@ -248,14 +312,14 @@ mod tests {
 
     use super::{
         build_notice_aria_label, card_ring_class, category_label, format_notice_preview,
-        label_text_class, normalize_source_label, spine_dot_class,
+        label_text_class, normalize_source_label, secondary_header_text_class, spine_dot_class,
     };
 
     #[test]
     fn maps_categories_to_labels_and_semantic_classes() {
         let expected = [
             (Cat::VmCpu, "VM CPU notice"),
-            (Cat::VmMemory, "VM memory pressure"),
+            (Cat::VmMemory, "VM memory notice"),
             (Cat::VmStorage, "VM storage notice"),
             (Cat::VmRescue, "VM rescue notice"),
             (Cat::VmCleanup, "VM cleanup notice"),
@@ -267,32 +331,65 @@ mod tests {
             assert!(!spine_dot_class(cat).contains("dark:"));
             assert!(!card_ring_class(cat).contains("dark:"));
             assert!(!label_text_class(cat).contains("dark:"));
+            assert!(label_text_class(cat).contains("text-text-strong"));
         }
         assert!(spine_dot_class(Cat::VmRescue).contains("bg-danger-bg"));
         assert!(spine_dot_class(Cat::VmMemory).contains("bg-warn-bg"));
         assert!(spine_dot_class(Cat::VmCleanup).contains("bg-info-bg"));
         assert!(spine_dot_class(Cat::System).contains("bg-well"));
+        assert_eq!(secondary_header_text_class(Cat::VmMemory), "text-text");
+        assert_eq!(secondary_header_text_class(Cat::VmRescue), "text-text");
+        assert_eq!(secondary_header_text_class(Cat::System), "text-text-muted");
     }
 
     #[test]
     fn formats_preview_source_and_aria_label_cleanly() {
         assert_eq!(
-            format_notice_preview("\n\n  Host memory   is 91% used.\nSecond line"),
+            format_notice_preview(
+                Cat::VmMemory,
+                "\n\n  Host memory   is 91% used.\nSecond line"
+            ),
             Some(String::from("Host memory is 91% used."))
         );
-        assert_eq!(format_notice_preview("   \n\t  "), None);
+        let joined = concat!(
+            "Over the last 5 minutes, processes in this VM have kept 12.0 cores busy.\n\n",
+            "The host was about to run out of memory, so this VM stopped cargo (PID 10, 9.0 GiB resident)."
+        );
+        assert_eq!(
+            format_notice_preview(Cat::VmRescue, joined),
+            Some(String::from(
+                "The host was about to run out of memory, so this VM stopped cargo (PID 10, 9.0 GiB resident)."
+            ))
+        );
+        assert_eq!(format_notice_preview(Cat::System, "   \n\t  "), None);
         assert_eq!(
             normalize_source_label(String::from("  PreInvocation hook  ")),
             Some(String::from("PreInvocation hook"))
         );
+        assert_eq!(
+            normalize_source_label(String::from("claude-plugin")),
+            Some(String::from("Claude plugin"))
+        );
+        assert_eq!(
+            normalize_source_label(String::from("claude-hook")),
+            Some(String::from("Claude hook"))
+        );
+        assert_eq!(
+            normalize_source_label(String::from("pi-extension")),
+            Some(String::from("Pi extension"))
+        );
+        assert_eq!(
+            normalize_source_label(String::from("agy-hook")),
+            Some(String::from("agy hook"))
+        );
         assert_eq!(normalize_source_label(String::from("   ")), None);
         assert_eq!(
             build_notice_aria_label(
-                "VM memory pressure",
+                "VM memory notice",
                 Some("PreInvocation hook"),
                 Some("Host memory is 91% used.")
             ),
-            "VM memory pressure (PreInvocation hook): Host memory is 91% used."
+            "VM memory notice (PreInvocation hook): Host memory is 91% used."
         );
         assert_eq!(
             build_notice_aria_label("VM CPU notice", None, Some("14.5 cores busy.")),

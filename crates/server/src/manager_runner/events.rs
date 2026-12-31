@@ -138,7 +138,6 @@ fn is_in_progress_turn_bridge(payload: &BlockPayload) -> bool {
             | BlockPayload::ToolCall { .. }
             | BlockPayload::ToolResult { .. }
             | BlockPayload::ToolError { .. }
-            | BlockPayload::SystemNotice { .. }
             | BlockPayload::Status {
                 kind: StatusKind::Compacted { .. },
             }
@@ -147,11 +146,16 @@ fn is_in_progress_turn_bridge(payload: &BlockPayload) -> bool {
 
 pub(super) fn current_turn_start_index(blocks: &[Block], turn_has_committed_events: bool) -> usize {
     let mut cursor = blocks.len();
-    let mut seen_output = false;
+    let mut seen_current_turn_committed = false;
     while cursor > 0 {
         let block = &blocks[cursor - 1];
         if is_turn_output_block(&block.payload) {
-            seen_output = true;
+            seen_current_turn_committed = true;
+            cursor -= 1;
+            continue;
+        }
+        if matches!(block.payload, BlockPayload::SystemNotice { .. }) {
+            seen_current_turn_committed = true;
             cursor -= 1;
             continue;
         }
@@ -178,7 +182,7 @@ pub(super) fn current_turn_start_index(blocks: &[Block], turn_has_committed_even
                 Some(prev) if is_in_progress_turn_bridge(&prev.payload) => true,
                 Some(prev)
                     if turn_has_committed_events
-                        && !seen_output
+                        && !seen_current_turn_committed
                         && matches!(
                             prev.payload,
                             BlockPayload::Text {
@@ -1945,5 +1949,47 @@ mod tests {
         );
         assert!(resumed_with_progress.appended_any_block);
         assert!(resumed_with_progress.emitted_assistant_text_since_tool);
+
+        let after_prev_turn_notice_only = vec![
+            make(
+                1,
+                BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("First turn"),
+                    queued_from: None,
+                },
+            ),
+            make(
+                2,
+                BlockPayload::Text {
+                    role: Role::Assistant,
+                    content: String::from("Previous answer."),
+                    queued_from: None,
+                },
+            ),
+            make(
+                3,
+                BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("Second turn"),
+                    queued_from: None,
+                },
+            ),
+            make(
+                4,
+                BlockPayload::SystemNotice {
+                    category: SystemNoticeCategory::VmMemory,
+                    source: String::from("PreInvocation hook"),
+                    content: String::from("Host memory is 92% used."),
+                },
+            ),
+        ];
+        let resumed_after_committed_notice = TurnStreamState::from_existing_blocks(
+            TurnDispatchKind::Prompt,
+            &after_prev_turn_notice_only,
+            1,
+        );
+        assert!(!resumed_after_committed_notice.appended_any_block);
+        assert!(!resumed_after_committed_notice.emitted_assistant_text_since_tool);
     }
 }

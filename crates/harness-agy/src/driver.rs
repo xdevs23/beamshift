@@ -4091,6 +4091,7 @@ impl AgySessionActor {
             SessionCommand::Close { reply } => {
                 self.cancel_pending_transcript_check();
                 self.flush_pending_search_results().await;
+                self.flush_pending_system_notices().await;
                 self.background_tasks.clear_all();
                 if let Some(mut turn) = self.active_turn.take() {
                     turn.flush_stream(self.events.as_ref());
@@ -4380,6 +4381,7 @@ impl AgySessionActor {
         let send_result = self.child.send_json(&cancel_msg);
         if complete_oob_now {
             self.flush_pending_search_results().await;
+            self.flush_pending_system_notices().await;
             if let Some(mut turn) = self.active_turn.take() {
                 turn.flush_stream(self.events.as_ref());
                 turn.flush_open_tool_calls(Some("Tool call cancelled"), self.events.as_ref());

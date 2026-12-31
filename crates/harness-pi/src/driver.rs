@@ -17,10 +17,10 @@ use beamshift_harness::{
     LiveSessionHandle, PreparedTurnAttachments, READ_ONLY_BEAMSHIFT_MCP_TOOLS, SessionCommand,
     SessionStartSpec, SlashCommandRequest, StartedSession, SteerTurnRequest, TurnEventSink,
     TurnRequest, apply_beamshift_mcp_config_env, classify_system_notice, compose_turn_text,
-    finalize_model_aliases, format_slash_command_prompt, is_vm_resource_notice,
-    normalize_slash_commands, normalize_wire_model_id, pick_preferred_effort,
-    prepare_turn_attachments, record_model_alias, reply_oneshot, resolve_harness_program,
-    validate_advertised_command,
+    finalize_model_aliases, format_slash_command_prompt, is_standalone_vm_resource_report,
+    is_vm_resource_notice, normalize_slash_commands, normalize_wire_model_id,
+    pick_preferred_effort, prepare_turn_attachments, record_model_alias, reply_oneshot,
+    resolve_harness_program, validate_advertised_command,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -2050,18 +2050,20 @@ fn emit_pi_extension_notify(
     else {
         return;
     };
-    let category = classify_system_notice(message);
-    if is_vm_resource_notice(category) {
-        emit_turn_event(
-            events,
-            &turn.turn_id,
-            HarnessTurnEvent::SystemNotice {
-                category,
-                source: String::from("pi-extension"),
-                content: message.to_owned(),
-            },
-        );
-        return;
+    if is_standalone_vm_resource_report(message) {
+        let category = classify_system_notice(message);
+        if is_vm_resource_notice(category) {
+            emit_turn_event(
+                events,
+                &turn.turn_id,
+                HarnessTurnEvent::SystemNotice {
+                    category,
+                    source: String::from("pi-extension"),
+                    content: message.to_owned(),
+                },
+            );
+            return;
+        }
     }
     let is_error = incoming.notify_type.as_deref() == Some("error");
     emit_turn_event(
@@ -2121,6 +2123,14 @@ fn emit_pi_custom_message_notice(
     if payload.role.as_deref() != Some("custom") {
         return;
     }
+    if payload
+        .custom_type
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|custom_type| custom_type == "beamshift-board")
+    {
+        return;
+    }
     let Some(content) = payload
         .content
         .as_ref()
@@ -2128,6 +2138,9 @@ fn emit_pi_custom_message_notice(
     else {
         return;
     };
+    if !is_standalone_vm_resource_report(&content) {
+        return;
+    }
     let category = classify_system_notice(&content);
     if !is_vm_resource_notice(category) {
         return;
@@ -2591,9 +2604,14 @@ mod tests {
         emit_pi_custom_message_notice(&custom_storage, active_turn.as_ref(), &sink);
 
         let custom_board: PiIncoming = serde_json::from_str(
-            r#"{"type":"message_end","message":{"role":"custom","customType":"beamshift-board","content":"Board update arrived"}}"#,
+            r#"{"type":"message_end","message":{"role":"custom","customType":"beamshift-board","content":"Host memory is 91% used — task title quoting VM report"}}"#,
         )?;
         emit_pi_custom_message_notice(&custom_board, active_turn.as_ref(), &sink);
+
+        let custom_prose: PiIncoming = serde_json::from_str(
+            r#"{"type":"message_end","message":{"role":"custom","customType":"other-ext","content":"Note: earlier Host memory is 91% used in another run"}}"#,
+        )?;
+        emit_pi_custom_message_notice(&custom_prose, active_turn.as_ref(), &sink);
 
         assert_eq!(
             drain_turn_events(&mut rx),

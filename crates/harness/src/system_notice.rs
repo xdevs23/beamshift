@@ -4,22 +4,29 @@ use beamshift_agent_protocol::SystemNoticeCategoryWire;
 
 #[must_use]
 pub fn classify_system_notice(content: &str) -> SystemNoticeCategoryWire {
-    if is_vm_rescue_notice(content) {
-        return SystemNoticeCategoryWire::VmRescue;
+    let mut best = SystemNoticeCategoryWire::System;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let candidate = classify_anchored_report_line(trimmed);
+        if category_priority(candidate) > category_priority(best) {
+            best = candidate;
+            if best == SystemNoticeCategoryWire::VmRescue {
+                break;
+            }
+        }
     }
-    if is_vm_memory_notice(content) {
-        return SystemNoticeCategoryWire::VmMemory;
-    }
-    if is_vm_storage_notice(content) {
-        return SystemNoticeCategoryWire::VmStorage;
-    }
-    if is_vm_cleanup_notice(content) {
-        return SystemNoticeCategoryWire::VmCleanup;
-    }
-    if is_vm_cpu_notice(content) {
-        return SystemNoticeCategoryWire::VmCpu;
-    }
-    SystemNoticeCategoryWire::System
+    best
+}
+
+#[must_use]
+pub fn is_standalone_vm_resource_report(content: &str) -> bool {
+    let Some(first_line) = content.lines().map(str::trim).find(|line| !line.is_empty()) else {
+        return false;
+    };
+    is_vm_resource_notice(classify_anchored_report_line(first_line))
 }
 
 #[must_use]
@@ -34,37 +41,76 @@ pub const fn is_vm_resource_notice(category: SystemNoticeCategoryWire) -> bool {
     )
 }
 
-fn is_vm_rescue_notice(content: &str) -> bool {
-    content.contains("The host was about to run out of memory, so this VM stopped ")
+const fn category_priority(category: SystemNoticeCategoryWire) -> u8 {
+    match category {
+        SystemNoticeCategoryWire::VmRescue => 5,
+        SystemNoticeCategoryWire::VmMemory => 4,
+        SystemNoticeCategoryWire::VmStorage => 3,
+        SystemNoticeCategoryWire::VmCleanup => 2,
+        SystemNoticeCategoryWire::VmCpu => 1,
+        SystemNoticeCategoryWire::System | SystemNoticeCategoryWire::Unknown => 0,
+    }
 }
 
-fn is_vm_memory_notice(content: &str) -> bool {
-    content.contains("Host memory is ")
-        || content.contains("The host has been under memory pressure for ")
-        || content.contains("The VM dropped its caches, but the host could take back no memory")
-        || (content.contains("The host took back ")
-            && content.contains("of memory this VM was not using"))
+fn classify_anchored_report_line(line: &str) -> SystemNoticeCategoryWire {
+    if is_vm_rescue_line(line) {
+        return SystemNoticeCategoryWire::VmRescue;
+    }
+    if is_vm_memory_line(line) {
+        return SystemNoticeCategoryWire::VmMemory;
+    }
+    if is_vm_storage_line(line) {
+        return SystemNoticeCategoryWire::VmStorage;
+    }
+    if is_vm_cleanup_line(line) {
+        return SystemNoticeCategoryWire::VmCleanup;
+    }
+    if is_vm_cpu_line(line) {
+        return SystemNoticeCategoryWire::VmCpu;
+    }
+    SystemNoticeCategoryWire::System
 }
 
-fn is_vm_storage_notice(content: &str) -> bool {
-    (content.contains(" is almost full: ") && content.contains(" GiB left."))
-        || content.contains("Files kept in memory on tmpfs and ramfs in this VM take ")
+fn starts_with_disk_subject(line: &str) -> bool {
+    line.starts_with("The disk of this VM ") || line.starts_with("The host disk with ")
 }
 
-fn is_vm_cleanup_notice(content: &str) -> bool {
-    content.contains("so this VM ran a garbage collection")
-        || content.contains("so this VM deleted its largest files")
+fn is_vm_rescue_line(line: &str) -> bool {
+    line.starts_with("The host was about to run out of memory, so this VM stopped ")
 }
 
-fn is_vm_cpu_notice(content: &str) -> bool {
-    content.contains("processes in this VM have kept ") && content.contains(" cores busy.")
+fn is_vm_memory_line(line: &str) -> bool {
+    line.starts_with("Host memory is ")
+        || line.starts_with("The host has been under memory pressure for ")
+        || line.starts_with("The VM dropped its caches, but the host could take back no memory")
+        || (line.starts_with("The host took back ")
+            && line.contains("of memory this VM was not using"))
+}
+
+fn is_vm_storage_line(line: &str) -> bool {
+    (starts_with_disk_subject(line)
+        && line.contains(" is almost full: ")
+        && line.contains(" GiB left."))
+        || line.starts_with("Files kept in memory on tmpfs and ramfs in this VM take ")
+}
+
+fn is_vm_cleanup_line(line: &str) -> bool {
+    (starts_with_disk_subject(line) && line.contains("so this VM ran a garbage collection"))
+        || (line.starts_with("Files kept in memory on tmpfs and ramfs in this VM took ")
+            && line.contains("so this VM deleted its largest files"))
+}
+
+fn is_vm_cpu_line(line: &str) -> bool {
+    line.starts_with("Over the last ")
+        && line.contains("processes in this VM have kept ")
+        && line.contains(" cores busy.")
 }
 
 #[cfg(test)]
 mod tests {
     use beamshift_agent_protocol::SystemNoticeCategoryWire;
 
-    use super::{classify_system_notice, is_vm_resource_notice};
+    use super::{classify_system_notice, is_standalone_vm_resource_report, is_vm_resource_notice};
 
     #[test]
     fn classifies_all_host_report_variants_and_generic_system_notices() {
@@ -98,6 +144,10 @@ mod tests {
                 SystemNoticeCategoryWire::VmStorage,
             ),
             (
+                "The host disk with the project share (/home/simao/Projects/beamshift) is almost full: 3.1 of 500.0 GiB left. This session may run into problems if the space left shrinks further.",
+                SystemNoticeCategoryWire::VmStorage,
+            ),
+            (
                 "Files kept in memory on tmpfs and ramfs in this VM take 8.2 GiB of the 125.7 GiB of memory this VM was started with. This session may run into problems if they grow further.",
                 SystemNoticeCategoryWire::VmStorage,
             ),
@@ -107,6 +157,10 @@ mod tests {
             ),
             (
                 "The disk of this VM (/nix/.rw-store, with the Nix store, /tmp and /root) had only 3.1 of 250.9 GiB left, so this VM ran a garbage collection of at most 20.0 GiB of its Nix store (nix store gc, then nix store optimise).\nIt finished: the disk of this VM had 3.1 GiB left before and has 22.4 GiB left now.",
+                SystemNoticeCategoryWire::VmCleanup,
+            ),
+            (
+                "The host disk with the disk image of this VM had only 2.0 of 250.9 GiB left, so this VM ran a garbage collection of its Nix store (nix store gc, then nix store optimise).",
                 SystemNoticeCategoryWire::VmCleanup,
             ),
             (
@@ -122,12 +176,35 @@ mod tests {
         for (body, expected) in cases {
             let actual = classify_system_notice(body);
             assert_eq!(actual, expected, "body: {body}");
-            assert_eq!(
-                is_vm_resource_notice(actual),
-                expected != SystemNoticeCategoryWire::System
-            );
+            let is_vm = expected != SystemNoticeCategoryWire::System;
+            assert_eq!(is_vm_resource_notice(actual), is_vm);
+            assert_eq!(is_standalone_vm_resource_report(body), is_vm);
         }
         assert!(!is_vm_resource_notice(SystemNoticeCategoryWire::Unknown));
+    }
+
+    #[test]
+    fn rejects_quoted_or_embedded_phrases_in_prose_and_summaries() {
+        let compaction_summary = concat!(
+            "Summary of earlier work:\n",
+            "- The hook warned that Host memory is 92% used, so we reduced build jobs.\n",
+            "- Later the log said The host was about to run out of memory, so this VM stopped rustc."
+        );
+        assert_eq!(
+            classify_system_notice(compaction_summary),
+            SystemNoticeCategoryWire::System
+        );
+        assert!(!is_standalone_vm_resource_report(compaction_summary));
+
+        let board_update = concat!(
+            "Beamshift board notification:\n\n",
+            "- Task #400 created: Host memory is reported wrong in the header"
+        );
+        assert_eq!(
+            classify_system_notice(board_update),
+            SystemNoticeCategoryWire::System
+        );
+        assert!(!is_standalone_vm_resource_report(board_update));
     }
 
     #[test]
@@ -141,5 +218,6 @@ mod tests {
             classify_system_notice(combined),
             SystemNoticeCategoryWire::VmRescue
         );
+        assert!(is_standalone_vm_resource_report(combined));
     }
 }

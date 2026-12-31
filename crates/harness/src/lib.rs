@@ -63,7 +63,9 @@ pub use process::{
     is_scoped_beamshift_mcp_server_name, resolve_harness_program, resolve_mcp_config_path,
     scoped_beamshift_mcp_server_name, validate_beamshift_mcp_config_path,
 };
-pub use system_notice::{classify_system_notice, is_vm_resource_notice};
+pub use system_notice::{
+    classify_system_notice, is_standalone_vm_resource_report, is_vm_resource_notice,
+};
 #[cfg(feature = "terminal-session-import")]
 pub use terminal_sessions::{
     DiscoveredTerminalSession, ImportedSessionVmMount, ImportedSessionVmMountRequest,

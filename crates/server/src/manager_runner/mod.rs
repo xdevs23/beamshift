@@ -120,6 +120,23 @@ impl TurnActivityState {
     }
 }
 
+fn seed_turn_background_state(
+    snapshot: &LiveTurnSnapshot,
+) -> (TurnActivityState, Vec<ManagerBackgroundTaskDto>) {
+    let activity_state = if snapshot.waiting_for_background {
+        TurnActivityState::WaitingForBackground
+    } else {
+        TurnActivityState::Foreground
+    };
+    let background_tasks = snapshot
+        .background_tasks
+        .iter()
+        .cloned()
+        .map(harness_background_task_to_dto)
+        .collect();
+    (activity_state, background_tasks)
+}
+
 struct ActiveTurnHandle {
     turn_id: TurnId,
     change_scope: Option<ChangeScope>,
@@ -1063,6 +1080,15 @@ impl ManagerRunner {
         changed
     }
 
+    async fn deliver_waiting_for_background_entry(&self, conv_id: ConversationId) {
+        self.sync_vm_busy_state(conv_id).await;
+        push_conversation_ledger(&self.store, &self.bus, conv_id).await;
+        self.wake(conv_id);
+        self.schedule_notify.notify_one();
+        self.board_notify.notify_one();
+        self.notify_conversation_idle(conv_id);
+    }
+
     #[must_use]
     pub fn try_begin_queued_steer(
         &self,
@@ -1963,19 +1989,10 @@ impl ManagerRunner {
         let turn_cancel = CancellationToken::new();
         let (done_tx, done_rx) = watch::channel(false);
         let steer_gate = Arc::new(SteerCommitGate::new());
-        let activity_state = if seed.is_some_and(|snapshot| snapshot.waiting_for_background) {
-            TurnActivityState::WaitingForBackground
-        } else {
-            TurnActivityState::Foreground
-        };
-        let background_tasks = seed.map_or_else(Vec::new, |snapshot| {
-            snapshot
-                .background_tasks
-                .iter()
-                .cloned()
-                .map(harness_background_task_to_dto)
-                .collect()
-        });
+        let (activity_state, background_tasks) = seed.map_or_else(
+            || (TurnActivityState::Foreground, Vec::new()),
+            seed_turn_background_state,
+        );
         {
             let mut guard = lock_unpoison(&self.active_turns);
             if guard
@@ -2937,6 +2954,9 @@ impl ManagerRunner {
 
         match resume_outcome {
             Some(Ok(event_rx)) => {
+                if self.is_waiting_for_background(conv_id) {
+                    self.deliver_waiting_for_background_entry(conv_id).await;
+                }
                 let started = StartedTurn {
                     harness: harness.clone(),
                     lease,
@@ -3036,17 +3056,8 @@ impl ManagerRunner {
         {
             handle.turn_id = TurnId::new(next_turn.turn_id.clone());
             handle.dispatch_kind = None;
-            handle.activity_state = if next_turn.waiting_for_background {
-                TurnActivityState::WaitingForBackground
-            } else {
-                TurnActivityState::Foreground
-            };
-            handle.background_tasks = next_turn
-                .background_tasks
-                .iter()
-                .cloned()
-                .map(harness_background_task_to_dto)
-                .collect();
+            (handle.activity_state, handle.background_tasks) =
+                seed_turn_background_state(next_turn);
             handle.cancel_sent = false;
             handle.steer_gate = Arc::clone(&next_gate);
         }

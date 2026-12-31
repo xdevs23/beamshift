@@ -1064,6 +1064,27 @@ struct ClaudeToolCommandInput {
     prompt: Option<String>,
 }
 
+impl ClaudeToolCommandInput {
+    fn from_recorded(recorded: Option<&(String, String)>) -> Self {
+        recorded
+            .and_then(|(_, raw)| serde_json::from_str(raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn explicit_command(&self) -> Option<&str> {
+        self.command
+            .as_deref()
+            .or(self.cmd.as_deref())
+            .and_then(non_empty_trimmed)
+            .or_else(|| {
+                self.description
+                    .as_deref()
+                    .or(self.prompt.as_deref())
+                    .and_then(non_empty_trimmed)
+            })
+    }
+}
+
 fn current_unix_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1189,21 +1210,9 @@ impl ClaudeBackgroundTaskTracker {
                 changed = true;
             }
             if !existing.has_explicit_command {
-                let parsed_input = recorded
-                    .and_then(|(_, raw)| serde_json::from_str::<ClaudeToolCommandInput>(raw).ok())
-                    .unwrap_or_default();
+                let parsed_input = ClaudeToolCommandInput::from_recorded(recorded);
                 let explicit_command = parsed_input
-                    .command
-                    .as_deref()
-                    .or(parsed_input.cmd.as_deref())
-                    .and_then(non_empty_trimmed)
-                    .or_else(|| {
-                        parsed_input
-                            .description
-                            .as_deref()
-                            .or(parsed_input.prompt.as_deref())
-                            .and_then(non_empty_trimmed)
-                    })
+                    .explicit_command()
                     .or_else(|| incoming.description.as_deref().and_then(non_empty_trimmed));
                 if let Some(desc) = explicit_command {
                     desc.clone_into(&mut existing.task.full_command);
@@ -1233,9 +1242,7 @@ fn build_claude_background_task(
         .and_then(non_empty_trimmed)
         .map(str::to_owned);
     let recorded = call_id.as_deref().and_then(|id| recent_tool_calls.get(id));
-    let parsed_input = recorded
-        .and_then(|(_, raw)| serde_json::from_str::<ClaudeToolCommandInput>(raw).ok())
-        .unwrap_or_default();
+    let parsed_input = ClaudeToolCommandInput::from_recorded(recorded);
     let mapped_type = map_claude_task_type(incoming.task_type.as_deref());
     let explicit_tool_name = recorded
         .and_then(|(name, _)| non_empty_trimmed(name))
@@ -1249,17 +1256,7 @@ fn build_claude_background_task(
     let has_explicit_tool_name = explicit_tool_name.is_some();
     let tool_name = explicit_tool_name.unwrap_or("Task").to_owned();
     let explicit_command = parsed_input
-        .command
-        .as_deref()
-        .or(parsed_input.cmd.as_deref())
-        .and_then(non_empty_trimmed)
-        .or_else(|| {
-            parsed_input
-                .description
-                .as_deref()
-                .or(parsed_input.prompt.as_deref())
-                .and_then(non_empty_trimmed)
-        })
+        .explicit_command()
         .or_else(|| incoming.description.as_deref().and_then(non_empty_trimmed));
     let has_explicit_command = explicit_command.is_some();
     let full_command = explicit_command
@@ -1767,8 +1764,13 @@ impl ClaudeSessionActor {
         &mut self,
         model: Option<String>,
         reasoning_effort: Option<ReasoningEffortLevel>,
-        turn_id: &str,
+        requested_turn_id: &str,
     ) -> Result<(), DriverError> {
+        let turn_id = self
+            .active_turn
+            .as_ref()
+            .map_or(requested_turn_id, |turn| turn.turn_id.as_str())
+            .to_owned();
         let next_model = model.filter(|value| !value.is_empty() && value != &self.spec.model);
         if let Some(effort) = reasoning_effort
             && effort != self.spec.reasoning_effort
@@ -1779,7 +1781,7 @@ impl ClaudeSessionActor {
                 resumed_spec.model = model;
             }
             resumed_spec.resume_session_id = Some(self.session_id.clone());
-            self.restart_with_spec(resumed_spec, false, Some(turn_id))
+            self.restart_with_spec(resumed_spec, false, Some(&turn_id))
                 .await?;
         } else if let Some(model) = next_model {
             let req_id = self.alloc_control_id();
@@ -1796,7 +1798,7 @@ impl ClaudeSessionActor {
                 wait_control_response(&mut self.child, &req_id, Some(&mut self.background_tasks))
                     .await?;
             if let Some(sid) = outcome.session_id {
-                self.update_session_id(sid, Some(turn_id));
+                self.update_session_id(sid, Some(&turn_id));
             }
             self.spec.model = model;
             self.observe_runtime_model(outcome.init_model.as_deref());
@@ -1820,6 +1822,46 @@ impl ClaudeSessionActor {
                 &turn.turn_id,
                 HarnessTurnEvent::TurnCompleted { cancelled: false },
             );
+        }
+    }
+
+    fn ensure_turn_can_start(&self) -> Result<(), DriverError> {
+        if self
+            .active_turn
+            .as_ref()
+            .is_none_or(|turn| turn.is_out_of_turn() && turn.is_waiting_for_background())
+        {
+            Ok(())
+        } else {
+            Err(DriverError::TurnAlreadyRunning)
+        }
+    }
+
+    fn hand_off_to_prompt_turn(
+        &mut self,
+        turn_id: String,
+        user_msg: &UserMessageOut,
+    ) -> Result<(), DriverError> {
+        self.child.send_json(user_msg)?;
+        self.finish_oob_turn();
+        if !self.background_tasks.is_empty() {
+            self.emit_background_tasks_updated(&turn_id);
+        }
+        self.active_turn = Some(ActiveClaudeTurn::new(turn_id));
+        Ok(())
+    }
+
+    fn reconcile_waiting_oob_turn(&mut self) {
+        let Some(turn_id) = self.active_turn.as_ref().map(|turn| turn.turn_id.clone()) else {
+            if !self.background_tasks.is_empty() {
+                self.open_waiting_oob_turn();
+            }
+            return;
+        };
+        self.emit_background_tasks_updated(&turn_id);
+        if self.background_tasks.is_empty() {
+            self.finish_oob_turn();
+            self.background_tasks.clear_recent_tool_calls();
         }
     }
 
@@ -1862,14 +1904,15 @@ impl ClaudeSessionActor {
     }
 
     async fn start_turn(&mut self, request: TurnRequest) -> Result<(), DriverError> {
-        if self
-            .active_turn
-            .as_ref()
-            .is_some_and(|turn| !turn.is_out_of_turn())
-        {
-            return Err(DriverError::TurnAlreadyRunning);
+        self.ensure_turn_can_start()?;
+        let outcome = self.dispatch_turn(request).await;
+        if outcome.is_err() {
+            self.reconcile_waiting_oob_turn();
         }
-        self.finish_oob_turn();
+        outcome
+    }
+
+    async fn dispatch_turn(&mut self, request: TurnRequest) -> Result<(), DriverError> {
         self.apply_model_and_effort(request.model, request.reasoning_effort, &request.turn_id)
             .await?;
 
@@ -1880,13 +1923,7 @@ impl ClaudeSessionActor {
         )
         .await;
         let user_msg = build_user_message(&request.prompt, prepared);
-        self.child.send_json(&user_msg)?;
-        let turn_id = request.turn_id;
-        self.active_turn = Some(ActiveClaudeTurn::new(turn_id.clone()));
-        if !self.background_tasks.is_empty() {
-            self.emit_background_tasks_updated(&turn_id);
-        }
-        Ok(())
+        self.hand_off_to_prompt_turn(request.turn_id, &user_msg)
     }
 
     async fn steer_turn(&mut self, request: SteerTurnRequest) -> Result<Option<u64>, DriverError> {
@@ -1926,19 +1963,24 @@ impl ClaudeSessionActor {
     }
 
     async fn start_command(&mut self, request: SlashCommandRequest) -> Result<(), DriverError> {
-        if self
-            .active_turn
-            .as_ref()
-            .is_some_and(|turn| !turn.is_out_of_turn())
-        {
-            return Err(DriverError::TurnAlreadyRunning);
-        }
+        self.ensure_turn_can_start()?;
         let command_name =
             validate_advertised_command(&self.spec.harness, &request.name, &self.known_commands)?;
-        self.finish_oob_turn();
+        let outcome = self.dispatch_command(&command_name, request).await;
+        if outcome.is_err() {
+            self.reconcile_waiting_oob_turn();
+        }
+        outcome
+    }
+
+    async fn dispatch_command(
+        &mut self,
+        command_name: &str,
+        request: SlashCommandRequest,
+    ) -> Result<(), DriverError> {
         self.apply_model_and_effort(request.model, request.reasoning_effort, &request.turn_id)
             .await?;
-        let text = format_slash_command_prompt(&command_name, &request.args);
+        let text = format_slash_command_prompt(command_name, &request.args);
         let user_msg = UserMessageOut {
             kind: "user",
             message: UserMessagePayload {
@@ -1946,13 +1988,7 @@ impl ClaudeSessionActor {
                 content: vec![UserContentBlock::Text { text }],
             },
         };
-        self.child.send_json(&user_msg)?;
-        let turn_id = request.turn_id;
-        self.active_turn = Some(ActiveClaudeTurn::new(turn_id.clone()));
-        if !self.background_tasks.is_empty() {
-            self.emit_background_tasks_updated(&turn_id);
-        }
-        Ok(())
+        self.hand_off_to_prompt_turn(request.turn_id, &user_msg)
     }
 
     fn cancel_turn(&mut self, turn_id: &str) -> Result<(), DriverError> {
@@ -5151,26 +5187,97 @@ done
         Ok(())
     }
 
-    #[tokio::test]
-    async fn claude_start_turn_preempts_foreground_oob_turn_and_reemits_active_background_tasks()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use beamshift_harness::TurnRequest;
-        use std::sync::Arc;
+    async fn start_bg_script_session(
+        dir: &TempDirGuard,
+        script_body: &str,
+    ) -> Result<
+        (
+            beamshift_harness::LiveSessionHandle,
+            mpsc::UnboundedReceiver<DriverTurnEvent>,
+        ),
+        Box<dyn std::error::Error>,
+    > {
+        let script = dir.0.join("fake-claude-bg-session");
+        write_executable_test_script(&script, script_body)?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let sink: std::sync::Arc<dyn TurnEventSink> = std::sync::Arc::new(ChannelSink(tx));
+        let started = super::start_claude_session(
+            bg_test_spec(&dir.0)?,
+            script.into_os_string(),
+            sink,
+            false,
+        )
+        .await?;
+        Ok((started.handle, rx))
+    }
 
-        let dir = TempDirGuard::new("beamshift-cc-fg-oob")?;
-        let script = dir.0.join("fake-claude-fg-oob");
-        write_executable_test_script(
-            &script,
-            r#"#!/bin/sh
+    fn bg_turn_request(
+        turn_id: &str,
+        prompt: &str,
+        model: Option<&str>,
+    ) -> beamshift_harness::TurnRequest {
+        beamshift_harness::TurnRequest {
+            turn_id: turn_id.to_owned(),
+            prompt: prompt.to_owned(),
+            attachments: Vec::new(),
+            model: model.map(str::to_owned),
+            reasoning_effort: None,
+        }
+    }
+
+    fn bg_command_request(
+        turn_id: &str,
+        model: Option<&str>,
+    ) -> beamshift_harness::SlashCommandRequest {
+        beamshift_harness::SlashCommandRequest {
+            turn_id: turn_id.to_owned(),
+            name: String::from("status"),
+            args: String::new(),
+            model: model.map(str::to_owned),
+            reasoning_effort: None,
+        }
+    }
+
+    async fn recv_waiting_oob_turn_id(
+        rx: &mut mpsc::UnboundedReceiver<DriverTurnEvent>,
+    ) -> Result<String, &'static str> {
+        recv_until_event(rx, |ev| {
+            ev.turn_id.starts_with(super::OUT_OF_TURN_ID_PREFIX)
+                && ev.event == HarnessTurnEvent::TurnWaitingForBackground
+        })
+        .await?
+        .pop()
+        .map(|ev| ev.turn_id)
+        .ok_or("missing waiting oob turn")
+    }
+
+    fn carries_single_task(ev: &DriverTurnEvent, turn_id: &str, task_id: &str) -> bool {
+        ev.turn_id == turn_id
+            && matches!(
+                &ev.event,
+                HarnessTurnEvent::BackgroundTasksUpdated { tasks }
+                    if tasks.len() == 1 && tasks[0].id == task_id
+            )
+    }
+
+    fn is_clean_completion(ev: &DriverTurnEvent, turn_id: &str) -> bool {
+        ev.turn_id == turn_id && ev.event == HarnessTurnEvent::TurnCompleted { cancelled: false }
+    }
+
+    const FOREGROUND_OOB_CLAUDE_SCRIPT: &str = r#"#!/bin/sh
 while IFS= read -r line; do
   case "$line" in
     *'"subtype":"initialize"'*)
-      printf '%s\n' '{"type":"control_response","session_id":"cc-fg-1","response":{"subtype":"success","request_id":"init-1","response":{"models":[],"commands":[]}}}'
+      printf '%s\n' '{"type":"control_response","session_id":"cc-fg-1","response":{"subtype":"success","request_id":"init-1","response":{"models":[],"commands":[{"name":"status","description":"Show status"}]}}}'
       ;;
     *'"text":"kick-fg-oob"'*)
       printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
       printf '%s\n' '{"type":"system","subtype":"task_started","task_id":"b-fg","description":"long build","task_type":"local_bash"}'
       printf '%s\n' '{"type":"assistant","message":{"model":"claude-sonnet-4-6","content":[{"type":"text","text":"Progress update while still running."}]}}'
+      ;;
+    *'"text":"finish-oob"'*)
+      printf '%s\n' '{"type":"assistant","message":{"model":"claude-sonnet-4-6","content":[{"type":"text","text":"Oob run finished."}]}}'
+      printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
       ;;
     *'"text":"next-prompt"'*)
       printf '%s\n' '{"type":"system","subtype":"task_notification","task_id":"b-fg","status":"completed"}'
@@ -5179,79 +5286,187 @@ while IFS= read -r line; do
       ;;
   esac
 done
-"#,
-        )?;
+"#;
 
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let sink: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx));
-        let started = super::start_claude_session(
-            bg_test_spec(&dir.0)?,
-            script.into_os_string(),
-            sink,
-            false,
-        )
-        .await?;
-        started
-            .handle
-            .run_turn(TurnRequest {
-                turn_id: String::from("t-fg-1"),
-                prompt: String::from("kick-fg-oob"),
-                attachments: Vec::new(),
-                model: None,
-                reasoning_effort: None,
-            })
+    #[tokio::test]
+    async fn claude_foreground_oob_turn_rejects_new_turns_until_it_waits_then_hands_off_tasks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDirGuard::new("beamshift-cc-fg-oob")?;
+        let (handle, mut rx) = start_bg_script_session(&dir, FOREGROUND_OOB_CLAUDE_SCRIPT).await?;
+        handle
+            .run_turn(bg_turn_request("t-fg-1", "kick-fg-oob", None))
             .await?;
+        let oob_id = recv_until_event(&mut rx, |ev| {
+            matches!(
+                &ev.event,
+                HarnessTurnEvent::TextEnd { content, .. }
+                    if content == "Progress update while still running."
+            )
+        })
+        .await?
+        .pop()
+        .map(|ev| ev.turn_id)
+        .ok_or("expected foreground oob turn id")?;
+        assert!(oob_id.starts_with(super::OUT_OF_TURN_ID_PREFIX));
 
-        let oob_progress = recv_until_event(&mut rx, |ev| {
-            ev.turn_id.starts_with(super::OUT_OF_TURN_ID_PREFIX)
-                && matches!(
-                    &ev.event,
-                    HarnessTurnEvent::TextEnd { content, .. }
-                        if content == "Progress update while still running."
-                )
+        assert!(matches!(
+            handle
+                .run_turn(bg_turn_request("t-early", "next-prompt", None))
+                .await,
+            Err(beamshift_harness::DriverError::TurnAlreadyRunning)
+        ));
+        assert!(matches!(
+            handle
+                .run_command(bg_command_request("c-early", None))
+                .await,
+            Err(beamshift_harness::DriverError::TurnAlreadyRunning)
+        ));
+
+        assert_eq!(
+            handle
+                .steer_turn(beamshift_harness::SteerTurnRequest {
+                    turn_id: oob_id.clone(),
+                    prompt: String::from("finish-oob"),
+                    attachments: Vec::new(),
+                })
+                .await?,
+            None
+        );
+        let oob_events = recv_until_event(&mut rx, |ev| {
+            ev.event == HarnessTurnEvent::TurnWaitingForBackground
         })
         .await?;
-        let oob_id = oob_progress
-            .last()
-            .map(|ev| ev.turn_id.clone())
-            .ok_or("expected foreground oob turn id")?;
+        assert!(oob_events.iter().all(|ev| ev.turn_id == oob_id));
+        assert!(oob_events.iter().any(|ev| matches!(
+            &ev.event,
+            HarnessTurnEvent::TextEnd { content, .. } if content == "Oob run finished."
+        )));
 
-        started
-            .handle
-            .run_turn(TurnRequest {
-                turn_id: String::from("t-fg-2"),
-                prompt: String::from("next-prompt"),
-                attachments: Vec::new(),
-                model: None,
-                reasoning_effort: None,
-            })
+        handle
+            .run_turn(bg_turn_request("t-fg-2", "next-prompt", None))
+            .await?;
+        let events = recv_until_event(&mut rx, |ev| is_clean_completion(ev, "t-fg-2")).await?;
+        assert!(is_clean_completion(&events[0], &oob_id));
+        assert!(carries_single_task(&events[1], "t-fg-2", "b-fg"));
+        assert!(events[1..].iter().all(|ev| ev.turn_id == "t-fg-2"));
+        assert!(events.iter().any(|ev| matches!(
+            &ev.event,
+            HarnessTurnEvent::TextEnd { content, .. } if content == "Handled next prompt."
+        )));
+
+        handle.close().await?;
+        Ok(())
+    }
+
+    const REJECTED_MODEL_CLAUDE_SCRIPT: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  req_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      printf '%s\n' '{"type":"control_response","session_id":"cc-rm-1","response":{"subtype":"success","request_id":"init-1","response":{"models":[],"commands":[{"name":"status","description":"Show status"}]}}}'
+      ;;
+    *'"text":"kick-off"'*)
+      printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
+      printf '%s\n' '{"type":"system","subtype":"task_started","task_id":"b-rm","description":"watch build","task_type":"local_bash"}'
+      ;;
+    *'"model":"rejected-after-finish"'*)
+      printf '%s\n' '{"type":"system","subtype":"task_notification","task_id":"b-rm","status":"completed"}'
+      printf '{"type":"control_response","session_id":"cc-rm-1","response":{"subtype":"error","request_id":"%s","error":"unknown model"}}\n' "$req_id"
+      ;;
+    *'"model":"rejected"'*)
+      printf '{"type":"control_response","session_id":"cc-rm-2","response":{"subtype":"error","request_id":"%s","error":"unknown model"}}\n' "$req_id"
+      ;;
+    *'"subtype":"set_model"'*)
+      printf '{"type":"control_response","session_id":"cc-rm-3","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$req_id"
+      ;;
+    *'"text":"/status"'*)
+      printf '%s\n' '{"type":"assistant","message":{"model":"claude-opus-4-6","content":[{"type":"text","text":"Status OK."}]}}'
+      printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
+      ;;
+  esac
+done
+"#;
+
+    #[tokio::test]
+    async fn claude_rejected_model_keeps_waiting_oob_turn_and_command_hands_off_its_tasks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDirGuard::new("beamshift-cc-rejected-model")?;
+        let (handle, mut rx) = start_bg_script_session(&dir, REJECTED_MODEL_CLAUDE_SCRIPT).await?;
+        handle
+            .run_turn(bg_turn_request("t-1", "kick-off", None))
+            .await?;
+        let oob_id = recv_waiting_oob_turn_id(&mut rx).await?;
+
+        assert!(matches!(
+            handle
+                .run_turn(bg_turn_request("t-2", "never-sent", Some("rejected")))
+                .await,
+            Err(beamshift_harness::DriverError::Protocol { .. })
+        ));
+        assert!(matches!(
+            handle
+                .run_command(bg_command_request("c-1", Some("rejected")))
+                .await,
+            Err(beamshift_harness::DriverError::Protocol { .. })
+        ));
+        handle
+            .run_command(bg_command_request("c-2", Some("claude-opus-4-6")))
             .await?;
 
         let events = recv_until_event(&mut rx, |ev| {
-            ev.turn_id == "t-fg-2"
-                && matches!(
-                    ev.event,
-                    HarnessTurnEvent::TurnCompleted { cancelled: false }
-                )
+            ev.turn_id == "c-2" && ev.event == HarnessTurnEvent::TurnWaitingForBackground
         })
         .await?;
-        assert!(events.iter().any(|ev| {
-            ev.turn_id == oob_id
-                && matches!(
-                    ev.event,
-                    HarnessTurnEvent::TurnCompleted { cancelled: false }
-                )
-        }));
-        assert!(events.iter().any(|ev| {
-            ev.turn_id == "t-fg-2"
-                && matches!(
-                    &ev.event,
-                    HarnessTurnEvent::BackgroundTasksUpdated { tasks }
-                        if tasks.len() == 1 && tasks[0].id == "b-fg"
-                )
-        }));
+        let completed_at = events
+            .iter()
+            .position(|ev| is_clean_completion(ev, &oob_id))
+            .ok_or("waiting oob turn never completed")?;
+        let (before, after) = events.split_at(completed_at);
+        assert!(before.iter().all(|ev| ev.turn_id == oob_id));
+        assert_eq!(
+            before
+                .iter()
+                .filter(|ev| carries_single_task(ev, &oob_id, "b-rm"))
+                .count(),
+            2
+        );
+        assert!(carries_single_task(&after[1], "c-2", "b-rm"));
+        assert!(after[1..].iter().all(|ev| ev.turn_id == "c-2"));
 
-        started.handle.close().await?;
+        handle.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn claude_task_finishing_during_rejected_model_completes_waiting_oob_turn()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDirGuard::new("beamshift-cc-rejected-finish")?;
+        let (handle, mut rx) = start_bg_script_session(&dir, REJECTED_MODEL_CLAUDE_SCRIPT).await?;
+        handle
+            .run_turn(bg_turn_request("t-1", "kick-off", None))
+            .await?;
+        let oob_id = recv_waiting_oob_turn_id(&mut rx).await?;
+
+        assert!(
+            handle
+                .run_turn(bg_turn_request(
+                    "t-2",
+                    "never-sent",
+                    Some("rejected-after-finish")
+                ))
+                .await
+                .is_err()
+        );
+        let events = recv_until_event(&mut rx, |ev| is_clean_completion(ev, &oob_id)).await?;
+        assert_eq!(
+            events.into_iter().map(|ev| ev.event).collect::<Vec<_>>(),
+            vec![
+                HarnessTurnEvent::BackgroundTasksUpdated { tasks: Vec::new() },
+                HarnessTurnEvent::TurnCompleted { cancelled: false },
+            ]
+        );
+
+        handle.close().await?;
         Ok(())
     }
 

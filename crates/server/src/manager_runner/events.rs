@@ -850,12 +850,7 @@ impl ManagerRunner {
         match event {
             HarnessTurnEvent::TurnWaitingForBackground => {
                 if self.set_waiting_for_background(conv_id, turn_id, true) {
-                    self.sync_vm_busy_state(conv_id).await;
-                    push_conversation_ledger(&self.store, &self.bus, conv_id).await;
-                    self.wake(conv_id);
-                    self.schedule_notify.notify_one();
-                    self.board_notify.notify_one();
-                    self.notify_conversation_idle(conv_id);
+                    self.deliver_waiting_for_background_entry(conv_id).await;
                 }
             }
             HarnessTurnEvent::TurnResumedFromBackground => {

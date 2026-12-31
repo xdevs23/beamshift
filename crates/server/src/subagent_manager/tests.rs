@@ -6365,3 +6365,157 @@ async fn subagent_waiting_for_background_cancels_turn_to_deliver_parent_steering
     drop(ws);
     fx.finish().await
 }
+
+#[tokio::test]
+async fn stale_steering_token_does_not_cancel_background_waiting_subagent_turn()
+-> Result<(), SubagentTestError> {
+    let fx = SubagentFixture::new("beamshift-subagent-bg-stale-token").await?;
+    let project_root = TempDirGuard::new("beamshift-subagent-bg-stale-proj")?;
+    fs::create_dir_all(project_root.path.join("src"))?;
+    fs::write(project_root.path.join("src/lib.rs"), "pub fn check() {}\n")?;
+    let (coding_conv_id, coding_principal) =
+        setup_coding_subagent_caller(&fx, &project_root.path).await?;
+    let mut ws = fx.connect_mock_peer(coding_conv_id).await?;
+    let (run, started, turn_1, _) =
+        spawn_reviewer_for_compaction_test(&fx, &coding_principal, &mut ws).await?;
+
+    assert!(
+        beamshift_actor::lock_unpoison(&fx.runtime.subagents.state)
+            .active
+            .get(&run.id)
+            .is_some_and(|handle| {
+                handle
+                    .steering_tx
+                    .send(super::SubagentSteering::LedgerPending)
+                    .is_ok()
+            })
+    );
+    for (seq, event) in [
+        (1, HarnessTurnEvent::TurnWaitingForBackground),
+        (2, HarnessTurnEvent::TurnResumedFromBackground),
+        (3, HarnessTurnEvent::TurnCompleted { cancelled: false }),
+    ] {
+        send_agentd_msg(
+            &mut ws,
+            &AgentdToHost::TurnEvent {
+                session_key: started.session_key.clone(),
+                turn_id: turn_1.clone(),
+                event_seq: Some(seq),
+                event,
+            },
+        )
+        .await?;
+    }
+
+    loop {
+        match recv_host_command(&mut ws).await? {
+            HostToAgentd::RunTurn { turn_id, .. } => {
+                assert_ne!(turn_id, turn_1);
+                break;
+            }
+            HostToAgentd::AckTurnEvents { .. } => {}
+            _ => {
+                return Err(SubagentTestError::Unexpected(
+                    "stale steering token cancelled a background-waiting turn",
+                ));
+            }
+        }
+    }
+
+    drop(ws);
+    fx.finish().await
+}
+
+#[tokio::test]
+async fn reattached_background_waiting_subagent_delivers_steering_persisted_before_restart()
+-> Result<(), SubagentTestError> {
+    let fx = SubagentFixture::new("beamshift-subagent-bg-reattach-steer").await?;
+    let pm = fx.provision_manager_principal(fx.conv_id).await?;
+    let mut ws = fx
+        .connect_mock_peer_with_reconnect_resume(fx.conv_id)
+        .await?;
+    let peer_id = fx
+        .runtime
+        .agentd
+        .connected_peer_for_conversation(fx.conv_id)
+        .ok_or(SubagentTestError::Unexpected("missing connected peer"))?;
+    let spawned: SpawnOutput = fx
+        .call_ok(
+            &pm,
+            BoardTool::SubagentSpawn,
+            json!({ "role": "builder", "prompt": "Run the long build" }),
+        )
+        .await?;
+    let run = fx
+        .store
+        .get_subagent(SubagentId::new(spawned.subagent_id))?
+        .ok_or(SubagentTestError::Unexpected("missing subagent"))?;
+    let session = accept_started_session(&fx, &mut ws, "sess-bg-reattach").await?;
+    let (turn_1, _) = accept_turn(&mut ws, &session.session_key).await?;
+
+    fx.runtime.subagents.begin_detach_for_shutdown();
+    fx.runtime.subagents.shutdown(true).await;
+    assert_eq!(
+        fx.store
+            .append_blocks(
+                run.ledger_conversation_id,
+                &[NewBlock::visible(BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("Stop waiting and report."),
+                    queued_from: None,
+                })],
+            )?
+            .len(),
+        1
+    );
+
+    let reattached_shutdown = CancellationToken::new();
+    let reattached = build_reattached_manager(&fx, reattached_shutdown.clone());
+    let mut snapshot =
+        live_active_turn_snapshot(&fx, &session.session_key, "sess-bg-reattach", &turn_1, 0);
+    if let Some(turn) = snapshot.active_turn.as_mut() {
+        turn.waiting_for_background = true;
+    }
+    reattached
+        .handle_peer_reconnected(fx.conv_id, peer_id, vec![snapshot])
+        .await;
+    accept_resume_turn_for_key(&mut ws, &session.session_key, &turn_1, 0).await?;
+
+    loop {
+        match recv_host_command(&mut ws).await? {
+            HostToAgentd::CancelTurn {
+                session_key,
+                turn_id,
+                ..
+            } if session_key == session.session_key && turn_id == turn_1 => break,
+            HostToAgentd::AckTurnEvents { .. } => {}
+            _ => {
+                return Err(SubagentTestError::Unexpected(
+                    "expected CancelTurn for reattached background-waiting subagent",
+                ));
+            }
+        }
+    }
+    send_agentd_msg(
+        &mut ws,
+        &AgentdToHost::TurnEvent {
+            session_key: session.session_key.clone(),
+            turn_id: turn_1,
+            event_seq: Some(1),
+            event: HarnessTurnEvent::TurnCompleted { cancelled: true },
+        },
+    )
+    .await?;
+    let (_, steer_prompt) = accept_turn_for_key(&mut ws, &session.session_key).await?;
+    assert_eq!(steer_prompt, "Stop waiting and report.");
+    assert!(
+        fx.store
+            .get_subagent(run.id)?
+            .is_some_and(|sub| sub.nudge_count == 0)
+    );
+
+    reattached_shutdown.cancel();
+    reattached.shutdown(false).await;
+    drop(ws);
+    fx.finish().await
+}

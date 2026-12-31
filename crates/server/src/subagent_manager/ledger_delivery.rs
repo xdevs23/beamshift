@@ -122,14 +122,10 @@ pub(super) fn prepare_pending_subagent_turn(
             return Ok(PendingSubagentTurnOutcome::ConversationMissing);
         };
         let blocks = store.list_blocks(ledger_conv_id)?;
-        let watermark = effective_watermark(conversation.last_processed_block_id, &blocks);
-        let undelivered: Vec<Block> = blocks
-            .iter()
-            .filter(|block| {
-                block.id.as_i64() > watermark && is_deliverable_steering_payload(&block.payload)
-            })
-            .cloned()
-            .collect();
+        let undelivered: Vec<Block> =
+            undelivered_steering_blocks(conversation.last_processed_block_id, &blocks)
+                .cloned()
+                .collect();
         if undelivered.is_empty() && extra_user_message.is_none() {
             return Ok(PendingSubagentTurnOutcome::NonePending);
         }
@@ -184,6 +180,21 @@ pub(super) fn prepare_pending_subagent_turn(
     }
 }
 
+pub(super) fn has_undelivered_steering(
+    store: &SqliteStore,
+    ledger_conv_id: ConversationId,
+) -> Result<bool, StoreError> {
+    let Some(conversation) = store.get_conversation(ledger_conv_id)? else {
+        return Ok(false);
+    };
+    let blocks = store.list_blocks(ledger_conv_id)?;
+    Ok(
+        undelivered_steering_blocks(conversation.last_processed_block_id, &blocks)
+            .next()
+            .is_some(),
+    )
+}
+
 pub(super) fn advance_subagent_watermark(
     store: &SqliteStore,
     ledger_conv_id: ConversationId,
@@ -197,6 +208,16 @@ pub(super) fn advance_subagent_watermark(
         "advanced subagent ledger cursor after turn dispatch"
     );
     Ok(())
+}
+
+fn undelivered_steering_blocks(
+    last_processed_block_id: i64,
+    blocks: &[Block],
+) -> impl Iterator<Item = &Block> {
+    let watermark = effective_watermark(last_processed_block_id, blocks);
+    blocks.iter().filter(move |block| {
+        block.id.as_i64() > watermark && is_deliverable_steering_payload(&block.payload)
+    })
 }
 
 #[must_use]

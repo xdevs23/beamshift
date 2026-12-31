@@ -42,7 +42,7 @@ use crate::model_roles::{ResolvedRoleTarget, is_model_disabled_for_harness};
 
 use super::ledger_delivery::{
     DeliveryStopSignals, PendingSubagentTurnOutcome, advance_subagent_watermark,
-    prepare_pending_subagent_turn,
+    has_undelivered_steering, prepare_pending_subagent_turn,
 };
 use super::prompt::{
     MAX_SUBAGENT_NUDGES, build_nudge_prompt, project_subagent_initial_turn_prompt,
@@ -1846,6 +1846,33 @@ async fn claim_pending_steering_turn(
     }
 }
 
+async fn should_interrupt_wait_for_steering(
+    manager: &SubagentManager,
+    ctx: &SubagentTurnContext<'_>,
+) -> bool {
+    let store = Arc::clone(&manager.store);
+    let ledger_conv_id = ctx.ledger_conv_id;
+    match task::spawn_blocking(move || has_undelivered_steering(&store, ledger_conv_id)).await {
+        Ok(Ok(pending)) => pending,
+        Ok(Err(err)) => {
+            warn!(
+                subagent_id = ctx.subagent_id.as_i64(),
+                error = &err as &dyn Error,
+                "failed to check undelivered subagent steering; ending wait so the claim path can resolve it"
+            );
+            true
+        }
+        Err(err) => {
+            warn!(
+                subagent_id = ctx.subagent_id.as_i64(),
+                %err,
+                "undelivered subagent steering check task failed; ending wait so the claim path can resolve it"
+            );
+            true
+        }
+    }
+}
+
 enum ChildWaitOutcome {
     Wake,
     Stop,
@@ -2081,7 +2108,30 @@ async fn stream_subagent_turn_events_with_state(
         cancel_waiting_subagent_turn_for_break(manager, ctx, turn_id, "already terminal on resume");
         return state;
     }
+    let mut steering_check_due = state.waiting_for_background;
     loop {
+        if std::mem::take(&mut steering_check_due)
+            && state.waiting_for_background
+            && !cancelled_for_steering
+            && should_interrupt_wait_for_steering(manager, ctx).await
+        {
+            cancelled_for_steering = true;
+            state.waiting_for_background = false;
+            if let Err(err) = manager
+                .agentd
+                .cancel_turn(ctx.peer_id, ctx.session_key, turn_id)
+            {
+                debug!(
+                    subagent_id = ctx.subagent_id.as_i64(),
+                    error = &err as &dyn Error,
+                    "failed to cancel background-waiting subagent turn for parent steering"
+                );
+                manager
+                    .agentd
+                    .unsubscribe_turn(ctx.peer_id, ctx.session_key, turn_id);
+                break;
+            }
+        }
         let next_event = tokio::select! {
             biased;
             () = ctx.cancel.cancelled() => {
@@ -2096,20 +2146,7 @@ async fn stream_subagent_turn_events_with_state(
             maybe_steering = steering_rx.recv(), if state.waiting_for_background && !cancelled_for_steering && !steering_closed => {
                 match maybe_steering {
                     Some(SubagentSteering::LedgerPending) => {
-                        cancelled_for_steering = true;
-                        state.waiting_for_background = false;
-                        if let Err(err) = manager
-                            .agentd
-                            .cancel_turn(ctx.peer_id, ctx.session_key, turn_id)
-                        {
-                            debug!(
-                                subagent_id = ctx.subagent_id.as_i64(),
-                                error = &err as &dyn Error,
-                                "failed to cancel background-waiting subagent turn for parent steering"
-                            );
-                            manager.agentd.unsubscribe_turn(ctx.peer_id, ctx.session_key, turn_id);
-                            break;
-                        }
+                        steering_check_due = true;
                         continue;
                     }
                     None => {
@@ -2140,6 +2177,7 @@ async fn stream_subagent_turn_events_with_state(
             }
             break;
         };
+        let was_waiting = state.waiting_for_background;
         if handle_subagent_turn_stream_event(
             manager,
             ctx,
@@ -2152,6 +2190,7 @@ async fn stream_subagent_turn_events_with_state(
         {
             break;
         }
+        steering_check_due = !was_waiting && state.waiting_for_background;
     }
     state
 }

@@ -12350,6 +12350,85 @@ mod session_routes_tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn reattached_waiting_snapshot_without_replay_delivers_queued_message_and_notification()
+    -> Result<(), SessionRouteTestError> {
+        use beamshift_agent_protocol::{
+            AgentdToHost, HarnessTurnEvent, HostToAgentd, LiveTurnSnapshot, TurnOrigin,
+        };
+        use beamshift_core::ledger::Role;
+
+        let mut fx = SessionRouteFixture::new("bs-bg-reattach-wake").await?;
+        let (_dummy_tx, dummy_rx) = mpsc::unbounded_channel();
+        let real_wake_rx = std::mem::replace(&mut fx.wake_rx, dummy_rx);
+        fx.manager_runner.unlatch();
+        let runner_loop = fx.manager_runner.spawn_loop(real_wake_rx, None);
+        let (project, _) = fx.create_managed_project("proj-bg-reattach-wake", "main")?;
+        let conv_id = seed_prequeued_waiting_conversation(&fx.store, &project.id)?;
+        append_subagent_completed_notification(&fx.store, conv_id, "Found root cause.")?;
+
+        let turn_id = String::from("turn-bg-reattach-wake");
+        let (mut bus_rx, attach) = fx.bus.attach(None);
+        assert!(matches!(
+            attach,
+            beamshift_ledger::bus::AttachOutcome::Replayed { .. }
+        ));
+        let mut ws = connect_fake_agentd_peer_with_snapshot(
+            &fx,
+            conv_id,
+            "pi",
+            Some(LiveTurnSnapshot {
+                turn_id: turn_id.clone(),
+                origin: TurnOrigin::Continuation,
+                completed: false,
+                first_available_seq: 4,
+                last_seq: 3,
+                buffered_count: 0,
+                background_tasks: Vec::new(),
+                waiting_for_background: true,
+            }),
+        )
+        .await?;
+        let (request_id, session_key) = loop {
+            if let HostToAgentd::ResumeTurnStream {
+                request_id,
+                session_key,
+                ..
+            } = next_host_command(&mut ws, "ws closed before resume").await?
+            {
+                break (request_id, session_key);
+            }
+        };
+        send_agentd_messages(
+            &mut ws,
+            &[AgentdToHost::TurnAccepted {
+                request_id,
+                session_key: session_key.clone(),
+                turn_id: turn_id.clone(),
+            }],
+        )
+        .await?;
+
+        handle_expected_waiting_steer(
+            &mut ws,
+            &turn_id,
+            "Found root cause.",
+            4,
+            HarnessTurnEvent::TurnCompleted { cancelled: false },
+        )
+        .await?;
+        await_ack_through(&mut ws, &turn_id, 5, "ws closed before reattach wake ack").await?;
+        wait_for_turn_idle(&fx.manager_runner, &mut bus_rx, conv_id).await?;
+        assert!(
+            visible_text_blocks(&fx.store, conv_id)?
+                .contains(&(Role::User, String::from("pre-queued follow-up")))
+        );
+
+        finish_route_ws(fx, ws).await;
+        assert!(runner_loop.await.is_ok());
+        Ok(())
+    }
+
     fn seed_idle_pi_conversation(
         fx: &SessionRouteFixture,
         project_id: &ProjectId,

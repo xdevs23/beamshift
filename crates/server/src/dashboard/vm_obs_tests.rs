@@ -188,6 +188,7 @@ fn spawn_test_subagent(
         model: String::from("claude-sonnet-4-6"),
         reasoning_effort: ReasoningEffort::Medium,
         depth: 1,
+        review_link: None,
     })?)
 }
 

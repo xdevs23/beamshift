@@ -40,6 +40,9 @@ pub enum SubagentRuntimeError {
     ConversationStopping {
         conversation_id: ConversationId,
     },
+    ReviewGroupStopping {
+        id: ReviewGroupId,
+    },
     ParentVmUnavailable {
         conversation_id: ConversationId,
     },
@@ -118,6 +121,10 @@ impl fmt::Display for SubagentRuntimeError {
             Self::ConversationStopping { conversation_id } => write!(
                 formatter,
                 "Parent conversation {conversation_id} is stopping and cannot spawn subagents."
+            ),
+            Self::ReviewGroupStopping { id } => write!(
+                formatter,
+                "Code review group #{id} is stopping and cannot spawn reviewers."
             ),
             Self::ParentVmUnavailable { conversation_id } => write!(
                 formatter,
@@ -203,6 +210,7 @@ impl Error for SubagentRuntimeError {
             | Self::ParentSubagentNotRunning { .. }
             | Self::ParentSubagentNotActive { .. }
             | Self::ConversationStopping { .. }
+            | Self::ReviewGroupStopping { .. }
             | Self::ParentVmUnavailable { .. }
             | Self::CodingProjectDirUnavailable { .. }
             | Self::UnknownHarness

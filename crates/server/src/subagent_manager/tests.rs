@@ -6150,3 +6150,124 @@ async fn subagent_reinjects_verbatim_start_context_after_compaction_on_nudge_and
     drop(ws);
     fx.finish().await
 }
+
+fn sample_review_lens_spawn_request(
+    group_id: beamshift_core::code_review::ReviewGroupId,
+    lens_id: &str,
+    lens_title: &str,
+) -> super::SpawnSubagentRequest {
+    use beamshift_core::code_review::SubagentReviewLink;
+    use beamshift_core::subagent::SubagentAttenuation;
+
+    super::SpawnSubagentRequest {
+        role: format!("code-review-{lens_id}"),
+        skill_role: Some(beamshift_skills::SkillRole::Reviewer),
+        actions: std::collections::BTreeSet::new(),
+        prompt: format!("Inspect {lens_id}"),
+        model: None,
+        reasoning_effort: None,
+        workspace_subdir: String::new(),
+        attenuation: SubagentAttenuation::default(),
+        read_only: true,
+        skip_default_skills: true,
+        extra_context_items: Vec::new(),
+        review_link: Some(SubagentReviewLink {
+            review_group_id: group_id,
+            lens_id: lens_id.to_owned(),
+            lens_title: lens_title.to_owned(),
+        }),
+    }
+}
+
+#[tokio::test]
+async fn stopping_review_group_blocks_concurrent_lens_spawn_and_registration()
+-> Result<(), SubagentTestError> {
+    use beamshift_core::code_review::{NewCodeReviewGroup, SubagentReviewLink};
+
+    let fx = SubagentFixture::new("beamshift-subagent-stop-review-group").await?;
+    let pm = fx.provision_manager_principal(fx.conv_id).await?;
+    let mut ws = fx.connect_mock_peer(fx.conv_id).await?;
+
+    let group = fx.store.create_code_review_group(&NewCodeReviewGroup {
+        project_id: fx.project_id.clone(),
+        parent_conversation_id: fx.conv_id,
+        base_ref: Some(String::from("main")),
+        workspace_subdir: String::new(),
+        board_task_key: None,
+        touched_file_count: 2,
+        is_rereview: false,
+        skipped_lenses: Vec::new(),
+    })?;
+
+    let lens_one = fx
+        .runtime
+        .subagents
+        .spawn_subagent(
+            &pm,
+            sample_review_lens_spawn_request(group.id, "correctness", "Correctness"),
+        )
+        .await?;
+    let started_one = accept_started_session(&fx, &mut ws, "sess-review-stop-1").await?;
+    let (turn_one, _) = accept_turn(&mut ws, &started_one.session_key).await?;
+    assert!(!turn_one.is_empty());
+
+    let guard = super::StoppingReviewGroupGuard::acquire(&fx.runtime.subagents.state, group.id);
+
+    let spawn_err = fx
+        .runtime
+        .subagents
+        .spawn_subagent(
+            &pm,
+            sample_review_lens_spawn_request(group.id, "architecture", "Architecture"),
+        )
+        .await;
+    assert!(matches!(
+        spawn_err,
+        Err(SubagentRuntimeError::ReviewGroupStopping { id }) if id == group.id
+    ));
+
+    let in_flight_run = fx.store.create_subagent(&NewSubagentRun {
+        parent_conversation_id: fx.conv_id,
+        parent_subagent_id: None,
+        project_id: fx.project_id.clone(),
+        role: String::from("code-review-quality"),
+        task_prompt: String::from("Inspect quality"),
+        workspace_subdir: String::new(),
+        harness: fx.harness.clone(),
+        model: String::from("pi-fast"),
+        reasoning_effort: ReasoningEffort::Medium,
+        depth: 1,
+        review_link: Some(SubagentReviewLink {
+            review_group_id: group.id,
+            lens_id: String::from("quality"),
+            lens_title: String::from("Code Quality"),
+        }),
+    })?;
+    let session_key = SessionKey::parse(format!("subagent-{}", in_flight_run.id.as_i64()))
+        .map_err(|_| SubagentTestError::Unexpected("invalid session key"))?;
+    let reg_err =
+        fx.runtime
+            .subagents
+            .register_active_subagent(&in_flight_run, Uuid::new_v4(), &session_key);
+    assert!(matches!(
+        reg_err,
+        Err(SubagentRuntimeError::ReviewGroupStopping { id }) if id == group.id
+    ));
+
+    guard.finish();
+
+    let stopped = fx
+        .runtime
+        .subagents
+        .stop_code_review_group_from_ui(&fx.project_id, fx.conv_id, group.id)
+        .await?;
+    assert!(stopped.iter().any(|run| run.id == lens_one.id));
+    assert!(
+        !beamshift_actor::lock_unpoison(&fx.runtime.subagents.state)
+            .stopping_review_groups
+            .contains_key(&group.id)
+    );
+
+    drop(ws);
+    fx.finish().await
+}

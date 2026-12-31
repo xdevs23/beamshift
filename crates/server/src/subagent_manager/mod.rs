@@ -200,6 +200,7 @@ struct SubagentRuntimeState {
     active: HashMap<SubagentId, ActiveSubagentHandle>,
     spawning_subagents: HashSet<SubagentId>,
     stopping_conversations: HashMap<ConversationId, usize>,
+    stopping_review_groups: HashMap<ReviewGroupId, usize>,
     pending_child_deliveries: HashMap<SubagentId, usize>,
     shutting_down: bool,
 }
@@ -323,6 +324,62 @@ impl<'a> StoppingConversationGuard<'a> {
 }
 
 impl Drop for StoppingConversationGuard<'_> {
+    fn drop(&mut self) {
+        if !self.released {
+            self.release();
+        }
+    }
+}
+
+struct StoppingReviewGroupGuard<'a> {
+    state: &'a StdMutex<SubagentRuntimeState>,
+    review_group_id: ReviewGroupId,
+    released: bool,
+}
+
+impl<'a> StoppingReviewGroupGuard<'a> {
+    fn acquire(state: &'a StdMutex<SubagentRuntimeState>, review_group_id: ReviewGroupId) -> Self {
+        {
+            let mut guard = lock_unpoison(state);
+            *guard
+                .stopping_review_groups
+                .entry(review_group_id)
+                .or_insert(0) += 1;
+        }
+        Self {
+            state,
+            review_group_id,
+            released: false,
+        }
+    }
+
+    fn finish(mut self) {
+        self.release();
+        self.released = true;
+    }
+
+    fn release(&self) {
+        let mut guard = lock_unpoison(self.state);
+        if let Some(count) = guard.stopping_review_groups.get_mut(&self.review_group_id) {
+            if *count <= 1 {
+                if guard
+                    .stopping_review_groups
+                    .remove(&self.review_group_id)
+                    .is_none()
+                {
+                    debug!(
+                        review_group_id = self.review_group_id.as_i64(),
+                        "stopping review group guard entry already removed"
+                    );
+                }
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+impl Drop for StoppingReviewGroupGuard<'_> {
     fn drop(&mut self) {
         if !self.released {
             self.release();
@@ -1120,6 +1177,32 @@ impl SubagentManager {
         );
     }
 
+    fn ensure_spawn_target_not_stopping(
+        &self,
+        parent_conversation_id: ConversationId,
+        review_link: Option<&SubagentReviewLink>,
+    ) -> Result<(), SubagentRuntimeError> {
+        let state = lock_unpoison(&self.state);
+        if state
+            .stopping_conversations
+            .contains_key(&parent_conversation_id)
+        {
+            return Err(SubagentRuntimeError::ConversationStopping {
+                conversation_id: parent_conversation_id,
+            });
+        }
+        if let Some(link) = review_link
+            && state
+                .stopping_review_groups
+                .contains_key(&link.review_group_id)
+        {
+            return Err(SubagentRuntimeError::ReviewGroupStopping {
+                id: link.review_group_id,
+            });
+        }
+        Ok(())
+    }
+
     async fn prepare_spawn_plan(
         &self,
         principal: &McpPrincipal,
@@ -1137,14 +1220,10 @@ impl SubagentManager {
         }
 
         let caller = self.resolve_spawn_caller(principal).await?;
-        if lock_unpoison(&self.state)
-            .stopping_conversations
-            .contains_key(&caller.parent_conversation_id)
-        {
-            return Err(SubagentRuntimeError::ConversationStopping {
-                conversation_id: caller.parent_conversation_id,
-            });
-        }
+        self.ensure_spawn_target_not_stopping(
+            caller.parent_conversation_id,
+            request.review_link.as_ref(),
+        )?;
         let normalized_subdir = normalize_workspace_subdir(&request.workspace_subdir)
             .map_err(SubagentRuntimeError::Validation)?;
         let resolved_skill_role = request
@@ -1246,6 +1325,15 @@ impl SubagentManager {
         {
             return Err(SubagentRuntimeError::ConversationStopping {
                 conversation_id: run.parent_conversation_id,
+            });
+        }
+        if let Some(review_link) = run.review_link.as_ref()
+            && state
+                .stopping_review_groups
+                .contains_key(&review_link.review_group_id)
+        {
+            return Err(SubagentRuntimeError::ReviewGroupStopping {
+                id: review_link.review_group_id,
             });
         }
         if let Some(parent_sub_id) = run.parent_subagent_id
@@ -1472,6 +1560,7 @@ impl SubagentManager {
         parent_conv_id: ConversationId,
         review_group_id: ReviewGroupId,
     ) -> Result<Vec<SubagentRun>, SubagentRuntimeError> {
+        let stopping_guard = StoppingReviewGroupGuard::acquire(&self.state, review_group_id);
         let store = Arc::clone(&self.store);
         let owned_project = project_id.clone();
         let running_ids =
@@ -1507,6 +1596,7 @@ impl SubagentManager {
         };
 
         if running_ids.is_empty() {
+            stopping_guard.finish();
             return Ok(Vec::new());
         }
 
@@ -1538,6 +1628,7 @@ impl SubagentManager {
             ));
         }
 
+        stopping_guard.finish();
         if let Some(err) = first_err {
             return Err(err);
         }

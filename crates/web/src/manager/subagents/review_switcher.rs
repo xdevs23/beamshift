@@ -15,9 +15,10 @@ use super::code_review_model::{
 };
 use super::code_review_rows::lens_pill_class;
 
+pub(super) const REVIEW_LENS_PANEL_ID: &str = "bs-review-lens-panel";
 const TAB_BASE_CLASS: &str = "relative h-7 max-md:min-h-11 max-md:h-auto [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:h-auto px-2.5 rounded-[7px] inline-flex items-center gap-1.5 text-[12px] font-[520] text-text-muted whitespace-nowrap flex-none cursor-pointer transition-colors hover:bg-hover hover:text-text-strong focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-0 aria-selected:bg-active aria-selected:text-text-strong aria-selected:shadow-[inset_0_0_0_1px_var(--border-strong),inset_0_1px_0_0_var(--specular)]";
 
-fn tab_element_id(subagent_id: i64) -> String {
+pub(super) fn tab_element_id(subagent_id: i64) -> String {
     format!("bs-review-lens-tab-{subagent_id}")
 }
 
@@ -113,7 +114,7 @@ fn attach_sibling_lens_keydown(
             return;
         }
         let key = event.key();
-        if !matches!(key.as_str(), "ArrowLeft" | "ArrowRight") {
+        if !matches!(key.as_str(), "ArrowLeft" | "ArrowRight" | "Home" | "End") {
             return;
         }
         let Some(current_id) = inspected_id.try_get_untracked().flatten() else {
@@ -152,7 +153,7 @@ fn ReviewLensTabButton(
                 .as_ref()?
                 .lenses
                 .iter()
-                .find(|item| item.subagent_id == lens_sub_id)
+                .find(|item| item.subagent_id == Some(lens_sub_id))
                 .cloned()
         })
     });
@@ -162,6 +163,7 @@ fn ReviewLensTabButton(
             id=tab_element_id(lens_sub_id)
             type="button"
             role="tab"
+            aria-controls=REVIEW_LENS_PANEL_ID
             aria-selected=move || if is_selected.get() { "true" } else { "false" }
             tabindex=move || if is_selected.get() { "0" } else { "-1" }
             class=TAB_BASE_CLASS
@@ -208,9 +210,14 @@ pub(super) fn DrawerReviewLensSwitcher(
     let key_guard = StoredValue::new_local(Option::<SiblingKeyGuard>::None);
     let has_siblings = Memo::new(move |_| {
         review_group.with(|maybe_group| {
-            maybe_group
-                .as_ref()
-                .is_some_and(|group| group.lenses.len() >= 2)
+            maybe_group.as_ref().is_some_and(|group| {
+                group
+                    .lenses
+                    .iter()
+                    .filter(|lens| lens.subagent_id.is_some())
+                    .count()
+                    >= 2
+            })
         })
     });
 
@@ -247,7 +254,7 @@ pub(super) fn DrawerReviewLensSwitcher(
                 group
                     .lenses
                     .iter()
-                    .map(|lens| lens.subagent_id)
+                    .filter_map(|lens| lens.subagent_id)
                     .collect::<Vec<_>>()
             })
         })
@@ -282,7 +289,7 @@ fn active_lens_row(
     group?
         .lenses
         .iter()
-        .find(|lens| lens.subagent_id == subagent_id)
+        .find(|lens| lens.subagent_id == Some(subagent_id))
         .cloned()
 }
 
@@ -294,12 +301,14 @@ pub(super) fn DrawerReviewVerdictBar(
 ) -> impl IntoView {
     let active_row = Memo::new(move |_| {
         let sub = subagent.get()?;
-        review_group.with(|maybe_group| active_lens_row(maybe_group.as_ref(), sub.id))
+        review_group
+            .with(|maybe_group| active_lens_row(maybe_group.as_ref(), sub.id))
+            .map(|row| (sub.id, row))
     });
 
     view! {
         {move || {
-            active_row.get().map(|row| {
+            active_row.get().map(|(subagent_id, row)| {
                 let is_running = row.status == ManagerSubagentStatus::Running;
                 let is_clean = row.visual_state == LensVisualState::Clean;
                 let box_cls = if is_clean {
@@ -309,7 +318,7 @@ pub(super) fn DrawerReviewVerdictBar(
                 };
                 let pill_cls = lens_pill_class(row.visual_state);
                 let pill_text = row.pill_label();
-                let meta_prefix = format!("{} \u{00b7} #{}", row.model_label, row.subagent_id);
+                let meta_prefix = format!("{} \u{00b7} #{subagent_id}", row.model_label);
                 let created_at = row.created_at;
                 let finished_at = row.finished_at;
                 let summary_text = row.summary.clone();

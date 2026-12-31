@@ -2,6 +2,7 @@
 
 use beamshift_contracts::{
     CodeReviewSkippedLensDto, CodeReviewVerdictDto, CodeReviewVerdictKind, ManagerSubagentStatus,
+    first_non_empty_line,
 };
 use serde::Deserialize;
 
@@ -115,6 +116,20 @@ struct CodeReviewToolInput {
 }
 
 #[derive(Default, Deserialize)]
+struct CodeReviewToolReviewerEntry {
+    #[serde(default)]
+    lens_id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    subagent_id: Option<i64>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
 struct CodeReviewToolOutput {
     #[serde(default)]
     review_group_id: Option<i64>,
@@ -124,6 +139,15 @@ struct CodeReviewToolOutput {
     touched_file_count: u32,
     #[serde(default)]
     skipped_lenses: Vec<CodeReviewSkippedLensDto>,
+    #[serde(default)]
+    reviewers: Vec<CodeReviewToolReviewerEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedReviewLensSeed {
+    pub lens_id: String,
+    pub title: String,
+    pub error: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -135,6 +159,7 @@ pub struct CodeReviewToolSeed {
     pub touched_file_count: u32,
     pub is_rereview: bool,
     pub skipped_lenses: Vec<CodeReviewSkippedLensDto>,
+    pub failed_spawns: Vec<FailedReviewLensSeed>,
 }
 
 #[must_use]
@@ -163,6 +188,28 @@ pub fn parse_code_review_tool_seed(tool: &ToolExecution) -> Option<CodeReviewToo
         .previous_findings
         .as_deref()
         .is_some_and(|value| !value.trim().is_empty());
+    let failed_spawns = output
+        .reviewers
+        .into_iter()
+        .filter_map(|entry| {
+            let lens_id = entry.lens_id.trim().to_owned();
+            if lens_id.is_empty() || entry.subagent_id.is_some() {
+                return None;
+            }
+            let error = entry
+                .error
+                .as_deref()
+                .and_then(first_non_empty_line)
+                .or_else(|| entry.status.as_deref().and_then(first_non_empty_line))
+                .unwrap_or("Failed to start reviewer")
+                .to_owned();
+            Some(FailedReviewLensSeed {
+                lens_id,
+                title: entry.title.trim().to_owned(),
+                error,
+            })
+        })
+        .collect();
     Some(CodeReviewToolSeed {
         review_group_id: output.review_group_id,
         base_ref,
@@ -171,6 +218,7 @@ pub fn parse_code_review_tool_seed(tool: &ToolExecution) -> Option<CodeReviewToo
         touched_file_count: output.touched_file_count,
         is_rereview,
         skipped_lenses: output.skipped_lenses,
+        failed_spawns,
     })
 }
 

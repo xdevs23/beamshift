@@ -30,7 +30,9 @@ use super::drawer_state::{
     setup_drawer_effects,
 };
 use super::resolve_subagent_harness_name;
-use super::review_switcher::{DrawerReviewLensSwitcher, DrawerReviewVerdictBar};
+use super::review_switcher::{
+    DrawerReviewLensSwitcher, DrawerReviewVerdictBar, REVIEW_LENS_PANEL_ID, tab_element_id,
+};
 
 fn is_mobile_fullscreen_viewport() -> bool {
     web_sys::window()
@@ -104,8 +106,20 @@ fn DrawerScrollableBody(
     };
     observe_thread_resize(scroll_ref, sync_jump_button);
 
+    let active_tab_id = move || {
+        review_group
+            .with(Option::is_some)
+            .then(|| ctx.inspected_id.get().map(tab_element_id))
+            .flatten()
+    };
+
     view! {
-        <div class="relative flex-1 min-h-0">
+        <div
+            class="relative flex-1 min-h-0"
+            id=move || review_group.with(Option::is_some).then_some(REVIEW_LENS_PANEL_ID)
+            role=move || review_group.with(Option::is_some).then_some("tabpanel")
+            aria-labelledby=active_tab_id
+        >
             <div
                 node_ref=scroll_ref
                 class="absolute inset-0 flex flex-col overflow-y-auto overflow-x-hidden overscroll-contain [overflow-anchor:none]"

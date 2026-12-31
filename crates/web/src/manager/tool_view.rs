@@ -51,7 +51,8 @@ pub enum ExpandKey {
     SchemaBatch(ToolStableId),
     MilestoneRaw(ToolStableId),
     SkillInjection(i64),
-    CodeReview(i64),
+    CodeReviewOpen(i64),
+    CodeReviewClosed(i64),
     CodeReviewSkipped(i64),
 }
 

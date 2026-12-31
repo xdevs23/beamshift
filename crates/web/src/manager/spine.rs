@@ -2018,10 +2018,11 @@ fn SpineRun(
                         }
                         .into_any(),
                         SpineNode::Milestone(tool) => {
+                            let is_running_tool = tool.status == ToolRunStatus::Running;
                             if let Some(sub_ctx) = subagents
                                 && let Some(seed) = parse_code_review_tool_seed(&tool)
+                                && (is_running_tool || seed.review_group_id.is_some())
                             {
-                                let is_running_tool = tool.status == ToolRunStatus::Running;
                                 view! {
                                     <CodeReviewSpineCard
                                         seed=seed

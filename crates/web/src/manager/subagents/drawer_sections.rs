@@ -35,74 +35,73 @@ fn DrawerHeaderTitle(
     review_group: Memo<Option<CodeReviewGroupSummary>>,
     inspected_id: RwSignal<Option<i64>>,
 ) -> impl IntoView {
-    move || {
-        if let Some(group) = review_group.get() {
-            let is_rereview = group.is_rereview;
-            let scope_line = group.scope_segments().join(" \u{00b7} ");
-            view! {
-                <div class="flex flex-col gap-0.5 min-w-0 flex-1">
-                    <div class="flex items-center gap-1.5 min-w-0">
-                        <IconShield class="!w-4 !h-4 text-text-muted flex-none max-md:hidden" />
-                        <h2 class="font-display text-[15px] font-semibold tracking-[-0.012em] text-text-strong truncate">
-                            "Code Review"
+    view! {
+        <div class="flex items-center gap-2 min-w-0 flex-1">
+            {move || {
+                subagent.get().and_then(|sub| sub.parent_subagent_id).map(|parent_id| {
+                    view! {
+                        <button
+                            type="button"
+                            aria-label=format!("Inspect parent subagent #{parent_id}")
+                            class="h-7 max-md:min-h-11 [@media(pointer:coarse)]:min-h-11 px-2 rounded-[8px] bg-hover hover:bg-active text-[11.5px] font-mono text-text-muted hover:text-text-strong inline-flex items-center gap-1 cursor-pointer flex-none transition-colors"
+                            on:click=move |_| inspected_id.set(Some(parent_id))
+                        >
+                            <IconArrowLeft class="!w-3 !h-3" />
+                            <span>{format!("#{parent_id}")}</span>
+                        </button>
+                    }
+                })
+            }}
+            {move || {
+                if let Some(group) = review_group.get() {
+                    let is_rereview = group.is_rereview;
+                    let scope_line = group.scope_segments().join(" \u{00b7} ");
+                    view! {
+                        <div class="flex flex-col gap-0.5 min-w-0 flex-1">
+                            <div class="flex items-center gap-1.5 min-w-0">
+                                <IconShield class="!w-4 !h-4 text-text-muted flex-none max-md:hidden" />
+                                <h2 class="font-display text-[15px] font-semibold tracking-[-0.012em] text-text-strong truncate">
+                                    "Code Review"
+                                </h2>
+                                {is_rereview.then(|| view! {
+                                    <span class="h-[18px] px-[5.5px] rounded-[4.5px] bg-review-bg text-review shadow-[inset_0_0_0_1px_var(--review-ring)] text-[10.5px] font-semibold inline-flex items-center whitespace-nowrap flex-none">
+                                        "Re-review"
+                                    </span>
+                                })}
+                            </div>
+                            {(!scope_line.is_empty()).then(|| view! {
+                                <span class="text-[11.5px] text-text-muted font-mono tabular-nums truncate min-w-0">
+                                    {scope_line}
+                                </span>
+                            })}
+                        </div>
+                    }
+                    .into_any()
+                } else {
+                    view! {
+                        <IconBot class="!w-4 !h-4 text-text-muted flex-none max-md:hidden" />
+                        <h2 class="font-display text-[15px] font-semibold tracking-[-0.012em] text-text-strong truncate min-w-0">
+                            {move || {
+                                subagent.with(|item| match item {
+                                    Some(sub) if !sub.role.trim().is_empty() => sub.role.trim().to_owned(),
+                                    _ => String::from("Subagent"),
+                                })
+                            }}
                         </h2>
-                        {is_rereview.then(|| view! {
-                            <span class="h-[18px] px-[5.5px] rounded-[4.5px] bg-review-bg text-review shadow-[inset_0_0_0_1px_var(--review-ring)] text-[10.5px] font-semibold inline-flex items-center whitespace-nowrap flex-none">
-                                "Re-review"
-                            </span>
-                        })}
-                    </div>
-                    {(!scope_line.is_empty()).then(|| view! {
-                        <span class="text-[11.5px] text-text-muted font-mono tabular-nums truncate min-w-0">
-                            {scope_line}
-                        </span>
-                    })}
-                </div>
-            }
-            .into_any()
-        } else {
-            view! {
-                <div class="flex items-center gap-2 min-w-0 flex-1">
-                    {move || {
-                        subagent
-                            .get()
-                            .and_then(|sub| sub.parent_subagent_id)
-                            .map(|parent_id| {
+                        {move || {
+                            inspected_id.get().map(|id| {
                                 view! {
-                                    <button
-                                        type="button"
-                                        aria-label=format!("Inspect parent subagent #{parent_id}")
-                                        class="h-7 max-md:min-h-11 px-2 rounded-[8px] bg-hover hover:bg-active text-[11.5px] font-mono text-text-muted hover:text-text-strong inline-flex items-center gap-1 cursor-pointer flex-none transition-colors"
-                                        on:click=move |_| inspected_id.set(Some(parent_id))
-                                    >
-                                        <IconArrowLeft class="!w-3 !h-3" />
-                                        <span>{format!("#{parent_id}")}</span>
-                                    </button>
+                                    <span class="font-mono tabular-nums text-[11.5px] text-text-faint flex-none">
+                                        {format!("#{id}")}
+                                    </span>
                                 }
                             })
-                    }}
-                    <IconBot class="!w-4 !h-4 text-text-muted flex-none max-md:hidden" />
-                    <h2 class="font-display text-[15px] font-semibold tracking-[-0.012em] text-text-strong truncate min-w-0">
-                        {move || {
-                            subagent.with(|item| match item {
-                                Some(sub) if !sub.role.trim().is_empty() => sub.role.trim().to_owned(),
-                                _ => String::from("Subagent"),
-                            })
                         }}
-                    </h2>
-                    {move || {
-                        inspected_id.get().map(|id| {
-                            view! {
-                                <span class="font-mono tabular-nums text-[11.5px] text-text-faint flex-none">
-                                    {format!("#{id}")}
-                                </span>
-                            }
-                        })
-                    }}
-                </div>
-            }
-            .into_any()
-        }
+                    }
+                    .into_any()
+                }
+            }}
+        </div>
     }
 }
 

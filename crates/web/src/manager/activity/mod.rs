@@ -4,6 +4,7 @@ mod background_drawer;
 mod background_panel;
 mod code_review_panel;
 mod extract;
+mod extract_subagents;
 mod filter_bar;
 mod model;
 mod strip;

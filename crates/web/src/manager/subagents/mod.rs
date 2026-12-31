@@ -30,7 +30,7 @@ pub use card::{CompactSubagentCard, CompactSubagentDisplay, InlineSubagentCard};
 pub use code_review_card::CodeReviewSpineCard;
 pub use code_review_model::{
     CodeReviewGroupSummary, CodeReviewLensRowState, LensVisualState,
-    build_code_review_group_summary, lens_display_info, parse_code_review_tool_seed,
+    build_code_review_group_summary_from_refs, lens_display_info, parse_code_review_tool_seed,
 };
 pub use drawer::{SubagentInspectDrawer, open_subagent_inspector};
 pub use drawer_state::SubagentDrawerCtx;

@@ -413,7 +413,7 @@ fn code_review_grouping_verdicts_and_sibling_navigation() -> Result<(), Box<dyn 
         )?,
     ];
     let summary =
-        build_code_review_group_summary(&mixed, 19, &|_| String::from("Pi")).ok_or("group")?;
+        build_code_review_group_summary(&mixed, 19, &[], &|_| String::from("Pi")).ok_or("group")?;
     assert_eq!(summary.aggregate, CodeReviewAggregateStatus::Running);
     assert!(summary.default_open);
     assert_eq!(summary.done_count, 2);
@@ -445,6 +445,13 @@ fn code_review_grouping_verdicts_and_sibling_navigation() -> Result<(), Box<dyn 
         step_sibling_lens_id(&sibling.lenses, 102, "ArrowRight"),
         Some(103)
     );
+    assert_eq!(
+        step_sibling_lens_id(&sibling.lenses, 102, "Home"),
+        Some(101)
+    );
+    assert_eq!(step_sibling_lens_id(&sibling.lenses, 101, "End"), Some(103));
+    assert_eq!(step_sibling_lens_id(&sibling.lenses, 101, "Home"), None);
+    assert_eq!(step_sibling_lens_id(&sibling.lenses, 103, "End"), None);
 
     let all_clean = vec![
         sample_review_lens(
@@ -467,8 +474,124 @@ fn code_review_grouping_verdicts_and_sibling_navigation() -> Result<(), Box<dyn 
         )?,
     ];
     let clean_summary =
-        build_code_review_group_summary(&all_clean, 19, &|_| String::from("Pi")).ok_or("clean")?;
+        build_code_review_group_summary(&all_clean, 19, &[], &|_| String::from("Pi"))
+            .ok_or("clean")?;
     assert_eq!(clean_summary.aggregate, CodeReviewAggregateStatus::Clean);
     assert!(!clean_summary.default_open);
     Ok(())
+}
+
+#[test]
+fn failed_to_spawn_lens_prevents_false_all_clean_and_renders_all_rows()
+-> Result<(), Box<dyn std::error::Error>> {
+    use beamshift_contracts::{CodeReviewVerdictDto, CodeReviewVerdictKind};
+
+    use super::code_review_model::{
+        CodeReviewAggregateStatus, LensVisualState, build_code_review_group_summary,
+        parse_code_review_tool_seed,
+    };
+
+    let review_tool = sample_tool(
+        "code_review",
+        ToolRunStatus::Done,
+        Some(
+            r#"{
+                "review_group_id": 19,
+                "reviewers": [
+                    {"lens_id": "correctness", "title": "Correctness", "subagent_id": 301, "status": "running"},
+                    {"lens_id": "architecture", "title": "Architecture", "subagent_id": 302, "status": "running"},
+                    {"lens_id": "security-privacy", "title": "Security & Privacy", "error": "Security model role unavailable"},
+                    {"lens_id": "quality", "title": "Code Quality", "subagent_id": 304, "status": "running"},
+                    {"lens_id": "scope-hygiene", "title": "Scope & Hygiene", "subagent_id": 305, "status": "running"}
+                ]
+            }"#,
+        ),
+    );
+    let seed = parse_code_review_tool_seed(&review_tool).ok_or("seed")?;
+    assert_eq!(seed.failed_spawns.len(), 1);
+    assert_eq!(seed.failed_spawns[0].lens_id, "security-privacy");
+    assert_eq!(
+        seed.failed_spawns[0].error,
+        "Security model role unavailable"
+    );
+
+    let clean_verdict = CodeReviewVerdictDto {
+        kind: CodeReviewVerdictKind::Clean,
+        finding_count: 0,
+    };
+    let four_clean = vec![
+        sample_review_lens(
+            301,
+            "correctness",
+            ManagerSubagentStatus::Completed,
+            clean_verdict,
+        )?,
+        sample_review_lens(
+            302,
+            "architecture",
+            ManagerSubagentStatus::Completed,
+            clean_verdict,
+        )?,
+        sample_review_lens(
+            304,
+            "quality",
+            ManagerSubagentStatus::Completed,
+            clean_verdict,
+        )?,
+        sample_review_lens(
+            305,
+            "scope-hygiene",
+            ManagerSubagentStatus::Completed,
+            clean_verdict,
+        )?,
+    ];
+    let summary = build_code_review_group_summary(&four_clean, 19, &seed.failed_spawns, &|_| {
+        String::from("Pi")
+    })
+    .ok_or("summary")?;
+
+    assert_eq!(summary.lenses.len(), 5);
+    assert_eq!(summary.failed_count, 1);
+    assert_eq!(summary.done_count, 5);
+    assert_eq!(
+        summary.aggregate,
+        CodeReviewAggregateStatus::Failed {
+            failed_count: 1,
+            total_findings: 0,
+        }
+    );
+    assert!(summary.default_open);
+    let failed_row = summary
+        .lenses
+        .iter()
+        .find(|lens| lens.lens_id == "security-privacy")
+        .ok_or("failed row")?;
+    assert_eq!(failed_row.subagent_id, None);
+    assert_eq!(failed_row.visual_state, LensVisualState::Failed);
+    assert_eq!(failed_row.summary, "Security model role unavailable");
+    Ok(())
+}
+
+#[test]
+fn explicit_code_review_card_intent_survives_running_to_clean_transition() {
+    use std::collections::HashSet;
+
+    use crate::manager::tool_view::ExpandKey;
+
+    use super::code_review_model::{is_code_review_card_open, set_code_review_card_open};
+
+    let mut expanded = HashSet::<ExpandKey>::new();
+    assert!(is_code_review_card_open(&expanded, 19, true));
+
+    set_code_review_card_open(&mut expanded, 19, false);
+    assert!(expanded.contains(&ExpandKey::CodeReviewClosed(19)));
+    assert!(!expanded.contains(&ExpandKey::CodeReviewOpen(19)));
+    assert!(!is_code_review_card_open(&expanded, 19, true));
+
+    assert!(!is_code_review_card_open(&expanded, 19, false));
+
+    set_code_review_card_open(&mut expanded, 19, true);
+    assert!(expanded.contains(&ExpandKey::CodeReviewOpen(19)));
+    assert!(!expanded.contains(&ExpandKey::CodeReviewClosed(19)));
+    assert!(is_code_review_card_open(&expanded, 19, false));
 }

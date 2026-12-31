@@ -45,7 +45,9 @@ fn TrayLensRow(
     let subagent_id = lens.subagent_id;
     let is_running = lens.status == ManagerSubagentStatus::Running;
     let is_clean = lens.visual_state == LensVisualState::Clean;
-    let is_stopping = Memo::new(move |_| stopping_ids.with(|set| set.contains(&subagent_id)));
+    let is_stopping = Memo::new(move |_| {
+        subagent_id.is_some_and(|id| stopping_ids.with(|set| set.contains(&id)))
+    });
     let created_at = lens.created_at;
     let finished_at = lens.finished_at;
     let inspect_aria = format!("Inspect {} review lens", lens.full_name);
@@ -58,35 +60,60 @@ fn TrayLensRow(
     } else {
         "text-[11.5px] text-text-muted truncate min-w-0 flex-1"
     };
+    let row_cls = if subagent_id.is_some() {
+        "group/cr px-2.5 py-2 max-md:min-h-11 [@media(pointer:coarse)]:min-h-11 flex items-center gap-2 min-w-0 rounded-[8px] hover:bg-dock-hover transition-colors cursor-pointer"
+    } else {
+        "group/cr px-2.5 py-2 max-md:min-h-11 [@media(pointer:coarse)]:min-h-11 flex items-center gap-2 min-w-0 rounded-[8px]"
+    };
 
     view! {
         <div
-            class="group/cr px-2.5 py-2 flex items-center gap-2 min-w-0 rounded-[8px] hover:bg-dock-hover transition-colors cursor-pointer"
-            on:click=move |_| on_inspect.run(subagent_id)
+            class=row_cls
+            on:click=move |_| {
+                if let Some(id) = subagent_id {
+                    on_inspect.run(id);
+                }
+            }
         >
             <span class=status_dot_class(lens.visual_state) aria-hidden="true"></span>
-            <button
-                type="button"
-                aria-label=inspect_aria
-                class="min-w-0 flex-1 flex items-center gap-2 text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 rounded-[4px]"
-                on:click=move |event| {
-                    event.stop_propagation();
-                    on_inspect.run(subagent_id);
+            {match subagent_id {
+                Some(id) => view! {
+                    <button
+                        type="button"
+                        aria-label=inspect_aria
+                        class="min-w-0 flex-1 flex items-center gap-2 text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 rounded-[4px]"
+                        on:click=move |event| {
+                            event.stop_propagation();
+                            on_inspect.run(id);
+                        }
+                    >
+                        <span class="font-display text-[12.4px] font-[580] text-text-strong whitespace-nowrap flex-none">
+                            {lens.full_name}
+                        </span>
+                        <span class="text-[11px] text-text-muted truncate max-w-[140px] max-sm:hidden flex-none">
+                            {lens.model_label}
+                        </span>
+                        <span class=summary_cls>{lens.summary}</span>
+                    </button>
                 }
-            >
-                <span class="font-display text-[12.4px] font-[580] text-text-strong whitespace-nowrap flex-none">
-                    {lens.full_name}
-                </span>
-                <span class="text-[11px] text-text-muted truncate max-w-[140px] max-sm:hidden flex-none">
-                    {lens.model_label}
-                </span>
-                <span class=summary_cls>{lens.summary}</span>
-            </button>
+                .into_any(),
+                None => view! {
+                    <div class="min-w-0 flex-1 flex items-center gap-2 text-left">
+                        <span class="font-display text-[12.4px] font-[580] text-text-strong whitespace-nowrap flex-none">
+                            {lens.full_name}
+                        </span>
+                        <span class=summary_cls>{lens.summary}</span>
+                    </div>
+                }
+                .into_any(),
+            }}
             <div class="inline-flex items-center gap-1.5 flex-none">
-                <span class="font-mono text-[11px] text-text-faint tabular-nums whitespace-nowrap max-sm:hidden">
-                    {move || format_elapsed_ms(created_at, finished_at, now_ms.get())}
-                </span>
-                {is_running.then(|| view! {
+                {subagent_id.is_some().then(|| view! {
+                    <span class="font-mono text-[11px] text-text-muted tabular-nums whitespace-nowrap max-sm:hidden">
+                        {move || format_elapsed_ms(created_at, finished_at, now_ms.get())}
+                    </span>
+                })}
+                {subagent_id.filter(|_| is_running).map(|id| view! {
                     <button
                         type="button"
                         class=LENS_STOP_CLASS
@@ -95,7 +122,7 @@ fn TrayLensRow(
                         title="Stop reviewer"
                         on:click=move |event| {
                             event.stop_propagation();
-                            on_stop.run(subagent_id);
+                            on_stop.run(id);
                         }
                     >
                         <IconStop class="!w-2.5 !h-2.5 fill-current" />
@@ -105,12 +132,14 @@ fn TrayLensRow(
                     {is_clean.then(|| view! { <IconCheck class="!w-3 !h-3 text-done flex-none" /> })}
                     <span>{pill_label}</span>
                 </span>
-                <span
-                    class="inline-flex flex-none text-text-faint opacity-50 group-hover/cr:opacity-100 transition-opacity"
-                    aria-hidden="true"
-                >
-                    <IconChevronRight class="!w-3 !h-3" />
-                </span>
+                {subagent_id.is_some().then(|| view! {
+                    <span
+                        class="inline-flex flex-none text-text-faint opacity-50 group-hover/cr:opacity-100 transition-opacity"
+                        aria-hidden="true"
+                    >
+                        <IconChevronRight class="!w-3 !h-3" />
+                    </span>
+                })}
             </div>
         </div>
     }

@@ -1570,31 +1570,47 @@ async fn await_child_active(
     }
 }
 
+fn append_status_summary_lines(lines: &mut Vec<String>, status: &ServerStatus) {
+    match status.discovered_urls.as_slice() {
+        [single] => lines.push(format!("  URL: {single}")),
+        many if !many.is_empty() => {
+            lines.push(String::from("  URLs:"));
+            for url in many {
+                lines.push(format!("    {url}"));
+            }
+        }
+        _ => lines.push(format!("  Bound: {}", status.bound_addr)),
+    }
+    if status.tls_mode != TlsMode::Disabled {
+        lines.push(format!("  TLS: {}", status.tls_mode));
+    }
+    lines.push(format!(
+        "  Control socket: {}",
+        status.control_socket_path.display()
+    ));
+    lines.push(format!("  Log file: {}", status.log_path.display()));
+}
+
 #[must_use]
 pub fn format_handoff_summary(new_pid: u32, status: Option<&ServerStatus>) -> String {
     let mut lines = vec![format!(
         "beamshift-server handed off cleanly (new pid {new_pid})"
     )];
     if let Some(status) = status {
-        match status.discovered_urls.as_slice() {
-            [single] => lines.push(format!("  URL: {single}")),
-            many if !many.is_empty() => {
-                lines.push(String::from("  URLs:"));
-                for url in many {
-                    lines.push(format!("    {url}"));
-                }
-            }
-            _ => lines.push(format!("  Bound: {}", status.bound_addr)),
-        }
-        if status.tls_mode != TlsMode::Disabled {
-            lines.push(format!("  TLS: {}", status.tls_mode));
-        }
-        lines.push(format!(
-            "  Control socket: {}",
-            status.control_socket_path.display()
-        ));
-        lines.push(format!("  Log file: {}", status.log_path.display()));
+        append_status_summary_lines(&mut lines, status);
     }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+#[must_use]
+pub fn format_handoff_skipped_summary(status: &ServerStatus) -> String {
+    let mut lines = vec![format!(
+        "beamshift-server is already running the same version {} (pid {}), skipping handoff",
+        status.version, status.pid
+    )];
+    append_status_summary_lines(&mut lines, status);
     let mut out = lines.join("\n");
     out.push('\n');
     out

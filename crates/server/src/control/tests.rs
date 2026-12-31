@@ -26,9 +26,9 @@ use super::{
     ControlResponse, ControlRuntime, ControlRuntimeConfig, ControlServer, ControlSocketError,
     HandoffFdKind, HandoffFuture, HandoffHandler, HandoffHttpAction, HandoffRequest,
     HandoffTransferredFds, MAX_CONTROL_FRAME_BYTES, ParentToChild, ServerLock, ServerReady,
-    ServerRunDirectory, TlsMode, UnauthorizedPeerError, format_error_chain, format_startup_summary,
-    recv_fds, resolve_handoff_args_paths, sanitize_handoff_args, send_fds,
-    validate_handoff_working_dir, verify_peer_uid,
+    ServerRunDirectory, ServerStatus, TlsMode, UnauthorizedPeerError, format_error_chain,
+    format_handoff_skipped_summary, format_startup_summary, recv_fds, resolve_handoff_args_paths,
+    sanitize_handoff_args, send_fds, validate_handoff_working_dir, verify_peer_uid,
 };
 
 struct TempDataDir {
@@ -72,6 +72,7 @@ fn build_test_runtime(
             .with_known(ComponentKind::Server, "server-test-hash")
             .with_known(ComponentKind::Daemon, "daemon-test-hash")
             .with_known(ComponentKind::Agentd, "agentd-test-hash"),
+        executable_sha256: Some(String::from("exe-sha256-test-hash")),
         running_daemon_hash: Some(Arc::new(|| Some(String::from("daemon-test-hash")))),
         component_rollouts: None,
         boot_id: String::from("boot-test-1"),
@@ -246,6 +247,10 @@ async fn control_status_and_stop_round_trip() -> Result<(), Box<dyn Error>> {
     assert_eq!(
         status.running_daemon_hash.as_deref(),
         Some("daemon-test-hash")
+    );
+    assert_eq!(
+        status.executable_sha256.as_deref(),
+        Some("exe-sha256-test-hash")
     );
     assert_eq!(status.boot_id, "boot-test-1");
     assert_eq!(status.started_at_ms, 1_700_000_000_000);
@@ -577,6 +582,7 @@ async fn control_handoff_rejects_concurrent_and_shutting_down_requests()
         version: String::from("0.1.0-test"),
         web_assets_hash: String::from("0123456789abcdef"),
         components: ComponentVersions::new(),
+        executable_sha256: None,
         running_daemon_hash: None,
         component_rollouts: None,
         boot_id: String::from("boot-conc-1"),
@@ -997,5 +1003,40 @@ fn resolve_handoff_args_paths_and_working_dir_validation() -> Result<(), Box<dyn
     let chain = format_error_chain(&nested);
     assert!(chain.contains("failed to bind control socket"));
     assert!(chain.contains("address already in use"));
+    Ok(())
+}
+
+#[test]
+fn server_status_wire_compat_defaults_missing_executable_sha256_and_formats_skip_summary()
+-> Result<(), Box<dyn Error>> {
+    let legacy: ServerStatus = serde_json::from_value(serde_json::json!({
+        "pid": 4242,
+        "version": "0.1.0",
+        "web_assets_hash": "0123456789abcdef",
+        "boot_id": "boot-legacy",
+        "started_at_ms": 1_700_000_000_000_i64,
+        "bind_addr": "127.0.0.1:8787",
+        "bound_addr": "127.0.0.1:8787",
+        "vm_bridge_addr": null,
+        "tls_mode": "disabled",
+        "discovered_urls": ["http://127.0.0.1:8787"],
+        "data_dir": "/tmp/beamshift",
+        "control_socket_path": "/tmp/beamshift/run/control.sock",
+        "log_path": "/tmp/beamshift/run/server.log",
+    }))?;
+    assert_eq!(legacy.executable_sha256, None);
+    let encoded_legacy = serde_json::to_value(&legacy)?;
+    assert!(encoded_legacy.get("executable_sha256").is_none());
+
+    let summary = format_handoff_skipped_summary(&legacy);
+    assert!(
+        summary.contains("beamshift-server is already running the same version 0.1.0 (pid 4242)")
+    );
+    assert!(summary.contains("skipping handoff"));
+    assert!(summary.contains("URL: http://127.0.0.1:8787"));
+    assert!(summary.contains("Control socket: /tmp/beamshift/run/control.sock"));
+    assert!(summary.contains("Log file: /tmp/beamshift/run/server.log"));
+    assert!(!summary.contains('\u{2014}'));
+    assert!(!summary.contains(';'));
     Ok(())
 }

@@ -617,6 +617,7 @@ mod tests {
                     .with_known(ComponentKind::Server, "srv-ctl-hash")
                     .with_known(ComponentKind::Daemon, "dmn-ctl-hash")
                     .with_known(ComponentKind::Agentd, "agd-ctl-hash"),
+                executable_sha256: None,
                 running_daemon_hash: Some(Arc::new(|| Some(String::from("dmn-ctl-hash")))),
                 component_rollouts: None,
                 boot_id: String::from("boot-ctl-1"),
@@ -858,6 +859,7 @@ mod tests {
                 .with_known(ComponentKind::Server, "srv-abc123")
                 .with_known(ComponentKind::Daemon, "dmn-new456")
                 .with_known(ComponentKind::Agentd, "agd-7890ab"),
+            executable_sha256: None,
             running_daemon_hash: Some(String::from("dmn-old111")),
             component_rollouts: Vec::new(),
             boot_id: String::from("boot-42"),

@@ -491,22 +491,31 @@ fn verify_child_env_and_cwd(
     Ok(())
 }
 
-#[tokio::test]
-async fn end_to_end_self_handoff_preserves_listener_env_keepalive_and_recovers_from_failures()
--> Result<(), Box<dyn Error>> {
-    let temp = TempDataDir::new("e2e")?;
-    let fake_daemon = FakeDaemon::start(&temp.path)?;
-    let server_bin = PathBuf::from(env!("CARGO_BIN_EXE_beamshift-server"));
+fn create_rebuilt_server_copy(server_bin: &Path, dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    let rebuilt_bin = dir.join("beamshift-server-rebuilt");
+    let copied_bytes = fs::copy(server_bin, &rebuilt_bin)?;
+    assert!(copied_bytes > 0);
+    let mut file = fs::OpenOptions::new().append(true).open(&rebuilt_bin)?;
+    file.write_all(b"\nbeamshift-rebuilt-binary-test\n")?;
+    file.flush()?;
+    drop(file);
+    fs::set_permissions(&rebuilt_bin, Permissions::from_mode(0o755))?;
+    Ok(rebuilt_bin)
+}
 
+async fn start_initial_server(
+    server_bin: &Path,
+    data_dir: &Path,
+) -> Result<(ControlClient, beamshift_server::control::ServerStatus), Box<dyn Error>> {
     let start_output = timeout(
         Duration::from_secs(30),
-        Command::new(&server_bin)
+        Command::new(server_bin)
             .arg("--bind")
             .arg("127.0.0.1:0")
             .arg("--nix-bin")
             .arg("/bin/false")
             .arg("--data-dir")
-            .arg(&temp.path)
+            .arg(data_dir)
             .stdin(Stdio::null())
             .output(),
     )
@@ -517,21 +526,79 @@ async fn end_to_end_self_handoff_preserves_listener_env_keepalive_and_recovers_f
         String::from_utf8_lossy(&start_output.stdout),
         String::from_utf8_lossy(&start_output.stderr),
     );
-
-    let client = ControlClient::for_data_dir(&temp.path);
-    let status_before = client.status().await?;
-    let bound_addr = status_before.bound_addr;
-    let health_before = fetch_health(bound_addr)
+    let client = ControlClient::for_data_dir(data_dir);
+    let status = client.status().await?;
+    let health = fetch_health(status.bound_addr)
         .await
         .map_err(|err| format!("initial /health failed: {err}"))?;
+    assert_eq!(health.boot_id.as_deref(), Some(status.boot_id.as_str()));
+    Ok((client, status))
+}
+
+async fn verify_same_binary_launch_skips_handoff(
+    server_bin: &Path,
+    data_dir: &Path,
+    client: &ControlClient,
+    status_before: &beamshift_server::control::ServerStatus,
+) -> Result<(), Box<dyn Error>> {
+    let skip_output = timeout(
+        Duration::from_secs(30),
+        Command::new(server_bin)
+            .arg("--foreground")
+            .arg("--nix-bin")
+            .arg("/bin/false")
+            .arg("--data-dir")
+            .arg(data_dir)
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await??;
+    let skip_stdout = String::from_utf8_lossy(&skip_output.stdout);
+    let skip_stderr = String::from_utf8_lossy(&skip_output.stderr);
+    assert!(
+        skip_output.status.success(),
+        "same-binary launch should exit 0: stdout={skip_stdout} stderr={skip_stderr}"
+    );
+    assert!(
+        skip_stdout.contains("already running the same version"),
+        "expected skip notice in stdout, got: {skip_stdout}"
+    );
+    assert!(
+        skip_stdout.contains(&format!("pid {}", status_before.pid)),
+        "expected running PID in stdout, got: {skip_stdout}"
+    );
+    assert!(!skip_stdout.contains("handed off cleanly"));
+
+    let status_after = client.status().await?;
+    assert_eq!(status_after.pid, status_before.pid);
+    assert_eq!(status_after.boot_id, status_before.boot_id);
+    let health_after = fetch_health(status_before.bound_addr)
+        .await
+        .map_err(|err| format!("/health after skipped handoff failed: {err}"))?;
     assert_eq!(
-        health_before.boot_id.as_deref(),
+        health_after.boot_id.as_deref(),
         Some(status_before.boot_id.as_str())
     );
+    Ok(())
+}
 
+#[tokio::test]
+async fn end_to_end_self_handoff_preserves_listener_env_keepalive_and_recovers_from_failures()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDataDir::new("e2e")?;
+    let fake_daemon = FakeDaemon::start(&temp.path)?;
+    let server_bin = PathBuf::from(env!("CARGO_BIN_EXE_beamshift-server"));
+    let (client, status_before) = start_initial_server(&server_bin, &temp.path).await?;
+    let bound_addr = status_before.bound_addr;
+
+    verify_same_binary_launch_skips_handoff(&server_bin, &temp.path, &client, &status_before)
+        .await?;
+    assert_eq!(fake_daemon.attach_count(), 1);
+
+    let rebuilt_bin = create_rebuilt_server_copy(&server_bin, &temp.path)?;
     verify_failed_handoff_preserves_old_server(&temp.path, &client, &status_before).await?;
     verify_occupied_port_handoff_preserves_old_server(
-        &server_bin,
+        &rebuilt_bin,
         &temp.path,
         &client,
         &status_before,
@@ -549,7 +616,7 @@ async fn end_to_end_self_handoff_preserves_listener_env_keepalive_and_recovers_f
     let probe = HealthProbeHandle::start(bound_addr);
     let handoff_output = timeout(
         Duration::from_secs(45),
-        Command::new(&server_bin)
+        Command::new(&rebuilt_bin)
             .current_dir(&handoff_cwd)
             .env(marker_env_key, marker_env_val)
             .arg("--foreground")
@@ -599,6 +666,9 @@ async fn end_to_end_self_handoff_preserves_listener_env_keepalive_and_recovers_f
     );
     assert!(wait_for_pid_exit(status_before.pid, Duration::from_secs(10)).await);
     assert!(fake_daemon.attach_count() >= 2);
+
+    verify_same_binary_launch_skips_handoff(&rebuilt_bin, &temp.path, &client, &status_after)
+        .await?;
 
     client.stop().await?;
     assert!(wait_for_pid_exit(status_after.pid, Duration::from_secs(10)).await);

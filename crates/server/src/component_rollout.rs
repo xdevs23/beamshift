@@ -801,7 +801,7 @@ mod tests {
 
     #[tokio::test]
     async fn unchanged_hash_never_triggers_daemon_restart() {
-        let backend = Arc::new(MockDaemonBackend::new(Some("hash-v1"), "hash-v1", 0));
+        let backend = Arc::new(MockDaemonBackend::new(Some(" hash-v1 "), "hash-v1", 0));
         let coordinator = ComponentRolloutCoordinator::new(vec![
             Arc::clone(&backend) as Arc<dyn ComponentRolloutBackend>
         ]);
@@ -810,6 +810,12 @@ mod tests {
         assert_eq!(backend.apply_calls(), 0);
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].status, ComponentRolloutState::UpToDate);
+        assert_eq!(reports[0].running_hash.as_deref(), Some("hash-v1"));
+        assert_eq!(reports[0].target_hash.as_deref(), Some("hash-v1"));
+
+        let second_reports = reconcile_and_report(&coordinator).await;
+        assert_eq!(backend.apply_calls(), 0);
+        assert_eq!(second_reports[0].status, ComponentRolloutState::UpToDate);
     }
 
     #[tokio::test]

@@ -46,6 +46,8 @@ mod git_prompt_api;
 mod git_repos;
 mod guest_credentials;
 mod handoff_coordinator;
+#[cfg(test)]
+mod handoff_skip_tests;
 mod harness_auth;
 mod harness_auth_api;
 mod harness_consent_api;
@@ -129,15 +131,18 @@ use beamshift_guest_wire::{CLIPBOARD_API_PREFIX, MCP_API_PATH};
 use beamshift_harness::HarnessManifest;
 use beamshift_isolated_vm::VmToolchain;
 use beamshift_ledger::reactivity::DeferSignal;
+use beamshift_server::build_info::{
+    HandoffIdentityDecision, ServerBuildIdentity, current_executable_sha256,
+};
 use beamshift_server::component_rollout::{ComponentRolloutCoordinator, DaemonRolloutBackend};
 use beamshift_server::control::{
     ControlClient, ControlClientError, ControlListenerHandoff, ControlRuntime,
     ControlRuntimeConfig, ControlServer, ControlSocket, ControlSocketError, HANDOFF_DRAIN_GRACE,
     HandoffChildSession, HandoffError, HandoffHandler, HandoffHttpAction, HandoffRequest,
     ServerLock, ServerRunDirectory, TcpListenerHandoff, TcpListenerHandoffReceiver,
-    UdpSocketHandoff, format_error_chain, format_handoff_summary, format_startup_summary,
-    resolve_handoff_args_paths, sanitize_handoff_args, spawn_detached_server,
-    write_readiness_announcement,
+    UdpSocketHandoff, format_error_chain, format_handoff_skipped_summary, format_handoff_summary,
+    format_startup_summary, resolve_handoff_args_paths, sanitize_handoff_args,
+    spawn_detached_server, write_readiness_announcement,
 };
 use beamshift_server::ledger_projection;
 use beamshift_server::{private_files, tls};
@@ -381,10 +386,41 @@ fn collect_utf8_env() -> Vec<(String, String)> {
         .collect()
 }
 
+async fn resolve_executable_sha256(handle: task::JoinHandle<io::Result<String>>) -> Option<String> {
+    match handle.await {
+        Ok(Ok(hash)) => Some(hash),
+        Ok(Err(err)) => {
+            warn!(%err, "failed to compute running beamshift-server executable SHA-256");
+            None
+        }
+        Err(err) => {
+            warn!(%err, "failed to join beamshift-server executable hash task");
+            None
+        }
+    }
+}
+
+async fn compute_current_executable_sha256() -> Option<String> {
+    resolve_executable_sha256(task::spawn_blocking(current_executable_sha256)).await
+}
+
 async fn request_running_server_handoff(
     control_socket_path: &Path,
     raw_args: &[OsString],
 ) -> Result<String, HandoffRequestError> {
+    let client = ControlClient::new(control_socket_path.to_path_buf());
+    if let Ok(running_status) = client.status().await {
+        let running_identity = running_status.build_identity();
+        let mut incoming_identity = ServerBuildIdentity::current_metadata();
+        if incoming_identity.needs_executable_sha256_comparison(&running_identity) {
+            incoming_identity.executable_sha256 = compute_current_executable_sha256().await;
+        }
+        if incoming_identity.compare_with_running(&running_identity)
+            == HandoffIdentityDecision::SkipSameBuild
+        {
+            return Ok(format_handoff_skipped_summary(&running_status));
+        }
+    }
     let binary_path = env::current_exe().map_err(HandoffRequestError::CurrentExe)?;
     let raw_working_dir = env::current_dir().map_err(HandoffRequestError::CurrentDir)?;
     let working_dir = fs::canonicalize(&raw_working_dir).map_err(|source| {
@@ -397,7 +433,6 @@ async fn request_running_server_handoff(
         sanitize_handoff_args(raw_args).map_err(HandoffRequestError::SanitizeArgs)?;
     let args = resolve_handoff_args_paths(&sanitized_args, &working_dir);
     let env_vars = collect_utf8_env();
-    let client = ControlClient::new(control_socket_path.to_path_buf());
     let new_pid = client
         .handoff(HandoffRequest {
             binary_path,
@@ -611,6 +646,7 @@ async fn run(args: Args, launch_mode: LaunchMode) -> Result<(), ServerError> {
         return run_handoff_child(args, handoff_socket).await;
     }
 
+    let exe_hash_task = task::spawn_blocking(current_executable_sha256);
     let paths = resolve_runtime_paths(&args);
     let run_dir = ServerRunDirectory::new(&paths.data_dir);
     let bind_addr = args.effective_bind_addr();
@@ -638,6 +674,7 @@ async fn run(args: Args, launch_mode: LaunchMode) -> Result<(), ServerError> {
         &sealed.guest_credentials,
     )
     .await?;
+    let executable_sha256 = resolve_executable_sha256(exe_hash_task).await;
     unseal_and_serve(UnsealInputs {
         paths,
         run_dir,
@@ -653,6 +690,7 @@ async fn run(args: Args, launch_mode: LaunchMode) -> Result<(), ServerError> {
         store,
         status,
         sealed,
+        executable_sha256,
         shutdown,
         shutdown_runner,
         shutdown_watcher,
@@ -664,7 +702,18 @@ async fn run(args: Args, launch_mode: LaunchMode) -> Result<(), ServerError> {
     .await
 }
 
+async fn report_handoff_boot_error<T>(
+    session: &mut HandoffChildSession,
+    result: Result<T, ServerError>,
+) -> Result<T, ServerError> {
+    if let Err(err) = &result {
+        session.send_failed(format_error_chain(err)).await;
+    }
+    result
+}
+
 async fn run_handoff_child(args: Args, handoff_socket: PathBuf) -> Result<(), ServerError> {
+    let exe_hash_task = task::spawn_blocking(current_executable_sha256);
     let mut session = HandoffChildSession::connect(&handoff_socket)
         .await
         .map_err(ServerError::Handoff)?;
@@ -673,48 +722,35 @@ async fn run_handoff_child(args: Args, handoff_socket: PathBuf) -> Result<(), Se
     let run_dir = ServerRunDirectory::new(&paths.data_dir);
     let tailscale_socket = tls::resolve_tailscale_socket(args.tailscale_socket.as_deref());
 
-    let http_plan = match plan_handoff_http_bind(args.bind, hello.bind_addr, hello.bound_addr).await
-    {
-        Ok(plan) => plan,
-        Err(err) => {
-            session.send_failed(format_error_chain(&err)).await;
-            return Err(err);
-        }
-    };
-    let prebound_vm_bridge =
-        match prebind_handoff_vm_bridge(args.tls, hello.vm_bridge_addr, &paths.data_dir) {
-            Ok(bridge) => bridge,
-            Err(err) => {
-                session.send_failed(format_error_chain(&err)).await;
-                return Err(err);
-            }
-        };
-
-    let sealed =
-        match prepare_sealed_resources(&paths, args.tls, http_plan.effective_bind_ip()).await {
-            Ok(sealed) => sealed,
-            Err(err) => {
-                session.send_failed(format_error_chain(&err)).await;
-                return Err(err);
-            }
-        };
+    let http_plan = report_handoff_boot_error(
+        &mut session,
+        plan_handoff_http_bind(args.bind, hello.bind_addr, hello.bound_addr).await,
+    )
+    .await?;
+    let prebound_vm_bridge = report_handoff_boot_error(
+        &mut session,
+        prebind_handoff_vm_bridge(args.tls, hello.vm_bridge_addr, &paths.data_dir),
+    )
+    .await?;
+    let sealed = report_handoff_boot_error(
+        &mut session,
+        prepare_sealed_resources(&paths, args.tls, http_plan.effective_bind_ip()).await,
+    )
+    .await?;
 
     let shutdown = CancellationToken::new();
     let shutdown_runner = Arc::new(OnceLock::<Arc<ManagerRunner>>::new());
-    let shutdown_watcher = match spawn_shutdown_watcher(
-        &shutdown,
-        &shutdown_runner,
-        LaunchMode::HandoffChild,
-        &sealed.guest_credentials,
+    let shutdown_watcher = report_handoff_boot_error(
+        &mut session,
+        spawn_shutdown_watcher(
+            &shutdown,
+            &shutdown_runner,
+            LaunchMode::HandoffChild,
+            &sealed.guest_credentials,
+        )
+        .await,
     )
-    .await
-    {
-        Ok(handle) => handle,
-        Err(err) => {
-            session.send_failed(format_error_chain(&err)).await;
-            return Err(err);
-        }
-    };
+    .await?;
 
     let received = match complete_handoff_transfer(
         &mut session,
@@ -744,6 +780,7 @@ async fn run_handoff_child(args: Args, handoff_socket: PathBuf) -> Result<(), Se
     )
     .await?;
 
+    let executable_sha256 = resolve_executable_sha256(exe_hash_task).await;
     unseal_and_serve(UnsealInputs {
         paths,
         run_dir,
@@ -759,6 +796,7 @@ async fn run_handoff_child(args: Args, handoff_socket: PathBuf) -> Result<(), Se
         store,
         status,
         sealed,
+        executable_sha256,
         shutdown,
         shutdown_runner,
         shutdown_watcher,
@@ -1017,6 +1055,7 @@ struct UnsealInputs {
     store: Arc<SqliteStore>,
     status: StoreStatus,
     sealed: SealedResources,
+    executable_sha256: Option<String>,
     shutdown: CancellationToken,
     shutdown_runner: Arc<OnceLock<Arc<ManagerRunner>>>,
     shutdown_watcher: task::JoinHandle<()>,
@@ -1131,6 +1170,7 @@ async fn unseal_and_serve(inputs: UnsealInputs) -> Result<(), ServerError> {
         vm_bridge_addr,
         tls_enabled,
         started_at_ms,
+        executable_sha256: inputs.executable_sha256,
         tailscale_socket: inputs.tailscale_socket.path.clone(),
         context: &context,
         component_rollouts: &component_rollouts,
@@ -1169,6 +1209,7 @@ struct BuildServeLifecycleInputs<'a> {
     vm_bridge_addr: Option<SocketAddr>,
     tls_enabled: bool,
     started_at_ms: i64,
+    executable_sha256: Option<String>,
     tailscale_socket: PathBuf,
     context: &'a Arc<ServerContext>,
     component_rollouts: &'a Arc<ComponentRolloutCoordinator>,
@@ -1211,6 +1252,7 @@ fn build_serve_lifecycle(inputs: BuildServeLifecycleInputs<'_>) -> ServeLifecycl
         component_rollouts: inputs.component_rollouts,
         handoff_handler,
         started_at_ms: inputs.started_at_ms,
+        executable_sha256: inputs.executable_sha256,
         bind_addr: inputs.bind_addr,
         bound_addr: inputs.local_addr,
         vm_bridge_addr: inputs.vm_bridge_addr,
@@ -1243,6 +1285,7 @@ struct ControlRuntimeInputs<'a> {
     component_rollouts: &'a Arc<ComponentRolloutCoordinator>,
     handoff_handler: Arc<dyn HandoffHandler>,
     started_at_ms: i64,
+    executable_sha256: Option<String>,
     bind_addr: SocketAddr,
     bound_addr: SocketAddr,
     vm_bridge_addr: Option<SocketAddr>,
@@ -1261,6 +1304,7 @@ fn build_control_runtime(inputs: ControlRuntimeInputs<'_>) -> Arc<ControlRuntime
         version: env!("CARGO_PKG_VERSION").to_owned(),
         web_assets_hash: assets::web_assets_hash().to_owned(),
         components: beamshift_server::build_info::component_versions(),
+        executable_sha256: inputs.executable_sha256,
         running_daemon_hash: Some(Arc::new(move || daemon_for_status.daemon_build_hash())),
         component_rollouts: Some(Arc::new(move || rollouts_for_status.reports())),
         boot_id: inputs.context.boot_id.clone(),

@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use beamshift_contracts::ComponentVersions;
 use serde::{Deserialize, Serialize};
 
+use crate::build_info::ServerBuildIdentity;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TlsMode {
@@ -71,6 +73,8 @@ pub struct ServerStatus {
     #[serde(default, skip_serializing_if = "ComponentVersions::is_empty")]
     pub components: ComponentVersions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running_daemon_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub component_rollouts: Vec<ComponentRolloutReport>,
@@ -84,6 +88,18 @@ pub struct ServerStatus {
     pub data_dir: PathBuf,
     pub control_socket_path: PathBuf,
     pub log_path: PathBuf,
+}
+
+impl ServerStatus {
+    #[must_use]
+    pub fn build_identity(&self) -> ServerBuildIdentity {
+        ServerBuildIdentity {
+            version: self.version.clone(),
+            web_assets_hash: self.web_assets_hash.clone(),
+            components: self.components.clone(),
+            executable_sha256: self.executable_sha256.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

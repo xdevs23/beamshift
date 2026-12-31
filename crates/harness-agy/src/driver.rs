@@ -16,23 +16,23 @@ use beamshift_harness::{
     HarnessDescriptor, HarnessDiscovery, HarnessDriver, HarnessEntrypoint, HarnessId,
     HarnessManifest, HarnessModel, HarnessModelAlias, ImagePromptSupport, LiveSessionHandle,
     PreparedTurnAttachments, SessionCommand, SessionStartSpec, SlashCommandRequest, StartedSession,
-    SteerTurnRequest, TurnEventSink, TurnRequest, apply_beamshift_mcp_config_env,
-    compose_turn_text, finalize_model_aliases, format_slash_command_prompt,
-    inject_beamshift_mcp_config_env, is_allowed_read_only_beamshift_mcp_tool,
-    is_beamshift_mcp_server_entry, is_beamshift_mcp_server_name,
-    is_scoped_beamshift_mcp_server_name, normalize_slash_commands, parse_effort_token,
-    pick_preferred_effort, prepare_turn_attachments, record_model_alias, reply_oneshot,
-    resolve_harness_program, resolve_mcp_config_path, scoped_beamshift_mcp_server_name,
-    sort_and_dedup_efforts, validate_advertised_command, validate_beamshift_mcp_config_path,
+    SteerTurnRequest, TurnEventSink, TurnRequest, compose_turn_text, finalize_model_aliases,
+    format_slash_command_prompt, inject_beamshift_mcp_config_env,
+    is_allowed_read_only_beamshift_mcp_tool, is_beamshift_mcp_server_entry,
+    is_beamshift_mcp_server_name, is_scoped_beamshift_mcp_server_name, normalize_slash_commands,
+    parse_effort_token, pick_preferred_effort, prepare_turn_attachments, record_model_alias,
+    reply_oneshot, resolve_harness_program, resolve_mcp_config_path,
+    scoped_beamshift_mcp_server_name, sort_and_dedup_efforts, validate_advertised_command,
+    validate_beamshift_mcp_config_path,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::process::Command;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::auth::{AGY_AUTH_ENV, AGY_AUTH_SPEC, check_agy_auth};
+use crate::auth::{AGY_AUTH_SPEC, check_agy_auth};
+use crate::command::spawn_agy_process;
 #[cfg(feature = "terminal-session-import")]
 use crate::terminal_sessions::AGY_TERMINAL_SESSION_STORE;
 use crate::transcript_search::{
@@ -1639,18 +1639,18 @@ fn spawn_agy(
     skip_permissions: bool,
     beamshift_mcp_config_path: Option<&str>,
 ) -> Result<ChildProcess, DriverError> {
-    let mut command = Command::new(program);
     let mut args = vec!["acp", "--stdio", "--disable-telemetry"];
     if skip_permissions {
         args.push("--dangerously-skip-permissions");
     }
-    let configured = command.args(args).envs(AGY_AUTH_ENV.iter().copied());
-    let configured = match cwd {
-        Some(dir) => configured.current_dir(dir),
-        None => configured,
-    };
-    let configured = apply_beamshift_mcp_config_env(configured, beamshift_mcp_config_path)?;
-    ChildProcess::spawn(AGY_DESCRIPTOR.binary_name, configured, AGY_DESCRIPTOR.id)
+    spawn_agy_process(
+        AGY_DESCRIPTOR.binary_name,
+        AGY_DESCRIPTOR.id,
+        program,
+        &args,
+        cwd,
+        beamshift_mcp_config_path,
+    )
 }
 
 async fn rpc_call<P: Serialize>(

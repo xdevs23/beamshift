@@ -29,6 +29,7 @@ const AGY_CONVERSATION_ID_ENV_VAR: &str = "ANTIGRAVITY_CONVERSATION_ID";
 const AGY_LS_ADDRESS_ENV_VAR: &str = "ANTIGRAVITY_LS_ADDRESS";
 const AGY_CSRF_TOKEN_ENV_VAR: &str = "ANTIGRAVITY_CSRF_TOKEN";
 const AGY_APP_DATA_DIR_ENV_VAR: &str = "ANTIGRAVITY_APP_DATA_DIR";
+const AGY_FORCE_FILE_TOKEN_STORAGE_ENV_VAR: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
 const AGY_BRAIN_DIR_NAME: &str = "brain";
 const AGY_GET_CONVERSATION_PATH: &str = "/product.v1.ConversationService/GetConversation";
 const AGY_RUN_STATE_IDLE: &str = "RUN_STATE_IDLE";
@@ -622,7 +623,8 @@ fn kill_and_reap_child(child: &mut Child, conversation_id: &str) {
 
 fn send_agy_notification(reg: &AgySessionRegistration, markdown: &str) -> bool {
     let message = format!("Beamshift board notification:\n\n{markdown}");
-    let mut child = match Command::new("agy")
+    let mut command = Command::new("agy");
+    let configured = command
         .args([
             "agentapi",
             "send-message",
@@ -635,9 +637,13 @@ fn send_agy_notification(reg: &AgySessionRegistration, markdown: &str) -> bool {
         .env(AGY_CSRF_TOKEN_ENV_VAR, &reg.csrf_token)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
+        .stderr(Stdio::null());
+    let configured = if env::var_os(AGY_FORCE_FILE_TOKEN_STORAGE_ENV_VAR).is_none() {
+        configured.env(AGY_FORCE_FILE_TOKEN_STORAGE_ENV_VAR, "1")
+    } else {
+        configured
+    };
+    let mut child = match configured.spawn() {
         Ok(child) => child,
         Err(err) => {
             write_stderr_line(format_args!(

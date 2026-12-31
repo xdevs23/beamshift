@@ -314,17 +314,17 @@ def parse_share_record(fields: tuple[str, ...]) -> ShareRecord:
         raise ValueError(f"malformed share record: {fields!r}")
     for field_val in fields[1:]:
         validate_record_field(field_val, "share field")
-    return ShareRecord(
-        source=fields[1],
-        guest_path=fields[2],
-        mode=fields[3],
-        namespace_override=fields[4] if len(fields) == 5 else None,
-    )
+    return ShareRecord(fields[1], fields[2], fields[3], fields[4] if len(fields) == 5 else None)
 
 
-def parse_and_discover(
-    lines: list[str],
-) -> tuple[list[RawRecord], RuleTable, DiscoveredMounts]:
+@dataclass(frozen=True)
+class ParsedStream:
+    non_rule_records: list[RawRecord]
+    rules: RuleTable
+    mounts: DiscoveredMounts
+
+
+def parse_and_discover(lines: list[str]) -> ParsedStream:
     non_rule_records: list[RawRecord] = []
     rules = RuleTable()
     mounts = DiscoveredMounts()
@@ -384,7 +384,7 @@ def parse_and_discover(
                 validate_record_field(field_val, "env field")
             non_rule_records.append(RawRecord(fields))
 
-    return non_rule_records, rules, mounts
+    return ParsedStream(non_rule_records=non_rule_records, rules=rules, mounts=mounts)
 
 
 def verify_expected_mounts(
@@ -457,36 +457,38 @@ def apply_headless_isolation(rules: RuleTable, mounts: DiscoveredMounts, data_di
         set_sanitized_or_hidden(rules, f"{p}/settings.json", write_sanitized_pi_settings(p, data_dir))
 
 
-def filter_stream(
-    raw_input: str, data_dir: Path, expected_harnesses: set[ExpectedHarness]
-) -> list[str]:
-    non_rule_records, rules, mounts = parse_and_discover(raw_input.split("\n"))
-    verify_expected_mounts(mounts, expected_harnesses)
-    apply_headless_isolation(rules, mounts, data_dir)
-    return ["\t".join(rec.fields) for rec in (*non_rule_records, *rules.records())]
+def render_stream(parsed: ParsedStream) -> list[str]:
+    return ["\t".join(rec.fields) for rec in (*parsed.non_rule_records, *parsed.rules.records())]
+
+
+def deduplicate_stream(raw_input: str) -> list[str]:
+    return render_stream(parse_and_discover(raw_input.split("\n")))
+
+
+def filter_stream(raw_input: str, data_dir: Path, expected_harnesses: set[ExpectedHarness]) -> list[str]:
+    parsed = parse_and_discover(raw_input.split("\n"))
+    verify_expected_mounts(parsed.mounts, expected_harnesses)
+    apply_headless_isolation(parsed.rules, parsed.mounts, data_dir)
+    return render_stream(parsed)
 
 
 def parse_expected_harnesses(raw: str) -> set[ExpectedHarness]:
-    harnesses: set[ExpectedHarness] = set()
-    for part in raw.split(","):
-        trimmed = part.strip()
-        if trimmed:
-            harnesses.add(ExpectedHarness(trimmed))
-    return harnesses
+    return {ExpectedHarness(part.strip()) for part in raw.split(",") if part.strip()}
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) not in (2, 4) or (len(argv) == 4 and argv[2] != "--expected-harnesses"):
-        sys.stderr.write(
-            "usage: headless-isolation-filter.py <data-dir> [--expected-harnesses h1,h2]\n"
-        )
-        return 2
-    data_dir = Path(argv[1])
-    if not data_dir.is_dir():
-        sys.stderr.write(f"headless-isolation-filter: data dir missing: {data_dir}\n")
-        return 1
-    expected = parse_expected_harnesses(argv[3]) if len(argv) == 4 else set()
-    output = filter_stream(sys.stdin.read(), data_dir, expected)
+    if len(argv) == 2 and argv[1] == "--dedup-only":
+        output = deduplicate_stream(sys.stdin.read())
+    else:
+        if len(argv) not in (2, 4) or (len(argv) == 4 and argv[2] != "--expected-harnesses"):
+            sys.stderr.write("usage: headless-isolation-filter.py (--dedup-only | <data-dir> [--expected-harnesses h1,h2])\n")
+            return 2
+        data_dir = Path(argv[1])
+        if not data_dir.is_dir():
+            sys.stderr.write(f"headless-isolation-filter: data dir missing: {data_dir}\n")
+            return 1
+        expected = parse_expected_harnesses(argv[3]) if len(argv) == 4 else set()
+        output = filter_stream(sys.stdin.read(), data_dir, expected)
     if output:
         sys.stdout.write("\n".join(output) + "\n")
     return 0

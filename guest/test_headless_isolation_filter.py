@@ -179,6 +179,62 @@ class HeadlessIsolationFilterTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 MOD.filter_stream("bogus\tx", data_dir, set())
 
+    def test_preserves_and_deduplicates_agy_unified_and_empty_session_marker_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            data_dir = root / "data"
+            state_dir = home / ".gemini/antigravity-cli"
+            state_dir.mkdir(parents=True)
+            data_dir.mkdir()
+
+            unified_token = state_dir / "antigravity-oauth-token-unified"
+            unified_token.write_text("token-data", encoding="utf-8")
+            unified_session = state_dir / "antigravity-oauth-token-unified-session"
+            unified_session.write_bytes(b"")
+            self.assertEqual(unified_session.stat().st_size, 0)
+            self.assertTrue(unified_session.is_file())
+            self.assertFalse(unified_session.is_symlink())
+
+            stream = "\n".join(
+                [
+                    f"share\t{home}/.gemini\t/root/.gemini\trw",
+                    f"rule\trw\t{state_dir}\t{root}/state/agy",
+                    f"rule\thidden\t{state_dir}/antigravity-oauth-token",
+                    f"rule\trw\t{unified_token}\t{unified_token}",
+                    f"rule\trw\t{unified_session}\t{unified_session}",
+                    f"rule\thidden\t{state_dir}/antigravity-oauth-token",
+                    f"rule\trw\t{unified_token}\t{unified_token}",
+                    f"rule\trw\t{unified_session}\t{unified_session}",
+                ]
+            )
+
+            isolated = MOD.filter_stream(stream, data_dir, {MOD.ExpectedHarness.AGY})
+            isolated_rule_paths = [
+                line.split("\t")[2] for line in isolated if line.startswith("rule\t")
+            ]
+            self.assertEqual(len(isolated_rule_paths), len(set(isolated_rule_paths)))
+            self.assertIn(f"rule\thidden\t{state_dir}/antigravity-oauth-token", isolated)
+            self.assertIn(f"rule\trw\t{unified_token}\t{unified_token}", isolated)
+            self.assertIn(f"rule\trw\t{unified_session}\t{unified_session}", isolated)
+
+            deduped = MOD.deduplicate_stream(stream)
+            deduped_rule_paths = [
+                line.split("\t")[2] for line in deduped if line.startswith("rule\t")
+            ]
+            self.assertEqual(len(deduped_rule_paths), len(set(deduped_rule_paths)))
+            self.assertIn(f"rule\trw\t{unified_token}\t{unified_token}", deduped)
+            self.assertIn(f"rule\trw\t{unified_session}\t{unified_session}", deduped)
+            self.assertNotIn(f"rule\thidden\t{home}/.gemini/config/rules", deduped)
+
+            script = Path(__file__).with_name("headless-isolation-filter.py")
+            cli_out = subprocess.check_output(
+                [sys.executable, str(script), "--dedup-only"],
+                input=stream + "\n",
+                text=True,
+            )
+            self.assertEqual(cli_out.splitlines(), deduped)
+
 
 if __name__ == "__main__":
     unittest.main()

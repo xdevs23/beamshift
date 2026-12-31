@@ -107,6 +107,58 @@
           { }
           (builtins.filter lib.isDerivation pkgList);
 
+      minAgyVersion = "1.6.2";
+
+      wrapAgyPackageFor = pkgs: agyPkg:
+        let
+          version = pkgs.lib.getVersion agyPkg;
+        in
+        if !(pkgs.lib.versionAtLeast version minAgyVersion) then
+          throw "beamshift requires antigravity-cli >= ${minAgyVersion}, got ${version}"
+        else
+          pkgs.symlinkJoin {
+            pname = pkgs.lib.getName agyPkg;
+            inherit version;
+            paths = [ agyPkg ];
+            nativeBuildInputs = [ pkgs.makeWrapper ];
+            postBuild = ''
+              rm "$out/bin/agy"
+              makeWrapper "${agyPkg}/bin/agy" "$out/bin/agy" \
+                --set-default AGY_CLI_FORCE_FILE_TOKEN_STORAGE 1
+            '';
+            meta = agyPkg.meta;
+            passthru = (agyPkg.passthru or { }) // {
+              unwrapped = agyPkg;
+            };
+          };
+
+      beamshiftHarnessPkgsFor = system:
+        let
+          raw = import agentic-vm.inputs.nixpkgs {
+            inherit system;
+            config.allowUnfree = true;
+          };
+          sourcesPath = "${agentic-vm}/harnesses/agy/sources.json";
+          baseAgy =
+            if builtins.pathExists sourcesPath then
+              let
+                sources = raw.lib.importJSON sourcesPath;
+              in
+              if raw.lib.versionOlder raw.antigravity-cli.version sources.version then
+                raw.antigravity-cli.overrideAttrs (_: prevAttrs: {
+                  passthru = prevAttrs.passthru // {
+                    inherit sources;
+                  };
+                })
+              else
+                raw.antigravity-cli
+            else
+              raw.antigravity-cli;
+        in
+        raw // {
+          antigravity-cli = wrapAgyPackageFor raw baseAgy;
+        };
+
       evaluatedHarnessGuestFor = system:
         let
           agenticNixpkgs = agentic-vm.inputs.nixpkgs;
@@ -114,10 +166,7 @@
           guestNixpkgs = ultraVm.inputs.nixpkgs-guest;
           lib = guestNixpkgs.lib;
           vmLib = agentic-vm.lib.perSystem.${system};
-          harnessPkgs = import agenticNixpkgs {
-            inherit system;
-            config.allowUnfree = true;
-          };
+          harnessPkgs = beamshiftHarnessPkgsFor system;
           harnessModules = agenticNixpkgs.lib.concatMap
             (name: (import "${agentic-vm}/harnesses/${name}" { pkgs = harnessPkgs; }).guestModules)
             (builtins.attrNames vmLib.harnesses);
@@ -1288,6 +1337,9 @@ font.save(sys.argv[2])
                   BEAMSHIFT_CC_MCP_CONFIG = "${runtimeDir}/${ccMcpConfigFile}";
                   BEAMSHIFT_HARNESS_MANIFEST = "${guestHarnessManifest}";
                 }
+                // lib.optionalAttrs (config.agenticVm.harnesses ? agy) {
+                  AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
+                }
                 // lib.optionalAttrs (config.agenticVm.harnesses ? cc) {
                   CLAUDE_CODE_PLUGIN_DIRS = "${beamshiftCcBoardPlugin}";
                 };
@@ -1363,6 +1415,7 @@ font.save(sys.argv[2])
                 BEAMSHIFT_MCP_CONFIG = mcpConfigPath;
               }
               // lib.optionalAttrs hasAgy {
+                AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
                 BASH_ENV = "${agyBashEnvScript}";
               };
               systemd.services.beamshift-board-notifyd = {
@@ -1375,6 +1428,9 @@ font.save(sys.argv[2])
                   HOME = "/root";
                   PATH = lib.mkForce "/run/wrappers/bin:/run/current-system/sw/bin";
                   BEAMSHIFT_MCP_CONFIG = mcpConfigPath;
+                }
+                // lib.optionalAttrs hasAgy {
+                  AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
                 };
                 serviceConfig = {
                   ExecStart = "${shim}/bin/beamshift-board-notify daemon --out-dir /run/beamshift-board-events";
@@ -1389,11 +1445,9 @@ font.save(sys.argv[2])
               agenticVm.harnesses.cc.command = lib.mkForce ccStart;
             };
           agenticNixpkgs = import agentic-vm.inputs.nixpkgs { inherit system; };
-          harnessPkgs = import agentic-vm.inputs.nixpkgs {
-            inherit system;
-            config.allowUnfree = true;
-          };
+          harnessPkgs = beamshiftHarnessPkgsFor system;
           harnessNames = builtins.attrNames vmLib.harnesses;
+          hasAgy = builtins.elem "agy" harnessNames;
           supportedIsolatedHarnesses = [
             "agy"
             "cc"
@@ -1408,8 +1462,33 @@ font.save(sys.argv[2])
               throw "beamshift headless isolation missing handler for upstream harness(es): ${builtins.concatStringsSep ", " unsupportedHarnesses}"
             else
               map (name: import "${agentic-vm}/harnesses/${name}" { pkgs = agenticNixpkgs; }) harnessNames;
+          agyAuthLaunchExt = pkgs.writeShellApplication {
+            name = "beamshift-agy-auth-launch";
+            runtimeInputs = [ ];
+            text = ''
+              STATE_DIR="$HOME/.gemini/antigravity-cli"
+              emit() {
+                local IFS=$'\t'
+                echo "$*"
+              }
+              for name in \
+                antigravity-oauth-token \
+                antigravity-oauth-token-unified \
+                antigravity-oauth-token-unified-session; do
+                if [ -L "$STATE_DIR/$name" ]; then
+                  echo "beamshift-agy-auth-launch: hiding symlinked token file $STATE_DIR/$name" >&2
+                  emit rule hidden "$STATE_DIR/$name"
+                elif [ -f "$STATE_DIR/$name" ]; then
+                  emit rule rw "$STATE_DIR/$name" "$STATE_DIR/$name"
+                else
+                  emit rule hidden "$STATE_DIR/$name"
+                fi
+              done
+            '';
+          };
           rawLaunchExtensions =
             pkgs.lib.catAttrs "launchExtension" harnessDefs
+            ++ pkgs.lib.optional hasAgy agyAuthLaunchExt
             ++ [
               guestHostFilesLaunchExt
               gitRepoLaunchExt
@@ -1422,9 +1501,11 @@ font.save(sys.argv[2])
             text = ''
               DATA_DIR="$3"
               if [ "''${BEAMSHIFT_HEADLESS_ISOLATE_MOUNTS-}" != "1" ]; then
+                {
               ${pkgs.lib.concatMapStrings (ext: ''
-                ${pkgs.lib.getExe ext} "$@"
+                  ${pkgs.lib.getExe ext} "$@"
               '') rawLaunchExtensions}
+                } | python3 ${./guest/headless-isolation-filter.py} --dedup-only
               else
                 {
               ${pkgs.lib.concatMapStrings (ext: ''

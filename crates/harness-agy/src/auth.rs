@@ -4,16 +4,16 @@ use std::ffi::{OsStr, OsString};
 
 use beamshift_harness::{
     AuthCommandOutput, HarnessAuthSpec, HarnessAuthStatus, owned_login_args,
-    run_auth_check_command, run_auth_check_command_with_overrides, summarize_auth_command_output,
+    summarize_auth_command_output,
 };
 
-pub(crate) const AGY_AUTH_ENV: &[(&str, &str)] = &[("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")];
+use crate::command::{AGY_DEFAULT_ENV, run_agy_auth_probe};
 
 pub(crate) const AGY_AUTH_SPEC: HarnessAuthSpec = HarnessAuthSpec {
     flake_attr: "harness-agy",
     login_args: &["login"],
     requires_provider_for_login: false,
-    auth_env: AGY_AUTH_ENV,
+    auth_env: AGY_DEFAULT_ENV,
 };
 
 fn is_agy_not_signed_in(output: &AuthCommandOutput) -> bool {
@@ -36,18 +36,11 @@ fn unknown_agy_exit(output: &AuthCommandOutput) -> HarnessAuthStatus {
 }
 
 pub(crate) async fn check_agy_auth(program: &OsStr, prefix_args: &[OsString]) -> HarnessAuthStatus {
-    match run_auth_check_command_with_overrides(
-        program,
-        prefix_args,
-        &["login", "--status"],
-        AGY_AUTH_ENV,
-    )
-    .await
-    {
+    match run_agy_auth_probe(program, prefix_args, &["login", "--status"], false).await {
         Ok(output) if output.status.success() => HarnessAuthStatus::Authenticated,
         Ok(output) if output.status.code() == Some(1) && is_agy_not_signed_in(&output) => {
             let keyring_only = matches!(
-                run_auth_check_command(program, prefix_args, &["login", "--status"]).await,
+                run_agy_auth_probe(program, prefix_args, &["login", "--status"], true).await,
                 Ok(plain) if plain.status.success()
             );
             let detail = if keyring_only {
@@ -223,6 +216,36 @@ mod tests {
         let status = driver
             .check_auth_with_command(
                 keyring_only_script.as_os_str(),
+                &[],
+                HarnessAuthCheckTarget::default(),
+            )
+            .await;
+        assert_eq!(
+            status,
+            HarnessAuthStatus::Unauthenticated {
+                detail: String::from(
+                    "Antigravity is only signed in via the host keyring, which microVMs cannot access. Sign in again to save a file-backed token.",
+                ),
+                provider: None,
+                login_args: Some(vec![String::from("login")]),
+            }
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn agy_auth_check_detects_keyring_only_sign_in_through_set_default_wrapper()
+    -> Result<(), io::Error> {
+        let dir = TempDirGuard::new("beamshift-agy-auth-wrapped-keyring")?;
+        let driver = AgyDriver;
+        let wrapped_keyring_only_script = write_script(
+            &dir.path,
+            "wrapped-keyring-only.sh",
+            "#!/bin/sh\nAGY_CLI_FORCE_FILE_TOKEN_STORAGE=\"${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-1}\"\nexport AGY_CLI_FORCE_FILE_TOKEN_STORAGE\nif [ \"$AGY_CLI_FORCE_FILE_TOKEN_STORAGE\" = \"1\" ]; then printf 'Not signed in.\\n' >&2; exit 1; fi\nif [ \"$AGY_CLI_FORCE_FILE_TOKEN_STORAGE\" = \"0\" ]; then exit 0; fi\nexit 9\n",
+        )?;
+        let status = driver
+            .check_auth_with_command(
+                wrapped_keyring_only_script.as_os_str(),
                 &[],
                 HarnessAuthCheckTarget::default(),
             )

@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod auth;
+mod command;
 mod driver;
 pub mod register;
 #[cfg(feature = "terminal-session-import")]

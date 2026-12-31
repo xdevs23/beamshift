@@ -95,6 +95,20 @@ pub struct ManagerInjectedContextItemDto {
     pub content: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagerSystemNoticeCategory {
+    VmCpu,
+    VmMemory,
+    VmStorage,
+    VmRescue,
+    VmCleanup,
+    #[default]
+    System,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ManagerStreamKind {
@@ -657,6 +671,13 @@ pub enum ManagerBlockPayloadDto {
     SkillInjection {
         phase: ManagerSkillInjectionPhase,
         items: Vec<ManagerInjectedContextItemDto>,
+    },
+    SystemNotice {
+        #[serde(default)]
+        category: ManagerSystemNoticeCategory,
+        #[serde(default)]
+        source: String,
+        content: String,
     },
     #[serde(other)]
     Unknown,
@@ -1980,6 +2001,23 @@ mod tests {
         assert_eq!(unknown_phase, ManagerSkillInjectionPhase::Unknown);
         let unknown_kind: ManagerInjectedItemKind = serde_json::from_str(r#""future_kind""#)?;
         assert_eq!(unknown_kind, ManagerInjectedItemKind::Unknown);
+
+        let notice_block = ManagerBlockPayloadDto::SystemNotice {
+            category: super::ManagerSystemNoticeCategory::VmRescue,
+            source: String::from("PreInvocation hook"),
+            content: String::from(
+                "The host was about to run out of memory, so this VM stopped rustc.",
+            ),
+        };
+        let encoded_notice = serde_json::to_string(&notice_block)?;
+        assert!(encoded_notice.contains(r#""type":"system_notice""#));
+        assert!(encoded_notice.contains(r#""category":"vm_rescue""#));
+        let decoded_notice: ManagerBlockPayloadDto = serde_json::from_str(&encoded_notice)?;
+        assert_eq!(decoded_notice, notice_block);
+
+        let unknown_cat: super::ManagerSystemNoticeCategory =
+            serde_json::from_str(r#""future_notice""#)?;
+        assert_eq!(unknown_cat, super::ManagerSystemNoticeCategory::Unknown);
         Ok(())
     }
 

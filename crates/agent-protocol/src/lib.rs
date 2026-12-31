@@ -313,6 +313,20 @@ pub enum CompactionReason {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemNoticeCategoryWire {
+    VmCpu,
+    VmMemory,
+    VmStorage,
+    VmRescue,
+    VmCleanup,
+    #[default]
+    System,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessBackgroundTask {
     pub id: String,
@@ -382,6 +396,13 @@ pub enum HarnessTurnEvent {
     CommandOutput {
         content: String,
         is_error: bool,
+    },
+    SystemNotice {
+        #[serde(default)]
+        category: SystemNoticeCategoryWire,
+        #[serde(default)]
+        source: String,
+        content: String,
     },
     TurnWaitingForBackground,
     TurnResumedFromBackground,
@@ -1469,6 +1490,47 @@ mod tests {
         )?;
         assert!(!omitted.tool_policy.read_only);
         assert!(omitted.attachments_root.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn system_notice_turn_event_round_trips_and_handles_unknown_category()
+    -> Result<(), ProtocolTestError> {
+        use super::SystemNoticeCategoryWire;
+
+        let event = HarnessTurnEvent::SystemNotice {
+            category: SystemNoticeCategoryWire::VmCpu,
+            source: String::from("PreInvocation hook"),
+            content: String::from("Over the last 5 minutes, processes kept 12.0 cores busy."),
+        };
+        let encoded = serde_json::to_string(&event)?;
+        assert!(encoded.contains(r#""type":"system_notice""#));
+        assert!(encoded.contains(r#""category":"vm_cpu""#));
+        let decoded: HarnessTurnEvent = serde_json::from_str(&encoded)?;
+        assert_eq!(decoded, event);
+
+        let unknown: HarnessTurnEvent = serde_json::from_str(
+            r#"{"type":"system_notice","category":"future_kind","content":"Notice body"}"#,
+        )?;
+        assert_eq!(
+            unknown,
+            HarnessTurnEvent::SystemNotice {
+                category: SystemNoticeCategoryWire::Unknown,
+                source: String::new(),
+                content: String::from("Notice body"),
+            }
+        );
+
+        let defaulted: HarnessTurnEvent =
+            serde_json::from_str(r#"{"type":"system_notice","content":"Minimal notice"}"#)?;
+        assert_eq!(
+            defaulted,
+            HarnessTurnEvent::SystemNotice {
+                category: SystemNoticeCategoryWire::System,
+                source: String::new(),
+                content: String::from("Minimal notice"),
+            }
+        );
         Ok(())
     }
 }

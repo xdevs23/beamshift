@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use beamshift_core::change::{ChangeScope, ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{
     BlockPayload, ConversationKind, CursorAdvance, InjectedContextItem, InjectedItemKind,
-    LedgerStore, NewBlock, Role, SkillInjectionPhase,
+    LedgerStore, NewBlock, Role, SkillInjectionPhase, SystemNoticeCategory,
 };
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
 
@@ -291,5 +291,76 @@ fn system_prompt_and_skill_injection_survive_zero_copy_fork_and_parent_deletion(
             items: session_items,
         }
     );
+    Ok(())
+}
+
+#[test]
+fn system_notice_blocks_round_trip_all_categories_and_notify_ledger()
+-> Result<(), ContextBlocksTestError> {
+    let (_dir, store, project_id) = open_seeded_store("sys-notice-roundtrip")?;
+    let consumer = store.change_log().consumer();
+    drop(consumer.drain());
+
+    let (conv, initial_ids) = store.create_conversation_with_blocks_for_kind(
+        &project_id,
+        ConversationKind::Manager,
+        None,
+        &[NewBlock::visible(BlockPayload::Text {
+            role: Role::User,
+            content: String::from("Build workspace"),
+            queued_from: None,
+        })],
+    )?;
+    assert_eq!(initial_ids.len(), 1);
+    drop(consumer.drain());
+
+    let notices: Vec<NewBlock> = SystemNoticeCategory::ALL
+        .iter()
+        .copied()
+        .map(|category| {
+            NewBlock::visible(BlockPayload::SystemNotice {
+                category,
+                source: String::from("PreInvocation hook"),
+                content: format!("Notice payload for {}", category.as_str()),
+            })
+        })
+        .collect();
+    let appended_ids = store.append_blocks(conv.id, &notices)?;
+    assert_eq!(appended_ids.len(), SystemNoticeCategory::ALL.len());
+
+    let signals = store.resolve_table_change_signals(consumer.drain())?;
+    assert!(signals.contains(&ChangeSignal::scoped(
+        ChangeTopic::Ledger,
+        ChangeScope::Project(project_id.clone()),
+    )));
+
+    let all_blocks = store.list_blocks(conv.id)?;
+    assert_eq!(all_blocks.len(), 1 + SystemNoticeCategory::ALL.len());
+    for (idx, category) in SystemNoticeCategory::ALL.iter().copied().enumerate() {
+        assert!(all_blocks[idx + 1].frontend_visible);
+        assert_eq!(
+            all_blocks[idx + 1].payload,
+            BlockPayload::SystemNotice {
+                category,
+                source: String::from("PreInvocation hook"),
+                content: format!("Notice payload for {}", category.as_str()),
+            }
+        );
+    }
+
+    let incremental = store.list_blocks_after(conv.id, initial_ids[0])?;
+    assert!(incremental.anchor_present);
+    assert_eq!(incremental.blocks.len(), SystemNoticeCategory::ALL.len());
+    assert_eq!(incremental.blocks[0], all_blocks[1]);
+
+    let tail = store.list_blocks_tail(conv.id, 2)?;
+    assert_eq!(tail.blocks.len(), 2);
+    assert!(matches!(
+        tail.blocks[1].payload,
+        BlockPayload::SystemNotice {
+            category: SystemNoticeCategory::System,
+            ..
+        }
+    ));
     Ok(())
 }

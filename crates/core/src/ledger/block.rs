@@ -270,6 +270,45 @@ pub struct InjectedContextItem {
     pub content: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SystemNoticeCategory {
+    VmCpu,
+    VmMemory,
+    VmStorage,
+    VmRescue,
+    VmCleanup,
+    System,
+}
+
+impl SystemNoticeCategory {
+    pub const ALL: &'static [Self] = &[
+        Self::VmCpu,
+        Self::VmMemory,
+        Self::VmStorage,
+        Self::VmRescue,
+        Self::VmCleanup,
+        Self::System,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::VmCpu => "vm_cpu",
+            Self::VmMemory => "vm_memory",
+            Self::VmStorage => "vm_storage",
+            Self::VmRescue => "vm_rescue",
+            Self::VmCleanup => "vm_cleanup",
+            Self::System => "system",
+        }
+    }
+}
+
+impl fmt::Display for SystemNoticeCategory {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlockKind {
     Text,
@@ -295,6 +334,7 @@ pub enum BlockKind {
     CommandOutput,
     SystemPrompt,
     SkillInjection,
+    SystemNotice,
 }
 
 impl BlockKind {
@@ -348,7 +388,8 @@ impl StreamableBlockKind {
             | BlockKind::SlashCommand
             | BlockKind::CommandOutput
             | BlockKind::SystemPrompt
-            | BlockKind::SkillInjection => None,
+            | BlockKind::SkillInjection
+            | BlockKind::SystemNotice => None,
         }
     }
 }
@@ -464,6 +505,11 @@ pub enum BlockPayload<R = BlockId> {
         phase: SkillInjectionPhase,
         items: Vec<InjectedContextItem>,
     },
+    SystemNotice {
+        category: SystemNoticeCategory,
+        source: String,
+        content: String,
+    },
 }
 
 impl<R> BlockPayload<R> {
@@ -493,6 +539,7 @@ impl<R> BlockPayload<R> {
             Self::CommandOutput { .. } => BlockKind::CommandOutput,
             Self::SystemPrompt { .. } => BlockKind::SystemPrompt,
             Self::SkillInjection { .. } => BlockKind::SkillInjection,
+            Self::SystemNotice { .. } => BlockKind::SystemNotice,
         }
     }
 
@@ -720,6 +767,15 @@ fn map_aux_payload<R, T, E>(
         BlockPayload::SkillInjection { phase, items } => {
             BlockPayload::SkillInjection { phase, items }
         }
+        BlockPayload::SystemNotice {
+            category,
+            source,
+            content,
+        } => BlockPayload::SystemNotice {
+            category,
+            source,
+            content,
+        },
         other => other.try_map_refs(resolve)?,
     })
 }
@@ -760,7 +816,7 @@ impl NewBlock {
 mod tests {
     use super::{
         BlockId, BlockKind, BlockPayload, BlockRef, InjectedContextItem, InjectedItemKind,
-        SkillInjectionPhase, StreamableBlockKind, TitleSource,
+        SkillInjectionPhase, StreamableBlockKind, SystemNoticeCategory, TitleSource,
     };
 
     #[test]
@@ -814,6 +870,31 @@ mod tests {
             Ok(BlockPayload::SkillInjection {
                 phase: SkillInjectionPhase::SessionStart,
                 items,
+            })
+        );
+
+        for category in SystemNoticeCategory::ALL {
+            assert_eq!(category.to_string(), category.as_str());
+        }
+        assert_eq!(
+            StreamableBlockKind::from_block_kind(BlockKind::SystemNotice),
+            None
+        );
+        let notice: BlockPayload<BlockRef> = BlockPayload::SystemNotice {
+            category: SystemNoticeCategory::VmMemory,
+            source: String::from("PreInvocation hook"),
+            content: String::from("Host memory is 90% used."),
+        };
+        assert_eq!(notice.kind(), BlockKind::SystemNotice);
+        assert!(!notice.is_turn_trigger());
+        assert_eq!(notice.referenced_block_id(), None);
+        let mapped_notice: Result<BlockPayload<BlockId>, ()> = notice.try_map_refs(|_| Err(()));
+        assert_eq!(
+            mapped_notice,
+            Ok(BlockPayload::SystemNotice {
+                category: SystemNoticeCategory::VmMemory,
+                source: String::from("PreInvocation hook"),
+                content: String::from("Host memory is 90% used."),
             })
         );
     }

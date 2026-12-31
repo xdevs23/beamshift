@@ -5,7 +5,9 @@ use std::ffi::{OsStr, OsString};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use beamshift_agent_protocol::{CompactionReason, HarnessBackgroundTask, HarnessTurnEvent};
+use beamshift_agent_protocol::{
+    CompactionReason, HarnessBackgroundTask, HarnessTurnEvent, SystemNoticeCategoryWire,
+};
 use beamshift_contracts::{ReasoningEffortLevel, SlashCommandDescriptor, first_non_empty_line};
 #[cfg(feature = "terminal-session-import")]
 use beamshift_harness::TerminalSessionStore;
@@ -17,11 +19,11 @@ use beamshift_harness::{
     HarnessModel, HarnessModelAlias, ImagePromptSupport, LiveSessionHandle,
     PreparedTurnAttachments, READ_ONLY_BEAMSHIFT_MCP_TOOLS, SessionCommand, SessionStartSpec,
     SlashCommandRequest, StartedSession, SteerTurnRequest, TurnEventSink, TurnRequest,
-    apply_beamshift_mcp_config_env, compose_turn_text, finalize_model_aliases,
-    format_slash_command_prompt, normalize_slash_commands, normalize_wire_model_id,
-    parse_effort_token, pick_preferred_effort, prepare_turn_attachments, record_model_alias,
-    reply_oneshot, resolve_harness_program, resolve_mcp_config_path, sort_and_dedup_efforts,
-    validate_advertised_command,
+    apply_beamshift_mcp_config_env, classify_system_notice, compose_turn_text,
+    finalize_model_aliases, format_slash_command_prompt, is_vm_resource_notice,
+    normalize_slash_commands, normalize_wire_model_id, parse_effort_token, pick_preferred_effort,
+    prepare_turn_attachments, record_model_alias, reply_oneshot, resolve_harness_program,
+    resolve_mcp_config_path, sort_and_dedup_efforts, validate_advertised_command,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -265,6 +267,20 @@ struct ClaudeIncoming {
     status: Option<String>,
     #[serde(default)]
     last_tool_name: Option<String>,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    hook_name: Option<String>,
+    #[serde(default)]
+    hook_event: Option<String>,
+    #[serde(default)]
+    stdout: Option<String>,
+    #[serde(default)]
+    output: Option<String>,
+    #[serde(default, alias = "additionalContext")]
+    additional_context: Option<String>,
+    #[serde(default, alias = "systemMessage")]
+    system_message: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2279,6 +2295,13 @@ impl ClaudeSessionActor {
                     );
                 }
             }
+            Some("hook_response") => {
+                emit_claude_hook_response_notice(
+                    incoming,
+                    self.active_turn.as_ref(),
+                    self.events.as_ref(),
+                );
+            }
             _ => {
                 emit_claude_compaction_event(
                     incoming,
@@ -2323,10 +2346,10 @@ impl ClaudeSessionActor {
             }
             "user" => {
                 if let Some(message) = incoming.message {
-                    if is_substantive_claude_user_message(&message) {
+                    if is_substantive_claude_user_message(&message, incoming.is_replay) {
                         self.ensure_foreground_turn();
                     }
-                    self.handle_user_message(message);
+                    self.handle_user_message(message, incoming.is_replay);
                 }
             }
             "assistant" => {
@@ -2366,11 +2389,11 @@ impl ClaudeSessionActor {
         }
     }
 
-    fn handle_user_message(&mut self, message: ClaudeMessageBody) {
+    fn handle_user_message(&mut self, message: ClaudeMessageBody, is_replay: bool) {
         let Some(turn) = &self.active_turn else {
             return;
         };
-        emit_claude_user_message_events(message, &turn.turn_id, self.events.as_ref());
+        emit_claude_user_message_events(message, is_replay, &turn.turn_id, self.events.as_ref());
     }
 
     fn handle_assistant_fallback(&mut self, message: ClaudeMessageBody) {
@@ -2573,8 +2596,101 @@ fn extract_local_command_outputs(text: &str) -> Vec<(String, bool)> {
     outputs
 }
 
+fn extract_system_reminder_blocks(text: &str) -> Vec<&str> {
+    const OPEN: &str = "<system-reminder>";
+    const CLOSE: &str = "</system-reminder>";
+    let mut reminders = Vec::new();
+    let mut cursor = text;
+    while let Some(pos) = cursor.find(OPEN) {
+        let after_open = &cursor[pos + OPEN.len()..];
+        let Some(close_pos) = after_open.find(CLOSE) else {
+            break;
+        };
+        let inner = after_open[..close_pos].trim();
+        if !inner.is_empty() {
+            reminders.push(inner);
+        }
+        cursor = &after_open[close_pos + CLOSE.len()..];
+    }
+    reminders
+}
+
+fn extract_claude_vm_resource_notices(text: &str) -> Vec<(SystemNoticeCategoryWire, String)> {
+    let reminders = extract_system_reminder_blocks(text);
+    if !reminders.is_empty() {
+        return reminders
+            .into_iter()
+            .filter_map(|inner| {
+                let category = classify_system_notice(inner);
+                is_vm_resource_notice(category).then(|| (category, inner.to_owned()))
+            })
+            .collect();
+    }
+    if !extract_local_command_outputs(text).is_empty() {
+        return Vec::new();
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let category = classify_system_notice(trimmed);
+    if is_vm_resource_notice(category) {
+        vec![(category, trimmed.to_owned())]
+    } else {
+        Vec::new()
+    }
+}
+
+fn emit_claude_hook_response_notice(
+    incoming: &ClaudeIncoming,
+    active_turn: Option<&ActiveClaudeTurn>,
+    events: &dyn TurnEventSink,
+) {
+    let Some(turn) = active_turn else {
+        return;
+    };
+    let explicit_context = incoming
+        .additional_context
+        .as_deref()
+        .and_then(non_empty_trimmed)
+        .or_else(|| {
+            incoming
+                .system_message
+                .as_deref()
+                .and_then(non_empty_trimmed)
+        });
+    let candidate = explicit_context
+        .or_else(|| incoming.output.as_deref().and_then(non_empty_trimmed))
+        .or_else(|| incoming.stdout.as_deref().and_then(non_empty_trimmed))
+        .or_else(|| incoming.content.as_deref().and_then(non_empty_trimmed));
+    let Some(text) = candidate else {
+        return;
+    };
+    let category = classify_system_notice(text);
+    if explicit_context.is_none() && !is_vm_resource_notice(category) {
+        return;
+    }
+    let source = incoming
+        .hook_name
+        .as_deref()
+        .and_then(non_empty_trimmed)
+        .or_else(|| incoming.hook_event.as_deref().and_then(non_empty_trimmed))
+        .unwrap_or("claude-hook")
+        .to_owned();
+    emit_turn_event(
+        events,
+        &turn.turn_id,
+        HarnessTurnEvent::SystemNotice {
+            category,
+            source,
+            content: text.to_owned(),
+        },
+    );
+}
+
 fn emit_claude_user_message_events(
     message: ClaudeMessageBody,
+    is_replay: bool,
     turn_id: &str,
     events: &dyn TurnEventSink,
 ) {
@@ -2586,6 +2702,19 @@ fn emit_claude_user_message_events(
                     turn_id,
                     HarnessTurnEvent::CommandOutput { content, is_error },
                 );
+            }
+            if !is_replay {
+                for (category, content) in extract_claude_vm_resource_notices(&text) {
+                    emit_turn_event(
+                        events,
+                        turn_id,
+                        HarnessTurnEvent::SystemNotice {
+                            category,
+                            source: String::from("claude-plugin"),
+                            content,
+                        },
+                    );
+                }
             }
         }
         ClaudeMessageContent::Blocks(blocks) => {
@@ -2599,6 +2728,19 @@ fn emit_claude_user_message_events(
                             turn_id,
                             HarnessTurnEvent::CommandOutput { content, is_error },
                         );
+                    }
+                    if !is_replay {
+                        for (category, content) in extract_claude_vm_resource_notices(&text) {
+                            emit_turn_event(
+                                events,
+                                turn_id,
+                                HarnessTurnEvent::SystemNotice {
+                                    category,
+                                    source: String::from("claude-plugin"),
+                                    content,
+                                },
+                            );
+                        }
                     }
                     continue;
                 }
@@ -2653,16 +2795,19 @@ fn claude_compaction_reason(metadata: Option<&ClaudeCompactMetadata>) -> Compact
     }
 }
 
-fn is_substantive_claude_user_message(message: &ClaudeMessageBody) -> bool {
+fn is_substantive_claude_user_message(message: &ClaudeMessageBody, is_replay: bool) -> bool {
     match &message.content {
-        ClaudeMessageContent::Text(text) => !extract_local_command_outputs(text).is_empty(),
+        ClaudeMessageContent::Text(text) => {
+            !extract_local_command_outputs(text).is_empty()
+                || (!is_replay && !extract_claude_vm_resource_notices(text).is_empty())
+        }
         ClaudeMessageContent::Blocks(blocks) => blocks.iter().any(|block| {
             (block.kind == "tool_result" && block.tool_use_id.is_some())
                 || (block.kind == "text"
-                    && block
-                        .text
-                        .as_deref()
-                        .is_some_and(|text| !extract_local_command_outputs(text).is_empty()))
+                    && block.text.as_deref().is_some_and(|text| {
+                        !extract_local_command_outputs(text).is_empty()
+                            || (!is_replay && !extract_claude_vm_resource_notices(text).is_empty())
+                    }))
         }),
     }
 }
@@ -3475,7 +3620,7 @@ done
             }"#,
         )?;
         if let Some(body) = text_msg.message {
-            emit_claude_user_message_events(body, "turn-1", &sink);
+            emit_claude_user_message_events(body, text_msg.is_replay, "turn-1", &sink);
         }
 
         let blocks_msg: ClaudeIncoming = serde_json::from_str(
@@ -3490,7 +3635,7 @@ done
             }"#,
         )?;
         if let Some(body) = blocks_msg.message {
-            emit_claude_user_message_events(body, "turn-1", &sink);
+            emit_claude_user_message_events(body, blocks_msg.is_replay, "turn-1", &sink);
         }
 
         assert_eq!(
@@ -3507,6 +3652,100 @@ done
                 HarnessTurnEvent::CommandOutput {
                     content: String::from("Context: 38%"),
                     is_error: false,
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn captures_claude_hook_response_and_vm_resource_notices_without_replaying_history()
+    -> Result<(), serde_json::Error> {
+        use super::{emit_claude_hook_response_notice, is_substantive_claude_user_message};
+        use beamshift_agent_protocol::SystemNoticeCategoryWire;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink = ChannelSink(tx);
+        let active_turn = ActiveClaudeTurn::new(String::from("turn-cc-notice"));
+
+        let hook_msg: ClaudeIncoming = serde_json::from_str(
+            r#"{
+                "type": "system",
+                "subtype": "hook_response",
+                "hook_name": "vm-host-reports",
+                "additionalContext": "Over the last 5 minutes, processes in this VM have kept 14.5 cores busy. Look inside the VM."
+            }"#,
+        )?;
+        emit_claude_hook_response_notice(&hook_msg, Some(&active_turn), &sink);
+
+        let routine_hook: ClaudeIncoming = serde_json::from_str(
+            r#"{
+                "type": "system",
+                "subtype": "hook_response",
+                "hook_name": "lint-check",
+                "stdout": "ok"
+            }"#,
+        )?;
+        emit_claude_hook_response_notice(&routine_hook, Some(&active_turn), &sink);
+
+        let reminder_msg: ClaudeIncoming = serde_json::from_str(
+            r#"{
+                "type": "user",
+                "isSynthetic": true,
+                "message": {
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "call-1", "content": "done"},
+                        {"type": "text", "text": "<system-reminder>\nHost memory is 92% used (116.0 of 125.7 GiB), shared by every VM on this host.\n</system-reminder>"},
+                        {"type": "text", "text": "<system-reminder>\nRemember to keep responses concise.\n</system-reminder>"}
+                    ]
+                }
+            }"#,
+        )?;
+        if let Some(body) = reminder_msg.message {
+            assert!(is_substantive_claude_user_message(
+                &body,
+                reminder_msg.is_replay
+            ));
+            emit_claude_user_message_events(body, reminder_msg.is_replay, "turn-cc-notice", &sink);
+        }
+
+        let replayed_msg: ClaudeIncoming = serde_json::from_str(
+            r#"{
+                "type": "user",
+                "isReplay": true,
+                "message": {
+                    "content": "Host memory is 95% used (120.0 of 125.7 GiB), shared by every VM on this host."
+                }
+            }"#,
+        )?;
+        if let Some(body) = replayed_msg.message {
+            assert!(!is_substantive_claude_user_message(
+                &body,
+                replayed_msg.is_replay
+            ));
+            emit_claude_user_message_events(body, replayed_msg.is_replay, "turn-cc-notice", &sink);
+        }
+
+        assert_eq!(
+            drain_turn_events(&mut rx),
+            vec![
+                HarnessTurnEvent::SystemNotice {
+                    category: SystemNoticeCategoryWire::VmCpu,
+                    source: String::from("vm-host-reports"),
+                    content: String::from(
+                        "Over the last 5 minutes, processes in this VM have kept 14.5 cores busy. Look inside the VM."
+                    ),
+                },
+                HarnessTurnEvent::ToolResult {
+                    call_id: String::from("call-1"),
+                    content: String::from("done"),
+                },
+                HarnessTurnEvent::SystemNotice {
+                    category: SystemNoticeCategoryWire::VmMemory,
+                    source: String::from("claude-plugin"),
+                    content: String::from(
+                        "Host memory is 92% used (116.0 of 125.7 GiB), shared by every VM on this host."
+                    ),
                 },
             ]
         );

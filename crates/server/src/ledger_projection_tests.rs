@@ -440,3 +440,53 @@ fn builders_and_filters_capture_and_deduplicate_skill_and_model_guidance_entries
         )]
     );
 }
+
+#[test]
+fn system_notice_is_excluded_from_sealed_prefix_and_does_not_count_as_model_progress() {
+    use beamshift_core::ledger::SystemNoticeCategory;
+
+    let skill = item(
+        "writing-rust",
+        "Writing Rust",
+        InjectedItemKind::Skill,
+        "Body",
+    );
+    let blocks = vec![
+        block(
+            1,
+            BlockPayload::SystemPrompt {
+                content: String::from("Base prefix"),
+            },
+        ),
+        block(
+            2,
+            BlockPayload::SystemNotice {
+                category: SystemNoticeCategory::VmMemory,
+                source: String::from("PreInvocation hook"),
+                content: String::from("Host memory is 91% used."),
+            },
+        ),
+        inj(3, SkillInjectionPhase::SessionStart, vec![skill]),
+        block(
+            4,
+            BlockPayload::TurnError {
+                message: String::from("transient provider error"),
+            },
+        ),
+        block(
+            5,
+            BlockPayload::SystemNotice {
+                category: SystemNoticeCategory::VmCpu,
+                source: String::from("PreInvocation hook"),
+                content: String::from("14.0 cores busy."),
+            },
+        ),
+    ];
+
+    let prefix = SealedSystemPrefix::from_ledger(&blocks);
+    assert_eq!(
+        prefix.as_ref().map(SealedSystemPrefix::as_str),
+        Some("Base prefix")
+    );
+    assert!(announced_injection_keys(&blocks).is_empty());
+}

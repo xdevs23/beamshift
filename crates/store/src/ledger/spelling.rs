@@ -4,7 +4,7 @@ use beamshift_core::HarnessId;
 use beamshift_core::ledger::{
     ApprovalDecisionKind, BlockKind, CompactionCause, ConversationKind, GateOutcome,
     InjectedItemKind, ReasoningEffort, Role, SkillInjectionPhase, StandingMode, StatusKind,
-    TitleSource,
+    SystemNoticeCategory, TitleSource,
 };
 
 use crate::ledger::LedgerError;
@@ -53,6 +53,7 @@ impl StoredSpelling for BlockKind {
         Self::CommandOutput,
         Self::SystemPrompt,
         Self::SkillInjection,
+        Self::SystemNotice,
     ];
 
     fn spelling(self) -> &'static str {
@@ -80,6 +81,7 @@ impl StoredSpelling for BlockKind {
             Self::CommandOutput => "command_output",
             Self::SystemPrompt => "system_prompt",
             Self::SkillInjection => "skill_injection",
+            Self::SystemNotice => "system_notice",
         }
     }
 }
@@ -265,6 +267,15 @@ impl StoredSpelling for SkillInjectionPhase {
 
 impl StoredSpelling for InjectedItemKind {
     const COLUMN: &'static str = "block_skill_injection_items.kind";
+    const ALL: &'static [Self] = Self::ALL;
+
+    fn spelling(self) -> &'static str {
+        self.as_str()
+    }
+}
+
+impl StoredSpelling for SystemNoticeCategory {
+    const COLUMN: &'static str = "block_system_notice.category";
     const ALL: &'static [Self] = Self::ALL;
 
     fn spelling(self) -> &'static str {

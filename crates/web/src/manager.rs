@@ -27,6 +27,7 @@ mod slash_commands;
 mod spine;
 mod spine_chains;
 mod subagents;
+mod system_notice;
 mod thread_drag;
 mod thread_scroll;
 mod time_format;

@@ -48,6 +48,7 @@ pub const fn classify_block_turn_role(payload: &ManagerBlockPayloadDto) -> Block
         | ManagerBlockPayloadDto::CommandOutput { .. }
         | ManagerBlockPayloadDto::SystemPrompt { .. }
         | ManagerBlockPayloadDto::SkillInjection { .. }
+        | ManagerBlockPayloadDto::SystemNotice { .. }
         | ManagerBlockPayloadDto::Unknown => BlockTurnRole::AssistantContinuation,
     }
 }

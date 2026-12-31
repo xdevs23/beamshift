@@ -12,6 +12,7 @@ use beamshift_contracts::{HarnessId, ManagerBackgroundTaskDto};
 use beamshift_core::ledger::{
     Block, BlockId, BlockPayload, BlockRef, CompactionCause, ConversationId, NewBlock,
     RenderVersion, Role, StatusKind, StreamId, StreamableBlockKind, StreamingDelta, StreamingKind,
+    SystemNoticeCategory,
 };
 use beamshift_core::manager_session::{HarnessSessionId, TurnId, TurnReplayCursor};
 use beamshift_ledger::agency::Agency;
@@ -22,6 +23,7 @@ use uuid::Uuid;
 
 use crate::agentd_bridge::SequencedTurnEvent;
 use crate::bus::push_conversation_ledger;
+use crate::manager_records::system_notice_category_from_wire;
 use crate::manager_vm::ManagerVmLease;
 
 use super::error::ManagerRunnerError;
@@ -136,6 +138,7 @@ fn is_in_progress_turn_bridge(payload: &BlockPayload) -> bool {
             | BlockPayload::ToolCall { .. }
             | BlockPayload::ToolResult { .. }
             | BlockPayload::ToolError { .. }
+            | BlockPayload::SystemNotice { .. }
             | BlockPayload::Status {
                 kind: StatusKind::Compacted { .. },
             }
@@ -830,6 +833,14 @@ impl ManagerRunner {
                     }
                 }
             }
+            HarnessTurnEvent::SystemNotice {
+                category,
+                source,
+                content,
+            } => {
+                self.apply_system_notice_event(conv_id, category, source, content, turn_cursor)
+                    .await
+            }
             HarnessTurnEvent::TurnWaitingForBackground
             | HarnessTurnEvent::TurnResumedFromBackground
             | HarnessTurnEvent::BackgroundTasksUpdated { .. } => {
@@ -838,6 +849,39 @@ impl ManagerRunner {
                 false
             }
             HarnessTurnEvent::TurnCompleted { .. } | HarnessTurnEvent::TurnFailed { .. } => false,
+        }
+    }
+
+    async fn apply_system_notice_event(
+        &self,
+        conv_id: ConversationId,
+        category: beamshift_agent_protocol::SystemNoticeCategoryWire,
+        source: String,
+        content: String,
+        turn_cursor: Option<TurnReplayCursor>,
+    ) -> bool {
+        if content.trim().is_empty() {
+            return false;
+        }
+        match self
+            .record_system_notice_with_cursor(
+                conv_id,
+                system_notice_category_from_wire(category),
+                source,
+                content,
+                turn_cursor,
+            )
+            .await
+        {
+            Ok(recorded) => recorded,
+            Err(err) => {
+                warn!(
+                    conversation_id = conv_id.as_i64(),
+                    error = &err as &dyn Error,
+                    "failed to append manager system notice block"
+                );
+                false
+            }
         }
     }
 
@@ -1409,6 +1453,29 @@ impl ManagerRunner {
         Ok(())
     }
 
+    async fn record_system_notice_with_cursor(
+        &self,
+        conv_id: ConversationId,
+        category: SystemNoticeCategory,
+        source: String,
+        content: String,
+        cursor: Option<TurnReplayCursor>,
+    ) -> Result<bool, ManagerRunnerError> {
+        let block = NewBlock::visible(BlockPayload::SystemNotice {
+            category,
+            source,
+            content,
+        });
+        let ids = self
+            .append_blocks_with_cursor(conv_id, vec![block], cursor)
+            .await?;
+        if ids.is_empty() {
+            return Ok(false);
+        }
+        push_conversation_ledger(&self.store, &self.bus, conv_id).await;
+        Ok(true)
+    }
+
     async fn append_blocks_logged(
         &self,
         conv_id: ConversationId,
@@ -1815,5 +1882,68 @@ mod tests {
             TurnStreamState::from_existing_blocks(TurnDispatchKind::Prompt, brand_new_turn, 0);
         assert!(!resumed_brand_new.appended_any_block);
         assert!(!resumed_brand_new.emitted_assistant_text_since_tool);
+    }
+
+    #[test]
+    fn system_notice_is_transparent_to_turn_progress_tracking() {
+        use beamshift_core::ledger::{Block, BlockId, Role, SystemNoticeCategory};
+
+        use super::TurnDispatchKind;
+
+        let make = |id: i64, payload: BlockPayload| Block {
+            id: BlockId::new(id),
+            created_at: id,
+            frontend_visible: true,
+            payload,
+        };
+
+        let only_notice = vec![
+            make(
+                1,
+                BlockPayload::Text {
+                    role: Role::User,
+                    content: String::from("Run checks"),
+                    queued_from: None,
+                },
+            ),
+            make(
+                2,
+                BlockPayload::SystemNotice {
+                    category: SystemNoticeCategory::VmMemory,
+                    source: String::from("PreInvocation hook"),
+                    content: String::from("Host memory is 90% used."),
+                },
+            ),
+        ];
+        let resumed_only_notice =
+            TurnStreamState::from_existing_blocks(TurnDispatchKind::Prompt, &only_notice, 0);
+        assert!(!resumed_only_notice.appended_any_block);
+
+        let with_assistant_and_notice = vec![
+            only_notice[0].clone(),
+            make(
+                2,
+                BlockPayload::Text {
+                    role: Role::Assistant,
+                    content: String::from("Running now."),
+                    queued_from: None,
+                },
+            ),
+            make(
+                3,
+                BlockPayload::SystemNotice {
+                    category: SystemNoticeCategory::VmCpu,
+                    source: String::from("PreInvocation hook"),
+                    content: String::from("12 cores busy."),
+                },
+            ),
+        ];
+        let resumed_with_progress = TurnStreamState::from_existing_blocks(
+            TurnDispatchKind::Prompt,
+            &with_assistant_and_notice,
+            0,
+        );
+        assert!(resumed_with_progress.appended_any_block);
+        assert!(resumed_with_progress.emitted_assistant_text_since_tool);
     }
 }

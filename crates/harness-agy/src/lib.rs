@@ -7,6 +7,7 @@ mod driver;
 pub mod register;
 #[cfg(feature = "terminal-session-import")]
 mod terminal_sessions;
+mod transcript_notices;
 mod transcript_search;
 mod transcript_tail;
 mod transcript_watch;

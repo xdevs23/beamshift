@@ -1699,31 +1699,14 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn stream_turn_events_persists_typed_compactions_and_publishes_ledger()
-    -> Result<(), SessionTestError> {
-        let fixture = SessionCompactionFixture::new("beamshift-stream-compacted").await?;
-        let (conv, project_root) = seed_handoff_conversation(&fixture, "proj-stream-compacted")?;
-        let (mut bus_rx, attach) = fixture.bus.attach(None);
-        assert_eq!(
-            attach,
-            beamshift_ledger::bus::AttachOutcome::Replayed { count: 0 }
-        );
-
+    async fn stream_events_into_conversation(
+        fixture: &SessionCompactionFixture,
+        conv_id: ConversationId,
+        project_root: PathBuf,
+        events: Vec<HarnessTurnEvent>,
+    ) -> Result<(), SessionTestError> {
         let (event_tx, event_rx) = mpsc::channel(8);
-        for event in [
-            HarnessTurnEvent::ContextCompacted {
-                reason: CompactionReason::Automatic,
-            },
-            HarnessTurnEvent::ContextCompacted {
-                reason: CompactionReason::Manual,
-            },
-            HarnessTurnEvent::TextEnd {
-                stream_id: String::from("s-1"),
-                content: String::from("Ready to continue."),
-            },
-            HarnessTurnEvent::TurnCompleted { cancelled: false },
-        ] {
+        for event in events {
             assert!(
                 event_tx
                     .send(SequencedTurnEvent {
@@ -1736,11 +1719,7 @@ mod tests {
         }
         drop(event_tx);
 
-        let config = ResolvedTurnConfig {
-            harness: HarnessId::parse("pi")?,
-            model: String::from("beta-model"),
-            effort: ReasoningEffortLevel::Medium,
-        };
+        let harness = HarnessId::parse("pi")?;
         let peer_id = Uuid::new_v4();
         let lease = ManagerVmLease {
             peer_id,
@@ -1757,10 +1736,10 @@ mod tests {
         let state = fixture
             .runner
             .stream_turn_events(
-                conv.id,
+                conv_id,
                 &turn_id,
                 crate::manager_runner::StartedTurn {
-                    harness: config.harness.clone(),
+                    harness: harness.clone(),
                     lease,
                     buffered_events: std::collections::VecDeque::new(),
                     event_rx,
@@ -1772,36 +1751,75 @@ mod tests {
             .await;
         fixture
             .runner
-            .finalize_turn(conv.id, &turn_id, peer_id, &config.harness, state, &cancel)
+            .finalize_turn(conv_id, &turn_id, peer_id, &harness, state, &cancel)
             .await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stream_turn_events_persists_typed_compactions_and_publishes_ledger()
+    -> Result<(), SessionTestError> {
+        let fixture = SessionCompactionFixture::new("beamshift-stream-compacted").await?;
+        let (conv, project_root) = seed_handoff_conversation(&fixture, "proj-stream-compacted")?;
+        let (mut bus_rx, attach) = fixture.bus.attach(None);
+        assert_eq!(
+            attach,
+            beamshift_ledger::bus::AttachOutcome::Replayed { count: 0 }
+        );
+
+        stream_events_into_conversation(
+            &fixture,
+            conv.id,
+            project_root,
+            vec![
+                HarnessTurnEvent::ContextCompacted {
+                    reason: CompactionReason::Automatic,
+                },
+                HarnessTurnEvent::SystemNotice {
+                    category: beamshift_agent_protocol::SystemNoticeCategoryWire::VmMemory,
+                    source: String::from("PreInvocation hook"),
+                    content: String::from("Host memory is 91% used."),
+                },
+                HarnessTurnEvent::ContextCompacted {
+                    reason: CompactionReason::Manual,
+                },
+                HarnessTurnEvent::TextEnd {
+                    stream_id: String::from("s-1"),
+                    content: String::from("Ready to continue."),
+                },
+                HarnessTurnEvent::TurnCompleted { cancelled: false },
+            ],
+        )
+        .await?;
         assert!(drain_has_ledger_topic(&mut bus_rx));
 
         let blocks = fixture.store.list_blocks(conv.id)?;
-        assert_eq!(blocks.len(), 8);
-        assert_eq!(
-            blocks[5].payload,
+        let expected_tail = [
             BlockPayload::Status {
                 kind: StatusKind::Compacted {
                     cause: CompactionCause::Automatic,
                 },
-            }
-        );
-        assert_eq!(
-            blocks[6].payload,
+            },
+            BlockPayload::SystemNotice {
+                category: beamshift_core::ledger::SystemNoticeCategory::VmMemory,
+                source: String::from("PreInvocation hook"),
+                content: String::from("Host memory is 91% used."),
+            },
             BlockPayload::Status {
                 kind: StatusKind::Compacted {
                     cause: CompactionCause::Manual,
                 },
-            }
-        );
-        assert_eq!(
-            blocks[7].payload,
+            },
             BlockPayload::Text {
                 role: Role::Assistant,
                 content: String::from("Ready to continue."),
                 queued_from: None,
-            }
-        );
+            },
+        ];
+        assert_eq!(blocks.len(), 5 + expected_tail.len());
+        for (actual, expected) in blocks[5..].iter().zip(expected_tail.iter()) {
+            assert_eq!(actual.payload, *expected);
+        }
 
         fixture.finish().await;
         Ok(())

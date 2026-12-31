@@ -35,6 +35,9 @@ use crate::auth::{AGY_AUTH_SPEC, check_agy_auth};
 use crate::command::spawn_agy_process;
 #[cfg(feature = "terminal-session-import")]
 use crate::terminal_sessions::AGY_TERMINAL_SESSION_STORE;
+use crate::transcript_notices::{
+    CapturedSystemNotice, TranscriptNoticeCursor, scan_new_system_notices, snapshot_notice_cursor,
+};
 use crate::transcript_search::{
     RecoveredTranscriptToolResult, TranscriptSearchOffsets, resolve_web_search_batch_in_transcript,
     snapshot_transcript_offsets,
@@ -2556,6 +2559,15 @@ async fn start_agy_session_with_brain_dir(
         .await
         .unwrap_or_default()
     };
+    let notice_cursor = {
+        let brain_dir = transcript_brain_dir.clone();
+        let session_id = handshake.session_id.clone();
+        tokio::task::spawn_blocking(move || {
+            snapshot_notice_cursor(brain_dir.as_deref(), &session_id)
+        })
+        .await
+        .unwrap_or_default()
+    };
     let actor = AgySessionActor {
         child,
         events,
@@ -2581,6 +2593,9 @@ async fn start_agy_session_with_brain_dir(
         pending_transcript_check: None,
         search_lookup_generation: 0,
         pending_search_lookup: None,
+        notice_cursor,
+        notice_scan_generation: 0,
+        pending_notice_scan: None,
     };
     let task = tokio::spawn(actor.run(cmd_rx));
     Ok(StartedSession {
@@ -3454,6 +3469,12 @@ struct PendingSearchLookup {
     handle: tokio::task::JoinHandle<Vec<(String, RecoveredTranscriptToolResult)>>,
 }
 
+struct PendingNoticeScan {
+    turn_id: String,
+    generation: u64,
+    handle: tokio::task::JoinHandle<(TranscriptNoticeCursor, Vec<CapturedSystemNotice>)>,
+}
+
 struct AgySessionActor {
     child: ChildProcess,
     events: Arc<dyn TurnEventSink>,
@@ -3479,6 +3500,9 @@ struct AgySessionActor {
     pending_transcript_check: Option<PendingTranscriptCheck>,
     search_lookup_generation: u64,
     pending_search_lookup: Option<PendingSearchLookup>,
+    notice_cursor: TranscriptNoticeCursor,
+    notice_scan_generation: u64,
+    pending_notice_scan: Option<PendingNoticeScan>,
 }
 
 impl Drop for AgySessionActor {
@@ -3487,6 +3511,9 @@ impl Drop for AgySessionActor {
             pending.handle.abort();
         }
         if let Some(pending) = self.pending_search_lookup.take() {
+            pending.handle.abort();
+        }
+        if let Some(pending) = self.pending_notice_scan.take() {
             pending.handle.abort();
         }
         cleanup_scoped_mcp_schema_dirs(&self.scoped_mcp_server_names);
@@ -3505,6 +3532,115 @@ impl AgySessionActor {
         self.search_lookup_generation = self.search_lookup_generation.wrapping_add(1);
         if let Some(pending) = self.pending_search_lookup.take() {
             pending.handle.abort();
+        }
+    }
+
+    fn cancel_pending_notice_scan(&mut self) {
+        self.notice_scan_generation = self.notice_scan_generation.wrapping_add(1);
+        if let Some(pending) = self.pending_notice_scan.take() {
+            pending.handle.abort();
+        }
+    }
+
+    async fn snapshot_notice_cursor(&mut self) {
+        let brain_dir = self.transcript_brain_dir.clone();
+        let session_id = self.session_id.clone();
+        if let Ok(cursor) = tokio::task::spawn_blocking(move || {
+            snapshot_notice_cursor(brain_dir.as_deref(), &session_id)
+        })
+        .await
+        {
+            self.notice_cursor = cursor;
+        }
+    }
+
+    fn emit_captured_system_notices(
+        &mut self,
+        turn_id: &str,
+        next_cursor: TranscriptNoticeCursor,
+        notices: Vec<CapturedSystemNotice>,
+    ) {
+        self.notice_cursor = next_cursor;
+        let Some(turn) = self.active_turn.as_ref() else {
+            return;
+        };
+        if turn.turn_id != turn_id {
+            return;
+        }
+        for notice in notices {
+            emit_turn_event(
+                self.events.as_ref(),
+                turn_id,
+                HarnessTurnEvent::SystemNotice {
+                    category: notice.category,
+                    source: notice.source,
+                    content: notice.content,
+                },
+            );
+        }
+    }
+
+    fn schedule_pending_notice_scan(&mut self) {
+        if self.transcript_brain_dir.is_none() {
+            return;
+        }
+        let Some(turn_id) = self.active_turn.as_ref().map(|turn| turn.turn_id.clone()) else {
+            return;
+        };
+        self.cancel_pending_notice_scan();
+        let brain_dir = self.transcript_brain_dir.clone();
+        let session_id = self.session_id.clone();
+        let cursor = self.notice_cursor.clone();
+        let generation = self.notice_scan_generation;
+        let handle = tokio::task::spawn_blocking(move || {
+            scan_new_system_notices(brain_dir.as_deref(), &session_id, cursor, false)
+        });
+        self.pending_notice_scan = Some(PendingNoticeScan {
+            turn_id,
+            generation,
+            handle,
+        });
+    }
+
+    async fn flush_pending_system_notices(&mut self) {
+        self.cancel_pending_notice_scan();
+        if self.transcript_brain_dir.is_none() {
+            return;
+        }
+        let Some(turn_id) = self.active_turn.as_ref().map(|turn| turn.turn_id.clone()) else {
+            return;
+        };
+        let brain_dir = self.transcript_brain_dir.clone();
+        let session_id = self.session_id.clone();
+        let cursor = self.notice_cursor.clone();
+        if let Ok((next_cursor, notices)) = tokio::task::spawn_blocking(move || {
+            scan_new_system_notices(brain_dir.as_deref(), &session_id, cursor, true)
+        })
+        .await
+        {
+            self.emit_captured_system_notices(&turn_id, next_cursor, notices);
+        }
+    }
+
+    fn finish_pending_notice_scan(
+        &mut self,
+        turn_id: &str,
+        generation: u64,
+        join_result: Result<
+            (TranscriptNoticeCursor, Vec<CapturedSystemNotice>),
+            tokio::task::JoinError,
+        >,
+    ) {
+        if generation != self.notice_scan_generation {
+            return;
+        }
+        match join_result {
+            Ok((next_cursor, notices)) => {
+                self.emit_captured_system_notices(turn_id, next_cursor, notices);
+            }
+            Err(err) => {
+                debug!(error = %err, "agy transcript system notice scan did not complete");
+            }
         }
     }
 
@@ -3653,6 +3789,7 @@ impl AgySessionActor {
     fn ensure_transcript_watching(&mut self) {
         if self.transcript_watcher.ensure_watching() {
             self.schedule_pending_search_lookup();
+            self.schedule_pending_notice_scan();
             if let Some(turn_id) = self.active_turn_id_eligible_for_transcript_watch() {
                 self.schedule_transcript_check(turn_id, TranscriptCheckPurpose::CheckForWaiting);
             }
@@ -3745,6 +3882,7 @@ impl AgySessionActor {
                     let Some(cmd) = cmd else {
                         self.cancel_pending_transcript_check();
                         self.cancel_pending_search_lookup();
+                        self.cancel_pending_notice_scan();
                         self.child.terminate().await;
                         break;
                     };
@@ -3805,9 +3943,26 @@ impl AgySessionActor {
                         self.finish_pending_transcript_check(&turn_id, generation, purpose, join_result).await;
                     }
                 }
+                notice_scan = async {
+                    if let Some(pending) = self.pending_notice_scan.as_mut() {
+                        Some((
+                            pending.turn_id.clone(),
+                            pending.generation,
+                            (&mut pending.handle).await,
+                        ))
+                    } else {
+                        None
+                    }
+                }, if self.pending_notice_scan.is_some() => {
+                    self.pending_notice_scan = None;
+                    if let Some((turn_id, generation, join_result)) = notice_scan {
+                        self.finish_pending_notice_scan(&turn_id, generation, join_result);
+                    }
+                }
                 changed = self.transcript_watcher.wait_for_change(), if self.transcript_watcher.is_active() => {
                     if changed {
                         self.schedule_pending_search_lookup();
+                        self.schedule_pending_notice_scan();
                         if let Some(turn_id) = self.active_turn_id_eligible_for_transcript_watch() {
                             self.schedule_transcript_check(
                                 turn_id,
@@ -3880,6 +4035,7 @@ impl AgySessionActor {
     async fn complete_out_of_turn(&mut self) {
         self.cancel_pending_transcript_check();
         self.flush_pending_search_results().await;
+        self.flush_pending_system_notices().await;
         if let Some(mut turn) = self.active_turn.take() {
             turn.flush_stream(self.events.as_ref());
             turn.flush_open_tool_calls(None, self.events.as_ref());
@@ -4277,6 +4433,7 @@ impl AgySessionActor {
         self.last_handled_text_only_step = None;
         self.consumed_search_steps.clear();
         self.snapshot_search_offsets().await;
+        self.snapshot_notice_cursor().await;
         self.transcript_watcher =
             TranscriptWatcher::new(self.transcript_brain_dir.as_deref(), &self.session_id);
         Ok(forked_id)
@@ -4527,6 +4684,7 @@ impl AgySessionActor {
         }
         self.cancel_pending_transcript_check();
         self.flush_pending_search_results().await;
+        self.flush_pending_system_notices().await;
         if let Some(mut turn) = self.active_turn.take() {
             turn.flush_stream(self.events.as_ref());
             let event = if let Some(error) = error {
@@ -4748,6 +4906,7 @@ impl AgySessionActor {
     async fn fail_active_turn(&mut self, message: String) {
         self.cancel_pending_transcript_check();
         self.flush_pending_search_results().await;
+        self.flush_pending_system_notices().await;
         if let Some(mut turn) = self.active_turn.take() {
             turn.flush_stream(self.events.as_ref());
             turn.flush_open_tool_calls(Some(&message), self.events.as_ref());
@@ -10673,6 +10832,133 @@ done
         let discovery = result?;
         assert_eq!(discovery.models.len(), 1);
         assert_eq!(discovery.models[0].id, "gemini-2.5-pro");
+        Ok(())
+    }
+
+    fn write_fake_agy_notice_script(
+        script: &Path,
+        transcript_path: &Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let script_body = format!(
+            r#"#!/bin/sh
+TX="{tx}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"agentInfo":{{"version":"1.6.2"}},"agentCapabilities":{{"loadSession":true}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/resume"'*|*'"method":"session/load"'*|*'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"sess-notice-live","configOptions":[]}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{{"step_index":5,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","status":"DONE","content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\nThe following system message was injected by a PreInvocation hook:\nHost memory is 92% used (115.6 of 125.7 GiB), shared by every VM on this host. This VM holds 40.0 GiB of it.\n</SYSTEM_MESSAGE>"}}' >> "$TX"
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess-notice-live","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Checking background processes."}}}}}}}}'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+            tx = transcript_path.display()
+        );
+        write_executable_test_script(script, &script_body)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_agy_turn_captures_new_transcript_system_notice_and_skips_history()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use beamshift_agent_protocol::{HarnessTurnEvent, SystemNoticeCategoryWire};
+        use beamshift_contracts::ReasoningEffortLevel;
+        use beamshift_harness::{SessionStartSpec, TurnEventSink, TurnRequest};
+        use tokio::sync::mpsc;
+
+        let dir =
+            std::env::temp_dir().join(format!("beamshift-agy-live-notice-{}", Uuid::new_v4()));
+        let brain_dir = dir.join("brain");
+        let logs_dir = brain_dir
+            .join("sess-notice-live")
+            .join(".system_generated/logs");
+        fs::create_dir_all(&logs_dir)?;
+
+        let historical = "{\"step_index\":4,\"source\":\"SYSTEM_SDK\",\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\",\"content\":\"The following is a <SYSTEM_MESSAGE> not actually sent by the user.\\n\\n<SYSTEM_MESSAGE>\\nThe following system message was injected by a PreInvocation hook:\\nOver the last 5 minutes, processes in this VM have kept 8.0 cores busy. Look inside the VM.\\n</SYSTEM_MESSAGE>\"}\n";
+        let full_path = logs_dir.join("transcript_full.jsonl");
+        fs::write(&full_path, historical)?;
+
+        let script = dir.join("fake-agy-notice.sh");
+        write_fake_agy_notice_script(&script, &full_path)?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(RecordingSink(tx));
+        let spec = SessionStartSpec {
+            harness: HarnessId::parse("agy")?,
+            cwd: dir.to_string_lossy().into_owned(),
+            session_dir: dir.to_string_lossy().into_owned(),
+            attachments_root: None,
+            resume_session_id: Some(String::from("sess-notice-live")),
+            fork_on_resume: false,
+            model: String::from("gemini-2.5-pro"),
+            reasoning_effort: ReasoningEffortLevel::Medium,
+            system_prompt_append: None,
+            mcp_config_path: None,
+            beamshift_mcp_config_path: None,
+            tool_policy: beamshift_harness::SessionToolPolicy::default(),
+        };
+        let started = super::start_agy_session_with_brain_dir(
+            spec,
+            script.into_os_string(),
+            sink,
+            beamshift_harness::ImagePromptSupport::Unsupported,
+            Some(brain_dir),
+        )
+        .await?;
+
+        started
+            .handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("turn-live-notice"),
+                prompt: String::from("Continue work"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            let done = matches!(ev.event, HarnessTurnEvent::TurnCompleted { .. });
+            events.push(ev.event);
+            if done {
+                break;
+            }
+        }
+
+        let notices: Vec<_> = events
+            .iter()
+            .filter(|ev| matches!(ev, HarnessTurnEvent::SystemNotice { .. }))
+            .collect();
+        assert_eq!(
+            notices,
+            vec![&HarnessTurnEvent::SystemNotice {
+                category: SystemNoticeCategoryWire::VmMemory,
+                source: String::from("PreInvocation hook"),
+                content: String::from(
+                    "Host memory is 92% used (115.6 of 125.7 GiB), shared by every VM on this host. This VM holds 40.0 GiB of it."
+                ),
+            }]
+        );
+        assert_eq!(
+            events.last(),
+            Some(&HarnessTurnEvent::TurnCompleted { cancelled: false })
+        );
+
+        started.handle.close().await?;
+        drop(fs::remove_dir_all(&dir));
         Ok(())
     }
 }

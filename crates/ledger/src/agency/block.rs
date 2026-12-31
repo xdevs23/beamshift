@@ -76,7 +76,8 @@ impl Agency for Block {
             | BlockPayload::ConversationConfig { .. }
             | BlockPayload::Title { .. }
             | BlockPayload::SystemPrompt { .. }
-            | BlockPayload::SkillInjection { .. } => None,
+            | BlockPayload::SkillInjection { .. }
+            | BlockPayload::SystemNotice { .. } => None,
         }
     }
 
@@ -100,6 +101,7 @@ impl Agency for Block {
                 | BlockPayload::Title { .. }
                 | BlockPayload::SystemPrompt { .. }
                 | BlockPayload::SkillInjection { .. }
+                | BlockPayload::SystemNotice { .. }
         )
     }
 
@@ -1296,7 +1298,9 @@ mod tests {
 
     #[test]
     fn system_prompt_and_skill_injection_never_resume_unresumed_interrupt() {
-        use beamshift_core::ledger::{InjectedContextItem, InjectedItemKind, SkillInjectionPhase};
+        use beamshift_core::ledger::{
+            InjectedContextItem, InjectedItemKind, SkillInjectionPhase, SystemNoticeCategory,
+        };
 
         let stopped_blocks = vec![
             Block {
@@ -1339,8 +1343,16 @@ mod tests {
                     }],
                 },
             ),
+            make_block(
+                6,
+                BlockPayload::SystemNotice {
+                    category: SystemNoticeCategory::VmMemory,
+                    source: String::from("PreInvocation hook"),
+                    content: String::from("Host memory is 92% used."),
+                },
+            ),
         ];
-        let stopped_conv = make_conversation(5);
+        let stopped_conv = make_conversation(6);
         assert_eq!(
             unresumed_interrupt(&stopped_conv, &stopped_blocks),
             Some(BlockId::new(3))

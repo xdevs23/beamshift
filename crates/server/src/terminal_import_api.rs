@@ -943,6 +943,7 @@ const fn is_import_block_frontier_transparent(payload: &BlockPayload<BlockRef>) 
             | BlockPayload::Title { .. }
             | BlockPayload::SystemPrompt { .. }
             | BlockPayload::SkillInjection { .. }
+            | BlockPayload::SystemNotice { .. }
     )
 }
 

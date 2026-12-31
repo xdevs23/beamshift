@@ -5984,6 +5984,43 @@ async fn send_compaction_and_wait_count(
     .await
 }
 
+async fn send_system_notice_and_wait(
+    fx: &SubagentFixture,
+    ws: &mut MockWsStream,
+    session_key: &SessionKey,
+    turn_id: &str,
+    ledger_conv_id: ConversationId,
+) -> Result<(), SubagentTestError> {
+    let expected = BlockPayload::SystemNotice {
+        category: beamshift_core::ledger::SystemNoticeCategory::VmCpu,
+        source: String::from("PreInvocation hook"),
+        content: String::from("Over the last 5 minutes, processes kept 14.0 cores busy."),
+    };
+    send_agentd_msg(
+        ws,
+        &AgentdToHost::TurnEvent {
+            session_key: session_key.clone(),
+            turn_id: turn_id.to_owned(),
+            event_seq: None,
+            event: HarnessTurnEvent::SystemNotice {
+                category: beamshift_agent_protocol::SystemNoticeCategoryWire::VmCpu,
+                source: String::from("PreInvocation hook"),
+                content: String::from("Over the last 5 minutes, processes kept 14.0 cores busy."),
+            },
+        },
+    )
+    .await?;
+    wait_for_ledger_condition(&fx.bus, || {
+        let found = fx
+            .store
+            .list_blocks(ledger_conv_id)?
+            .into_iter()
+            .any(|block| block.frontend_visible && block.payload == expected);
+        Ok(found.then_some(()))
+    })
+    .await
+}
+
 async fn complete_turn_and_accept_next(
     ws: &mut MockWsStream,
     session_key: &SessionKey,
@@ -6101,6 +6138,14 @@ async fn subagent_reinjects_verbatim_start_context_after_compaction_on_nudge_and
         run.ledger_conversation_id,
         CompactionReason::Automatic,
         1,
+    )
+    .await?;
+    send_system_notice_and_wait(
+        &fx,
+        &mut ws,
+        &started.session_key,
+        &turn_1,
+        run.ledger_conversation_id,
     )
     .await?;
     let (turn_2, nudge_prompt) =

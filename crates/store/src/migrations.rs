@@ -2682,4 +2682,22 @@ pub const MIGRATIONS: &[Migration] = &[
         ) STRICT;",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(61),
+        name: "create_system_notice_blocks",
+        sql: "CREATE TABLE block_system_notice (
+            block_id INTEGER PRIMARY KEY REFERENCES blocks(id) ON DELETE CASCADE,
+            category TEXT NOT NULL CHECK (category IN (
+                'vm_cpu',
+                'vm_memory',
+                'vm_storage',
+                'vm_rescue',
+                'vm_cleanup',
+                'system'
+            )),
+            source TEXT NOT NULL,
+            content TEXT NOT NULL
+        ) STRICT;",
+        disables_foreign_keys: false,
+    },
 ];

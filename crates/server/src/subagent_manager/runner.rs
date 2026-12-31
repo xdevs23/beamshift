@@ -37,6 +37,7 @@ use crate::harness_policy::HarnessPolicy;
 use crate::manager_catalog::{
     ConversationConfig, config_block, effort_to_wire, load_catalog_curation_data,
 };
+use crate::manager_records::system_notice_category_from_wire;
 use crate::model_identity::ModelAliasIndex;
 use crate::model_roles::{ResolvedRoleTarget, is_model_disabled_for_harness};
 
@@ -2272,22 +2273,14 @@ async fn apply_subagent_turn_event(
             apply_subagent_tool_event(manager, ctx, state, event, turn_cursor).await
         }
         HarnessTurnEvent::ContextCompacted { reason } => {
-            let cause = match reason {
-                CompactionReason::Automatic => CompactionCause::Automatic,
-                CompactionReason::Manual => CompactionCause::Manual,
-                CompactionReason::Unknown => CompactionCause::Unknown,
-            };
-            !append_ledger_blocks_returning_ids_with_cursor(
-                manager,
-                ctx.subagent_id,
-                ledger_conv_id,
-                vec![NewBlock::visible(BlockPayload::Status {
-                    kind: StatusKind::Compacted { cause },
-                })],
-                turn_cursor,
-            )
-            .await
-            .is_empty()
+            apply_subagent_context_compacted(manager, ctx, reason, turn_cursor).await
+        }
+        HarnessTurnEvent::SystemNotice {
+            category,
+            source,
+            content,
+        } => {
+            apply_subagent_system_notice(manager, ctx, category, source, content, turn_cursor).await
         }
         HarnessTurnEvent::SessionUpdated { .. }
         | HarnessTurnEvent::CommandOutput { .. }
@@ -2297,6 +2290,56 @@ async fn apply_subagent_turn_event(
         | HarnessTurnEvent::TurnCompleted { .. }
         | HarnessTurnEvent::TurnFailed { .. } => false,
     }
+}
+
+async fn apply_subagent_context_compacted(
+    manager: &SubagentManager,
+    ctx: &SubagentTurnContext<'_>,
+    reason: CompactionReason,
+    turn_cursor: Option<TurnReplayCursor>,
+) -> bool {
+    let cause = match reason {
+        CompactionReason::Automatic => CompactionCause::Automatic,
+        CompactionReason::Manual => CompactionCause::Manual,
+        CompactionReason::Unknown => CompactionCause::Unknown,
+    };
+    !append_ledger_blocks_returning_ids_with_cursor(
+        manager,
+        ctx.subagent_id,
+        ctx.ledger_conv_id,
+        vec![NewBlock::visible(BlockPayload::Status {
+            kind: StatusKind::Compacted { cause },
+        })],
+        turn_cursor,
+    )
+    .await
+    .is_empty()
+}
+
+async fn apply_subagent_system_notice(
+    manager: &SubagentManager,
+    ctx: &SubagentTurnContext<'_>,
+    category: beamshift_agent_protocol::SystemNoticeCategoryWire,
+    source: String,
+    content: String,
+    turn_cursor: Option<TurnReplayCursor>,
+) -> bool {
+    if content.trim().is_empty() {
+        return false;
+    }
+    !append_ledger_blocks_returning_ids_with_cursor(
+        manager,
+        ctx.subagent_id,
+        ctx.ledger_conv_id,
+        vec![NewBlock::visible(BlockPayload::SystemNotice {
+            category: system_notice_category_from_wire(category),
+            source,
+            content,
+        })],
+        turn_cursor,
+    )
+    .await
+    .is_empty()
 }
 
 async fn apply_subagent_thinking_end(
@@ -2417,6 +2460,7 @@ async fn apply_subagent_tool_event(
         | HarnessTurnEvent::ThinkingEnd { .. }
         | HarnessTurnEvent::ContextCompacted { .. }
         | HarnessTurnEvent::CommandOutput { .. }
+        | HarnessTurnEvent::SystemNotice { .. }
         | HarnessTurnEvent::SessionUpdated { .. }
         | HarnessTurnEvent::TurnWaitingForBackground
         | HarnessTurnEvent::TurnResumedFromBackground

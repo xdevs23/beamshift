@@ -756,6 +756,7 @@ fn encode_expand_key(key: &ExpandKey) -> String {
         ExpandKey::SchemaBatch(tool) => format!("S:{}", encode_tool_stable_id(tool)),
         ExpandKey::MilestoneRaw(tool) => format!("M:{}", encode_tool_stable_id(tool)),
         ExpandKey::SkillInjection(block_id) => format!("I:{block_id}"),
+        ExpandKey::SystemNotice(block_id) => format!("N:{block_id}"),
         ExpandKey::CodeReviewOpen(group_id) => format!("RO:{group_id}"),
         ExpandKey::CodeReviewClosed(group_id) => format!("RC:{group_id}"),
         ExpandKey::CodeReviewSkipped(group_id) => format!("K:{group_id}"),
@@ -795,6 +796,9 @@ fn parse_expand_key(raw: &str) -> Option<ExpandKey> {
     }
     if let Some(rest) = raw.strip_prefix("I:") {
         return rest.parse::<i64>().ok().map(ExpandKey::SkillInjection);
+    }
+    if let Some(rest) = raw.strip_prefix("N:") {
+        return rest.parse::<i64>().ok().map(ExpandKey::SystemNotice);
     }
     if let Some(rest) = raw.strip_prefix("RO:") {
         return rest.parse::<i64>().ok().map(ExpandKey::CodeReviewOpen);

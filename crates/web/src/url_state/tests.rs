@@ -270,6 +270,7 @@ fn manager_overlays_and_expanded_keys_round_trip() -> Result<(), InvalidHarnessI
         ExpandKey::SchemaBatch(ToolStableId::Call(String::from("schema_9"))),
         ExpandKey::MilestoneRaw(ToolStableId::Block(108)),
         ExpandKey::SkillInjection(112),
+        ExpandKey::SystemNotice(118),
     ]);
     state.overlays.expanded_keys = normalize_expanded_keys(&expanded_set);
 

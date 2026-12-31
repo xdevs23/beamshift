@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use beamshift_contracts::{
     ManagerApprovalDecisionKind, ManagerInjectedContextItemDto, ManagerSkillInjectionPhase,
-    ManagerToolKind, first_non_empty_line,
+    ManagerSystemNoticeCategory, ManagerToolKind, first_non_empty_line,
 };
 use leptos::prelude::*;
 
@@ -75,6 +75,12 @@ pub(super) enum RawTraceEntry {
         phase: ManagerSkillInjectionPhase,
         items: Vec<ManagerInjectedContextItemDto>,
     },
+    SystemNotice {
+        block_id: i64,
+        category: ManagerSystemNoticeCategory,
+        source: String,
+        content: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +121,12 @@ pub(super) enum SpineNode {
         block_id: i64,
         phase: ManagerSkillInjectionPhase,
         items: Vec<ManagerInjectedContextItemDto>,
+    },
+    SystemNotice {
+        block_id: i64,
+        category: ManagerSystemNoticeCategory,
+        source: String,
+        content: String,
     },
 }
 
@@ -340,6 +352,21 @@ pub(super) fn group_trace_entries(entries: Vec<RawTraceEntry>) -> Vec<SpineNode>
                     block_id,
                     phase,
                     items,
+                });
+            }
+            RawTraceEntry::SystemNotice {
+                block_id,
+                category,
+                source,
+                content,
+            } => {
+                flush_quiet_run(&mut quiet, &mut nodes);
+                flush_error_run(&mut errors, &mut nodes);
+                nodes.push(SpineNode::SystemNotice {
+                    block_id,
+                    category,
+                    source,
+                    content,
                 });
             }
         }

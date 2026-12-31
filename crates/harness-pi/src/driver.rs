@@ -16,10 +16,11 @@ use beamshift_harness::{
     HarnessEntrypoint, HarnessManifest, HarnessModel, HarnessModelAlias, ImagePromptSupport,
     LiveSessionHandle, PreparedTurnAttachments, READ_ONLY_BEAMSHIFT_MCP_TOOLS, SessionCommand,
     SessionStartSpec, SlashCommandRequest, StartedSession, SteerTurnRequest, TurnEventSink,
-    TurnRequest, apply_beamshift_mcp_config_env, compose_turn_text, finalize_model_aliases,
-    format_slash_command_prompt, normalize_slash_commands, normalize_wire_model_id,
-    pick_preferred_effort, prepare_turn_attachments, record_model_alias, reply_oneshot,
-    resolve_harness_program, validate_advertised_command,
+    TurnRequest, apply_beamshift_mcp_config_env, classify_system_notice, compose_turn_text,
+    finalize_model_aliases, format_slash_command_prompt, is_vm_resource_notice,
+    normalize_slash_commands, normalize_wire_model_id, pick_preferred_effort,
+    prepare_turn_attachments, record_model_alias, reply_oneshot, resolve_harness_program,
+    validate_advertised_command,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -275,7 +276,7 @@ struct PiIncoming {
     #[serde(default)]
     method: Option<String>,
     #[serde(default)]
-    message: Option<String>,
+    message: Option<Value>,
     #[serde(default)]
     notify_type: Option<String>,
     #[serde(default)]
@@ -1649,6 +1650,13 @@ impl PiSessionActor {
                     self.handle_assistant_event(event);
                 }
             }
+            "message_end" => {
+                emit_pi_custom_message_notice(
+                    &incoming,
+                    self.active_turn.as_ref(),
+                    self.events.as_ref(),
+                );
+            }
             "tool_execution_start" => {
                 self.handle_tool_execution_start(
                     incoming.tool_call_id,
@@ -2035,12 +2043,26 @@ fn emit_pi_extension_notify(
     };
     let Some(message) = incoming
         .message
-        .as_deref()
+        .as_ref()
+        .and_then(Value::as_str)
         .map(str::trim)
         .filter(|text| !text.is_empty())
     else {
         return;
     };
+    let category = classify_system_notice(message);
+    if is_vm_resource_notice(category) {
+        emit_turn_event(
+            events,
+            &turn.turn_id,
+            HarnessTurnEvent::SystemNotice {
+                category,
+                source: String::from("pi-extension"),
+                content: message.to_owned(),
+            },
+        );
+        return;
+    }
     let is_error = incoming.notify_type.as_deref() == Some("error");
     emit_turn_event(
         events,
@@ -2048,6 +2070,82 @@ fn emit_pi_extension_notify(
         HarnessTurnEvent::CommandOutput {
             content: message.to_owned(),
             is_error,
+        },
+    );
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PiMessageEndPayload {
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    custom_type: Option<String>,
+    #[serde(default)]
+    content: Option<Value>,
+}
+
+fn extract_pi_custom_message_text(value: &Value) -> Option<String> {
+    if let Some(text) = value.as_str() {
+        let trimmed = text.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    if let Ok(parts) = serde_json::from_value::<Vec<PiToolResultPart>>(value.clone()) {
+        let joined: Vec<&str> = parts
+            .iter()
+            .filter_map(|part| part.text.as_deref())
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .collect();
+        if !joined.is_empty() {
+            return Some(joined.join("\n"));
+        }
+    }
+    None
+}
+
+fn emit_pi_custom_message_notice(
+    incoming: &PiIncoming,
+    active_turn: Option<&ActivePiTurn>,
+    events: &dyn TurnEventSink,
+) {
+    let Some(turn) = active_turn else {
+        return;
+    };
+    let Some(raw_message) = incoming.message.as_ref() else {
+        return;
+    };
+    let Ok(payload) = serde_json::from_value::<PiMessageEndPayload>(raw_message.clone()) else {
+        return;
+    };
+    if payload.role.as_deref() != Some("custom") {
+        return;
+    }
+    let Some(content) = payload
+        .content
+        .as_ref()
+        .and_then(extract_pi_custom_message_text)
+    else {
+        return;
+    };
+    let category = classify_system_notice(&content);
+    if !is_vm_resource_notice(category) {
+        return;
+    }
+    let source = payload
+        .custom_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("pi-extension")
+        .to_owned();
+    emit_turn_event(
+        events,
+        &turn.turn_id,
+        HarnessTurnEvent::SystemNotice {
+            category,
+            source,
+            content,
         },
     );
 }
@@ -2467,6 +2565,53 @@ mod tests {
                     is_error: false,
                 },
                 HarnessTurnEvent::TurnCompleted { cancelled: false },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn captures_pi_vm_resource_notices_from_notify_and_custom_messages()
+    -> Result<(), serde_json::Error> {
+        use super::emit_pi_custom_message_notice;
+        use beamshift_agent_protocol::SystemNoticeCategoryWire;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink = ChannelSink(tx);
+        let active_turn = Some(new_turn());
+
+        let vm_notify: PiIncoming = serde_json::from_str(
+            r#"{"type":"extension_ui_request","id":"ui-2","method":"notify","message":"Host memory is 89% used (111.8 of 125.7 GiB), and this VM holds the most of it (42.0 GiB).","notifyType":"warning"}"#,
+        )?;
+        emit_pi_extension_notify(&vm_notify, active_turn.as_ref(), &sink);
+
+        let custom_storage: PiIncoming = serde_json::from_str(
+            r#"{"type":"message_end","message":{"role":"custom","customType":"vm-host-reports","content":"The disk of this VM (/nix/.rw-store) is almost full: 2.0 of 250.9 GiB left."}}"#,
+        )?;
+        emit_pi_custom_message_notice(&custom_storage, active_turn.as_ref(), &sink);
+
+        let custom_board: PiIncoming = serde_json::from_str(
+            r#"{"type":"message_end","message":{"role":"custom","customType":"beamshift-board","content":"Board update arrived"}}"#,
+        )?;
+        emit_pi_custom_message_notice(&custom_board, active_turn.as_ref(), &sink);
+
+        assert_eq!(
+            drain_turn_events(&mut rx),
+            vec![
+                HarnessTurnEvent::SystemNotice {
+                    category: SystemNoticeCategoryWire::VmMemory,
+                    source: String::from("pi-extension"),
+                    content: String::from(
+                        "Host memory is 89% used (111.8 of 125.7 GiB), and this VM holds the most of it (42.0 GiB)."
+                    ),
+                },
+                HarnessTurnEvent::SystemNotice {
+                    category: SystemNoticeCategoryWire::VmStorage,
+                    source: String::from("vm-host-reports"),
+                    content: String::from(
+                        "The disk of this VM (/nix/.rw-store) is almost full: 2.0 of 250.9 GiB left."
+                    ),
+                },
             ]
         );
         Ok(())

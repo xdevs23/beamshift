@@ -9,7 +9,7 @@ use beamshift_core::ledger::{
     ApprovalDecisionKind, Block, BlockId, BlockKind, BlockPayload, ConversationId,
     ConversationKind, ConversationSummary, GateOutcome, InjectedContextItem, InjectedItemKind,
     ReasoningEffort, RenderVersion, Role, SkillInjectionPhase, StoredConversationConfig,
-    TitleSource,
+    SystemNoticeCategory, TitleSource,
 };
 use beamshift_core::project::ProjectId;
 use beamshift_core::schedule::ScheduleId;
@@ -51,6 +51,7 @@ const fn reader_for_kind(kind: BlockKind) -> ContentReader {
         BlockKind::CommandOutput => read_command_outputs,
         BlockKind::SystemPrompt => read_system_prompts,
         BlockKind::SkillInjection => read_skill_injections,
+        BlockKind::SystemNotice => read_system_notices,
     }
 }
 
@@ -1441,6 +1442,44 @@ fn read_skill_injections(
         let phase = SkillInjectionPhase::parse_stored(&raw_phase)?;
         let items = items_by_block.remove(&id).unwrap_or_default();
         Ok((id, BlockPayload::SkillInjection { phase, items }))
+    })
+    .collect()
+}
+
+fn read_system_notices(
+    connection: &Connection,
+    conversation_id: ConversationId,
+    min_block_id: i64,
+    max_block_id: i64,
+) -> Result<Vec<StoredContent>, StoreError> {
+    query_rows(
+        connection,
+        "read system notice blocks",
+        "SELECT c.block_id, c.category, c.source, c.content
+         FROM block_system_notice AS c
+         JOIN conversation_blocks AS cb ON cb.block_id = c.block_id
+         WHERE cb.conversation_id = ?1 AND cb.block_id >= ?2 AND cb.block_id <= ?3;",
+        params![conversation_id.as_i64(), min_block_id, max_block_id],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        },
+    )?
+    .into_iter()
+    .map(|(id, raw_category, source, content)| {
+        let category = SystemNoticeCategory::parse_stored(&raw_category)?;
+        Ok((
+            id,
+            BlockPayload::SystemNotice {
+                category,
+                source,
+                content,
+            },
+        ))
     })
     .collect()
 }

@@ -69,6 +69,9 @@ const INSERT_SKILL_INJECTION: &str = "INSERT INTO block_skill_injection (block_i
 const INSERT_SKILL_INJECTION_ITEM: &str = "INSERT INTO block_skill_injection_items
     (block_id, item_order, item_id, title, kind, content)
     VALUES (?1, ?2, ?3, ?4, ?5, ?6);";
+const INSERT_SYSTEM_NOTICE: &str = "INSERT INTO block_system_notice
+    (block_id, category, source, content)
+    VALUES (?1, ?2, ?3, ?4);";
 
 pub(super) fn insert_content(
     conn: &Connection,
@@ -111,6 +114,15 @@ pub(super) fn insert_content(
         BlockPayload::SkillInjection { phase, items } => {
             insert_skill_injection(conn, id, *phase, items)
         }
+        BlockPayload::SystemNotice {
+            category,
+            source,
+            content,
+        } => insert_row(
+            conn,
+            INSERT_SYSTEM_NOTICE,
+            &[&id, &category.spelling(), source, content],
+        ),
         BlockPayload::ConversationConfig { .. }
         | BlockPayload::ScheduledWake { .. }
         | BlockPayload::BoardNotification { .. }

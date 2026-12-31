@@ -5,19 +5,21 @@ mod tool_presentation;
 
 use std::collections::HashMap;
 
+use beamshift_agent_protocol::SystemNoticeCategoryWire;
 use beamshift_contracts::{
     AttachmentBlockDto, HarnessId, ImportedSessionOriginDto, ManagerApprovalDecisionKind,
     ManagerBlockDto, ManagerBlockPayloadDto, ManagerCompactionReason, ManagerConversationDto,
     ManagerConversationSettingsDto, ManagerInjectedContextItemDto, ManagerInjectedItemKind,
     ManagerQueuedMessageDto, ManagerRole, ManagerSkillInjectionPhase, ManagerStatusKind,
-    ManagerStreamKind, ManagerStreamingTailDto, ManagerSubagentStatus, ScratchSummary,
-    is_safe_inline_image,
+    ManagerStreamKind, ManagerStreamingTailDto, ManagerSubagentStatus, ManagerSystemNoticeCategory,
+    ScratchSummary, is_safe_inline_image,
 };
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::ledger::{
     ApprovalDecisionKind, Block, BlockId, BlockPayload, CompactionCause, Conversation,
     ConversationId, ConversationSummary, InjectedContextItem, InjectedItemKind, ModelSwitchSeed,
     Role, SkillInjectionPhase, StatusKind, StoredConversationConfig, StreamingKind, StreamingTail,
+    SystemNoticeCategory,
 };
 use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_core::project::ProjectId;
@@ -488,6 +490,11 @@ fn payload_to_dto(
         }
         BlockPayload::SystemPrompt { content } => ManagerBlockPayloadDto::SystemPrompt { content },
         BlockPayload::SkillInjection { phase, items } => skill_injection_to_dto(phase, items),
+        BlockPayload::SystemNotice {
+            category,
+            source,
+            content,
+        } => system_notice_to_dto(category, source, content),
         BlockPayload::GateResponse { .. }
         | BlockPayload::QueuedUserMessage { .. }
         | BlockPayload::QueuedRemoved { .. }
@@ -554,7 +561,8 @@ fn autonomous_trigger_to_dto(payload: BlockPayload) -> Option<ManagerBlockPayloa
         | BlockPayload::SlashCommand { .. }
         | BlockPayload::CommandOutput { .. }
         | BlockPayload::SystemPrompt { .. }
-        | BlockPayload::SkillInjection { .. } => None,
+        | BlockPayload::SkillInjection { .. }
+        | BlockPayload::SystemNotice { .. } => None,
     }
 }
 
@@ -612,6 +620,47 @@ fn injected_context_item_to_dto(item: InjectedContextItem) -> ManagerInjectedCon
         title: item.title,
         kind: injected_item_kind_to_dto(item.kind),
         content: item.content,
+    }
+}
+
+fn system_notice_to_dto(
+    category: SystemNoticeCategory,
+    source: String,
+    content: String,
+) -> ManagerBlockPayloadDto {
+    ManagerBlockPayloadDto::SystemNotice {
+        category: system_notice_category_to_dto(category),
+        source,
+        content,
+    }
+}
+
+const fn system_notice_category_to_dto(
+    category: SystemNoticeCategory,
+) -> ManagerSystemNoticeCategory {
+    match category {
+        SystemNoticeCategory::VmCpu => ManagerSystemNoticeCategory::VmCpu,
+        SystemNoticeCategory::VmMemory => ManagerSystemNoticeCategory::VmMemory,
+        SystemNoticeCategory::VmStorage => ManagerSystemNoticeCategory::VmStorage,
+        SystemNoticeCategory::VmRescue => ManagerSystemNoticeCategory::VmRescue,
+        SystemNoticeCategory::VmCleanup => ManagerSystemNoticeCategory::VmCleanup,
+        SystemNoticeCategory::System => ManagerSystemNoticeCategory::System,
+    }
+}
+
+#[must_use]
+pub(crate) const fn system_notice_category_from_wire(
+    category: SystemNoticeCategoryWire,
+) -> SystemNoticeCategory {
+    match category {
+        SystemNoticeCategoryWire::VmCpu => SystemNoticeCategory::VmCpu,
+        SystemNoticeCategoryWire::VmMemory => SystemNoticeCategory::VmMemory,
+        SystemNoticeCategoryWire::VmStorage => SystemNoticeCategory::VmStorage,
+        SystemNoticeCategoryWire::VmRescue => SystemNoticeCategory::VmRescue,
+        SystemNoticeCategoryWire::VmCleanup => SystemNoticeCategory::VmCleanup,
+        SystemNoticeCategoryWire::System | SystemNoticeCategoryWire::Unknown => {
+            SystemNoticeCategory::System
+        }
     }
 }
 
@@ -1251,6 +1300,62 @@ mod tests {
         assert_eq!(git_pres.kind, ManagerToolKind::BoardRead);
         assert_eq!(git_pres.label, "Git status (crates/server)");
         assert_eq!(git_pres.summary, "Git status (crates/server)");
+        Ok(())
+    }
+
+    #[test]
+    fn blocks_to_dtos_projects_system_notices_and_converts_wire_categories()
+    -> Result<(), &'static str> {
+        use beamshift_agent_protocol::SystemNoticeCategoryWire;
+        use beamshift_contracts::ManagerSystemNoticeCategory;
+        use beamshift_core::ledger::SystemNoticeCategory;
+
+        assert_eq!(
+            super::system_notice_category_from_wire(SystemNoticeCategoryWire::VmCpu),
+            SystemNoticeCategory::VmCpu
+        );
+        assert_eq!(
+            super::system_notice_category_from_wire(SystemNoticeCategoryWire::VmMemory),
+            SystemNoticeCategory::VmMemory
+        );
+        assert_eq!(
+            super::system_notice_category_from_wire(SystemNoticeCategoryWire::VmStorage),
+            SystemNoticeCategory::VmStorage
+        );
+        assert_eq!(
+            super::system_notice_category_from_wire(SystemNoticeCategoryWire::VmRescue),
+            SystemNoticeCategory::VmRescue
+        );
+        assert_eq!(
+            super::system_notice_category_from_wire(SystemNoticeCategoryWire::VmCleanup),
+            SystemNoticeCategory::VmCleanup
+        );
+        assert_eq!(
+            super::system_notice_category_from_wire(SystemNoticeCategoryWire::Unknown),
+            SystemNoticeCategory::System
+        );
+
+        let block = make_block(
+            50,
+            BlockPayload::SystemNotice {
+                category: SystemNoticeCategory::VmMemory,
+                source: String::from("PreInvocation hook"),
+                content: String::from("Host memory is 91% used."),
+            },
+        );
+        let dtos = blocks_to_dtos(vec![block], &[], &[], false);
+        let [dto] = dtos.as_slice() else {
+            return Err("expected one SystemNotice DTO");
+        };
+        assert_eq!(dto.id, 50);
+        assert_eq!(
+            dto.payload,
+            ManagerBlockPayloadDto::SystemNotice {
+                category: ManagerSystemNoticeCategory::VmMemory,
+                source: String::from("PreInvocation hook"),
+                content: String::from("Host memory is 91% used."),
+            }
+        );
         Ok(())
     }
 }

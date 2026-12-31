@@ -40,6 +40,7 @@ use crate::manager::subagents::{
     find_subagent_by_id, format_subagent_status_label, lens_display_info,
     parse_code_review_tool_seed,
 };
+use crate::manager::system_notice::SystemNoticeSpineRow;
 use crate::manager::time_format::{UtcSecondsFormat, format_timestamp_utc};
 use crate::manager::tool_view::{
     ExpandKey, InlineWorkingStatus, MilestoneToolRow, ThinkingStableId, ToolExecution,
@@ -628,7 +629,8 @@ fn spine_node_has_active_indicator(node: &SpineNode) -> bool {
         | SpineNode::Approval { .. }
         | SpineNode::Stopped { .. }
         | SpineNode::TurnError { .. }
-        | SpineNode::SkillInjection { .. } => false,
+        | SpineNode::SkillInjection { .. }
+        | SpineNode::SystemNotice { .. } => false,
     }
 }
 
@@ -2121,6 +2123,22 @@ fn SpineRun(
                             />
                         }
                         .into_any(),
+                        SpineNode::SystemNotice {
+                            block_id,
+                            category,
+                            source,
+                            content,
+                        } => view! {
+                            <SystemNoticeSpineRow
+                                block_id=block_id
+                                category=category
+                                source=source
+                                content=content
+                                has_next=has_next
+                                expanded=expanded
+                            />
+                        }
+                        .into_any(),
                     }
                 })
                 .collect_view()}
@@ -2744,6 +2762,19 @@ impl TurnBuilder {
                     block_id: block.id,
                     phase: *phase,
                     items: items.clone(),
+                });
+            }
+            ManagerBlockPayloadDto::SystemNotice {
+                category,
+                source,
+                content,
+            } => {
+                self.ensure_key(format!("a-{}", block.id));
+                self.trace.push(RawTraceEntry::SystemNotice {
+                    block_id: block.id,
+                    category: *category,
+                    source: source.clone(),
+                    content: content.clone(),
                 });
             }
             ManagerBlockPayloadDto::Text { .. }
@@ -5655,6 +5686,87 @@ mod tests {
                 },
                 SpineNode::Tool(_),
             ]
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn system_notice_blocks_stay_chronological_and_break_quiet_chains() -> Result<(), &'static str>
+    {
+        use beamshift_contracts::ManagerSystemNoticeCategory;
+
+        let blocks = vec![
+            ManagerBlockDto {
+                id: 1,
+                created_at: 1,
+                payload: ManagerBlockPayloadDto::Text {
+                    role: ManagerRole::User,
+                    content: String::from("Run cargo test"),
+                    queued_from: None,
+                },
+            },
+            ManagerBlockDto {
+                id: 2,
+                created_at: 2,
+                payload: ManagerBlockPayloadDto::Thinking {
+                    content: String::from("Starting test run"),
+                },
+            },
+            ManagerBlockDto {
+                id: 3,
+                created_at: 3,
+                payload: ManagerBlockPayloadDto::SystemNotice {
+                    category: ManagerSystemNoticeCategory::VmMemory,
+                    source: String::from("PreInvocation hook"),
+                    content: String::from("Host memory is 91% used."),
+                },
+            },
+            ManagerBlockDto {
+                id: 4,
+                created_at: 4,
+                payload: ManagerBlockPayloadDto::Thinking {
+                    content: String::from("Limiting parallel jobs"),
+                },
+            },
+            ManagerBlockDto {
+                id: 5,
+                created_at: 5,
+                payload: ManagerBlockPayloadDto::Text {
+                    role: ManagerRole::Assistant,
+                    content: String::from("Tests passed."),
+                    queued_from: None,
+                },
+            },
+        ];
+
+        let turns = build_turns_with_running(&blocks, &[], false);
+        let [
+            TurnItem::User { block_id: 1, .. },
+            TurnItem::Assistant { segments, .. },
+        ] = turns.as_slice()
+        else {
+            return Err("expected user turn and single assistant reply containing system notice");
+        };
+        let [
+            AssistantSegment::Spine(nodes),
+            AssistantSegment::Prose { content, .. },
+        ] = segments.as_slice()
+        else {
+            return Err("expected spine followed by assistant prose");
+        };
+        assert_eq!(content, "Tests passed.");
+        assert!(matches!(
+            nodes.as_slice(),
+            [
+                SpineNode::Thinking(_),
+                SpineNode::SystemNotice {
+                    block_id: 3,
+                    category: ManagerSystemNoticeCategory::VmMemory,
+                    source,
+                    content: notice_content,
+                },
+                SpineNode::Thinking(_),
+            ] if source == "PreInvocation hook" && notice_content == "Host memory is 91% used."
         ));
         Ok(())
     }

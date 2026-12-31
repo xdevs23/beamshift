@@ -106,7 +106,7 @@ pub fn TaskQuoteSection(ctx: BoardCtx, task: Memo<Option<TaskRecord>>) -> impl I
                     fallback=move || view! {
                         <button
                             type="button"
-                            class="self-start inline-flex items-center gap-2 min-h-9 max-md:min-h-11 px-1.5 rounded-lg text-[13px] text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus"
+                            class="self-start inline-flex items-center gap-2 min-h-9 max-md:min-h-11 [@media(pointer:coarse)]:min-h-11 px-1.5 rounded-lg text-[13px] text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus"
                             on:click=move |_| {
                                 ctx.mark_edited();
                                 adding.set(true);
@@ -189,6 +189,7 @@ fn QuoteForm(
     let picked = RwSignal::new(Option::<i64>::None);
     let state = RwSignal::new(SaveState::Idle);
     let flow = RwSignal::new(QuoteSaveFlow::new(inspected_task_id.get_untracked()));
+    let textarea_ref = NodeRef::<leptos::html::Textarea>::new();
     let target = Memo::new(move |_| {
         targets.with(|targets| {
             picked
@@ -200,6 +201,9 @@ fn QuoteForm(
     });
     let is_blank = Memo::new(move |_| content.with(|text| text.trim().is_empty()));
     let is_saving = Memo::new(move |_| flow.with(|current| current.is_busy()));
+    let is_awaiting_snapshot =
+        Memo::new(move |_| flow.with(|current| current.is_awaiting_snapshot()));
+    let can_dismiss = Memo::new(move |_| flow.with(|current| current.can_dismiss()));
 
     let close = move || {
         if !flow.is_disposed() {
@@ -252,9 +256,21 @@ fn QuoteForm(
         }
     });
 
+    let targets_reset_effect = Effect::new(move |_| {
+        let valid_ids: Vec<i64> =
+            targets.with(|list| list.iter().map(|item| item.task_id).collect());
+        let should_close = flow
+            .try_update(|current| current.on_targets_changed(&valid_ids))
+            .unwrap_or(false);
+        if should_close {
+            close();
+        }
+    });
+
     on_cleanup(move || {
         confirm_effect.stop();
         task_reset_effect.stop();
+        targets_reset_effect.stop();
         if !flow.is_disposed() {
             flow.update(QuoteSaveFlow::reset);
         }
@@ -290,7 +306,12 @@ fn QuoteForm(
                 Ok(created) => {
                     let resolution = flow.try_update(|current| {
                         ctx.snapshot.with_untracked(|snapshot| {
-                            current.on_create_succeeded(attempt, created.id, snapshot.as_ref())
+                            current.on_create_succeeded(
+                                attempt,
+                                created.id,
+                                task_id,
+                                snapshot.as_ref(),
+                            )
                         })
                     });
                     if resolution == Some(QuoteSubmitResolution::Confirmed) {
@@ -300,6 +321,9 @@ fn QuoteForm(
                 Err(err) => {
                     if flow.try_update(|current| current.on_create_failed(attempt)) == Some(true) {
                         state.set(SaveState::Failed(SaveFailure::Request(err)));
+                        if let Some(el) = textarea_ref.get_untracked() {
+                            drop(el.focus());
+                        }
                     }
                 }
             }
@@ -323,6 +347,7 @@ fn QuoteForm(
                 />
             </Show>
             <textarea
+                node_ref=textarea_ref
                 class=format!("block w-full min-h-[84px] max-h-[50vh] px-[11px] py-2 rounded-[9px] resize-none field-sizing-content overflow-y-auto disabled:opacity-60 disabled:cursor-default {FIELD}")
                 rows="3"
                 aria-label="Verbatim quote"
@@ -373,10 +398,10 @@ fn QuoteForm(
                 <button
                     type="button"
                     class=format!("{BTN} max-md:min-h-11 [@media(pointer:coarse)]:min-h-11")
-                    disabled=move || is_saving.get()
+                    disabled=move || !can_dismiss.get()
                     on:click=move |_| close()
                 >
-                    "Cancel"
+                    {move || if is_awaiting_snapshot.get() { "Close" } else { "Cancel" }}
                 </button>
                 <button
                     type="button"
@@ -409,7 +434,7 @@ fn QuoteTargetPicker(
         <div class="relative">
             <button
                 type="button"
-                class=format!("{PICKER} w-full disabled:opacity-60 disabled:cursor-default")
+                class=format!("{PICKER} [@media(pointer:coarse)]:min-h-11 w-full disabled:opacity-60 disabled:cursor-default")
                 disabled=move || disabled.get()
                 aria-haspopup="listbox"
                 aria-expanded=move || if is_open.get() && !disabled.get() { "true" } else { "false" }
@@ -442,7 +467,7 @@ fn QuoteTargetPicker(
                             <button
                                 type="button"
                                 role="option"
-                                class=MENU_OPTION
+                                class=format!("{MENU_OPTION} [@media(pointer:coarse)]:min-h-11")
                                 aria-selected=if selected { "true" } else { "false" }
                                 on:click=move |_| {
                                     ctx.mark_edited();

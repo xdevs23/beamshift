@@ -14,8 +14,13 @@ pub(super) fn snapshot_contains_snippet(snapshot: Option<&BoardSnapshot>, snippe
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuoteSavePhase {
     Idle,
-    Submitting { attempt: u64 },
-    AwaitingSnapshot { snippet_id: i64 },
+    Submitting {
+        attempt: u64,
+    },
+    AwaitingSnapshot {
+        snippet_id: i64,
+        target_task_id: i64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,9 +50,17 @@ impl QuoteSaveFlow {
         !matches!(self.phase, QuoteSavePhase::Idle)
     }
 
+    pub(super) const fn is_awaiting_snapshot(self) -> bool {
+        matches!(self.phase, QuoteSavePhase::AwaitingSnapshot { .. })
+    }
+
+    pub(super) const fn can_dismiss(self) -> bool {
+        !matches!(self.phase, QuoteSavePhase::Submitting { .. })
+    }
+
     pub(super) const fn awaiting_snippet_id(self) -> Option<i64> {
         match self.phase {
-            QuoteSavePhase::AwaitingSnapshot { snippet_id } => Some(snippet_id),
+            QuoteSavePhase::AwaitingSnapshot { snippet_id, .. } => Some(snippet_id),
             QuoteSavePhase::Idle | QuoteSavePhase::Submitting { .. } => None,
         }
     }
@@ -66,6 +79,7 @@ impl QuoteSaveFlow {
         &mut self,
         attempt: u64,
         snippet_id: i64,
+        target_task_id: i64,
         snapshot: Option<&BoardSnapshot>,
     ) -> QuoteSubmitResolution {
         let QuoteSavePhase::Submitting {
@@ -81,7 +95,10 @@ impl QuoteSaveFlow {
             self.phase = QuoteSavePhase::Idle;
             QuoteSubmitResolution::Confirmed
         } else {
-            self.phase = QuoteSavePhase::AwaitingSnapshot { snippet_id };
+            self.phase = QuoteSavePhase::AwaitingSnapshot {
+                snippet_id,
+                target_task_id,
+            };
             QuoteSubmitResolution::AwaitingConfirmation
         }
     }
@@ -102,8 +119,22 @@ impl QuoteSaveFlow {
 
     pub(super) fn on_snapshot(&mut self, snapshot: Option<&BoardSnapshot>) -> bool {
         match self.phase {
-            QuoteSavePhase::AwaitingSnapshot { snippet_id }
+            QuoteSavePhase::AwaitingSnapshot { snippet_id, .. }
                 if snapshot_contains_snippet(snapshot, snippet_id) =>
+            {
+                self.phase = QuoteSavePhase::Idle;
+                true
+            }
+            QuoteSavePhase::Idle
+            | QuoteSavePhase::Submitting { .. }
+            | QuoteSavePhase::AwaitingSnapshot { .. } => false,
+        }
+    }
+
+    pub(super) fn on_targets_changed(&mut self, valid_task_ids: &[i64]) -> bool {
+        match self.phase {
+            QuoteSavePhase::AwaitingSnapshot { target_task_id, .. }
+                if !valid_task_ids.contains(&target_task_id) =>
             {
                 self.phase = QuoteSavePhase::Idle;
                 true
@@ -175,11 +206,14 @@ mod tests {
         assert_eq!(flow.begin_submit(), None);
 
         let before = snapshot_with_snippets(&[40]);
+        assert!(!flow.can_dismiss());
         assert_eq!(
-            flow.on_create_succeeded(1, 42, Some(&before)),
+            flow.on_create_succeeded(1, 42, 10, Some(&before)),
             QuoteSubmitResolution::AwaitingConfirmation
         );
         assert!(flow.is_busy());
+        assert!(flow.is_awaiting_snapshot());
+        assert!(flow.can_dismiss());
         assert_eq!(flow.awaiting_snippet_id(), Some(42));
 
         let unrelated = snapshot_with_snippets(&[40, 41]);
@@ -201,7 +235,7 @@ mod tests {
 
         let already_synced = snapshot_with_snippets(&[42]);
         assert_eq!(
-            flow.on_create_succeeded(1, 42, Some(&already_synced)),
+            flow.on_create_succeeded(1, 42, 10, Some(&already_synced)),
             QuoteSubmitResolution::Confirmed
         );
         assert!(!flow.is_busy());
@@ -218,17 +252,32 @@ mod tests {
         assert!(flow.on_inspected_task_changed(Some(11)));
         assert!(!flow.is_busy());
         assert_eq!(
-            flow.on_create_succeeded(1, 42, Some(&snapshot_with_snippets(&[]))),
+            flow.on_create_succeeded(1, 42, 10, Some(&snapshot_with_snippets(&[]))),
             QuoteSubmitResolution::Ignored
         );
         assert!(!flow.is_busy());
 
         assert_eq!(flow.begin_submit(), Some(2));
         assert_eq!(
-            flow.on_create_succeeded(2, 55, Some(&snapshot_with_snippets(&[]))),
+            flow.on_create_succeeded(2, 55, 11, Some(&snapshot_with_snippets(&[]))),
             QuoteSubmitResolution::AwaitingConfirmation
         );
         assert!(flow.on_inspected_task_changed(None));
+        assert!(!flow.is_busy());
+        assert_eq!(flow.awaiting_snippet_id(), None);
+    }
+
+    #[test]
+    fn quote_save_flow_releases_when_target_subtask_disappears() {
+        let mut flow = QuoteSaveFlow::new(Some(10));
+        assert_eq!(flow.begin_submit(), Some(1));
+        assert_eq!(
+            flow.on_create_succeeded(1, 77, 15, Some(&snapshot_with_snippets(&[]))),
+            QuoteSubmitResolution::AwaitingConfirmation
+        );
+        assert!(!flow.on_targets_changed(&[10, 15]));
+        assert!(flow.is_awaiting_snapshot());
+        assert!(flow.on_targets_changed(&[10]));
         assert!(!flow.is_busy());
         assert_eq!(flow.awaiting_snippet_id(), None);
     }

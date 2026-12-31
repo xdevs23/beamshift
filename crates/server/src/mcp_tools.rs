@@ -1232,7 +1232,15 @@ async fn dispatch_board_tool(
         | BoardTool::GitLog
         | BoardTool::GitShow => dispatch_auxiliary_tool(ctx, principal, tool, arguments).await,
         BoardTool::AddSnippet => {
-            snippets::handle_add_snippet(ctx.store, principal, arguments).await
+            let result = snippets::handle_add_snippet(ctx.store, principal, arguments).await;
+            if result.is_ok() {
+                ctx.bus
+                    .push(beamshift_core::change::ChangeSignal::for_project(
+                        beamshift_core::change::ChangeTopic::Board,
+                        principal.project_id.clone(),
+                    ));
+            }
+            result
         }
         BoardTool::DeleteSnippet => {
             let result = snippets::handle_delete_snippet(ctx.store, principal, arguments).await;

@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use beamshift_core::board::{AuthorKind, BoardStore, NewTask, TaskId, TaskStatus, TaskTrack};
 use beamshift_core::board_event::BoardEventKind;
+use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{ConversationId, LedgerStore, ReasoningEffort};
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpRole, McpSubject};
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
@@ -994,5 +995,98 @@ async fn add_snippet_validates_content_and_source_limits() -> Result<(), Snippet
     ));
 
     assert!(fx.store.load_board(&fx.project_a)?.task_snippets.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_add_and_delete_snippet_publish_board_change_for_project()
+-> Result<(), SnippetTestError> {
+    let fx = setup_fixture("beamshift-mcp-snippet-bus")?;
+    let pm = principal_for(&fx.project_a, McpRole::ProjectManager);
+    let (bus, tabs_signal) = ChangeHub::new();
+    drop(tabs_signal);
+    let bus = Arc::new(bus);
+    let (mut rx, _) = bus.attach(None);
+    let runtime =
+        TestSubagentRuntime::new_with_store(&fx.dir.path, Arc::clone(&fx.store), Arc::clone(&bus))
+            .await?;
+    let schedule_notify = tokio::sync::Notify::new();
+    let ctx = McpToolContext {
+        store: &fx.store,
+        data_dir: &fx.dir.path,
+        bus: &bus,
+        schedule_notify: &schedule_notify,
+        subagents: &runtime.subagents,
+        claim_runtime: super::test_claim_runtime(&fx.store),
+    };
+    let expected = ChangeSignal::for_project(ChangeTopic::Board, fx.project_a.clone());
+
+    let invalid = call_tool(
+        &ctx,
+        &pm,
+        BoardTool::AddSnippet.as_str(),
+        Some(json!({
+            "task_id": fx.manual_parent_id.as_i64(),
+            "content": "   ",
+        })),
+    )
+    .await;
+    let ToolInvocation::Result(invalid_result) = invalid else {
+        runtime.shutdown().await;
+        return Err(SnippetTestError::Unexpected("unexpected unknown tool"));
+    };
+    assert_eq!(invalid_result.is_error, Some(true));
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+
+    let added = call_tool(
+        &ctx,
+        &pm,
+        BoardTool::AddSnippet.as_str(),
+        Some(json!({
+            "task_id": fx.manual_parent_id.as_i64(),
+            "content": "Broadcast every board snippet write.",
+        })),
+    )
+    .await;
+    let ToolInvocation::Result(added_result) = added else {
+        runtime.shutdown().await;
+        return Err(SnippetTestError::Unexpected("unexpected unknown tool"));
+    };
+    let created: SnippetPayload = decode_ok_json(added_result)?;
+    let add_signal = rx
+        .try_recv()
+        .map_err(|_| SnippetTestError::Unexpected("expected board change signal on add_snippet"))?;
+    assert_eq!(add_signal.event, expected);
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+
+    let deleted = call_tool(
+        &ctx,
+        &pm,
+        BoardTool::DeleteSnippet.as_str(),
+        Some(json!({ "snippet_id": created.id })),
+    )
+    .await;
+    let ToolInvocation::Result(deleted_result) = deleted else {
+        runtime.shutdown().await;
+        return Err(SnippetTestError::Unexpected("unexpected unknown tool"));
+    };
+    let removed: SnippetPayload = decode_ok_json(deleted_result)?;
+    assert_eq!(removed.id, created.id);
+    let del_signal = rx.try_recv().map_err(|_| {
+        SnippetTestError::Unexpected("expected board change signal on delete_snippet")
+    })?;
+    assert_eq!(del_signal.event, expected);
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+
+    runtime.shutdown().await;
     Ok(())
 }

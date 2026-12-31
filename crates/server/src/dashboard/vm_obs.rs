@@ -428,6 +428,7 @@ pub struct VmAssembleInputs<'a> {
     pub projects: &'a [Project],
     pub worktrees: &'a [ProjectWorktree],
     pub tabs: &'a [TabMeta],
+    pub owned_vm_ids: &'a HashSet<String>,
     pub vm_conversations: &'a HashMap<String, i64>,
     pub conversation_metadata: &'a HashMap<ConversationId, VmConversationMetadata>,
     pub workspaces_root: &'a Path,
@@ -464,6 +465,7 @@ pub fn assemble_vm_records(
         worktrees: inputs.worktrees,
         project_by_id: &project_by_id,
         tabs: inputs.tabs,
+        owned_vm_ids: inputs.owned_vm_ids,
         vm_conversations: inputs.vm_conversations,
         conversation_metadata: inputs.conversation_metadata,
         workspaces_root: inputs.workspaces_root,
@@ -487,6 +489,7 @@ struct VmAssembleContext<'a> {
     worktrees: &'a [ProjectWorktree],
     project_by_id: &'a HashMap<&'a str, &'a Project>,
     tabs: &'a [TabMeta],
+    owned_vm_ids: &'a HashSet<String>,
     vm_conversations: &'a HashMap<String, i64>,
     conversation_metadata: &'a HashMap<ConversationId, VmConversationMetadata>,
     workspaces_root: &'a Path,
@@ -577,6 +580,13 @@ fn build_vm_record(
 
     let (conversation_id, conversation_meta) =
         resolve_vm_conversation(&record, raw_host.canonical_project_path.as_deref(), ctx);
+    let is_headless = conversation_id.is_some()
+        || crate::vms::is_headless_managed_record(
+            &record,
+            ctx.owned_vm_ids,
+            ctx.workspaces_root,
+            ctx.canonical_workspaces_root,
+        );
 
     let identity = resolve_workspace_identity(
         &record,
@@ -630,6 +640,7 @@ fn build_vm_record(
         parent_conversation_id,
         parent_conversation_kind,
         subagent_id,
+        is_headless,
         uptime_seconds,
         health,
         health_summary,

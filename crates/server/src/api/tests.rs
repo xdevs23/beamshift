@@ -12,9 +12,8 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use beamshift_confined_fs::resolve_or_keep;
-use beamshift_contracts::{
-    HarnessId, InvalidHarnessId, OpenScratchTabRequest, OpenTabRequest, RunningVmSummary,
-};
+use beamshift_contracts::{HarnessId, InvalidHarnessId, OpenScratchTabRequest, OpenTabRequest};
+use beamshift_core::access::AccessStore;
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{ConversationKind, LedgerStore};
 use beamshift_core::manager_session::{ManagerSessionStore, VmId, VmIdError};
@@ -25,7 +24,8 @@ use beamshift_core::worktree::{NewProjectWorktree, WorktreeId, WorktreeStore};
 use beamshift_daemon_protocol::client::{DaemonClient, DaemonClientError};
 use beamshift_daemon_protocol::frame::{FrameReader, FrameWriter};
 use beamshift_daemon_protocol::protocol::{
-    ClientHello, DaemonCapability, DaemonErrorWire, RpcRequest, RpcResponse, VmToolchainWire,
+    ClientHello, DaemonCapability, DaemonErrorWire, RpcRequest, RpcResponse, TabKindWire,
+    TabMetaWire, TabOwnerWire, TabStateWire, VmToolchainWire,
 };
 use beamshift_daemon_protocol::run_dir::RunDirectory;
 use beamshift_harness::HarnessLayerError;
@@ -822,16 +822,22 @@ fn create_local_project_fixture(
     Ok((project_id, root))
 }
 
-fn sample_running_vm(
+fn sample_running_vm_record(
     id: &str,
     project_path: &Path,
     entrypoint: &str,
     uptime_secs: u64,
-) -> RunningVmSummary {
-    RunningVmSummary {
+) -> crate::vms::RunningVmRecord {
+    crate::vms::RunningVmRecord {
         id: id.to_owned(),
-        project_path: Some(project_path.to_string_lossy().into_owned()),
+        pid: Some(4242),
+        launcher: Some(String::from("beamshift-agentic-vm")),
         entrypoint: Some(entrypoint.to_owned()),
+        project_path: Some(project_path.to_string_lossy().into_owned()),
+        vm_dir: None,
+        file_server: None,
+        voidport_namespace: None,
+        voidport_control: None,
         uptime_secs: Some(uptime_secs),
         scratch: None,
     }
@@ -900,25 +906,25 @@ async fn list_vms_excludes_manager_pool_and_workspace_vms() -> Result<(), ApiTes
     fs::create_dir_all(&booting_workspace)?;
 
     let mut running = vec![
-        sample_running_vm(owned_in_mem.as_str(), &project_root, "codex", 12),
-        sample_running_vm(owned_persisted.as_str(), &project_root, "codex", 20),
-        sample_running_vm(owned_evicting.as_str(), &project_root, "codex", 18),
-        sample_running_vm(
+        sample_running_vm_record(owned_in_mem.as_str(), &project_root, "codex", 12),
+        sample_running_vm_record(owned_persisted.as_str(), &project_root, "codex", 20),
+        sample_running_vm_record(owned_evicting.as_str(), &project_root, "codex", 18),
+        sample_running_vm_record(
             "vm-headless-entrypoint",
             &project_root,
             "beamshift-agentd",
             7,
         ),
-        sample_running_vm(
+        sample_running_vm_record(
             "vm-booting-workspace",
             &booting_workspace,
             "beamshift-agentic-vm",
             3,
         ),
-        sample_running_vm("vm-terminal-detached", &project_root, "claude", 45),
+        sample_running_vm_record("vm-terminal-detached", &project_root, "claude", 45),
     ];
 
-    crate::vms::exclude_managed_vms(&mut running, &owned_ids, &workspaces_root);
+    crate::vms::exclude_managed_vm_records(&mut running, &owned_ids, &workspaces_root);
     assert_eq!(running.len(), 1);
     assert_eq!(running[0].id, "vm-terminal-detached");
 
@@ -1097,6 +1103,175 @@ async fn open_tab_attach_rejects_headless_managed_vms_defensively() -> Result<()
     .await?;
     assert_scratch_attach_error(&fixture, &active_vm, StatusCode::NOT_FOUND, "vm_not_found")
         .await?;
+
+    fixture.shutdown_context().await;
+    Ok(())
+}
+
+async fn connect_recording_stop_vm_daemon(
+    data_dir: &Path,
+    shutdown: CancellationToken,
+    tabs: Vec<TabMetaWire>,
+    stopped_vms: Arc<Mutex<Vec<String>>>,
+) -> Result<(DaemonClient, tokio::task::JoinHandle<()>), ApiTestError> {
+    let run_dir = RunDirectory::new(data_dir);
+    let socket_path = run_dir.socket_path();
+    if let Some(parent) = socket_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let listener = UnixListener::bind(&socket_path)?;
+    let server_task = tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                () = shutdown.cancelled() => break,
+                res = listener.accept() => res,
+            };
+            let Ok((mut stream, _)) = accepted else {
+                break;
+            };
+            let (read_half, write_half) = stream.split();
+            let mut reader = FrameReader::new(read_half);
+            let mut writer = FrameWriter::new(write_half);
+            let response = match reader.read::<ClientHello>().await {
+                Ok(Some(ClientHello::Rpc(RpcRequest::Ping))) => Some(RpcResponse::Pong {
+                    protocol_version: Some(beamshift_contracts::PROTOCOL_VERSION),
+                    daemon_pid: std::process::id(),
+                    capabilities: Some(vec![DaemonCapability::Tabs, DaemonCapability::StopVm]),
+                    build_hash: Some(beamshift_server::build_info::DAEMON_BUILD_HASH.to_owned()),
+                }),
+                Ok(Some(ClientHello::Rpc(RpcRequest::ListTabs { .. }))) => {
+                    Some(RpcResponse::Tabs(tabs.clone()))
+                }
+                Ok(Some(ClientHello::Rpc(RpcRequest::StopVm { vm_id, .. }))) => {
+                    stopped_vms.lock().await.push(vm_id);
+                    Some(RpcResponse::Unit)
+                }
+                _ => None,
+            };
+            if let Some(resp) = response
+                && let Err(err) = writer.write(&resp).await
+            {
+                eprintln!("fake daemon rpc write failed: {err}");
+            }
+        }
+    });
+    let client = DaemonClient::connect_or_spawn(
+        data_dir.to_path_buf(),
+        PathBuf::from("/nonexistent/beamshift-daemon"),
+        VmToolchainWire {
+            agentic_vm_flake: None,
+            vm_flake_attr: None,
+            launcher_bin: None,
+            attach_bin: None,
+            manager_bin: None,
+            nix_bin: PathBuf::from("nix"),
+        },
+    )
+    .await?;
+    Ok((client, server_task))
+}
+
+#[tokio::test]
+async fn stop_vm_falls_through_for_live_file_backed_headless_vm_with_deleted_conversation()
+-> Result<(), ApiTestError> {
+    let project_id = ProjectId::new("proj-orphan-stop");
+    let vm_id = VmId::parse("vm-orphan-deleted-conv")?;
+    let stopped_vms = Arc::new(Mutex::new(Vec::new()));
+    let stopped_for_daemon = Arc::clone(&stopped_vms);
+    let tab_for_daemon = TabMetaWire {
+        id: String::from("tab-orphan-owner"),
+        owner: TabOwnerWire::Project {
+            project_id: project_id.as_str().to_owned(),
+        },
+        kind: TabKindWire::Vm,
+        label: String::from("Orphan VM"),
+        entrypoint: None,
+        workdir: None,
+        vm_id: Some(vm_id.as_str().to_owned()),
+        title: None,
+        created_at: 1,
+        state: TabStateWire::Running,
+    };
+
+    let (fixture, defer_signal) = StopVmRouteFixture::new_with_daemon(
+        "beamshift-api-stop-orphan",
+        move |data_dir, shutdown| async move {
+            connect_recording_stop_vm_daemon(
+                &data_dir,
+                shutdown,
+                vec![tab_for_daemon],
+                stopped_for_daemon,
+            )
+            .await
+        },
+    )
+    .await?;
+    drop(defer_signal);
+
+    let (created_project_id, _) = create_local_project_fixture(
+        &fixture,
+        project_id.as_str(),
+        "Orphan Stop Project",
+        "project-root",
+    )?;
+    assert_eq!(created_project_id, project_id);
+
+    let conv = fixture.context.store.create_conversation_for_kind(
+        &project_id,
+        ConversationKind::Coding,
+        None,
+    )?;
+    let vm_ids_dir = fixture.dir.path.join("manager-vm-ids");
+    fs::create_dir_all(&vm_ids_dir)?;
+    let vm_id_file = vm_ids_dir.join(format!("conv-{}.vm-id", conv.id.as_i64()));
+    fs::write(&vm_id_file, format!("{}\n", vm_id.as_str()))?;
+    assert!(fixture.context.store.delete_conversation_by_kind(
+        &project_id,
+        ConversationKind::Coding,
+        conv.id
+    )?);
+    assert_eq!(
+        fixture
+            .context
+            .manager_vms
+            .conversation_for_vm(vm_id.as_str())
+            .await,
+        Some(conv.id)
+    );
+
+    let read_only_role = fixture.context.store.create_role("read-only-no-stop")?;
+    let denied_session =
+        crate::auth_test_support::session_for_role(&fixture.context.store, read_only_role.id)?;
+    let denied = stop_vm(
+        denied_session,
+        State(Arc::clone(&fixture.context)),
+        AxumPath(vm_id.as_str().to_owned()),
+    )
+    .await;
+    assert!(matches!(
+        denied,
+        Err(ref err)
+            if err.status_code() == StatusCode::NOT_FOUND && err.error_code() == "vm_not_found"
+    ));
+    assert!(stopped_vms.lock().await.is_empty());
+
+    let agentd_file = fixture.context.agentd.provision_vm(vm_id.as_str()).await?;
+    assert!(agentd_file.exists());
+
+    let owner = crate::auth_test_support::owner_session(&fixture.context.store)?;
+    let (status, body) = stop_vm(
+        owner,
+        State(Arc::clone(&fixture.context)),
+        AxumPath(vm_id.as_str().to_owned()),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.0.deleted_scratch.is_none());
+    assert_eq!(
+        stopped_vms.lock().await.as_slice(),
+        &[vm_id.as_str().to_owned()]
+    );
+    assert!(!agentd_file.exists());
 
     fixture.shutdown_context().await;
     Ok(())

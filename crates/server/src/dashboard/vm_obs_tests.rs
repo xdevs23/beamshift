@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -118,6 +118,7 @@ async fn pm_vm_in_manager_workspaces_resolves_project_and_manager_role()
     let conv_ids = collect_vm_conversation_ids(&records, &vm_conversations, &workspaces_root);
     let conversation_metadata = store.load_vm_conversation_metadata(&conv_ids)?;
 
+    let owned_vm_ids = HashSet::new();
     let mut cpu_tracker = VmCpuTracker::default();
     let assembled = assemble_vm_records(
         VmAssembleInputs {
@@ -135,6 +136,7 @@ async fn pm_vm_in_manager_workspaces_resolves_project_and_manager_role()
             projects: &[project],
             worktrees: &[],
             tabs: &[],
+            owned_vm_ids: &owned_vm_ids,
             vm_conversations: &vm_conversations,
             conversation_metadata: &conversation_metadata,
             workspaces_root: &workspaces_root,
@@ -158,6 +160,7 @@ async fn pm_vm_in_manager_workspaces_resolves_project_and_manager_role()
         assert_eq!(record.parent_conversation_id, None);
         assert_eq!(record.parent_conversation_kind, None);
         assert_eq!(record.subagent_id, None);
+        assert!(record.is_headless);
     }
 
     let orphan = &assembled[2];
@@ -165,6 +168,7 @@ async fn pm_vm_in_manager_workspaces_resolves_project_and_manager_role()
     assert_eq!(orphan.project_name, None);
     assert_eq!(orphan.conversation_id, None);
     assert_eq!(orphan.conversation_kind, None);
+    assert!(orphan.is_headless);
 
     drop(creds);
     Ok(())
@@ -305,6 +309,7 @@ async fn subagent_vms_resolve_project_branch_and_parent_conversation()
             projects: &[project],
             worktrees: &[worktree],
             tabs: &[],
+            owned_vm_ids: &HashSet::new(),
             vm_conversations: &vm_conversations,
             conversation_metadata: &conversation_metadata,
             workspaces_root: &workspaces_root,
@@ -335,6 +340,81 @@ async fn subagent_vms_resolve_project_branch_and_parent_conversation()
         Some("feat/vm-identity"),
         coding_conv.id.as_i64(),
     );
+
+    drop(creds);
+    Ok(())
+}
+
+#[tokio::test]
+async fn structural_headless_classification_marks_isolation_artifacts_and_owned_vms_without_entrypoint()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDirGuard::new("beamshift-vm-obs-headless")?;
+    let store = Arc::new(SqliteStore::open(&dir.path.join("data"))?);
+    let project_root = dir.path.join("repo-gamma");
+    fs::create_dir_all(&project_root)?;
+    let project_id = ProjectId::new("proj-gamma");
+    let project = store.create_project(&NewProject {
+        id: project_id,
+        name: String::from("Gamma Repo"),
+        root_path: project_root.to_string_lossy().into_owned(),
+        source_kind: ProjectSourceKind::Local,
+        remote_url: None,
+    })?;
+
+    let workspaces_root = dir.path.join("manager-workspaces");
+    fs::create_dir_all(&workspaces_root)?;
+    let isolated_vm_dir = dir.path.join("vm-isolated-dir");
+    let terminal_vm_dir = dir.path.join("vm-terminal-dir");
+    fs::create_dir_all(isolated_vm_dir.join("data"))?;
+    fs::create_dir_all(terminal_vm_dir.join("data"))?;
+    fs::write(isolated_vm_dir.join("data").join("codex-config.toml"), "")?;
+
+    let (creds, mcp_auth) = create_test_mcp_broker(&dir, &store).await?;
+
+    let mut isolated_headless = sample_running_vm("vm-isolated-race", Some(project_root.clone()));
+    isolated_headless.entrypoint = None;
+    isolated_headless.vm_dir = Some(isolated_vm_dir);
+
+    let mut owned_headless = sample_running_vm("vm-owned-race", Some(project_root.clone()));
+    owned_headless.entrypoint = None;
+
+    let mut terminal_shell = sample_running_vm("vm-terminal-shell", Some(project_root.clone()));
+    terminal_shell.entrypoint = None;
+    terminal_shell.vm_dir = Some(terminal_vm_dir);
+
+    let owned_vm_ids = HashSet::from([String::from("vm-owned-race")]);
+    let vm_conversations = HashMap::new();
+    let conversation_metadata = HashMap::new();
+    let mut cpu_tracker = VmCpuTracker::default();
+    let assembled = assemble_vm_records(
+        VmAssembleInputs {
+            records: vec![isolated_headless, owned_headless, terminal_shell],
+            host_data: vec![
+                empty_raw_host(Some(project_root.clone())),
+                empty_raw_host(Some(project_root.clone())),
+                empty_raw_host(Some(project_root)),
+            ],
+            probes: vec![
+                TelemetryProbeOutcome::NotConnected,
+                TelemetryProbeOutcome::NotConnected,
+                TelemetryProbeOutcome::NotConnected,
+            ],
+            projects: &[project],
+            worktrees: &[],
+            tabs: &[],
+            owned_vm_ids: &owned_vm_ids,
+            vm_conversations: &vm_conversations,
+            conversation_metadata: &conversation_metadata,
+            workspaces_root: &workspaces_root,
+            mcp_auth: &mcp_auth,
+        },
+        &mut cpu_tracker,
+    );
+
+    assert_eq!(assembled.len(), 3);
+    assert!(assembled[0].is_headless);
+    assert!(assembled[1].is_headless);
+    assert!(!assembled[2].is_headless);
 
     drop(creds);
     Ok(())

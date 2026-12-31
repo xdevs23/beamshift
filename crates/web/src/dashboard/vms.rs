@@ -303,7 +303,9 @@ pub(super) fn resolve_jump_action(
         }
         return None;
     }
-    if beamshift_contracts::is_headless_vm_entrypoint(record.entrypoint.as_deref()) {
+    if record.is_headless
+        || beamshift_contracts::is_headless_vm_entrypoint(record.entrypoint.as_deref())
+    {
         return None;
     }
     record.project_id.as_ref().map(|project_id| {
@@ -1146,6 +1148,7 @@ mod tests {
             parent_conversation_id: None,
             parent_conversation_kind: None,
             subagent_id: None,
+            is_headless: false,
             entrypoint: None,
             launcher_version: None,
             pid: Some(42),
@@ -1417,5 +1420,9 @@ mod tests {
         let mut headless_entrypoint_vm = sample_vm(Some("alpha"), None);
         headless_entrypoint_vm.entrypoint = Some(String::from("beamshift-agentd"));
         assert_eq!(resolve_jump_action(&headless_entrypoint_vm), None);
+
+        let mut headless_structural_vm = sample_vm(Some("alpha"), None);
+        headless_structural_vm.is_headless = true;
+        assert_eq!(resolve_jump_action(&headless_structural_vm), None);
     }
 }

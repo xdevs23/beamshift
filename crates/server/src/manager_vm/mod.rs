@@ -2,12 +2,14 @@
 
 mod booting_adoption;
 mod catalog_discovery;
+mod eviction;
 mod hostdo_deny;
 mod nix_progress;
 mod pressure;
 mod retiring;
 mod session_copy;
 mod vm_id_file;
+mod vm_ops;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::error::Error;
@@ -23,14 +25,13 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use beamshift_actor::lock_unpoison;
-use beamshift_agent_protocol::{AGENTD_MAX_RECONNECT_DELAY, SessionKey};
+use beamshift_agent_protocol::AGENTD_MAX_RECONNECT_DELAY;
 use beamshift_confined_fs::{ConfinedDir, ConfinedPathError, ConfinedRoot, resolve_existing_path};
 use beamshift_contracts::{
     HarnessId, ManagerNixProgressDto, ManagerOwningVmDto, ManagerOwningVmState, ManagerRunStage,
     ManagerRunStatusDto,
 };
 use beamshift_core::access::{AccessLinkId, AccessStore, McpSubjectKind, RoleId};
-use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::imported_terminal_session::ImportedTerminalSessionStore;
 use beamshift_core::ledger::{ConversationId, ConversationKind, LedgerStore};
 use beamshift_core::manager_session::{ManagerSessionStore, VmId};
@@ -44,8 +45,7 @@ use beamshift_harness::{
     resolve_confined_dir,
 };
 use beamshift_isolated_vm::{
-    LiveVmEntry, VmStopOutcome, VmToolchain, find_running_vms_for_workdir, scan_live_vm_entries,
-    stop_vm_async, try_is_vm_running,
+    LiveVmEntry, VmToolchain, find_running_vms_for_workdir, scan_live_vm_entries, try_is_vm_running,
 };
 use beamshift_store::{SqliteStore, StoreError};
 use tokio::io::AsyncReadExt;
@@ -79,6 +79,7 @@ use booting_adoption::{
     scan_detached_booting_records, write_detached_booting_record,
 };
 use catalog_discovery::InFlightCatalogDiscovery;
+use eviction::EvictionContext;
 use hostdo_deny::HOSTDO_DENY_SOCKET_NAME;
 use nix_progress::NixProgressTracker;
 use pressure::{
@@ -612,6 +613,29 @@ impl ValidatedLaunchMode {
     }
 }
 
+struct WarmVmAcquireRequest<'a> {
+    conv_id: ConversationId,
+    workspace_dir: &'a Path,
+    session_dir: &'a Path,
+    launch_mode: &'a ValidatedLaunchMode,
+    scratch_dir_recreated: bool,
+    cancel: &'a CancellationToken,
+}
+
+impl WarmVmAcquireRequest<'_> {
+    fn build_lease(&self, peer_id: Uuid, vm_id: Option<VmId>) -> ManagerVmLease {
+        ManagerVmLease {
+            peer_id,
+            vm_id,
+            workspace_dir: self.workspace_dir.to_path_buf(),
+            session_dir: self.session_dir.to_path_buf(),
+            mounted_git_dir: self.launch_mode.mounted_git_dir(),
+            mounted_project_dir: self.launch_mode.mounted_project_dir(),
+            scratch_dir_recreated: self.scratch_dir_recreated,
+        }
+    }
+}
+
 struct ColdBootRequest<'a> {
     conv_id: ConversationId,
     project_id: Option<&'a ProjectId>,
@@ -736,9 +760,9 @@ pub struct ManagerVmPool {
     agentd: Arc<AgentdBroker>,
     mcp_auth: Arc<McpTokenBroker>,
     deny_socket_path: PathBuf,
-    vms: AsyncMutex<HashMap<ConversationId, ManagedVmEntry>>,
-    retiring_vms: RetiringVmRegistry,
-    conv_locks: StdMutex<HashMap<ConversationId, Arc<AsyncMutex<()>>>>,
+    vms: Arc<AsyncMutex<HashMap<ConversationId, ManagedVmEntry>>>,
+    retiring_vms: Arc<RetiringVmRegistry>,
+    conv_locks: Arc<StdMutex<HashMap<ConversationId, Arc<AsyncMutex<()>>>>>,
     pressure_monitor: StdMutex<MemoryPressureMonitor>,
     memory_samples: watch::Receiver<Option<HostMemorySample>>,
     in_flight_discovery: StdMutex<HashMap<Vec<HarnessId>, InFlightCatalogDiscovery>>,
@@ -778,9 +802,9 @@ impl ManagerVmPool {
             agentd: config.agentd,
             mcp_auth: config.mcp_auth,
             deny_socket_path,
-            vms: AsyncMutex::new(HashMap::new()),
-            retiring_vms: RetiringVmRegistry::default(),
-            conv_locks: StdMutex::new(HashMap::new()),
+            vms: Arc::new(AsyncMutex::new(HashMap::new())),
+            retiring_vms: Arc::new(RetiringVmRegistry::default()),
+            conv_locks: Arc::new(StdMutex::new(HashMap::new())),
             pressure_monitor: StdMutex::new(MemoryPressureMonitor::default()),
             memory_samples: config.memory_samples,
             in_flight_discovery: StdMutex::new(HashMap::new()),
@@ -902,26 +926,7 @@ impl ManagerVmPool {
     }
 
     async fn read_conversation_vm_id_file(&self, conv_id: ConversationId) -> Option<VmId> {
-        let path = self.vm_id_file(conv_id);
-        match task::spawn_blocking(move || read_host_vm_id_file(&path)).await {
-            Ok(Ok(vm_id)) => vm_id,
-            Ok(Err(err)) => {
-                warn!(
-                    conversation_id = conv_id.as_i64(),
-                    error = &err as &dyn Error,
-                    "ignoring unreadable or invalid host VM id file"
-                );
-                None
-            }
-            Err(err) => {
-                warn!(
-                    conversation_id = conv_id.as_i64(),
-                    %err,
-                    "host VM id file read task ended abnormally"
-                );
-                None
-            }
-        }
+        vm_ops::read_conversation_vm_id_file(&self.data_dir, conv_id).await
     }
 
     pub async fn remove_conversation_dirs(
@@ -1034,27 +1039,33 @@ impl ManagerVmPool {
             let guard = tokio::select! {
                 () = cancel.cancelled() => return Err(ManagerVmLeaseError::Cancelled),
                 () = self.shutdown.cancelled() => return Err(ManagerVmLeaseError::Cancelled),
-                guard = conv_lock.lock() => guard,
+                guard = Arc::clone(&conv_lock).lock_owned() => guard,
             };
             match self
                 .try_acquire_warm_vm_locked(
-                    conv_id,
-                    &workspace_dir,
-                    &session_dir,
-                    &validated_mode,
-                    scratch_dir_recreated,
-                    cancel,
+                    WarmVmAcquireRequest {
+                        conv_id,
+                        workspace_dir: &workspace_dir,
+                        session_dir: &session_dir,
+                        launch_mode: &validated_mode,
+                        scratch_dir_recreated,
+                        cancel,
+                    },
+                    guard,
                 )
                 .await
             {
-                Ok(WarmVmAcquireOutcome::Ready(lease)) => {
+                Ok((WarmVmAcquireOutcome::Ready(lease), guard)) => {
                     drop(guard);
                     return Ok(lease);
                 }
-                Ok(WarmVmAcquireOutcome::ColdBoot {
-                    dead_adopted: false,
-                }) => break guard,
-                Ok(WarmVmAcquireOutcome::ColdBoot { dead_adopted: true }) => {
+                Ok((
+                    WarmVmAcquireOutcome::ColdBoot {
+                        dead_adopted: false,
+                    },
+                    guard,
+                )) => break guard,
+                Ok((WarmVmAcquireOutcome::ColdBoot { dead_adopted: true }, guard)) => {
                     drop(guard);
                     self.notify_dead_adopted_vm(conv_id).await;
                     if cancel.is_cancelled() || self.shutdown.is_cancelled() {
@@ -1064,7 +1075,6 @@ impl ManagerVmPool {
                     }
                 }
                 Err(err) => {
-                    drop(guard);
                     drop(conv_lock);
                     self.prune_conversation_lock(conv_id);
                     return Err(err);
@@ -1073,6 +1083,8 @@ impl ManagerVmPool {
         };
         if cancel.is_cancelled() || self.shutdown.is_cancelled() {
             drop(conv_guard);
+            drop(conv_lock);
+            self.prune_conversation_lock(conv_id);
             return Err(ManagerVmLeaseError::Cancelled);
         }
 
@@ -1080,22 +1092,26 @@ impl ManagerVmPool {
             .await;
         if cancel.is_cancelled() || self.shutdown.is_cancelled() {
             drop(conv_guard);
+            drop(conv_lock);
+            self.prune_conversation_lock(conv_id);
             return Err(ManagerVmLeaseError::Cancelled);
         }
 
         let outcome = self
-            .cold_boot_vm_locked(ColdBootRequest {
-                conv_id,
-                project_id,
-                launch_mode: validated_mode,
-                scratch_dir_recreated,
-                workspace_dir,
-                session_dir,
-                cancel,
-                status_sink,
-            })
+            .cold_boot_vm_locked(
+                ColdBootRequest {
+                    conv_id,
+                    project_id,
+                    launch_mode: validated_mode,
+                    scratch_dir_recreated,
+                    workspace_dir,
+                    session_dir,
+                    cancel,
+                    status_sink,
+                },
+                conv_guard,
+            )
             .await;
-        drop(conv_guard);
         if outcome.is_err() {
             drop(conv_lock);
             self.prune_conversation_lock(conv_id);
@@ -1211,7 +1227,8 @@ impl ManagerVmPool {
         &self,
         request: &ColdBootRequest<'_>,
         vm_id_file: &Path,
-    ) -> Result<SpawnedVmLauncher, ManagerVmLeaseError> {
+        conv_guard: OwnedMutexGuard<()>,
+    ) -> Result<(SpawnedVmLauncher, OwnedMutexGuard<()>), ManagerVmLeaseError> {
         let uses_host_vm_id_file = request.launch_mode.uses_host_vm_id_file();
         let (mcp_host_file, agentd_host_file) = match self
             .prepare_cold_boot(
@@ -1226,17 +1243,22 @@ impl ManagerVmPool {
             Ok(files) => files,
             Err(err @ ManagerVmLeaseError::LiveVmStillRunning { .. }) => {
                 self.release_booting_reservation(request.conv_id).await;
+                drop(conv_guard);
                 return Err(err);
             }
             Err(err) => {
-                self.evict_failed_cold_boot(request.conv_id, "preparation")
+                self.evict_failed_cold_boot(request.conv_id, "preparation", conv_guard)
                     .await;
                 return Err(err);
             }
         };
         if self.shutdown.is_cancelled() {
-            self.evict_failed_cold_boot(request.conv_id, "shutdown before launcher spawn")
-                .await;
+            self.evict_failed_cold_boot(
+                request.conv_id,
+                "shutdown before launcher spawn",
+                conv_guard,
+            )
+            .await;
             return Err(ManagerVmLeaseError::Cancelled);
         }
         let launcher_env = VmLauncherEnv {
@@ -1248,9 +1270,9 @@ impl ManagerVmPool {
             agentd_host_file: &agentd_host_file,
         };
         match self.spawn_vm_launcher_inner(launcher_env, request.status_sink.is_some()) {
-            Ok(launched) => Ok(launched),
+            Ok(launched) => Ok((launched, conv_guard)),
             Err(err) => {
-                self.evict_failed_cold_boot(request.conv_id, "launcher spawn")
+                self.evict_failed_cold_boot(request.conv_id, "launcher spawn", conv_guard)
                     .await;
                 Err(err)
             }
@@ -1260,14 +1282,15 @@ impl ManagerVmPool {
     async fn cold_boot_vm_locked(
         &self,
         request: ColdBootRequest<'_>,
+        conv_guard: OwnedMutexGuard<()>,
     ) -> Result<ManagerVmLease, ManagerVmLeaseError> {
         self.reserve_booting_entry(request.conv_id, request.launch_mode.clone())
             .await;
         emit_boot_status(request.status_sink.as_ref(), preparing_status());
 
         let vm_id_file = self.vm_id_file(request.conv_id);
-        let spawned = self
-            .prepare_and_spawn_cold_boot(&request, &vm_id_file)
+        let (spawned, conv_guard) = self
+            .prepare_and_spawn_cold_boot(&request, &vm_id_file, conv_guard)
             .await?;
         let ColdBootRequest {
             conv_id,
@@ -1307,6 +1330,7 @@ impl ManagerVmPool {
                     &workspace_dir,
                     child,
                     stderr_drain,
+                    conv_guard,
                 )
                 .await;
                 return Err(err);
@@ -1325,7 +1349,9 @@ impl ManagerVmPool {
             child,
             stderr_drain,
         };
-        Ok(self.finalize_cold_boot(completed).await)
+        let lease = self.finalize_cold_boot(completed).await;
+        drop(conv_guard);
+        Ok(lease)
     }
 
     async fn finalize_cold_boot(&self, boot: CompletedColdBoot) -> ManagerVmLease {
@@ -1370,6 +1396,7 @@ impl ManagerVmPool {
         workspace_dir: &Path,
         child: Option<Child>,
         stderr_drain: Option<StderrDrainHandle>,
+        conv_guard: OwnedMutexGuard<()>,
     ) {
         if self.shutdown.is_cancelled() {
             abort_stderr_drain(Some(conv_id), stderr_drain).await;
@@ -1380,10 +1407,12 @@ impl ManagerVmPool {
                 .await;
             self.persist_detached_booting_vm(conv_id, discovered_vm_id.as_ref())
                 .await;
+            drop(conv_guard);
             return;
         }
         self.store_boot_handles(conv_id, child, stderr_drain).await;
-        self.evict_failed_cold_boot(conv_id, "boot wait").await;
+        self.evict_failed_cold_boot(conv_id, "boot wait", conv_guard)
+            .await;
     }
 
     async fn resolve_booted_vm_id(
@@ -1573,21 +1602,7 @@ impl ManagerVmPool {
                     .into_iter()
                     .filter_map(|entry| entry.vm_id.map(VmId::into_inner)),
             );
-            let confirmed_gone = if lingering_vm_ids.is_empty() {
-                Vec::new()
-            } else {
-                match scan_live_vm_entries() {
-                    Ok(scan) if !scan.had_unreadable_entries => {
-                        let live_set: HashSet<String> =
-                            scan.entries.into_iter().map(|entry| entry.id).collect();
-                        lingering_vm_ids
-                            .into_iter()
-                            .filter(|vm_id| !live_set.contains(vm_id))
-                            .collect()
-                    }
-                    Ok(_) | Err(_) => Vec::new(),
-                }
-            };
+            let confirmed_gone = find_confirmed_gone_lingering_vm_ids(lingering_vm_ids);
             (
                 extra_vm_ids,
                 confirmed_gone,
@@ -1633,11 +1648,11 @@ impl ManagerVmPool {
     pub async fn vm_conversation_map(&self) -> HashMap<String, i64> {
         let (mut map, manager_mode_convs) = {
             let guard = self.vms.lock().await;
-            let mut map = HashMap::new();
+            let mut map: HashMap<String, i64> = HashMap::new();
             let mut manager_mode_convs = HashSet::new();
             for (&conv_id, entry) in guard.iter() {
                 if let Some(vm_id) = entry.vm_id.as_ref() {
-                    map.extend([(vm_id.as_str().to_owned(), conv_id.as_i64())]);
+                    insert_min_mapping(&mut map, vm_id.as_str().to_owned(), conv_id.as_i64());
                 }
                 if matches!(entry.launch_mode, Some(ValidatedLaunchMode::Manager { .. })) {
                     manager_mode_convs.extend([conv_id]);
@@ -1645,49 +1660,52 @@ impl ManagerVmPool {
             }
             (map, manager_mode_convs)
         };
-        for (vm_id, conv_id) in self.retiring_vms.conversation_mappings() {
-            if !map.contains_key(&vm_id) {
-                map.extend([(vm_id, conv_id.as_i64())]);
-            }
-        }
+        insert_tier_mappings(
+            &mut map,
+            self.retiring_vms
+                .conversation_mappings()
+                .into_iter()
+                .map(|(vm_id, conv_id)| (vm_id, conv_id.as_i64())),
+        );
         let store = Arc::clone(&self.store);
         let data_dir = self.data_dir.clone();
         let vm_ids_root = self.vm_ids_root();
         match task::spawn_blocking(move || {
-            let mut file_pairs: Vec<(String, i64)> = read_host_vm_id_files_readonly(&vm_ids_root)
+            let host_file_pairs: Vec<(String, i64)> = read_host_vm_id_files_readonly(&vm_ids_root)
                 .into_iter()
                 .filter(|(conv_id, _)| !manager_mode_convs.contains(conv_id))
                 .map(|(conv_id, vm_id)| (vm_id.into_inner(), conv_id.as_i64()))
                 .collect();
-            file_pairs.extend(
+            let booting_pairs: Vec<(String, i64)> =
                 read_detached_booting_records_readonly(&data_dir)
                     .into_iter()
                     .filter_map(|entry| {
                         entry
                             .vm_id
                             .map(|vm_id| (vm_id.into_inner(), entry.conv_id.as_i64()))
-                    }),
-            );
-            (file_pairs, store.list_active_manager_sessions())
+                    })
+                    .collect();
+            (
+                host_file_pairs,
+                booting_pairs,
+                store.list_active_manager_sessions(),
+            )
         })
         .await
         {
-            Ok((file_pairs, sessions_result)) => {
-                for (vm_id, conv_id) in file_pairs {
-                    if !map.contains_key(&vm_id) {
-                        map.extend([(vm_id, conv_id)]);
-                    }
-                }
+            Ok((host_file_pairs, booting_pairs, sessions_result)) => {
+                insert_tier_mappings(&mut map, host_file_pairs);
+                insert_tier_mappings(&mut map, booting_pairs);
                 match sessions_result {
                     Ok(sessions) => {
-                        for session in sessions {
-                            if let Some(vm_id) = session.vm_id {
-                                let key = vm_id.into_inner();
-                                if !map.contains_key(&key) {
-                                    map.extend([(key, session.conversation_id.as_i64())]);
-                                }
-                            }
-                        }
+                        insert_tier_mappings(
+                            &mut map,
+                            sessions.into_iter().filter_map(|session| {
+                                session.vm_id.map(|vm_id| {
+                                    (vm_id.into_inner(), session.conversation_id.as_i64())
+                                })
+                            }),
+                        );
                     }
                     Err(err) => {
                         warn!(
@@ -1733,17 +1751,26 @@ impl ManagerVmPool {
         let vm_ids_root = self.vm_ids_root();
         let target_vm_id = vm_id.to_owned();
         match task::spawn_blocking(move || {
-            for (conv_id, file_vm_id) in read_host_vm_id_files_readonly(&vm_ids_root) {
-                if !manager_mode_convs.contains(&conv_id)
-                    && file_vm_id.as_str() == target_vm_id.as_str()
-                {
-                    return Ok(Some(conv_id));
-                }
+            if let Some(conv_id) = read_host_vm_id_files_readonly(&vm_ids_root)
+                .into_iter()
+                .filter(|(conv_id, file_vm_id)| {
+                    !manager_mode_convs.contains(conv_id)
+                        && file_vm_id.as_str() == target_vm_id.as_str()
+                })
+                .map(|(conv_id, _)| conv_id)
+                .min_by_key(|conv_id| conv_id.as_i64())
+            {
+                return Ok(Some(conv_id));
             }
-            for entry in read_detached_booting_records_readonly(&data_dir) {
-                if entry.vm_id.as_ref().map(VmId::as_str) == Some(target_vm_id.as_str()) {
-                    return Ok(Some(entry.conv_id));
-                }
+            if let Some(conv_id) = read_detached_booting_records_readonly(&data_dir)
+                .into_iter()
+                .filter(|entry| {
+                    entry.vm_id.as_ref().map(VmId::as_str) == Some(target_vm_id.as_str())
+                })
+                .map(|entry| entry.conv_id)
+                .min_by_key(|conv_id| conv_id.as_i64())
+            {
+                return Ok(Some(conv_id));
             }
             let sessions = store.list_active_manager_sessions()?;
             Ok::<_, StoreError>(
@@ -2080,7 +2107,7 @@ impl ManagerVmPool {
                 return;
             }
             let conv_lock = self.conversation_lock(conv_id);
-            let Ok(conv_guard) = conv_lock.try_lock() else {
+            let Ok(conv_guard) = conv_lock.try_lock_owned() else {
                 continue;
             };
             let adopted_state = {
@@ -2096,7 +2123,6 @@ impl ManagerVmPool {
             };
             let Some((vm_id, adopted_at)) = adopted_state else {
                 drop(conv_guard);
-                drop(conv_lock);
                 continue;
             };
             let timed_out = adopted_at.is_some_and(|at| at.elapsed() >= ADOPTED_RECONNECT_TIMEOUT);
@@ -2117,16 +2143,19 @@ impl ManagerVmPool {
                     timed_out,
                     "adopted manager VM became unresponsive or exited before agentd reconnected; evicting and recovering"
                 );
-                if !self.evict_conversation_locked(conv_id).await {
+                let (stopped, returned_guard) =
+                    self.evict_conversation_detached(conv_id, conv_guard).await;
+                drop(returned_guard);
+                if !stopped {
                     warn!(
                         conversation_id = conv_id.as_i64(),
                         "dead adopted manager VM did not confirm clean eviction"
                     );
                 }
                 dead_conv_ids.push(conv_id);
+            } else {
+                drop(conv_guard);
             }
-            drop(conv_guard);
-            drop(conv_lock);
             if is_dead {
                 self.prune_conversation_lock(conv_id);
             }
@@ -2942,10 +2971,9 @@ impl ManagerVmPool {
 
     pub async fn evict_conversation(&self, conv_id: ConversationId) -> bool {
         let conv_lock = self.conversation_lock(conv_id);
-        let conv_guard = conv_lock.lock().await;
-        let stopped = self.evict_conversation_locked(conv_id).await;
-        drop(conv_guard);
-        drop(conv_lock);
+        let conv_guard = conv_lock.lock_owned().await;
+        let (stopped, returned_guard) = self.evict_conversation_detached(conv_id, conv_guard).await;
+        drop(returned_guard);
         self.prune_conversation_lock(conv_id);
         stopped
     }
@@ -2956,27 +2984,34 @@ impl ManagerVmPool {
         expected_vm_id: &str,
     ) -> EvictMatchingVmOutcome {
         let conv_lock = self.conversation_lock(conv_id);
-        let conv_guard = conv_lock.lock().await;
+        let conv_guard = conv_lock.lock_owned().await;
         let outcome = match self.vm_ownership(conv_id, expected_vm_id).await {
             VmOwnership::Owned => {
-                if self.evict_conversation_locked(conv_id).await {
+                let (stopped, returned_guard) =
+                    self.evict_conversation_detached(conv_id, conv_guard).await;
+                drop(returned_guard);
+                if stopped {
                     EvictMatchingVmOutcome::Stopped
                 } else {
                     EvictMatchingVmOutcome::Failed
                 }
             }
-            VmOwnership::DifferentVm => EvictMatchingVmOutcome::VmChanged,
-            VmOwnership::Absent => EvictMatchingVmOutcome::AlreadyAbsent,
+            VmOwnership::DifferentVm => {
+                drop(conv_guard);
+                EvictMatchingVmOutcome::VmChanged
+            }
+            VmOwnership::Absent => {
+                drop(conv_guard);
+                EvictMatchingVmOutcome::AlreadyAbsent
+            }
         };
-        drop(conv_guard);
-        drop(conv_lock);
         self.prune_conversation_lock(conv_id);
         outcome
     }
 
     pub async fn evict_if_idle(&self, conv_id: ConversationId) -> bool {
         let conv_lock = self.conversation_lock(conv_id);
-        let Ok(conv_guard) = conv_lock.try_lock() else {
+        let Ok(conv_guard) = conv_lock.try_lock_owned() else {
             return false;
         };
         let is_idle = {
@@ -2987,12 +3022,10 @@ impl ManagerVmPool {
         };
         if !is_idle {
             drop(conv_guard);
-            drop(conv_lock);
             return false;
         }
-        let stopped = self.evict_conversation_locked(conv_id).await;
-        drop(conv_guard);
-        drop(conv_lock);
+        let (stopped, returned_guard) = self.evict_conversation_detached(conv_id, conv_guard).await;
+        drop(returned_guard);
         self.prune_conversation_lock(conv_id);
         stopped
     }
@@ -3244,50 +3277,32 @@ impl ManagerVmPool {
     }
 
     fn prune_conversation_lock(&self, conv_id: ConversationId) {
-        let mut locks = lock_unpoison(&self.conv_locks);
-        if locks
-            .get(&conv_id)
-            .is_some_and(|lock| Arc::strong_count(lock) == 1)
-            && locks.remove(&conv_id).is_none()
-        {
-            debug!(
-                conversation_id = conv_id.as_i64(),
-                "manager conversation lock already pruned"
-            );
-        }
+        vm_ops::prune_conversation_lock(&self.conv_locks, conv_id);
     }
 
     async fn try_acquire_warm_vm_locked(
         &self,
-        conv_id: ConversationId,
-        workspace_dir: &Path,
-        session_dir: &Path,
-        launch_mode: &ValidatedLaunchMode,
-        scratch_dir_recreated: bool,
-        cancel: &CancellationToken,
-    ) -> Result<WarmVmAcquireOutcome, ManagerVmLeaseError> {
+        req: WarmVmAcquireRequest<'_>,
+        conv_guard: OwnedMutexGuard<()>,
+    ) -> Result<(WarmVmAcquireOutcome, OwnedMutexGuard<()>), ManagerVmLeaseError> {
+        let conv_id = req.conv_id;
         let mut needs_cleanup = false;
         let mut adopted_wait: Option<(Option<VmId>, Instant)> = None;
         {
             let mut guard = self.vms.lock().await;
             if let Some(entry) = guard.get_mut(&conv_id) {
                 let mode_compatible = entry.phase == ManagedVmPhase::Active
-                    && entry.launch_mode.as_ref() == Some(launch_mode);
+                    && entry.launch_mode.as_ref() == Some(req.launch_mode);
                 if mode_compatible
                     && let Some(peer_id) = self.agentd.connected_peer_for_conversation(conv_id)
                 {
                     entry.adopted_at = None;
                     entry.busy = true;
                     entry.last_active_at = Instant::now();
-                    return Ok(WarmVmAcquireOutcome::Ready(ManagerVmLease {
-                        peer_id,
-                        vm_id: entry.vm_id.clone(),
-                        workspace_dir: workspace_dir.to_path_buf(),
-                        session_dir: session_dir.to_path_buf(),
-                        mounted_git_dir: launch_mode.mounted_git_dir(),
-                        mounted_project_dir: launch_mode.mounted_project_dir(),
-                        scratch_dir_recreated,
-                    }));
+                    return Ok((
+                        WarmVmAcquireOutcome::Ready(req.build_lease(peer_id, entry.vm_id.clone())),
+                        conv_guard,
+                    ));
                 }
                 if mode_compatible && entry.adopted {
                     let adopted_at = entry.adopted_at.unwrap_or(entry.last_active_at);
@@ -3316,8 +3331,8 @@ impl ManagerVmPool {
                     conv_id,
                     adopted_vm_id.as_ref(),
                     adopted_at,
-                    workspace_dir,
-                    cancel,
+                    req.workspace_dir,
+                    req.cancel,
                 )
                 .await?
             {
@@ -3330,27 +3345,32 @@ impl ManagerVmPool {
                 } else {
                     adopted_vm_id
                 };
-                return Ok(WarmVmAcquireOutcome::Ready(ManagerVmLease {
-                    peer_id,
-                    vm_id,
-                    workspace_dir: workspace_dir.to_path_buf(),
-                    session_dir: session_dir.to_path_buf(),
-                    mounted_git_dir: launch_mode.mounted_git_dir(),
-                    mounted_project_dir: launch_mode.mounted_project_dir(),
-                    scratch_dir_recreated,
-                }));
+                return Ok((
+                    WarmVmAcquireOutcome::Ready(req.build_lease(peer_id, vm_id)),
+                    conv_guard,
+                ));
             }
             dead_adopted = true;
             needs_cleanup = true;
         }
-        if needs_cleanup && !self.evict_conversation_locked(conv_id).await {
-            warn!(
-                conversation_id = conv_id.as_i64(),
-                "stale manager VM did not confirm stop before cold boot"
-            );
-            return Err(ManagerVmLeaseError::PreviousVmNotStopped { conv_id });
-        }
-        Ok(WarmVmAcquireOutcome::ColdBoot { dead_adopted })
+        let conv_guard = if needs_cleanup {
+            let (stopped, returned_guard) =
+                self.evict_conversation_detached(conv_id, conv_guard).await;
+            match (stopped, returned_guard) {
+                (true, Some(guard)) => guard,
+                (_, guard) => {
+                    drop(guard);
+                    warn!(
+                        conversation_id = conv_id.as_i64(),
+                        "stale manager VM did not confirm stop before cold boot"
+                    );
+                    return Err(ManagerVmLeaseError::PreviousVmNotStopped { conv_id });
+                }
+            }
+        } else {
+            conv_guard
+        };
+        Ok((WarmVmAcquireOutcome::ColdBoot { dead_adopted }, conv_guard))
     }
 
     async fn wait_for_adopted_peer(
@@ -3795,39 +3815,15 @@ impl ManagerVmPool {
         &self,
         conv_id: ConversationId,
     ) -> Option<beamshift_core::change::ChangeScope> {
-        let store = Arc::clone(&self.store);
-        match task::spawn_blocking(move || store.conversation_change_scope(conv_id)).await {
-            Ok(Ok(scope)) => scope,
-            Ok(Err(err)) => {
-                warn!(
-                    conversation_id = conv_id.as_i64(),
-                    %err,
-                    "failed to look up conversation change scope"
-                );
-                None
-            }
-            Err(err) => {
-                warn!(
-                    conversation_id = conv_id.as_i64(),
-                    %err,
-                    "conversation change scope lookup task failed"
-                );
-                None
-            }
-        }
+        vm_ops::conversation_change_scope(&self.store, conv_id).await
     }
 
     async fn push_conversation_ledger_change(&self, conv_id: ConversationId) {
-        if let Some(scope) = self.conversation_change_scope(conv_id).await {
-            if let beamshift_core::change::ChangeScope::Project(project_id) = &scope {
-                self.bus.push(ChangeSignal::for_project(
-                    ChangeTopic::Board,
-                    project_id.clone(),
-                ));
-            }
-            self.bus
-                .push(ChangeSignal::scoped(ChangeTopic::Ledger, scope));
-        }
+        vm_ops::push_conversation_ledger_change(&self.store, &self.bus, conv_id).await;
+    }
+
+    async fn persisted_vm_id(&self, conv_id: ConversationId) -> Option<VmId> {
+        vm_ops::persisted_vm_id(&self.store, conv_id).await
     }
 
     async fn resolve_conversation_launch_policy(&self, conv_id: ConversationId) -> McpAccessPolicy {
@@ -4029,8 +4025,40 @@ impl ManagerVmPool {
         Ok(SpawnedVmLauncher { child, uses_nix })
     }
 
-    async fn evict_failed_cold_boot(&self, conv_id: ConversationId, stage: &'static str) {
-        if !self.evict_conversation_locked(conv_id).await {
+    fn eviction_context(&self) -> EvictionContext {
+        EvictionContext {
+            data_dir: self.data_dir.clone(),
+            toolchain: self.toolchain.clone(),
+            store: Arc::clone(&self.store),
+            bus: Arc::clone(&self.bus),
+            agentd: Arc::clone(&self.agentd),
+            mcp_auth: Arc::clone(&self.mcp_auth),
+            vms: Arc::clone(&self.vms),
+            retiring_vms: Arc::clone(&self.retiring_vms),
+            conv_locks: Arc::clone(&self.conv_locks),
+            shutdown: self.shutdown.clone(),
+        }
+    }
+
+    async fn evict_conversation_detached(
+        &self,
+        conv_id: ConversationId,
+        conv_guard: OwnedMutexGuard<()>,
+    ) -> (bool, Option<OwnedMutexGuard<()>>) {
+        self.eviction_context()
+            .run_detached(conv_id, conv_guard)
+            .await
+    }
+
+    async fn evict_failed_cold_boot(
+        &self,
+        conv_id: ConversationId,
+        stage: &'static str,
+        conv_guard: OwnedMutexGuard<()>,
+    ) {
+        let (stopped, returned_guard) = self.evict_conversation_detached(conv_id, conv_guard).await;
+        drop(returned_guard);
+        if !stopped {
             warn!(
                 conversation_id = conv_id.as_i64(),
                 stage, "manager VM did not confirm stop during failed cold boot cleanup"
@@ -4042,10 +4070,9 @@ impl ManagerVmPool {
         let retiring = self
             .retiring_vms
             .begin(conv_id, std::slice::from_ref(vm_id));
-        let stopped = self.stop_known_live_vm(conv_id, vm_id).await;
+        let stopped = vm_ops::stop_known_live_vm(&self.toolchain, conv_id, vm_id).await;
         let still_running = if stopped {
-            self.collect_still_running_vm_ids(std::slice::from_ref(vm_id))
-                .await
+            vm_ops::collect_still_running_vm_ids(std::slice::from_ref(vm_id)).await
         } else {
             HashSet::from([vm_id.as_str().to_owned()])
         };
@@ -4053,339 +4080,8 @@ impl ManagerVmPool {
         stopped
     }
 
-    async fn mark_entry_evicting(
-        &self,
-        conv_id: ConversationId,
-    ) -> (Option<VmId>, Option<Child>, Option<StderrDrainHandle>) {
-        let mut guard = self.vms.lock().await;
-        if let Some(entry) = guard.get_mut(&conv_id) {
-            entry.phase = ManagedVmPhase::Evicting;
-            entry.busy = false;
-            entry.adopted = false;
-            entry.startup_adopted = false;
-            entry.adopted_at = None;
-            (
-                entry.vm_id.clone(),
-                entry.child.take(),
-                entry.stderr_drain.take(),
-            )
-        } else {
-            (None, None, None)
-        }
-    }
-
-    async fn record_evicting_vm_id(&self, conv_id: ConversationId, primary_vm_id: &VmId) {
-        let mut guard = self.vms.lock().await;
-        let now = Instant::now();
-        match guard.get_mut(&conv_id) {
-            Some(entry) => {
-                if entry.vm_id.is_none() {
-                    entry.vm_id = Some(primary_vm_id.clone());
-                }
-            }
-            None => {
-                if guard
-                    .insert(
-                        conv_id,
-                        ManagedVmEntry {
-                            vm_id: Some(primary_vm_id.clone()),
-                            child: None,
-                            stderr_drain: None,
-                            launch_mode: None,
-                            phase: ManagedVmPhase::Evicting,
-                            busy: false,
-                            adopted: false,
-                            startup_adopted: false,
-                            adopted_at: None,
-                            started_at: now,
-                            last_active_at: now,
-                        },
-                    )
-                    .is_some()
-                {
-                    debug!(
-                        conversation_id = conv_id.as_i64(),
-                        "replaced manager VM entry while entering eviction"
-                    );
-                }
-            }
-        }
-    }
-
-    async fn clear_evicted_conversation_state(&self, conv_id: ConversationId) {
-        let store = Arc::clone(&self.store);
-        let vm_id_file = self.vm_id_file(conv_id);
-        let data_dir = self.data_dir.clone();
-        match task::spawn_blocking(move || {
-            let db_result = store.clear_manager_session_vm(conv_id);
-            let file_result = remove_vm_id_file(&vm_id_file);
-            let booting_record_result = remove_detached_booting_record(&data_dir, conv_id);
-            (db_result, file_result, booting_record_result)
-        })
-        .await
-        {
-            Ok((db_result, file_result, booting_record_result)) => {
-                if let Err(err) = db_result {
-                    warn!(
-                        conversation_id = conv_id.as_i64(),
-                        error = &err as &dyn Error,
-                        "failed to clear manager session VM binding in SQLite"
-                    );
-                }
-                if let Err(err) = file_result {
-                    warn!(
-                        conversation_id = conv_id.as_i64(),
-                        %err,
-                        "failed to remove host VM id file after eviction"
-                    );
-                }
-                if let Err(err) = booting_record_result {
-                    warn!(
-                        conversation_id = conv_id.as_i64(),
-                        %err,
-                        "failed to remove detached booting VM adoption record after eviction"
-                    );
-                }
-            }
-            Err(err) => {
-                error!(
-                    conversation_id = conv_id.as_i64(),
-                    %err,
-                    "clearing manager session VM binding task ended abnormally"
-                );
-            }
-        }
-    }
-
-    async fn evict_conversation_locked(&self, conv_id: ConversationId) -> bool {
-        let (tracked_vm_id, child, stderr_drain) = self.mark_entry_evicting(conv_id).await;
-        let initial_vm_ids: Vec<VmId> = tracked_vm_id.iter().cloned().collect();
-        let mut retiring = self.retiring_vms.begin(Some(conv_id), &initial_vm_ids);
-
-        if !self.shutdown.is_cancelled()
-            && let Some(peer_id) = self.agentd.connected_peer_for_conversation(conv_id)
-            && let Err(err) = self
-                .agentd
-                .send_close_session_nowait(peer_id, &SessionKey::primary())
-        {
-            debug!(
-                conversation_id = conv_id.as_i64(),
-                %peer_id,
-                error = &err as &dyn Error,
-                "queuing close session for manager agentd before eviction returned an error"
-            );
-        }
-
-        self.agentd.revoke_conversation(conv_id).await;
-        self.mcp_auth.revoke_conversation(conv_id).await;
-
-        let (registry_verified, vm_ids) = self
-            .lookup_eviction_vm_ids(conv_id, tracked_vm_id.as_ref())
-            .await;
-        let vm_ids_vec: Vec<VmId> = vm_ids.into_iter().collect();
-        retiring.track(&vm_ids_vec);
-        if let Some(primary_vm_id) = vm_ids_vec.first() {
-            self.record_evicting_vm_id(conv_id, primary_vm_id).await;
-        }
-        let had_vm = !vm_ids_vec.is_empty();
-
-        let mut remaining_vm_ids = Vec::new();
-        for vm_id in &vm_ids_vec {
-            if !self.stop_running_vm(Some(conv_id), vm_id).await {
-                warn!(
-                    conversation_id = conv_id.as_i64(),
-                    %vm_id,
-                    "evicted manager VM did not confirm stop"
-                );
-                remaining_vm_ids.push(vm_id.clone());
-            }
-        }
-        if let Some(child) = child {
-            terminate_launcher_child(Some(conv_id), child).await;
-        }
-        abort_stderr_drain(Some(conv_id), stderr_drain).await;
-
-        let stopped = registry_verified && remaining_vm_ids.is_empty();
-        if !stopped {
-            let still_running: HashSet<String> = remaining_vm_ids
-                .iter()
-                .map(|vm_id| vm_id.as_str().to_owned())
-                .collect();
-            if let Some(surviving_vm_id) = remaining_vm_ids.into_iter().next().or(tracked_vm_id) {
-                self.retain_unstopped_vm_entry(conv_id, surviving_vm_id)
-                    .await;
-            } else {
-                self.clear_evicting_vm_entry(conv_id).await;
-            }
-            retiring.finish(&still_running);
-            return false;
-        }
-
-        self.clear_evicted_conversation_state(conv_id).await;
-        let still_running = self.collect_still_running_vm_ids(&vm_ids_vec).await;
-        self.clear_evicting_vm_entry(conv_id).await;
-        retiring.finish(&still_running);
-        if had_vm {
-            self.push_conversation_ledger_change(conv_id).await;
-        }
-        true
-    }
-
-    async fn clear_evicting_vm_entry(&self, conv_id: ConversationId) {
-        let mut guard = self.vms.lock().await;
-        if guard
-            .get(&conv_id)
-            .is_some_and(|entry| entry.phase == ManagedVmPhase::Evicting)
-            && guard.remove(&conv_id).is_none()
-        {
-            debug!(
-                conversation_id = conv_id.as_i64(),
-                "evicting manager VM entry already removed"
-            );
-        }
-    }
-
     pub(super) async fn collect_still_running_vm_ids(&self, vm_ids: &[VmId]) -> HashSet<String> {
-        if vm_ids.is_empty() {
-            return HashSet::new();
-        }
-        let targets: HashSet<String> = vm_ids.iter().map(|id| id.as_str().to_owned()).collect();
-        match task::spawn_blocking(scan_live_vm_entries).await {
-            Ok(Ok(scan)) => {
-                if scan.had_unreadable_entries {
-                    return targets;
-                }
-                scan.entries
-                    .into_iter()
-                    .filter_map(|entry| targets.contains(&entry.id).then_some(entry.id))
-                    .collect()
-            }
-            Ok(Err(err)) => {
-                warn!(
-                    %err,
-                    "failed to verify VM disappearance from registry after stop; keeping VM ids retiring"
-                );
-                targets
-            }
-            Err(err) => {
-                warn!(
-                    %err,
-                    "VM disappearance verification task ended abnormally; keeping VM ids retiring"
-                );
-                targets
-            }
-        }
-    }
-
-    async fn persisted_vm_id(&self, conv_id: ConversationId) -> Option<VmId> {
-        let store = Arc::clone(&self.store);
-        match task::spawn_blocking(move || store.get_manager_session(conv_id)).await {
-            Ok(Ok(session)) => session.and_then(|record| record.vm_id),
-            Ok(Err(err)) => {
-                warn!(
-                    conversation_id = conv_id.as_i64(),
-                    error = &err as &dyn Error,
-                    "failed to read persisted manager session VM id"
-                );
-                None
-            }
-            Err(err) => {
-                warn!(
-                    conversation_id = conv_id.as_i64(),
-                    %err,
-                    "persisted manager session VM lookup task ended abnormally"
-                );
-                None
-            }
-        }
-    }
-
-    async fn lookup_eviction_vm_ids(
-        &self,
-        conv_id: ConversationId,
-        tracked_vm_id: Option<&VmId>,
-    ) -> (bool, BTreeSet<VmId>) {
-        let persisted_vm_id = self.persisted_vm_id(conv_id).await;
-        let host_file_vm_id = self.read_conversation_vm_id_file(conv_id).await;
-
-        let workspace_dir = self.workspace_dir(conv_id);
-        let discovered_vm_ids = match task::spawn_blocking(move || {
-            find_running_vms_for_workdir(&workspace_dir)
-        })
-        .await
-        {
-            Ok(Ok(ids)) => Some(ids),
-            Ok(Err(err)) => {
-                warn!(
-                    conversation_id = conv_id.as_i64(),
-                    %err,
-                    "failed to read VM registry during manager VM eviction lookup"
-                );
-                None
-            }
-            Err(err) => {
-                warn!(
-                    conversation_id = conv_id.as_i64(),
-                    %err,
-                    "manager VM lookup task ended abnormally"
-                );
-                None
-            }
-        };
-        let mut registry_verified = discovered_vm_ids.is_some();
-
-        let mut vm_ids: BTreeSet<VmId> = tracked_vm_id
-            .cloned()
-            .into_iter()
-            .chain(persisted_vm_id)
-            .chain(host_file_vm_id)
-            .collect();
-        for raw_id in discovered_vm_ids.unwrap_or_default() {
-            match VmId::parse(&raw_id) {
-                Ok(vm_id) => {
-                    vm_ids.extend([vm_id]);
-                }
-                Err(err) => {
-                    warn!(
-                        conversation_id = conv_id.as_i64(),
-                        vm_id = %raw_id,
-                        %err,
-                        "ignoring invalid VM id from registry during manager VM eviction lookup"
-                    );
-                    registry_verified = false;
-                }
-            }
-        }
-        (registry_verified, vm_ids)
-    }
-
-    async fn retain_unstopped_vm_entry(&self, conv_id: ConversationId, vm_id: VmId) {
-        let mut guard = self.vms.lock().await;
-        let now = Instant::now();
-        if guard
-            .insert(
-                conv_id,
-                ManagedVmEntry {
-                    vm_id: Some(vm_id),
-                    child: None,
-                    stderr_drain: None,
-                    launch_mode: None,
-                    phase: ManagedVmPhase::Active,
-                    busy: false,
-                    adopted: false,
-                    startup_adopted: false,
-                    adopted_at: None,
-                    started_at: now,
-                    last_active_at: now,
-                },
-            )
-            .is_some()
-        {
-            debug!(
-                conversation_id = conv_id.as_i64(),
-                "replaced tracked manager VM entry after incomplete eviction"
-            );
-        }
+        vm_ops::collect_still_running_vm_ids(vm_ids).await
     }
 
     pub(super) async fn stop_running_vm(
@@ -4393,73 +4089,61 @@ impl ManagerVmPool {
         conv_id: Option<ConversationId>,
         vm_id: &VmId,
     ) -> bool {
-        let vm_id_check = vm_id.as_str().to_owned();
-        let is_running = match task::spawn_blocking(move || try_is_vm_running(&vm_id_check)).await {
-            Ok(Ok(running)) => running,
-            Ok(Err(err)) => {
-                warn!(
-                    conversation_id = conv_id.map(ConversationId::as_i64),
-                    %vm_id,
-                    %err,
-                    "failed to read VM registry while checking manager VM status; attempting stop anyway"
-                );
-                true
-            }
-            Err(err) => {
-                warn!(
-                    conversation_id = conv_id.map(ConversationId::as_i64),
-                    %vm_id,
-                    %err,
-                    "checking manager VM status task ended abnormally; attempting stop anyway"
-                );
-                true
-            }
-        };
-        if !is_running {
-            return true;
-        }
-        self.stop_known_live_vm(conv_id, vm_id).await
+        vm_ops::stop_running_vm(&self.toolchain, conv_id, vm_id).await
     }
+}
 
-    async fn stop_known_live_vm(&self, conv_id: Option<ConversationId>, vm_id: &VmId) -> bool {
-        let Some(manager_bin) = self.toolchain.manager_bin.as_ref() else {
+fn find_confirmed_gone_lingering_vm_ids(lingering_vm_ids: Vec<String>) -> Vec<String> {
+    if lingering_vm_ids.is_empty() {
+        return Vec::new();
+    }
+    match scan_live_vm_entries() {
+        Ok(scan) if !scan.had_unreadable_entries => {
+            let live_set: HashSet<String> =
+                scan.entries.into_iter().map(|entry| entry.id).collect();
+            lingering_vm_ids
+                .into_iter()
+                .filter(|vm_id| !live_set.contains(vm_id))
+                .collect()
+        }
+        Ok(_) => {
             warn!(
-                conversation_id = conv_id.map(ConversationId::as_i64),
-                %vm_id,
-                "cannot stop manager VM because isolated-vm-manager is not configured"
+                lingering_count = lingering_vm_ids.len(),
+                "VM registry had unreadable entries while checking lingering retiring VMs; retaining them as owned"
             );
-            return false;
-        };
-        match stop_vm_async(manager_bin, vm_id.as_str()).await {
-            Ok(VmStopOutcome::Stopped) => {
-                info!(
-                    conversation_id = conv_id.map(ConversationId::as_i64),
-                    %vm_id,
-                    "stopped manager VM"
-                );
-                true
-            }
-            Ok(VmStopOutcome::Failed { status, stderr }) => {
-                warn!(
-                    conversation_id = conv_id.map(ConversationId::as_i64),
-                    %vm_id,
-                    %status,
-                    stderr,
-                    "isolated-vm-manager stop failed for manager VM"
-                );
-                false
-            }
-            Err(err) => {
-                warn!(
-                    conversation_id = conv_id.map(ConversationId::as_i64),
-                    %vm_id,
-                    error = &err as &dyn Error,
-                    "failed to invoke isolated-vm-manager stop for manager VM"
-                );
-                false
-            }
+            Vec::new()
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => {
+            warn!(
+                lingering_count = lingering_vm_ids.len(),
+                %err,
+                "failed to scan VM registry while checking lingering retiring VMs; retaining them as owned"
+            );
+            Vec::new()
         }
     }
+}
+
+fn insert_min_mapping(map: &mut HashMap<String, i64>, vm_id: String, conv_id: i64) {
+    if let Some(existing) = map.get_mut(&vm_id) {
+        *existing = (*existing).min(conv_id);
+    } else {
+        map.extend([(vm_id, conv_id)]);
+    }
+}
+
+fn insert_tier_mappings(
+    map: &mut HashMap<String, i64>,
+    pairs: impl IntoIterator<Item = (String, i64)>,
+) {
+    let mut tier: HashMap<String, i64> = HashMap::new();
+    for (vm_id, conv_id) in pairs {
+        if !map.contains_key(&vm_id) {
+            insert_min_mapping(&mut tier, vm_id, conv_id);
+        }
+    }
+    map.extend(tier);
 }
 
 fn set_or_remove_guarded_path_env<'a>(
@@ -7436,6 +7120,100 @@ mod launch_mode_tests {
         fixture.agentd.shutdown();
         fixture.credentials.shutdown().await;
         drop((fixture.mem_tx, fixture.tabs_signal));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_in_flight_eviction_future_does_not_leave_entry_stuck_in_evicting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        use beamshift_core::ledger::ConversationId;
+        use beamshift_core::manager_session::VmId;
+
+        use super::TrackedVmState;
+        use super::test_support::insert_tracked_vm_with_id;
+
+        let root = ScopedTempDir::new("beamshift-cancel-eviction")?;
+        let fixture = TestPoolFixture::open(&root.0, None).await?;
+        let conv_id = ConversationId::new(301);
+        let vm_id = VmId::parse("vm-cancel-evict-301")?;
+
+        super::prepare_vm_ids_dir(&fixture.pool.vm_ids_root())?;
+        let vm_id_file = fixture.pool.vm_id_file(conv_id);
+        std::fs::write(&vm_id_file, format!("{}\n", vm_id.as_str()))?;
+        insert_tracked_vm_with_id(&fixture.pool, conv_id, vm_id.clone(), false).await;
+
+        let mut evict_fut = Box::pin(fixture.pool.evict_conversation(conv_id));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(evict_fut.as_mut().poll(&mut cx).is_pending());
+        drop(evict_fut);
+
+        let conv_lock = fixture.pool.conversation_lock(conv_id);
+        let guard = conv_lock.lock().await;
+        drop(guard);
+        drop(conv_lock);
+
+        assert_eq!(
+            fixture.pool.tracked_vm_state(conv_id).await,
+            TrackedVmState::NotTracked
+        );
+        assert_eq!(fixture.pool.owning_vm(conv_id).await, None);
+        assert!(!fixture.pool.owned_vm_ids().await.contains(vm_id.as_str()));
+        assert!(!vm_id_file.exists());
+
+        fixture.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn vm_conversation_map_breaks_ties_deterministically_by_lowest_conversation_id()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use beamshift_core::ledger::ConversationId;
+        use beamshift_core::manager_session::VmId;
+
+        use super::test_support::insert_tracked_vm_with_id;
+
+        let root = ScopedTempDir::new("beamshift-vm-map-ties")?;
+        let fixture = TestPoolFixture::open(&root.0, None).await?;
+        let shared_in_mem = VmId::parse("vm-shared-in-mem")?;
+        let shared_file = VmId::parse("vm-shared-file")?;
+
+        let conv_high = ConversationId::new(90);
+        let conv_mid = ConversationId::new(45);
+        let conv_low = ConversationId::new(12);
+        for conv_id in [conv_high, conv_mid, conv_low] {
+            insert_tracked_vm_with_id(&fixture.pool, conv_id, shared_in_mem.clone(), false).await;
+        }
+
+        super::prepare_vm_ids_dir(&fixture.pool.vm_ids_root())?;
+        for conv_id in [ConversationId::new(10), ConversationId::new(2)] {
+            std::fs::write(
+                fixture.pool.vm_id_file(conv_id),
+                format!("{}\n", shared_file.as_str()),
+            )?;
+        }
+
+        let map = fixture.pool.vm_conversation_map().await;
+        assert_eq!(
+            map.get(shared_in_mem.as_str()).copied(),
+            Some(conv_low.as_i64())
+        );
+        assert_eq!(
+            fixture
+                .pool
+                .conversation_for_vm(shared_in_mem.as_str())
+                .await,
+            Some(conv_low)
+        );
+        assert_eq!(map.get(shared_file.as_str()).copied(), Some(2));
+        assert_eq!(
+            fixture.pool.conversation_for_vm(shared_file.as_str()).await,
+            Some(ConversationId::new(2))
+        );
+
+        fixture.close().await;
         Ok(())
     }
 }

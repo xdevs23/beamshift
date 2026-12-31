@@ -14,6 +14,7 @@ use beamshift_contracts::{
 };
 use beamshift_core::host_shell::host_shell_name;
 use beamshift_isolated_vm::{LiveVmEntry, read_live_vm_entries, scan_live_vm_entries};
+use tracing::warn;
 
 use crate::fs_browse;
 use crate::harness_policy::HarnessPolicy;
@@ -106,23 +107,38 @@ pub fn discover_terminal_catalog(
     }
 }
 
+fn symlink_metadata_if_present(path: &Path) -> Option<fs::Metadata> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Some(meta),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => {
+            warn!(
+                path = %path.display(),
+                %err,
+                "failed to inspect VM isolation artifact path"
+            );
+            None
+        }
+    }
+}
+
 pub fn has_headless_isolation_artifacts(vm_dir: &Path) -> bool {
-    let Ok(vm_meta) = fs::symlink_metadata(vm_dir) else {
+    let Some(vm_meta) = symlink_metadata_if_present(vm_dir) else {
         return false;
     };
     if vm_meta.file_type().is_symlink() || !vm_meta.is_dir() {
         return false;
     }
     let data_dir = vm_dir.join("data");
-    let Ok(data_meta) = fs::symlink_metadata(&data_dir) else {
+    let Some(data_meta) = symlink_metadata_if_present(&data_dir) else {
         return false;
     };
     if data_meta.file_type().is_symlink() || !data_meta.is_dir() {
         return false;
     }
     HEADLESS_ISOLATION_DATA_FILES.iter().any(|name| {
-        fs::symlink_metadata(data_dir.join(name))
-            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file())
+        symlink_metadata_if_present(&data_dir.join(name))
+            .is_some_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file())
     })
 }
 
@@ -169,14 +185,14 @@ pub fn exclude_managed_vm_records(
     });
 }
 
-pub fn exclude_managed_vms(
+pub fn exclude_represented_vms(
     running: &mut Vec<RunningVmSummary>,
-    owned_vm_ids: &HashSet<String>,
+    represented_vm_ids: &HashSet<String>,
     workspaces_root: &Path,
 ) {
     let resolved_root = resolve_existing_path(workspaces_root).ok();
     running.retain(|vm| {
-        if owned_vm_ids.contains(&vm.id) || vm.is_headless_entrypoint() {
+        if represented_vm_ids.contains(&vm.id) {
             return false;
         }
         let Some(actual) = vm.project_path.as_deref() else {
@@ -389,7 +405,7 @@ mod tests {
     use beamshift_contracts::RunningVmSummary;
     use uuid::Uuid;
 
-    use super::{RunningVmRecord, exclude_managed_vm_records, exclude_managed_vms};
+    use super::{RunningVmRecord, exclude_managed_vm_records, exclude_represented_vms};
 
     fn sample_vm(id: &str, project_path: Option<&str>) -> RunningVmSummary {
         RunningVmSummary {
@@ -424,7 +440,7 @@ mod tests {
     }
 
     #[test]
-    fn exclude_managed_vms_filters_owned_workspace_and_headless_entrypoint_vms()
+    fn exclude_represented_vms_keeps_lingering_and_orphan_headless_vms_for_mutex()
     -> Result<(), std::io::Error> {
         let base = std::env::temp_dir().join(format!("beamshift-vms-filter-{}", Uuid::new_v4()));
         let workspaces_root = base.join("manager-workspaces");
@@ -433,42 +449,38 @@ mod tests {
         fs::create_dir_all(&conv_dir)?;
         fs::create_dir_all(&terminal_dir)?;
 
-        let owned = HashSet::from([String::from("vm-owned")]);
+        let represented = HashSet::from([String::from("vm-represented")]);
         let mut running = vec![
-            sample_vm("vm-owned", Some(&terminal_dir.to_string_lossy())),
+            sample_vm("vm-represented", Some(&terminal_dir.to_string_lossy())),
             sample_vm("vm-workspace", Some(&conv_dir.to_string_lossy())),
             RunningVmSummary {
-                id: String::from("vm-agentd-ep"),
+                id: String::from("vm-lingering-agentd"),
                 project_path: Some(terminal_dir.to_string_lossy().into_owned()),
                 entrypoint: Some(String::from("beamshift-agentd")),
                 uptime_secs: Some(8),
                 scratch: None,
             },
             RunningVmSummary {
-                id: String::from("vm-agentd-path-ep"),
+                id: String::from("vm-orphan-headless"),
                 project_path: Some(terminal_dir.to_string_lossy().into_owned()),
-                entrypoint: Some(String::from(
-                    "/nix/store/0123456789abcdef-beamshift-agentd/bin/beamshift-agentd",
-                )),
+                entrypoint: None,
                 uptime_secs: Some(8),
-                scratch: None,
-            },
-            RunningVmSummary {
-                id: String::from("vm-shell-terminal"),
-                project_path: Some(terminal_dir.to_string_lossy().into_owned()),
-                entrypoint: Some(String::from("beamshift-agentic-vm")),
-                uptime_secs: Some(12),
                 scratch: None,
             },
             sample_vm("vm-terminal", Some(&terminal_dir.to_string_lossy())),
             sample_vm("vm-no-path", None),
         ];
 
-        exclude_managed_vms(&mut running, &owned, &workspaces_root);
+        exclude_represented_vms(&mut running, &represented, &workspaces_root);
         let remaining: Vec<&str> = running.iter().map(|vm| vm.id.as_str()).collect();
         assert_eq!(
             remaining,
-            vec!["vm-shell-terminal", "vm-terminal", "vm-no-path"]
+            vec![
+                "vm-lingering-agentd",
+                "vm-orphan-headless",
+                "vm-terminal",
+                "vm-no-path"
+            ]
         );
 
         fs::remove_dir_all(&base)?;

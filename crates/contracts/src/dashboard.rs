@@ -178,6 +178,8 @@ pub struct VmObservabilityRecord {
     pub parent_conversation_kind: Option<ConversationKindWire>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_headless: bool,
     pub uptime_seconds: Option<u64>,
     pub health: VmHealthStatusWire,
     pub health_summary: String,
@@ -207,7 +209,7 @@ pub struct DashboardSnapshot {
 
 #[cfg(test)]
 mod tests {
-    use super::ConversationKindWire;
+    use super::{ConversationKindWire, VmHealthStatusWire, VmObservabilityRecord};
 
     #[test]
     fn conversation_kind_wire_round_trips_and_decodes_unknown() -> Result<(), serde_json::Error> {
@@ -227,6 +229,56 @@ mod tests {
             serde_json::from_str::<ConversationKindWire>(r#""future_role""#)?,
             ConversationKindWire::Unknown
         );
+        Ok(())
+    }
+
+    #[test]
+    fn vm_observability_record_is_headless_defaults_false_and_round_trips()
+    -> Result<(), serde_json::Error> {
+        let mut record = VmObservabilityRecord {
+            id: String::from("vm-test"),
+            pid: Some(123),
+            project_id: Some(String::from("proj-1")),
+            project_name: Some(String::from("Proj")),
+            branch: None,
+            scratch_name: None,
+            entrypoint: None,
+            launcher_version: None,
+            tab_id: None,
+            conversation_id: None,
+            conversation_kind: None,
+            parent_conversation_id: None,
+            parent_conversation_kind: None,
+            subagent_id: None,
+            is_headless: false,
+            uptime_seconds: Some(5),
+            health: VmHealthStatusWire::Healthy,
+            health_summary: String::from("Healthy"),
+            host_rss_bytes: None,
+            host_pss_bytes: None,
+            host_shared_bytes: None,
+            host_cpu_percent: None,
+            guest_anon_bytes: None,
+            guest_cache_bytes: None,
+            guest_tmpfs_bytes: None,
+            guest_balloon_held_bytes: None,
+            guest_mem_launched_bytes: None,
+            store_used_bytes: None,
+            store_total_bytes: None,
+            top_processes: Vec::new(),
+            subsystems: Vec::new(),
+            diagnostic_lines: Vec::new(),
+        };
+        let encoded_false = serde_json::to_string(&record)?;
+        assert!(!encoded_false.contains("is_headless"));
+        let decoded_false: VmObservabilityRecord = serde_json::from_str(&encoded_false)?;
+        assert!(!decoded_false.is_headless);
+
+        record.is_headless = true;
+        let encoded_true = serde_json::to_string(&record)?;
+        assert!(encoded_true.contains(r#""is_headless":true"#));
+        let decoded_true: VmObservabilityRecord = serde_json::from_str(&encoded_true)?;
+        assert!(decoded_true.is_headless);
         Ok(())
     }
 }

@@ -1529,36 +1529,37 @@ pub async fn stop_vm(
         let conversation = task::spawn_blocking(move || store.get_conversation(conv_id))
             .await
             .map_err(|_| ApiError::internal("VM stop task failed"))?
-            .map_err(ApiError::from_store)?
-            .ok_or_else(|| ApiError::not_found("vm_not_found", "VM is not running."))?;
-        let allowed = match (conversation.kind, conversation.project_id.as_ref()) {
-            (ConversationKind::Manager, Some(project_id)) => {
-                session.allows_project(Permission::ProjectManagerWrite, project_id)
-                    || session.allows_project(Permission::ProjectVmStop, project_id)
+            .map_err(ApiError::from_store)?;
+        if let Some(conversation) = conversation {
+            let allowed = match (conversation.kind, conversation.project_id.as_ref()) {
+                (ConversationKind::Manager, Some(project_id)) => {
+                    session.allows_project(Permission::ProjectManagerWrite, project_id)
+                        || session.allows_project(Permission::ProjectVmStop, project_id)
+                }
+                (ConversationKind::Coding | ConversationKind::Subagent, Some(project_id)) => {
+                    session.allows_project(Permission::ProjectVmStop, project_id)
+                }
+                (ConversationKind::Scratch, None) => {
+                    session.allows_untargeted(Permission::HostScratchUse)
+                }
+                _ => false,
+            };
+            if !allowed {
+                return Err(ApiError::not_found("vm_not_found", "VM is not running."));
             }
-            (ConversationKind::Coding | ConversationKind::Subagent, Some(project_id)) => {
-                session.allows_project(Permission::ProjectVmStop, project_id)
+            if let Some(deleted_scratch) = stop_manager_vm_if_owned(
+                &context.manager_vms,
+                &context.manager_runner,
+                &context.mcp_auth,
+                &context.agentd,
+                &context.bus,
+                Some(&context.scratch_cleanup),
+                &valid_id,
+            )
+            .await?
+            {
+                return Ok((StatusCode::OK, Json(StopVmResponse { deleted_scratch })));
             }
-            (ConversationKind::Scratch, None) => {
-                session.allows_untargeted(Permission::HostScratchUse)
-            }
-            _ => false,
-        };
-        if !allowed {
-            return Err(ApiError::not_found("vm_not_found", "VM is not running."));
-        }
-        if let Some(deleted_scratch) = stop_manager_vm_if_owned(
-            &context.manager_vms,
-            &context.manager_runner,
-            &context.mcp_auth,
-            &context.agentd,
-            &context.bus,
-            Some(&context.scratch_cleanup),
-            &valid_id,
-        )
-        .await?
-        {
-            return Ok((StatusCode::OK, Json(StopVmResponse { deleted_scratch })));
         }
     }
     let owner_resolution = resolve_daemon_vm_owner(&context, &valid_id).await?;

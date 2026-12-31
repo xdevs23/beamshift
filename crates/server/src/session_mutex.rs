@@ -146,7 +146,6 @@ async fn evaluate_project_session_mutex_with_parts(
         .manager_vms
         .active_and_evicting_vm_snapshots()
         .await;
-    let owned_vm_ids = mutex_ctx.manager_vms.owned_vm_ids().await;
     let workspaces_root = mutex_ctx.manager_vms.workspaces_root();
 
     let store = Arc::clone(&mutex_ctx.store);
@@ -160,7 +159,6 @@ async fn evaluate_project_session_mutex_with_parts(
             project: &project_owned,
             live_tabs: &live_tabs,
             live_vm_snapshots: &live_vm_snapshots,
-            owned_vm_ids: &owned_vm_ids,
             workspaces_root: &workspaces_root,
             strict_daemon,
         })
@@ -198,7 +196,6 @@ fn collect_store_mutex_data(args: StoreMutexArgs<'_>) -> Result<CollectedMutexDa
         project,
         live_tabs,
         live_vm_snapshots,
-        owned_vm_ids,
         workspaces_root,
         strict_daemon,
     } = args;
@@ -239,9 +236,6 @@ fn collect_store_mutex_data(args: StoreMutexArgs<'_>) -> Result<CollectedMutexDa
         }
     };
 
-    let mut external_running_vms = all_running_vms.clone();
-    vms::exclude_managed_vms(&mut external_running_vms, owned_vm_ids, workspaces_root);
-
     let task_checkout_wt_ids: HashSet<WorktreeId> = task_checkouts
         .into_iter()
         .map(|tc| tc.worktree_id)
@@ -254,6 +248,8 @@ fn collect_store_mutex_data(args: StoreMutexArgs<'_>) -> Result<CollectedMutexDa
 
     let vm_id_to_conv_worktree =
         build_vm_id_to_coding_worktree_map(&coding_conversations, live_vm_snapshots);
+    let external_running_vms =
+        external_running_vms_for_mutex(&all_running_vms, &vm_id_to_conv_worktree, workspaces_root);
 
     let mut managed = Vec::new();
     let mut manual = Vec::new();
@@ -306,9 +302,23 @@ struct StoreMutexArgs<'a> {
     project: &'a Project,
     live_tabs: &'a [TabMeta],
     live_vm_snapshots: &'a HashMap<ConversationId, ManagedVmSnapshot>,
-    owned_vm_ids: &'a HashSet<String>,
     workspaces_root: &'a Path,
     strict_daemon: bool,
+}
+
+fn external_running_vms_for_mutex(
+    all_running_vms: &[RunningVmSummary],
+    vm_id_to_conv_worktree: &HashMap<String, (Option<WorktreeId>, bool)>,
+    workspaces_root: &Path,
+) -> Vec<RunningVmSummary> {
+    let represented_vm_ids: HashSet<String> = vm_id_to_conv_worktree.keys().cloned().collect();
+    let mut external_running_vms = all_running_vms.to_vec();
+    vms::exclude_represented_vms(
+        &mut external_running_vms,
+        &represented_vm_ids,
+        workspaces_root,
+    );
+    external_running_vms
 }
 
 fn build_vm_id_to_coding_worktree_map(
@@ -709,13 +719,21 @@ pub async fn enforce_coding_conversation_launch_guards(
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, HashSet};
+    use std::time::Instant;
 
     use beamshift_contracts::RunningVmSummary;
+    use beamshift_core::ledger::{Conversation, ConversationId, ConversationKind};
+    use beamshift_core::manager_session::VmId;
     use beamshift_core::project::{Project, ProjectId, ProjectSourceKind};
+    use beamshift_core::session_mutex::MutexBlockerKind;
     use beamshift_core::terminal::{TabId, TabKind, TabMeta, TabOwner, TabState};
     use beamshift_core::worktree::{ProjectWorktree, WorktreeId};
 
-    use super::{TabBlockerContext, collect_tab_blockers};
+    use super::{
+        TabBlockerContext, build_vm_id_to_coding_worktree_map, collect_running_vm_blockers,
+        collect_tab_blockers, external_running_vms_for_mutex,
+    };
+    use crate::manager_vm::ManagedVmSnapshot;
 
     fn make_test_tab(
         project_id: &ProjectId,
@@ -836,5 +854,123 @@ mod tests {
 
         assert_eq!(managed.len(), 2);
         assert_eq!(manual.len(), 1);
+    }
+
+    fn make_running_vm(id: &str, project_path: &str, entrypoint: Option<&str>) -> RunningVmSummary {
+        RunningVmSummary {
+            id: id.to_owned(),
+            project_path: Some(project_path.to_owned()),
+            entrypoint: entrypoint.map(str::to_owned),
+            uptime_secs: Some(15),
+            scratch: None,
+        }
+    }
+
+    #[test]
+    fn lingering_and_file_only_headless_vms_still_block_session_mutex()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base =
+            std::env::temp_dir().join(format!("beamshift-mutex-headless-{}", uuid::Uuid::new_v4()));
+        let project_root = base.join("project-root");
+        let worktree_dir = base.join("worktrees").join("wt-1");
+        let workspaces_root = base.join("manager-workspaces");
+        let manager_workspace = workspaces_root.join("conv-9");
+        std::fs::create_dir_all(&project_root)?;
+        std::fs::create_dir_all(&worktree_dir)?;
+        std::fs::create_dir_all(&manager_workspace)?;
+
+        let project = Project {
+            id: ProjectId::new("proj-mutex-headless"),
+            name: String::from("Mutex Headless"),
+            root_path: project_root.to_string_lossy().into_owned(),
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let wt_id = WorktreeId::new("wt-1");
+        let worktrees = vec![ProjectWorktree {
+            id: wt_id.clone(),
+            project_id: project.id.clone(),
+            name: String::from("task/1"),
+            branch: Some(String::from("task/1")),
+            path: worktree_dir.to_string_lossy().into_owned(),
+            is_primary: false,
+            created_at: 1,
+            updated_at: 1,
+        }];
+        let task_checkout_wt_ids = HashSet::from([wt_id.clone()]);
+        let active_conv = Conversation {
+            id: ConversationId::new(10),
+            project_id: Some(project.id.clone()),
+            worktree_id: Some(wt_id),
+            kind: ConversationKind::Coding,
+            checkout_pruned: false,
+            in_tree: false,
+            parent_id: None,
+            inherited_block_count: 0,
+            last_processed_block_id: 0,
+            created_at: 1,
+            board_notifications_enabled: false,
+            board_notifications_cursor: 0,
+        };
+        let live_vm_snapshots = HashMap::from([(
+            active_conv.id,
+            ManagedVmSnapshot {
+                vm_id: Some(VmId::parse("vm-active-tracked")?),
+                booting: false,
+                started_at: Instant::now(),
+            },
+        )]);
+
+        let manager_ws_str = manager_workspace.to_string_lossy().into_owned();
+        let all_running_vms = vec![
+            make_running_vm(
+                "vm-active-tracked",
+                &worktrees[0].path,
+                Some("beamshift-agentd"),
+            ),
+            make_running_vm(
+                "vm-lingering-headless",
+                &worktrees[0].path,
+                Some("beamshift-agentd"),
+            ),
+            make_running_vm("vm-file-only-headless", &project.root_path, None),
+            make_running_vm("vm-manager-workspace", &manager_ws_str, None),
+        ];
+
+        let vm_id_to_conv_worktree =
+            build_vm_id_to_coding_worktree_map(&[active_conv], &live_vm_snapshots);
+        let external_running_vms = external_running_vms_for_mutex(
+            &all_running_vms,
+            &vm_id_to_conv_worktree,
+            &workspaces_root,
+        );
+        let external_ids: Vec<&str> = external_running_vms
+            .iter()
+            .map(|vm| vm.id.as_str())
+            .collect();
+        assert_eq!(
+            external_ids,
+            vec!["vm-lingering-headless", "vm-file-only-headless"]
+        );
+
+        let mut managed = Vec::new();
+        let mut manual = Vec::new();
+        collect_running_vm_blockers(
+            &project,
+            &external_running_vms,
+            &worktrees,
+            &task_checkout_wt_ids,
+            &mut managed,
+            &mut manual,
+        );
+        assert_eq!(managed.len(), 1);
+        assert_eq!(managed[0].kind, MutexBlockerKind::RunningVm);
+        assert_eq!(manual.len(), 1);
+        assert_eq!(manual[0].kind, MutexBlockerKind::RunningVm);
+
+        std::fs::remove_dir_all(&base)?;
+        Ok(())
     }
 }

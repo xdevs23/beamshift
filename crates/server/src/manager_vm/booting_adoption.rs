@@ -95,8 +95,16 @@ pub(super) fn read_detached_booting_records_readonly(data_dir: &Path) -> Vec<Det
     };
     let mut parsed = Vec::new();
     for entry_result in entries {
-        let Ok(entry) = entry_result else {
-            continue;
+        let entry = match entry_result {
+            Ok(entry) => entry,
+            Err(err) => {
+                warn!(
+                    path = %root.display(),
+                    %err,
+                    "failed to read detached booting VM record entry"
+                );
+                continue;
+            }
         };
         let file_name = entry.file_name();
         let Some(name_str) = file_name.to_str() else {
@@ -158,12 +166,44 @@ pub(super) fn scan_detached_booting_records(
 }
 
 fn read_record(path: &Path, expected_conv_id: ConversationId) -> Option<DetachedBootingEntry> {
-    let meta = fs::symlink_metadata(path).ok()?;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            warn!(
+                path = %path.display(),
+                %err,
+                "failed to inspect detached booting VM adoption record"
+            );
+            return None;
+        }
+    };
     if !meta.file_type().is_file() {
         return None;
     }
-    let bytes = fs::read(path).ok()?;
-    let wire: DetachedBootingRecordWire = serde_json::from_slice(&bytes).ok()?;
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            warn!(
+                path = %path.display(),
+                %err,
+                "failed to read detached booting VM adoption record"
+            );
+            return None;
+        }
+    };
+    let wire: DetachedBootingRecordWire = match serde_json::from_slice(&bytes) {
+        Ok(wire) => wire,
+        Err(err) => {
+            warn!(
+                path = %path.display(),
+                %err,
+                "failed to parse detached booting VM adoption record"
+            );
+            return None;
+        }
+    };
     if wire.conversation_id != expected_conv_id.as_i64() {
         return None;
     }

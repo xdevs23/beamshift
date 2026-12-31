@@ -273,6 +273,7 @@ struct RawDashboardInputs {
     vm_records: Vec<RunningVmRecord>,
     vm_host_data: Vec<RawVmHostData>,
     vm_probes: Vec<TelemetryProbeOutcome>,
+    owned_vm_ids: HashSet<String>,
     vm_conversations: HashMap<String, i64>,
     conversation_metadata: HashMap<ConversationId, VmConversationMetadata>,
     workspaces_root: PathBuf,
@@ -325,6 +326,7 @@ async fn collect_raw_dashboard_inputs(
     vitals: BaseHostVitals,
     tasks: &TaskTracker,
 ) -> Result<RawDashboardInputs, StatusCode> {
+    let owned_vm_ids = context.manager_vms.owned_vm_ids().await;
     let vm_conversations = context.manager_vms.vm_conversation_map().await;
     let workspaces_root = context.manager_vms.workspaces_root();
     let store = Arc::clone(&context.store);
@@ -388,6 +390,7 @@ async fn collect_raw_dashboard_inputs(
         vm_records,
         vm_host_data,
         vm_probes,
+        owned_vm_ids,
         vm_conversations,
         conversation_metadata,
         workspaces_root,
@@ -408,6 +411,7 @@ fn assemble_snapshot(
             projects: &inputs.store_data.projects,
             worktrees: &inputs.store_data.worktrees,
             tabs: &inputs.tabs,
+            owned_vm_ids: &inputs.owned_vm_ids,
             vm_conversations: &inputs.vm_conversations,
             conversation_metadata: &inputs.conversation_metadata,
             workspaces_root: &inputs.workspaces_root,

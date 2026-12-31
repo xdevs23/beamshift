@@ -33,20 +33,12 @@ use crate::auth::{CC_AUTH_SPEC, check_cc_auth};
 #[cfg(feature = "terminal-session-import")]
 use crate::terminal_sessions::CLAUDE_TERMINAL_SESSION_STORE;
 
-const CC_ENTRYPOINTS: &[HarnessEntrypoint] = &[
-    HarnessEntrypoint {
-        id: "cc",
-        label: "Claude Code",
-        flag: "--entrypoint cc",
-        package_name: None,
-    },
-    HarnessEntrypoint {
-        id: "10x",
-        label: "Claude Code 10x",
-        flag: "--entrypoint 10x",
-        package_name: Some("claude-code-10x"),
-    },
-];
+const CC_ENTRYPOINTS: &[HarnessEntrypoint] = &[HarnessEntrypoint {
+    id: "cc",
+    label: "Claude Code",
+    flag: "--entrypoint cc",
+    package_name: None,
+}];
 
 pub const CC_DESCRIPTOR: HarnessDescriptor = HarnessDescriptor {
     id: "cc",

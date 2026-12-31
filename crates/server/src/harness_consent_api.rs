@@ -329,14 +329,14 @@ mod tests {
         assert!(ensure_entrypoint_allowed(&store, &policy, Some("")).is_ok());
         assert!(ensure_entrypoint_allowed(&store, &policy, Some("shell")).is_ok());
         assert!(ensure_entrypoint_allowed(&store, &policy, Some("pi")).is_ok());
-        for blocked_ep in ["cc", "10x", "agy"] {
+        for blocked_ep in ["cc", "agy"] {
             let err = ensure_entrypoint_allowed(&store, &policy, Some(blocked_ep));
             assert!(err.is_err());
             if let Err(api_err) = err {
                 assert_eq!(api_err.into_response().status(), StatusCode::FORBIDDEN);
             }
         }
-        for unknown_ep in ["bash", "bogus"] {
+        for unknown_ep in ["bash", "bogus", "10x"] {
             let err = ensure_entrypoint_allowed(&store, &policy, Some(unknown_ep));
             assert!(err.is_err());
             if let Err(api_err) = err {
@@ -369,7 +369,6 @@ mod tests {
         assert_eq!(allowed, vec![pi.clone(), cc.clone()]);
         assert!(ensure_manager_harness_allowed(&policy, &allowed, &cc).is_ok());
         assert!(ensure_entrypoint_allowed(&reopened, &policy, Some("cc")).is_ok());
-        assert!(ensure_entrypoint_allowed(&reopened, &policy, Some("10x")).is_ok());
         assert!(ensure_entrypoint_allowed(&reopened, &policy, Some("agy")).is_err());
 
         let entries = policy.list_consents(&reopened)?;
@@ -390,7 +389,6 @@ mod tests {
         assert_eq!(after_revoke, vec![pi]);
         assert!(ensure_manager_harness_allowed(&policy, &after_revoke, &cc).is_err());
         assert!(ensure_entrypoint_allowed(&reopened, &policy, Some("cc")).is_err());
-        assert!(ensure_entrypoint_allowed(&reopened, &policy, Some("10x")).is_err());
         Ok(())
     }
 }

@@ -507,20 +507,12 @@ pub(crate) mod test_support {
         package_name: None,
     }];
 
-    const SYNTHETIC_CC_ENTRYPOINTS: &[HarnessEntrypoint] = &[
-        HarnessEntrypoint {
-            id: "cc",
-            label: "Claude Code",
-            flag: "--entrypoint cc",
-            package_name: None,
-        },
-        HarnessEntrypoint {
-            id: "10x",
-            label: "Claude Code 10x",
-            flag: "--entrypoint 10x",
-            package_name: Some("claude-code-10x"),
-        },
-    ];
+    const SYNTHETIC_CC_ENTRYPOINTS: &[HarnessEntrypoint] = &[HarnessEntrypoint {
+        id: "cc",
+        label: "Claude Code",
+        flag: "--entrypoint cc",
+        package_name: None,
+    }];
 
     const SYNTHETIC_AGY_ENTRYPOINTS: &[HarnessEntrypoint] = &[HarnessEntrypoint {
         id: "agy",

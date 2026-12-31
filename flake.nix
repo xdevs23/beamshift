@@ -3,11 +3,6 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     agentic-vm.url = "github:xdevs23/agentic-vm";
-    claude-code-10x = {
-      url = "gitlab:xdevs23/claude-code-10x";
-      inputs.nixpkgs.follows = "nixpkgs";
-      inputs.agentic-vm.follows = "agentic-vm";
-    };
     sherpa-onnx-src = {
       url = "github:xdevs23/sherpa-onnx/v1.13.8-nemo";
       flake = false;
@@ -17,7 +12,7 @@
       flake = false;
     };
   };
-  outputs = { self, nixpkgs, agentic-vm, claude-code-10x, sherpa-onnx-src, lucide-src, ... }:
+  outputs = { self, nixpkgs, agentic-vm, sherpa-onnx-src, lucide-src, ... }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
 
@@ -112,23 +107,6 @@
           { }
           (builtins.filter lib.isDerivation pkgList);
 
-      manifestPackagesWithCc10x = lib: includeBinary: pkgList: cc10xBase:
-        let
-          basePackages = manifestPackagesFrom lib includeBinary pkgList;
-        in
-        if cc10xBase == null then
-          basePackages
-        else
-          let
-            entry = manifestEntryFor lib includeBinary cc10xBase;
-            merged =
-              if basePackages ? "claude-code-10x" then
-                mergeManifestEntries lib basePackages."claude-code-10x" entry
-              else
-                entry;
-          in
-          basePackages // { "claude-code-10x" = merged; };
-
       evaluatedHarnessGuestFor = system:
         let
           agenticNixpkgs = agentic-vm.inputs.nixpkgs;
@@ -183,10 +161,9 @@
       hostHarnessManifestFor = system: pkgs:
         let
           guest = evaluatedHarnessGuestFor system;
-          cc10xBase = (claude-code-10x.packages.${system} or { }).claude-base or null;
         in
         (pkgs.formats.json { }).generate "beamshift-harness-manifest.json" {
-          packages = manifestPackagesWithCc10x guest.lib false guest.systemPackages cc10xBase;
+          packages = manifestPackagesFrom guest.lib false guest.systemPackages;
         };
 
       cleanWorkspaceArtifacts = ''
@@ -957,7 +934,6 @@ font.save(sys.argv[2])
           shim = beamshiftClipboardShimFor pkgs;
           agentd = beamshiftAgentdFor pkgs;
           vmLib = agentic-vm.lib.perSystem.${system};
-          cc10xBase = (claude-code-10x.packages.${system} or { }).claude-base or null;
           jsonFormat = pkgs.formats.json { };
           clipboardConfigFile = "beamshift-clipboard.json";
           mcpConfigFile = "beamshift-mcp.json";
@@ -1281,7 +1257,7 @@ font.save(sys.argv[2])
                   (builtins.attrNames config.systemd.services)
               );
               guestHarnessManifest = (pkgs.formats.json { }).generate "beamshift-guest-harness-manifest.json" {
-                packages = manifestPackagesWithCc10x lib true config.environment.systemPackages cc10xBase;
+                packages = manifestPackagesFrom lib true config.environment.systemPackages;
               };
             in
             {
@@ -1412,55 +1388,6 @@ font.save(sys.argv[2])
             // lib.optionalAttrs hasCc {
               agenticVm.harnesses.cc.command = lib.mkForce ccStart;
             };
-          cc10xGuestModule = { config, lib, pkgs, ... }:
-            let
-              cc10xPkg = import "${claude-code-10x}/nix/wrap-claude.nix" {
-                inherit pkgs;
-                base = cc10xBase;
-                tools = [ ];
-              };
-              vmHostPlugin = pkgs.runCommand "beamshift-10x-vm-host-plugin" { } ''
-                cp -r ${agentic-vm}/harnesses/cc/vm-host $out
-                chmod -R u+w $out
-                cp -r ${config.isolatedVm.reportLibrary} $out/hooks/report
-              '';
-              entrypoint = pkgs.writeShellApplication {
-                name = "beamshift-10x-entrypoint";
-                runtimeInputs = [ pkgs.coreutils ];
-                text = builtins.readFile "${agentic-vm}/harnesses/cc/entrypoint.sh";
-              };
-              start = pkgs.writeShellScript "beamshift-10x" ''
-                plugin_dirs="${vmHostPlugin}"
-                mcp_args=()
-                if [ -r "${config.isolatedVm.runtimeDir}/${mcpConfigFile}" ]; then
-                  plugin_dirs="${vmHostPlugin}:${beamshiftCcBoardPlugin}"
-                  mcp_args=(--mcp-config "${beamshiftCcMcpConfig}")
-                fi
-                export CLAUDE_CODE_PLUGIN_DIRS="$plugin_dirs''${CLAUDE_CODE_PLUGIN_DIRS:+:$CLAUDE_CODE_PLUGIN_DIRS}"
-                exec ${lib.getExe entrypoint} ${lib.getExe cc10xPkg} ${config.agenticVm.promptFile} \
-                  --dangerously-skip-permissions "''${mcp_args[@]}" "$@"
-              '';
-              runningExecutable = pkgs.runCommand "beamshift-10x-executable" { } ''
-                bin=${cc10xPkg}/bin
-                if [ -e "$bin/.claude-wrapped" ]; then
-                  ln -s "$bin/.claude-wrapped" $out
-                else
-                  ln -s "$bin/claude" $out
-                fi
-              '';
-              binAlias = pkgs.runCommand "claude-10x-bin" { } ''
-                mkdir -p "$out/bin"
-                ln -s "${lib.getExe cc10xPkg}" "$out/bin/claude-10x"
-              '';
-            in
-            {
-              agenticVm.harnesses."10x" = {
-                name = "10x";
-                command = start;
-                program = "${runningExecutable}";
-              };
-              environment.systemPackages = [ binAlias ];
-            };
           agenticNixpkgs = import agentic-vm.inputs.nixpkgs { inherit system; };
           harnessPkgs = import agentic-vm.inputs.nixpkgs {
             inherit system;
@@ -1523,8 +1450,7 @@ font.save(sys.argv[2])
             agentdGuestModule
             beamshiftPromptGuestModule
             mcpGuestModule
-          ]
-          ++ pkgs.lib.optional (cc10xBase != null) cc10xGuestModule;
+          ];
           launchExtension = combinedLaunchExtension;
         }).launcher;
 

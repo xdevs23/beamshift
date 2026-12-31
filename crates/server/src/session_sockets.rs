@@ -45,6 +45,12 @@ impl SocketPermissionCheck {
             Self::Dashboard => effective.allows_untargeted(Permission::HostDashboardRead),
             Self::Tab {
                 owner: TabOwner::Project(project_id),
+                is_local_shell,
+            } if project_id.is_implicit_home() => {
+                *is_local_shell && effective.allows_untargeted(Permission::HostShellUse)
+            }
+            Self::Tab {
+                owner: TabOwner::Project(project_id),
                 is_local_shell: true,
             } => effective.allows_project(Permission::ProjectShellLocal, project_id),
             Self::Tab {

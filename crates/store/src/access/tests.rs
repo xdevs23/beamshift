@@ -260,7 +260,7 @@ fn migration_v39_upgrades_v38_and_backfills_legacy_sessions_with_not_null()
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(61));
+    assert_eq!(status.schema_version, SchemaVersion::new(62));
     let auth_tokens_exists: i64 = store.with_connection(|c| {
         c.query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'auth_tokens';",
@@ -345,7 +345,7 @@ fn migration_v39_upgrades_v38_and_backfills_legacy_sessions_with_not_null()
 
     drop(store);
     let reopened = SqliteStore::open(&dir.path)?;
-    assert_eq!(reopened.status()?.schema_version, SchemaVersion::new(61));
+    assert_eq!(reopened.status()?.schema_version, SchemaVersion::new(62));
     assert!(reopened.is_valid_session(&fixtures.live_session)?);
     assert!(reopened.is_valid_session(&session_grant.session)?);
     drop(reopened);

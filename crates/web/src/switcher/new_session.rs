@@ -22,7 +22,7 @@ use crate::project_display::{
     project_subtitle, supports_managed_worktrees, worktree_branch_label,
 };
 use crate::sessions::{SessionOwner, SessionRequest};
-use crate::tiles::{ScratchPill, ScratchTile, TileSize, project_tile};
+use crate::tiles::{HomeTerminalTile, ScratchPill, ScratchTile, TileSize, project_tile};
 
 const PANE_BAR: &str = "flex-none flex items-center gap-1.5 min-w-0 px-0.5 pt-0.5 pb-1.5";
 
@@ -116,33 +116,96 @@ pub fn ChooseProjectPane(ctx: SwitcherCtx) -> impl IntoView {
                 .into_any()
             }}
         </div>
-        <ScratchLaunchButton ctx=ctx />
+        <QuickLaunchFooter ctx=ctx />
     }
 }
 
+const QUICK_LAUNCH_DUAL_BTN: &str = "flex-none min-w-0 min-h-[48px] max-md:min-h-[52px] [@media(pointer:coarse)]:min-h-11 px-2 py-1.5 rounded-[9px] flex items-center gap-2 text-left hover:bg-hover focus-visible:bg-hover focus-visible:outline-none transition-colors cursor-pointer";
+const QUICK_LAUNCH_FULL_BTN: &str = "flex-none w-full min-h-[46px] max-md:min-h-[52px] [@media(pointer:coarse)]:min-h-11 pl-2 pr-2.5 py-1.5 rounded-[9px] flex items-center gap-2.5 text-left hover:bg-hover focus-visible:bg-hover focus-visible:outline-none transition-colors cursor-pointer";
+
 #[component]
-fn ScratchLaunchButton(ctx: SwitcherCtx) -> impl IntoView {
+fn QuickLaunchFooter(ctx: SwitcherCtx) -> impl IntoView {
     let access = use_context::<AccessCtx>();
     let can_scratch = Memo::new(move |_| access.is_some_and(AccessCtx::can_host_scratch_use));
+    let can_home_terminal = Memo::new(move |_| access.is_some_and(AccessCtx::can_host_shell_use));
+
+    let open_home_terminal = move |_| {
+        let label = host_shell_label(ctx.vm_catalog.get_untracked().as_ref());
+        ctx.open_session.run(SessionRequest::HomeTerminal { label });
+    };
+
     view! {
-        <Show when=move || can_scratch.get()>
+        <Show when=move || can_scratch.get() || can_home_terminal.get()>
             <div class=HAIRLINE></div>
-            <button
-                type="button"
-                data-nav=""
-                class="flex-none w-full min-h-[46px] max-md:min-h-[52px] pl-2 pr-2.5 py-1.5 rounded-[9px] flex items-center gap-2.5 text-left hover:bg-hover focus-visible:bg-hover focus-visible:outline-none transition-colors cursor-pointer"
-                title="Start a headless scratch session in a temporary folder"
-                on:click=move |_| ctx.open_scratch_chat.run(())
-            >
-                <ScratchTile size=TileSize::Regular />
-                <span class="flex-1 min-w-0 flex flex-col">
-                    <span class="flex items-center gap-[7px] min-w-0">
-                        <span class="text-[13.5px] font-semibold text-text-strong whitespace-nowrap">"No project"</span>
-                        <ScratchPill />
-                    </span>
-                    <span class="text-[11.5px] text-text-muted truncate">{SCRATCH_FOLDER_NOTE}</span>
-                </span>
-            </button>
+            {move || match (can_scratch.get(), can_home_terminal.get()) {
+                (true, true) => view! {
+                    <div class="flex-none grid grid-cols-2 gap-1">
+                        <button
+                            type="button"
+                            data-nav=""
+                            class=QUICK_LAUNCH_DUAL_BTN
+                            title="Start a headless scratch session in a temporary folder"
+                            on:click=move |_| ctx.open_scratch_chat.run(())
+                        >
+                            <ScratchTile size=TileSize::Regular />
+                            <span class="flex-1 min-w-0 flex flex-col">
+                                <span class="text-[13px] leading-[17px] font-semibold text-text-strong truncate">"No project"</span>
+                                <span class="text-[11px] leading-[14px] text-text-muted truncate">"Scratch chat"</span>
+                            </span>
+                        </button>
+                        <button
+                            type="button"
+                            data-nav=""
+                            class=QUICK_LAUNCH_DUAL_BTN
+                            title="Open a host terminal in your home folder"
+                            on:click=open_home_terminal
+                        >
+                            <HomeTerminalTile size=TileSize::Regular />
+                            <span class="flex-1 min-w-0 flex flex-col">
+                                <span class="text-[13px] leading-[17px] font-semibold text-text-strong truncate">"New terminal"</span>
+                                <span class="text-[11px] leading-[14px] text-text-muted truncate">"Host shell"</span>
+                            </span>
+                        </button>
+                    </div>
+                }
+                .into_any(),
+                (true, false) => view! {
+                    <button
+                        type="button"
+                        data-nav=""
+                        class=QUICK_LAUNCH_FULL_BTN
+                        title="Start a headless scratch session in a temporary folder"
+                        on:click=move |_| ctx.open_scratch_chat.run(())
+                    >
+                        <ScratchTile size=TileSize::Regular />
+                        <span class="flex-1 min-w-0 flex flex-col">
+                            <span class="flex items-center gap-[7px] min-w-0">
+                                <span class="text-[13.5px] font-semibold text-text-strong whitespace-nowrap">"No project"</span>
+                                <ScratchPill />
+                            </span>
+                            <span class="text-[11.5px] text-text-muted truncate">{SCRATCH_FOLDER_NOTE}</span>
+                        </span>
+                    </button>
+                }
+                .into_any(),
+                (false, true) => view! {
+                    <button
+                        type="button"
+                        data-nav=""
+                        class=QUICK_LAUNCH_FULL_BTN
+                        title="Open a host terminal in your home folder"
+                        on:click=open_home_terminal
+                    >
+                        <HomeTerminalTile size=TileSize::Regular />
+                        <span class="flex-1 min-w-0 flex flex-col">
+                            <span class="text-[13.5px] font-semibold text-text-strong truncate">"New terminal"</span>
+                            <span class="text-[11.5px] text-text-muted truncate">"Host shell in home folder"</span>
+                        </span>
+                    </button>
+                }
+                .into_any(),
+                (false, false) => ().into_any(),
+            }}
         </Show>
     }
 }
@@ -468,7 +531,9 @@ fn HarnessRow(ctx: SwitcherCtx, option: HarnessOption, position: usize) -> impl 
     let shortcut_attribute = shortcut.clone();
     let harness = match &option.request {
         SessionRequest::LaunchVm { harness, .. } => harness.clone(),
-        SessionRequest::AttachVm { .. } | SessionRequest::HostShell { .. } => None,
+        SessionRequest::AttachVm { .. }
+        | SessionRequest::HostShell { .. }
+        | SessionRequest::HomeTerminal { .. } => None,
     };
     let request = option.request;
     let label = option.label;

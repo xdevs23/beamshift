@@ -2700,4 +2700,32 @@ pub const MIGRATIONS: &[Migration] = &[
         ) STRICT;",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(62),
+        name: "add_implicit_projects",
+        sql: "CREATE TABLE projects_v62 (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            root_path TEXT NOT NULL,
+            source_kind TEXT NOT NULL DEFAULT 'local' CHECK (source_kind IN ('local', 'managed_git')),
+            remote_url TEXT CHECK (remote_url IS NULL OR length(trim(remote_url)) > 0),
+            is_implicit INTEGER NOT NULL DEFAULT 0 CHECK (is_implicit IN (0, 1)),
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        ) STRICT;
+        INSERT INTO projects_v62 (
+            id, name, root_path, source_kind, remote_url, is_implicit, created_at, updated_at
+        )
+        SELECT id, name, root_path, source_kind, remote_url, 0, created_at, updated_at
+        FROM projects;
+        DROP TABLE projects;
+        ALTER TABLE projects_v62 RENAME TO projects;
+        CREATE UNIQUE INDEX idx_projects_explicit_root_path
+            ON projects(root_path)
+            WHERE is_implicit = 0;
+        CREATE UNIQUE INDEX idx_projects_single_implicit
+            ON projects(is_implicit)
+            WHERE is_implicit = 1;",
+        disables_foreign_keys: true,
+    },
 ];

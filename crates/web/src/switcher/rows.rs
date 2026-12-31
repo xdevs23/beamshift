@@ -14,7 +14,7 @@ use crate::project_display::{
 };
 use crate::sessions::{SessionEntry, SessionPlace, SessionStatus, format_uptime};
 use crate::styles::ROW_BTN;
-use crate::tiles::{ScratchPill, ScratchTile, TileSize, project_tile};
+use crate::tiles::{HomeTerminalTile, ScratchPill, ScratchTile, TileSize, project_tile};
 
 pub const PANE_SCROLL: &str = "flex-1 min-h-0 overflow-y-auto overscroll-contain [scrollbar-width:thin] flex flex-col [&>*]:flex-none";
 
@@ -167,33 +167,91 @@ pub fn SessionRow(ctx: SwitcherCtx, entry: SessionEntry, fit: RowFit) -> impl In
         .map(str::to_owned);
     let uptime = entry.uptime_secs.map(format_uptime);
     let dot = status_dot_class(entry.status);
-    let (tile, hover_title, body) = match entry.place.clone() {
+    let (tile, hover_title, body) = session_row_presentation(
+        entry.place.clone(),
+        &label,
+        branch,
+        session_title.as_deref(),
+        uptime,
+        dot,
+    );
+    view! {
+        <button
+            type="button"
+            data-nav=""
+            data-fit-row=fit.row_marker()
+            class=ROW_BTN
+            title=hover_title
+            aria-current=move || is_active().then_some("true")
+            on:click=move |_| ctx.select_session.run(entry.clone())
+        >
+            {tile}
+            <span class="flex-1 min-w-0 flex flex-col">{body}</span>
+            <Show when=is_active.clone()>
+                <IconCheck class="text-brand-text" />
+            </Show>
+        </button>
+    }
+}
+
+fn session_row_presentation(
+    place: SessionPlace,
+    label: &str,
+    branch: Option<String>,
+    session_title: Option<&str>,
+    uptime: Option<String>,
+    dot: &'static str,
+) -> (AnyView, String, AnyView) {
+    match place {
         SessionPlace::Project(project) => {
-            let subtitle = match &session_title {
+            let subtitle = match session_title {
                 Some(heading) => format!("{} · {heading}", project.name),
                 None => project.name.clone(),
             };
             let place_hint = project_hover_title(&project);
-            let tooltip = match (&branch, &session_title) {
+            let tooltip = match (&branch, session_title) {
                 (Some(branch_name), Some(heading)) => {
                     format!("Open {label} · {branch_name} · {heading} · {place_hint}")
                 }
                 (Some(branch_name), None) => format!("Open {label} · {branch_name} · {place_hint}"),
-                (None, Some(heading)) => {
-                    format!("Open {label} · {heading} · {place_hint}")
-                }
+                (None, Some(heading)) => format!("Open {label} · {heading} · {place_hint}"),
                 (None, None) => format!("Open {label} · {place_hint}"),
             };
+            let label_text = label.to_owned();
             (
                 project_tile(&project.id, &project.name, TileSize::Regular).into_any(),
                 tooltip,
                 view! {
                     <span class="flex items-center gap-1.5 min-w-0">
                         <span class=dot aria-hidden="true"></span>
-                        <span class="font-mono text-[12.5px] leading-[18px] font-medium text-text-strong whitespace-nowrap">{label.clone()}</span>
+                        <span class="font-mono text-[12.5px] leading-[18px] font-medium text-text-strong whitespace-nowrap">{label_text}</span>
                         {branch.map(|branch_name| view! {
                             <BranchPill branch=branch_name style=BranchPillStyle::SessionRow />
                         })}
+                        <Uptime uptime=uptime />
+                    </span>
+                    <span class="text-xs leading-[15px] text-text-muted truncate">{subtitle}</span>
+                }
+                .into_any(),
+            )
+        }
+        SessionPlace::HomeTerminal { workdir } => {
+            let tooltip = match &workdir {
+                Some(path) => format!("Open {label} · {path}"),
+                None => format!("Open {label} · Home"),
+            };
+            let subtitle = workdir
+                .as_deref()
+                .filter(|path| !path.is_empty())
+                .map_or_else(|| String::from("Home"), |_| String::from("Home · ~"));
+            let label_text = label.to_owned();
+            (
+                view! { <HomeTerminalTile size=TileSize::Regular /> }.into_any(),
+                tooltip,
+                view! {
+                    <span class="flex items-center gap-1.5 min-w-0">
+                        <span class=dot aria-hidden="true"></span>
+                        <span class="font-mono text-[12.5px] leading-[18px] font-medium text-text-strong whitespace-nowrap">{label_text}</span>
                         <Uptime uptime=uptime />
                     </span>
                     <span class="text-xs leading-[15px] text-text-muted truncate">{subtitle}</span>
@@ -217,38 +275,24 @@ pub fn SessionRow(ctx: SwitcherCtx, entry: SessionEntry, fit: RowFit) -> impl In
             }
             .into_any(),
         ),
-        SessionPlace::HostLogin { harness } => (
-            view! { <ScratchTile size=TileSize::Regular /> }.into_any(),
-            format!("Open host login terminal for {harness}"),
-            view! {
-                <span class="flex items-center gap-1.5 min-w-0">
-                    <span class=dot aria-hidden="true"></span>
-                    <span class="text-[13.5px] leading-[18px] font-medium text-text-strong truncate">{label.clone()}</span>
-                    <Uptime uptime=uptime />
-                </span>
-                <span class="font-mono text-[11px] leading-[15px] text-text-muted truncate">
-                    {format!("Host login · {harness}")}
-                </span>
-            }
-            .into_any(),
-        ),
-    };
-    view! {
-        <button
-            type="button"
-            data-nav=""
-            data-fit-row=fit.row_marker()
-            class=ROW_BTN
-            title=hover_title
-            aria-current=move || is_active().then_some("true")
-            on:click=move |_| ctx.select_session.run(entry.clone())
-        >
-            {tile}
-            <span class="flex-1 min-w-0 flex flex-col">{body}</span>
-            <Show when=is_active.clone()>
-                <IconCheck class="text-brand-text" />
-            </Show>
-        </button>
+        SessionPlace::HostLogin { harness } => {
+            let label_text = label.to_owned();
+            (
+                view! { <ScratchTile size=TileSize::Regular /> }.into_any(),
+                format!("Open host login terminal for {harness}"),
+                view! {
+                    <span class="flex items-center gap-1.5 min-w-0">
+                        <span class=dot aria-hidden="true"></span>
+                        <span class="text-[13.5px] leading-[18px] font-medium text-text-strong truncate">{label_text}</span>
+                        <Uptime uptime=uptime />
+                    </span>
+                    <span class="font-mono text-[11px] leading-[15px] text-text-muted truncate">
+                        {format!("Host login · {harness}")}
+                    </span>
+                }
+                .into_any(),
+            )
+        }
     }
 }
 

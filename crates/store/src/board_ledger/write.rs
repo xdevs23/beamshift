@@ -11,7 +11,7 @@ use beamshift_core::board_ledger::{
 use beamshift_core::ledger::ConversationId;
 use rusqlite::{OptionalExtension, Params, Transaction, params};
 
-use crate::{StoreError, ensure_project_exists};
+use crate::{StoreError, ensure_project_exists, ensure_project_exists_pre_v62};
 
 use super::error::BoardLedgerStoreError;
 use super::fact_kind::FactKind;
@@ -52,10 +52,26 @@ pub(super) fn append_entry_in_tx(
     entry: &NewBoardEntry,
     expected_latest_row_id: Option<BoardRowId>,
 ) -> Result<BoardLedgerAppendResult, StoreError> {
+    ensure_project_exists(tx, &entry.project_id)?;
+    append_validated_entry_in_tx(tx, entry, expected_latest_row_id)
+}
+
+pub(super) fn append_migrated_entry_in_tx(
+    tx: &Transaction<'_>,
+    entry: &NewBoardEntry,
+) -> Result<BoardLedgerAppendResult, StoreError> {
+    ensure_project_exists_pre_v62(tx, &entry.project_id)?;
+    append_validated_entry_in_tx(tx, entry, None)
+}
+
+fn append_validated_entry_in_tx(
+    tx: &Transaction<'_>,
+    entry: &NewBoardEntry,
+    expected_latest_row_id: Option<BoardRowId>,
+) -> Result<BoardLedgerAppendResult, StoreError> {
     if entry.facts.is_empty() {
         return Err(BoardLedgerStoreError::EmptyFacts.into());
     }
-    ensure_project_exists(tx, &entry.project_id)?;
 
     if let Some(expected) = expected_latest_row_id {
         let current_latest = query_latest_row_id(tx, &entry.project_id)?;

@@ -24,24 +24,25 @@ use beamshift_contracts::{
     ManagerBlocksPageResponse, ManagerBlocksTailResponse, ManagerCatalogResponse,
     ManagerConversationResponse, ManagerConversationSettingsDto, ManagerSubagentDetailResponse,
     MeResponse, MilestoneDependencyRecord, MilestoneRecord, ModelRoleWire, ModelsSettingsResponse,
-    MutateRolePermissionRequest, OpenScratchTabRequest, OpenTabRequest, OpenTabResponse,
-    ProjectRecord, ProjectWorktreeRecord, PutServerDraftRequest, PutServerDraftResponse,
-    RecoverManagerTurnRequest, RecoverManagerTurnResponse, RegenerateManagerTitleResponse,
-    RenameManagerConversationRequest, RenameManagerConversationResponse, ResolveTaskRequestRequest,
-    RevokeAccessLinkResponse, RoleSummaryDto, ScheduleDto, ScheduleListResponse,
-    SendManagerMessageRequest, SendManagerMessageResponse, SendSlashCommandRequest,
-    SendSlashCommandResponse, ServerDraftConflictResponse, SetHarnessConsentRequest,
-    SetManagerBoardNotificationsRequest, StartHarnessLoginRequest, StartTaskSessionRequest,
-    StartTaskSessionResponse, StopCodeReviewGroupResponse, StopManagerConversationResponse,
-    StopManagerSubagentResponse, StopVmResponse, SupervisionResponse, TabSummary,
-    TaskCommentRecord, TaskRecord, TaskRelationRecord, TaskRequestRecord, TaskSnippetRecord,
-    TerminalSessionListResponse, TerminalSessionPreviewResponse,
-    TransferManagerConversationRequest, TransferManagerConversationResponse,
-    UpdateAccessLinkRequest, UpdateCustomModelRequest, UpdateDiscoveredModelRequest,
-    UpdateManagerSettingsRequest, UpdateMilestoneRequest, UpdateModelRoleDefaultRequest,
-    UpdateModelsPolicyRequest, UpdateProjectRequest, UpdateRoleRequest, UpdateScheduleRequest,
-    UpdateSessionWorktreeRequest, UpdateSessionWorktreeResponse, UpdateTaskRequest,
-    UpsertCustomModelRequest, VmCatalogResponse, VoiceStatusResponse,
+    MutateRolePermissionRequest, OpenHomeTerminalRequest, OpenScratchTabRequest, OpenTabRequest,
+    OpenTabResponse, ProjectRecord, ProjectWorktreeRecord, PutServerDraftRequest,
+    PutServerDraftResponse, RecoverManagerTurnRequest, RecoverManagerTurnResponse,
+    RegenerateManagerTitleResponse, RenameManagerConversationRequest,
+    RenameManagerConversationResponse, ResolveTaskRequestRequest, RevokeAccessLinkResponse,
+    RoleSummaryDto, ScheduleDto, ScheduleListResponse, SendManagerMessageRequest,
+    SendManagerMessageResponse, SendSlashCommandRequest, SendSlashCommandResponse,
+    ServerDraftConflictResponse, SetHarnessConsentRequest, SetManagerBoardNotificationsRequest,
+    StartHarnessLoginRequest, StartTaskSessionRequest, StartTaskSessionResponse,
+    StopCodeReviewGroupResponse, StopManagerConversationResponse, StopManagerSubagentResponse,
+    StopVmResponse, SupervisionResponse, TabSummary, TaskCommentRecord, TaskRecord,
+    TaskRelationRecord, TaskRequestRecord, TaskSnippetRecord, TerminalSessionListResponse,
+    TerminalSessionPreviewResponse, TransferManagerConversationRequest,
+    TransferManagerConversationResponse, UpdateAccessLinkRequest, UpdateCustomModelRequest,
+    UpdateDiscoveredModelRequest, UpdateManagerSettingsRequest, UpdateMilestoneRequest,
+    UpdateModelRoleDefaultRequest, UpdateModelsPolicyRequest, UpdateProjectRequest,
+    UpdateRoleRequest, UpdateScheduleRequest, UpdateSessionWorktreeRequest,
+    UpdateSessionWorktreeResponse, UpdateTaskRequest, UpsertCustomModelRequest, VmCatalogResponse,
+    VoiceStatusResponse,
 };
 use http::StatusCode;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -279,6 +280,18 @@ pub async fn open_scratch_tab(
     payload: &OpenScratchTabRequest,
 ) -> Result<OpenTabResponse, ClientApiError> {
     receive_json_within(RequestTimeout::Long, "POST", "/api/scratch/tabs", payload).await
+}
+
+pub async fn open_home_terminal_tab(
+    payload: &OpenHomeTerminalRequest,
+) -> Result<OpenTabResponse, ClientApiError> {
+    receive_json_within(
+        RequestTimeout::Long,
+        "POST",
+        "/api/home-terminal/tabs",
+        payload,
+    )
+    .await
 }
 
 pub async fn close_tab(tab_id: &str) -> Result<(), ClientApiError> {

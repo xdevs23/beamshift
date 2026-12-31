@@ -249,7 +249,7 @@ pub async fn upgrade_dictate(
         let store = Arc::clone(&context.store);
         let pid_for_check = pid.clone();
         let project_exists =
-            match task::spawn_blocking(move || store.get_project(&pid_for_check)).await {
+            match task::spawn_blocking(move || store.get_explicit_project(&pid_for_check)).await {
                 Ok(Ok(project)) => project.is_some(),
                 Ok(Err(error)) => return ApiError::from_store(error).into_response(),
                 Err(_) => return ApiError::internal("storage task failed").into_response(),

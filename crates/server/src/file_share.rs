@@ -216,6 +216,10 @@ pub async fn create_file_share_link(
 
     if let Some(tab) = tab_meta.as_ref() {
         let authorized = match (&tab.owner, tab.kind) {
+            (TabOwner::Project(project_id), TabKind::Local) if project_id.is_implicit_home() => {
+                session.allows_untargeted(Permission::HostShellUse)
+            }
+            (TabOwner::Project(project_id), TabKind::Vm) if project_id.is_implicit_home() => false,
             (TabOwner::Project(project_id), TabKind::Vm) => {
                 session.allows_project(Permission::ProjectFilesShare, project_id)
             }

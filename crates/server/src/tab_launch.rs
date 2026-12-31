@@ -150,6 +150,15 @@ struct AttachedVmCredentials {
     project_mcp: Option<(ProjectId, String)>,
 }
 
+pub(crate) fn tab_change_scope(owner: &TabOwner) -> ChangeScope {
+    match owner {
+        TabOwner::Project(project_id) if project_id.is_implicit_home() => ChangeScope::HomeTerminal,
+        TabOwner::Project(project_id) => ChangeScope::Project(project_id.clone()),
+        TabOwner::Scratch(_) => ChangeScope::Scratch,
+        TabOwner::HostLogin { .. } => ChangeScope::HostHarnesses,
+    }
+}
+
 async fn open_reserved_tab(
     context: &ServerContext,
     opening: &OpeningTab,
@@ -182,11 +191,7 @@ async fn open_reserved_tab(
             if let Some(credentials) = attached {
                 bind_attached_vm_credentials(context, &opened.id, credentials, policy).await;
             }
-            let scope = match &opened.owner {
-                TabOwner::Project(project_id) => ChangeScope::Project(project_id.clone()),
-                TabOwner::Scratch(_) => ChangeScope::Scratch,
-                TabOwner::HostLogin { .. } => ChangeScope::HostHarnesses,
-            };
+            let scope = tab_change_scope(&opened.owner);
             context
                 .bus
                 .push(ChangeSignal::scoped(ChangeTopic::Tabs, scope));

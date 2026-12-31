@@ -37,7 +37,7 @@ use crate::styles::{
 };
 use crate::switcher::{Switcher, SwitcherCtx};
 use crate::theme::ThemeMode;
-use crate::tiles::{ScratchPill, ScratchTile, TileSize, project_tile};
+use crate::tiles::{HomeTerminalTile, ScratchPill, ScratchTile, TileSize, project_tile};
 use crate::url_state::{Stage, UrlState, WorkspaceTarget};
 use crate::voice::VoiceController;
 use crate::voice_ui::VoiceCompanionDesktop;
@@ -350,6 +350,13 @@ fn ProjectIsland(ctx: TopIslandsCtx, switcher: SwitcherCtx) -> impl IntoView {
                             </>
                         }
                         .into_any(),
+                        Workspace::HomeTerminal => view! {
+                            <>
+                                <HomeTerminalTile size=TileSize::Regular />
+                                <span class="text-[13px] font-semibold text-text-strong truncate">"Home"</span>
+                            </>
+                        }
+                        .into_any(),
                         Workspace::Scratch => view! {
                             <>
                                 <ScratchTile size=TileSize::Regular />
@@ -401,7 +408,9 @@ fn can_stop_workspace_vm(access: AccessCtx, url_state: &UrlState) -> bool {
         WorkspaceTarget::Scratch { .. } | WorkspaceTarget::ScratchChat { .. } => {
             access.can_host_scratch_use()
         }
-        WorkspaceTarget::HostLogin { .. } | WorkspaceTarget::None => false,
+        WorkspaceTarget::HomeTerminal { .. }
+        | WorkspaceTarget::HostLogin { .. }
+        | WorkspaceTarget::None => false,
     }
 }
 
@@ -524,6 +533,9 @@ fn MobileTopIsland(
                             {project_tile(&project.id, &project.name, TileSize::Regular)}
                         }
                         .into_any(),
+                        Workspace::HomeTerminal => {
+                            view! { <HomeTerminalTile size=TileSize::Regular /> }.into_any()
+                        }
                         Workspace::Scratch => view! { <ScratchTile size=TileSize::Regular /> }.into_any(),
                         Workspace::HostLogin => view! {
                             <span class=format!("{TILE_BASE} bg-warn-bg text-warn") aria-hidden="true">
@@ -634,7 +646,12 @@ fn MobileTopIsland(
 fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
     let access = use_context::<AccessCtx>();
     let has_project = Memo::new(move |_| matches!(ctx.workspace.get(), Workspace::Project(_)));
-    let in_scratch = Memo::new(move |_| ctx.workspace.get() == Workspace::Scratch);
+    let in_special_sessions = Memo::new(move |_| {
+        matches!(
+            ctx.workspace.get(),
+            Workspace::Scratch | Workspace::HomeTerminal
+        )
+    });
 
     let show_manager = Memo::new(move |_| {
         let Some(access) = access else {
@@ -642,7 +659,7 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
         };
         ctx.workspace.with(|ws| match ws {
             Workspace::Project(project) => access.can_project_manager_read(&project.id),
-            Workspace::Scratch | Workspace::HostLogin => false,
+            Workspace::HomeTerminal | Workspace::Scratch | Workspace::HostLogin => false,
             Workspace::Empty => access.can_any_project(&["project", "manager"], "read"),
         })
     });
@@ -652,7 +669,7 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
         };
         ctx.workspace.with(|ws| match ws {
             Workspace::Project(project) => access.can_project_board_read(&project.id),
-            Workspace::Scratch | Workspace::HostLogin => false,
+            Workspace::HomeTerminal | Workspace::Scratch | Workspace::HostLogin => false,
             Workspace::Empty => access.can_any_project(&["project", "board"], "read"),
         })
     });
@@ -662,12 +679,14 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
         };
         ctx.workspace.with(|ws| match ws {
             Workspace::Project(project) => access.can_project_sessions_stage(&project.id),
+            Workspace::HomeTerminal => access.can_host_shell_use(),
             Workspace::Scratch => access.can_host_scratch_use(),
             Workspace::HostLogin => access.can_host_harnesses_manage(),
             Workspace::Empty => {
                 access.can_any_project(&["project", "vm"], "read")
                     || access.can_any_project(&["project", "shell"], "local")
                     || access.can_host_scratch_use()
+                    || access.can_host_shell_use()
             }
         })
     });
@@ -679,7 +698,7 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
             Workspace::Project(project) => {
                 access.can_project_stage(&project.id, Stage::Supervision)
             }
-            Workspace::Scratch | Workspace::HostLogin => false,
+            Workspace::HomeTerminal | Workspace::Scratch | Workspace::HostLogin => false,
             Workspace::Empty => {
                 access.can_any_project(&["project", "manager"], "read")
                     || access.can_any_project(&["project", "vm"], "read")
@@ -693,7 +712,7 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
     let pick_stage = move |target: Stage| {
         ctx.set_open_popover.set(PopoverKind::None);
         let project_id = match ctx.workspace.get_untracked() {
-            Workspace::Scratch | Workspace::HostLogin => return,
+            Workspace::HomeTerminal | Workspace::Scratch | Workspace::HostLogin => return,
             Workspace::Project(project) => Some(project.id),
             Workspace::Empty => None,
         };
@@ -728,7 +747,7 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
 
     let stage_active = move |target: Stage| {
         let allowed = match target {
-            Stage::Sessions => has_project.get() || in_scratch.get(),
+            Stage::Sessions => has_project.get() || in_special_sessions.get(),
             Stage::Manager | Stage::Board | Stage::Supervision => has_project.get(),
         };
         allowed && ctx.url_state.with(UrlState::stage) == target
@@ -779,7 +798,7 @@ fn StageNavButtons(ctx: TopIslandsCtx) -> impl IntoView {
         <Show when=move || show_sessions.get()>
             <button
                 type="button"
-                disabled=move || !has_project.get() && !in_scratch.get()
+                disabled=move || !has_project.get() && !in_special_sessions.get()
                 class=move || pill_cls(Stage::Sessions)
                 aria-current=move || current_attr(Stage::Sessions)
                 on:click=move |_| pick_stage(Stage::Sessions)
@@ -1154,6 +1173,7 @@ fn open_tab_for_owner(current: &mut UrlState, owner: &TabOwnerWire, chosen: Stri
         TabOwnerWire::Project { project_id } => {
             current.open_project_terminal(project_id.clone(), Some(chosen));
         }
+        TabOwnerWire::HomeTerminal => current.open_home_terminal(chosen),
         TabOwnerWire::Scratch(_) => current.open_scratch_terminal(chosen),
         TabOwnerWire::HostLogin { .. } => current.open_host_login_terminal(chosen),
         TabOwnerWire::Unknown => {}

@@ -334,7 +334,7 @@ async fn ensure_project_exists_async(
 ) -> Result<(), BoardAttachmentApiError> {
     let store = Arc::clone(&context.store);
     let pid = project_id.clone();
-    let project = task::spawn_blocking(move || store.get_project(&pid))
+    let project = task::spawn_blocking(move || store.get_explicit_project(&pid))
         .await
         .map_err(|err| {
             error!(%err, "board attachment project lookup task failed");

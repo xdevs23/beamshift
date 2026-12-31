@@ -54,7 +54,7 @@ use crate::scratch_cleanup::load_project_roots;
 use crate::session_mutex;
 use crate::tab_launch::{
     complete_detached, ensure_entrypoint_authenticated_for_api, launch_scratch_tab,
-    open_reserved_project_tab, open_terminal_tab,
+    open_reserved_project_tab, open_terminal_tab, tab_change_scope,
 };
 use crate::vms;
 use crate::worktrees_api;
@@ -580,7 +580,7 @@ pub async fn update_project(
     let updated = task::spawn_blocking(move || -> Result<Option<Project>, ApiError> {
         scratch_cleanup.update_project_roots(|store| {
             let Some(existing) = store
-                .get_project(&project_id)
+                .get_explicit_project(&project_id)
                 .map_err(ApiError::from_store)?
             else {
                 return Ok(None);
@@ -875,7 +875,10 @@ pub async fn list_vms(
         let worktrees = store.list_all_worktrees().map_err(ApiError::from_store)?;
         let allow_host_shell = match requested_project.as_ref() {
             Some(pid) => permissions.allows_project(Permission::ProjectShellLocal, pid),
-            None => permissions.allows_any_project(Permission::ProjectShellLocal),
+            None => {
+                permissions.allows_any_project(Permission::ProjectShellLocal)
+                    || permissions.allows_untargeted(Permission::HostShellUse)
+            }
         };
         let allowed_paths = match requested_project {
             Some(pid) => match projects.iter().find(|project| project.id == pid) {
@@ -938,11 +941,16 @@ pub async fn list_tabs(
         .project_id
         .filter(|id| !id.trim().is_empty())
         .map(ProjectId::new);
-    if let Some(pid) = filter.as_ref()
-        && !session.allows_project(Permission::ProjectVmRead, pid)
-        && !session.allows_project(Permission::ProjectShellLocal, pid)
-    {
-        return Ok(Json(Vec::new()));
+    if let Some(pid) = filter.as_ref() {
+        let allowed = if pid.is_implicit_home() {
+            session.allows_untargeted(Permission::HostShellUse)
+        } else {
+            session.allows_project(Permission::ProjectVmRead, pid)
+                || session.allows_project(Permission::ProjectShellLocal, pid)
+        };
+        if !allowed {
+            return Ok(Json(Vec::new()));
+        }
     }
     let tabs = context
         .daemon
@@ -1170,7 +1178,7 @@ async fn load_project(
 ) -> Result<Project, ApiError> {
     let store = Arc::clone(&context.store);
     let lookup_id = project_id.clone();
-    task::spawn_blocking(move || store.get_project(&lookup_id))
+    task::spawn_blocking(move || store.get_explicit_project(&lookup_id))
         .await
         .map_err(|_| ApiError::internal("storage task failed"))?
         .map_err(ApiError::from_store)?
@@ -1453,11 +1461,7 @@ pub async fn close_tab(
     if !closed {
         return Err(ApiError::not_found("tab_not_found", "Tab not found."));
     }
-    let scope = match &tab.owner {
-        TabOwner::Project(project_id) => ChangeScope::Project(project_id.clone()),
-        TabOwner::Scratch(_) => ChangeScope::Scratch,
-        TabOwner::HostLogin { .. } => ChangeScope::HostHarnesses,
-    };
+    let scope = tab_change_scope(&tab.owner);
     context
         .bus
         .push(ChangeSignal::scoped(ChangeTopic::Tabs, scope));
@@ -1862,7 +1866,7 @@ fn find_vm_scratch_dir(
     })
 }
 
-fn clamp_terminal_size(cols: u16, rows: u16) -> Result<TerminalSize, ApiError> {
+pub(crate) fn clamp_terminal_size(cols: u16, rows: u16) -> Result<TerminalSize, ApiError> {
     TerminalSize::new(cols.clamp(2, 500), rows.clamp(2, 200))
         .or_else(|| TerminalSize::new(DEFAULT_COLS, DEFAULT_ROWS))
         .ok_or_else(|| ApiError::bad_request("invalid_size", "Invalid terminal dimensions."))
@@ -1944,7 +1948,7 @@ fn project_to_record(project: Project) -> ProjectRecord {
     }
 }
 
-fn tab_to_summary(tab: TabMeta) -> TabSummary {
+pub(crate) fn tab_to_summary(tab: TabMeta) -> TabSummary {
     let kind = match tab.kind {
         TabKind::Vm => TabKindWire::Vm,
         TabKind::Local => TabKindWire::Local,
@@ -1955,6 +1959,9 @@ fn tab_to_summary(tab: TabMeta) -> TabSummary {
         TabState::Exited { code } => TabStateWire::Exited { code },
     };
     let owner = match tab.owner {
+        TabOwner::Project(project_id) if project_id.is_implicit_home() => {
+            TabOwnerWire::HomeTerminal
+        }
         TabOwner::Project(project_id) => TabOwnerWire::Project {
             project_id: project_id.into_inner(),
         },

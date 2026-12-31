@@ -393,7 +393,7 @@ fn ensure_project_exists(
     project_id: &ProjectId,
 ) -> Result<(), SchedulesApiError> {
     let project = store
-        .get_project(project_id)
+        .get_explicit_project(project_id)
         .map_err(SchedulesApiError::from_store)?;
     if project.is_some() {
         Ok(())

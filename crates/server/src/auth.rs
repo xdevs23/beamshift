@@ -64,6 +64,12 @@ impl AuthenticatedSession {
 
     pub fn require_tab_access(&self, tab: &TabMeta) -> Result<(), ApiError> {
         match (&tab.owner, tab.kind) {
+            (TabOwner::Project(project_id), TabKind::Local) if project_id.is_implicit_home() => {
+                self.require_untargeted(Permission::HostShellUse)
+            }
+            (TabOwner::Project(project_id), TabKind::Vm) if project_id.is_implicit_home() => {
+                Err(ApiError::not_found("tab_not_found", "Tab not found."))
+            }
             (TabOwner::Project(project_id), TabKind::Local) => {
                 self.require_project(Permission::ProjectShellLocal, project_id)
             }
@@ -80,6 +86,10 @@ impl AuthenticatedSession {
     #[must_use]
     pub fn can_read_tab(&self, tab: &TabMeta) -> bool {
         match (&tab.owner, tab.kind) {
+            (TabOwner::Project(project_id), TabKind::Local) if project_id.is_implicit_home() => {
+                self.allows_untargeted(Permission::HostShellUse)
+            }
+            (TabOwner::Project(project_id), TabKind::Vm) if project_id.is_implicit_home() => false,
             (TabOwner::Project(project_id), TabKind::Local) => {
                 self.allows_project(Permission::ProjectShellLocal, project_id)
             }

@@ -677,6 +677,26 @@ fn host_login_url_roundtrips_and_clears_blocking_overlays() {
 }
 
 #[test]
+fn home_terminal_url_roundtrips_and_clears_project_overlays() {
+    let parsed = UrlState::parse_url("/home-terminal/tab-home-1");
+    assert_eq!(parsed.home_terminal_tab(), Some("tab-home-1"));
+    assert_eq!(parsed.project_id(), None);
+    assert_eq!(parsed.stage(), Stage::Sessions);
+    assert!(parsed.is_terminal_mode());
+    assert!(!parsed.is_headless_chat_mode());
+    assert!(!parsed.is_scratch_workspace());
+    assert_eq!(parsed.to_url(), "/home-terminal/tab-home-1");
+
+    let mut state = UrlState::parse_url("/p/p1/sessions/chat/7?git=1&import=1");
+    state.open_home_terminal(String::from("tab-home-2"));
+    assert_eq!(state.home_terminal_tab(), Some("tab-home-2"));
+    assert_eq!(state.project_id(), None);
+    assert_eq!(state.overlays.git, None);
+    assert_eq!(state.overlays.import, None);
+    assert_eq!(state.to_url(), "/home-terminal/tab-home-2");
+}
+
+#[test]
 fn scratch_chat_urls_round_trip_and_preserve_scratch_terminal_tabs() {
     let latest = UrlState::parse_path("/scratch");
     assert_eq!(

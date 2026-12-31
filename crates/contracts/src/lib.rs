@@ -552,6 +552,7 @@ pub enum TabOwnerWire {
     Project {
         project_id: String,
     },
+    HomeTerminal,
     Scratch(ScratchSummary),
     HostLogin {
         harness: HarnessId,
@@ -565,15 +566,22 @@ impl TabOwnerWire {
     pub fn project_id(&self) -> Option<&str> {
         match self {
             Self::Project { project_id } => Some(project_id),
-            Self::Scratch(_) | Self::HostLogin { .. } | Self::Unknown => None,
+            Self::HomeTerminal | Self::Scratch(_) | Self::HostLogin { .. } | Self::Unknown => None,
         }
+    }
+
+    #[must_use]
+    pub const fn is_home_terminal(&self) -> bool {
+        matches!(self, Self::HomeTerminal)
     }
 
     #[must_use]
     pub const fn scratch(&self) -> Option<&ScratchSummary> {
         match self {
             Self::Scratch(summary) => Some(summary),
-            Self::Project { .. } | Self::HostLogin { .. } | Self::Unknown => None,
+            Self::Project { .. } | Self::HomeTerminal | Self::HostLogin { .. } | Self::Unknown => {
+                None
+            }
         }
     }
 
@@ -581,7 +589,7 @@ impl TabOwnerWire {
     pub const fn host_login_harness(&self) -> Option<&HarnessId> {
         match self {
             Self::HostLogin { harness } => Some(harness),
-            Self::Project { .. } | Self::Scratch(_) | Self::Unknown => None,
+            Self::Project { .. } | Self::HomeTerminal | Self::Scratch(_) | Self::Unknown => None,
         }
     }
 }
@@ -646,6 +654,12 @@ pub enum OpenScratchTabRequest {
         cols: u16,
         rows: u16,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenHomeTerminalRequest {
+    pub cols: u16,
+    pub rows: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

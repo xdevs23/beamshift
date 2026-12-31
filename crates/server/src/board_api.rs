@@ -241,7 +241,7 @@ pub async fn get_board(
     let store = Arc::clone(&context.store);
     let (project, board, claims, checkouts_by_task) = task::spawn_blocking(move || {
         let project = store
-            .get_project(&pid)
+            .get_explicit_project(&pid)
             .map_err(|err| BoardApiError::from_store(&err))?
             .ok_or_else(|| BoardApiError::not_found("project_not_found", "Project not found."))?;
         let board = store

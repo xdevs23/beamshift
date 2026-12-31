@@ -99,7 +99,7 @@ fn insert_project_ledger_row(
 ) -> Result<i64, StoreError> {
     let project_exists: Option<i64> = tx
         .query_row(
-            "SELECT 1 FROM projects WHERE id = ?1;",
+            "SELECT 1 FROM projects WHERE id = ?1 AND is_implicit = 0;",
             params![project_id.as_str()],
             |row| row.get(0),
         )

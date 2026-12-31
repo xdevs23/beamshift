@@ -19,6 +19,8 @@ mod error;
 mod harness_consent;
 mod host_command_error;
 mod host_commands;
+#[cfg(test)]
+mod implicit_projects_tests;
 mod imported_terminal_sessions;
 mod ledger;
 mod manager_catalog;
@@ -326,7 +328,7 @@ impl ProjectStore for SqliteStore {
         self.with_connection(move |connection| {
             let raw = connection
                 .query_row(
-                    "SELECT id, name, root_path, source_kind, remote_url, created_at, updated_at
+                    "SELECT id, name, root_path, source_kind, remote_url, is_implicit, created_at, updated_at
                      FROM projects
                      WHERE id = ?1;",
                     params![id.as_str()],
@@ -338,6 +340,89 @@ impl ProjectStore for SqliteStore {
                     source,
                 })?;
             raw.map(parse_raw_project).transpose()
+        })
+    }
+
+    fn ensure_implicit_home_project(&self, home_dir: &str) -> Result<Project, Self::Error> {
+        let now = unix_millis_now()?;
+        let home_dir = home_dir.to_owned();
+        self.transact_immediate(move |transaction| {
+            let existing = transaction
+                .query_row(
+                    "SELECT id, name, root_path, source_kind, remote_url, is_implicit, created_at, updated_at
+                     FROM projects
+                     WHERE is_implicit = 1;",
+                    [],
+                    read_raw_project_row,
+                )
+                .optional()
+                .map_err(|source| StoreError::Query {
+                    operation: "get_implicit_home_project",
+                    source,
+                })?;
+            if let Some(raw) = existing {
+                let mut project = parse_raw_project(raw)?;
+                if project.root_path != home_dir {
+                    let updated = transaction
+                        .execute(
+                            "UPDATE projects
+                             SET root_path = ?2, updated_at = ?3
+                             WHERE id = ?1 AND is_implicit = 1;",
+                            params![project.id.as_str(), home_dir.as_str(), now],
+                        )
+                        .map_err(|source| StoreError::Query {
+                            operation: "update_implicit_home_project_root",
+                            source,
+                        })?;
+                    if updated != 1 {
+                        return Err(StoreError::VerifyPragma {
+                            pragma: "update_implicit_home_project_root affected rows",
+                            expected: "1",
+                            actual: updated.to_string(),
+                        });
+                    }
+                    project.root_path = home_dir;
+                    project.updated_at = now;
+                }
+                return Ok(project);
+            }
+
+            let id = ProjectId::implicit_home();
+            let rows = transaction
+                .execute(
+                    "INSERT INTO projects (
+                         id, name, root_path, source_kind, remote_url, is_implicit, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, NULL, 1, ?5, ?6);",
+                    params![
+                        id.as_str(),
+                        "Home",
+                        home_dir.as_str(),
+                        ProjectSourceKind::Local.as_str(),
+                        now,
+                        now,
+                    ],
+                )
+                .map_err(|source| StoreError::Query {
+                    operation: "insert_implicit_home_project",
+                    source,
+                })?;
+            if rows != 1 {
+                return Err(StoreError::VerifyPragma {
+                    pragma: "insert_implicit_home_project affected rows",
+                    expected: "1",
+                    actual: rows.to_string(),
+                });
+            }
+            Ok(Project {
+                id,
+                name: String::from("Home"),
+                root_path: home_dir,
+                source_kind: ProjectSourceKind::Local,
+                remote_url: None,
+                is_implicit: true,
+                created_at: now,
+                updated_at: now,
+            })
         })
     }
 
@@ -353,7 +438,9 @@ impl ProjectStore for SqliteStore {
         self.transact(move |transaction| {
             let existing = transaction
                 .query_row(
-                    "SELECT source_kind, root_path FROM projects WHERE id = ?1;",
+                    "SELECT source_kind, root_path
+                     FROM projects
+                     WHERE id = ?1 AND is_implicit = 0;",
                     params![input.id.as_str()],
                     |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
                 )
@@ -380,7 +467,7 @@ impl ProjectStore for SqliteStore {
                         .execute(
                             "UPDATE projects
                              SET name = ?2, root_path = ?3, updated_at = ?4
-                             WHERE id = ?1;",
+                             WHERE id = ?1 AND is_implicit = 0;",
                             params![input.id.as_str(), input.name.as_str(), new_root, now],
                         )
                         .map_err(|source| {
@@ -395,7 +482,7 @@ impl ProjectStore for SqliteStore {
                         .execute(
                             "UPDATE projects
                              SET name = ?2, updated_at = ?3
-                             WHERE id = ?1;",
+                             WHERE id = ?1 AND is_implicit = 0;",
                             params![input.id.as_str(), input.name.as_str(), now],
                         )
                         .map_err(|source| StoreError::Query {
@@ -409,9 +496,9 @@ impl ProjectStore for SqliteStore {
             }
             let raw = transaction
                 .query_row(
-                    "SELECT id, name, root_path, source_kind, remote_url, created_at, updated_at
+                    "SELECT id, name, root_path, source_kind, remote_url, is_implicit, created_at, updated_at
                      FROM projects
-                     WHERE id = ?1;",
+                     WHERE id = ?1 AND is_implicit = 0;",
                     params![input.id.as_str()],
                     read_raw_project_row,
                 )
@@ -430,6 +517,20 @@ impl ProjectStore for SqliteStore {
         let board_fold_cache = self.board_fold_cache.clone();
         let (deleted, affected_roles) = self.transact_then(
             move |transaction| {
+                let explicit_exists: Option<i64> = transaction
+                    .query_row(
+                        "SELECT 1 FROM projects WHERE id = ?1 AND is_implicit = 0;",
+                        params![project_id.as_str()],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|source| StoreError::Query {
+                        operation: "verify explicit project before delete",
+                        source,
+                    })?;
+                if explicit_exists.is_none() {
+                    return Ok((false, Vec::new()));
+                }
                 let affected_roles =
                     access::list_roles_referencing_project_in_tx(transaction, &project_id)?;
                 let detached_blocks = transaction
@@ -446,7 +547,7 @@ impl ProjectStore for SqliteStore {
                     })?;
                 let deleted = transaction
                     .execute(
-                        "DELETE FROM projects WHERE id = ?1;",
+                        "DELETE FROM projects WHERE id = ?1 AND is_implicit = 0;",
                         params![project_id.as_str()],
                     )
                     .map_err(|source| StoreError::Query {
@@ -479,13 +580,36 @@ pub(crate) fn ensure_project_exists(
 ) -> Result<(), StoreError> {
     let exists: Option<i64> = connection
         .query_row(
-            "SELECT 1 FROM projects WHERE id = ?1;",
+            "SELECT 1 FROM projects WHERE id = ?1 AND is_implicit = 0;",
             params![project_id.as_str()],
             |row| row.get(0),
         )
         .optional()
         .map_err(|source| StoreError::Query {
             operation: "ensure_project_exists",
+            source,
+        })?;
+    if exists.is_none() {
+        return Err(StoreError::ProjectNotFound {
+            id: project_id.as_str().to_owned(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_project_exists_pre_v62(
+    connection: &Connection,
+    project_id: &ProjectId,
+) -> Result<(), StoreError> {
+    let exists: Option<i64> = connection
+        .query_row(
+            "SELECT 1 FROM projects WHERE id = ?1;",
+            params![project_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|source| StoreError::Query {
+            operation: "ensure_project_exists_pre_v62",
             source,
         })?;
     if exists.is_none() {
@@ -503,8 +627,9 @@ pub(crate) fn insert_project_in_tx(
 ) -> Result<Project, StoreError> {
     let rows = transaction
         .execute(
-            "INSERT INTO projects (id, name, root_path, source_kind, remote_url, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+            "INSERT INTO projects (
+                 id, name, root_path, source_kind, remote_url, is_implicit, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7);",
             params![
                 input.id.as_str(),
                 input.name.as_str(),
@@ -529,6 +654,7 @@ pub(crate) fn insert_project_in_tx(
         root_path: input.root_path.clone(),
         source_kind: input.source_kind,
         remote_url: input.remote_url.clone(),
+        is_implicit: false,
         created_at: now,
         updated_at: now,
     })
@@ -537,8 +663,9 @@ pub(crate) fn insert_project_in_tx(
 pub(crate) fn query_all_projects(connection: &Connection) -> Result<Vec<Project>, StoreError> {
     let mut stmt = connection
         .prepare(
-            "SELECT id, name, root_path, source_kind, remote_url, created_at, updated_at
+            "SELECT id, name, root_path, source_kind, remote_url, is_implicit, created_at, updated_at
              FROM projects
+             WHERE is_implicit = 0
              ORDER BY created_at ASC, id ASC;",
         )
         .map_err(|source| StoreError::Query {
@@ -568,6 +695,7 @@ struct RawProjectRow {
     root_path: String,
     source_kind: String,
     remote_url: Option<String>,
+    is_implicit: i64,
     created_at: i64,
     updated_at: i64,
 }
@@ -579,20 +707,31 @@ fn read_raw_project_row(row: &Row<'_>) -> rusqlite::Result<RawProjectRow> {
         root_path: row.get(2)?,
         source_kind: row.get(3)?,
         remote_url: row.get(4)?,
-        created_at: row.get(5)?,
-        updated_at: row.get(6)?,
+        is_implicit: row.get(5)?,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
     })
 }
 
 fn parse_raw_project(raw: RawProjectRow) -> Result<Project, StoreError> {
     let source_kind = ProjectSourceKind::from_str(&raw.source_kind)
         .map_err(StoredValueError::ProjectSourceKind)?;
+    let is_implicit = match raw.is_implicit {
+        0 => false,
+        1 => true,
+        other => {
+            return Err(StoreError::from(StoredValueError::ProjectImplicitFlag {
+                raw: other,
+            }));
+        }
+    };
     Ok(Project {
         id: ProjectId::new(raw.id),
         name: raw.name,
         root_path: raw.root_path,
         source_kind,
         remote_url: raw.remote_url,
+        is_implicit,
         created_at: raw.created_at,
         updated_at: raw.updated_at,
     })

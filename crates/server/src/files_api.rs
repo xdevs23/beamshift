@@ -73,6 +73,7 @@ pub async fn open_project_file(
 ) -> Response {
     if !session.allows_any_project(Permission::ProjectFilesRead)
         && !session.allows_untargeted(Permission::HostScratchUse)
+        && !session.allows_untargeted(Permission::HostShellUse)
     {
         return ApiError::forbidden(
             "forbidden",
@@ -165,6 +166,10 @@ async fn try_open_tab_file(
         }
     };
     let authorized = match (&tab.owner, tab.kind) {
+        (TabOwner::Project(project_id), TabKind::Local) if project_id.is_implicit_home() => {
+            session.allows_untargeted(Permission::HostShellUse)
+        }
+        (TabOwner::Project(project_id), TabKind::Vm) if project_id.is_implicit_home() => false,
         (TabOwner::Project(project_id), TabKind::Vm) => {
             session.allows_project(Permission::ProjectFilesRead, project_id)
         }
@@ -1082,7 +1087,7 @@ pub(crate) fn resolve_project_file_path(
 ) -> Result<PathBuf, (StatusCode, &'static str)> {
     let pid = ProjectId::new(project_id.to_owned());
     let project = store
-        .get_project(&pid)
+        .get_explicit_project(&pid)
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Failed to load project."))?
         .ok_or((StatusCode::NOT_FOUND, "Project not found."))?;
 
@@ -1114,7 +1119,7 @@ pub(crate) fn resolve_worktree_file_path(
 ) -> Result<PathBuf, (StatusCode, &'static str)> {
     let pid = ProjectId::new(project_id.to_owned());
     if store
-        .get_project(&pid)
+        .get_explicit_project(&pid)
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Failed to load project."))?
         .is_none()
     {

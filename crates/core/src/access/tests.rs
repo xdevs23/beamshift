@@ -17,9 +17,9 @@ use super::{
 fn builtin_permission_registry_is_complete_unique_and_consistent()
 -> Result<(), Box<dyn std::error::Error>> {
     let registry = PermissionRegistry::build_builtin()?;
-    assert_eq!(registry.namespaces().len(), 19);
-    assert_eq!(registry.specs().len(), 31);
-    assert_eq!(Permission::ALL.len(), 31);
+    assert_eq!(registry.namespaces().len(), 20);
+    assert_eq!(registry.specs().len(), 32);
+    assert_eq!(Permission::ALL.len(), 32);
     assert_eq!(registry.implications().len(), 21);
     assert_eq!(
         registry.canonical_name(Permission::HostNetworkRead),
@@ -28,6 +28,10 @@ fn builtin_permission_registry_is_complete_unique_and_consistent()
     assert_eq!(
         registry.canonical_name(Permission::HostVmsStop),
         Some("host.vms.stop")
+    );
+    assert_eq!(
+        registry.canonical_name(Permission::HostShellUse),
+        Some("host.shell.use")
     );
     assert!(
         registry
@@ -38,6 +42,11 @@ fn builtin_permission_registry_is_complete_unique_and_consistent()
         registry
             .root_permissions()
             .contains(&Permission::HostVmsStop)
+    );
+    assert!(
+        registry
+            .root_permissions()
+            .contains(&Permission::HostShellUse)
     );
     assert_eq!(
         ALL_PERMISSION_LEDGERS,

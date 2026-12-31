@@ -68,7 +68,7 @@ pub async fn list_worktrees(
 
     let records = task::spawn_blocking(move || -> Result<Vec<ProjectWorktreeRecord>, ApiError> {
         let project = store
-            .get_project(&pid)
+            .get_explicit_project(&pid)
             .map_err(ApiError::from_store)?
             .ok_or_else(|| ApiError::not_found("project_not_found", "Project not found."))?;
         let Some(git_repo) = git_repos::resolve_project_git_repo(&project) else {
@@ -111,7 +111,7 @@ pub async fn create_worktree(
 
     let result = task::spawn_blocking(move || -> Result<ProjectWorktreeRecord, ApiError> {
         let project = store
-            .get_project(&pid)
+            .get_explicit_project(&pid)
             .map_err(ApiError::from_store)?
             .ok_or_else(|| ApiError::not_found("project_not_found", "Project not found."))?;
         let git_repo = project_git_repo(&project)?;
@@ -244,7 +244,7 @@ fn delete_worktree_blocking(
     force: bool,
 ) -> Result<(), ApiError> {
     let project = store
-        .get_project(pid)
+        .get_explicit_project(pid)
         .map_err(ApiError::from_store)?
         .ok_or_else(|| ApiError::not_found("project_not_found", "Project not found."))?;
     let git_repo = project_git_repo(&project)?;

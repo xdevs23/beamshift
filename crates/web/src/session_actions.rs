@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use beamshift_contracts::{
-    OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord, RunningVmSummary,
-    StopVmResponse, TabSummary, VmCatalogResponse,
+    OpenHomeTerminalRequest, OpenScratchTabRequest, OpenTabRequest, OpenTabResponse, ProjectRecord,
+    RunningVmSummary, StopVmResponse, TabSummary, VmCatalogResponse,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -57,6 +57,7 @@ fn spawn_session_open(
                         SessionOwner::Project(project_id) => {
                             current.open_project_terminal(project_id, Some(opened.id));
                         }
+                        SessionOwner::HomeTerminal => current.open_home_terminal(opened.id),
                         SessionOwner::Scratch => current.open_scratch_terminal(opened.id),
                         SessionOwner::HostLogin => current.open_host_login_terminal(opened.id),
                     });
@@ -72,7 +73,9 @@ fn spawn_session_open(
                 if !deps.set_url_state.is_disposed() {
                     let harness = match &request {
                         SessionRequest::LaunchVm { harness, .. } => harness.clone(),
-                        SessionRequest::AttachVm { .. } | SessionRequest::HostShell { .. } => None,
+                        SessionRequest::AttachVm { .. }
+                        | SessionRequest::HostShell { .. }
+                        | SessionRequest::HomeTerminal { .. } => None,
                     };
                     let retry_request = request.clone();
                     let consent_retry_cb = Callback::new(move |()| {
@@ -131,6 +134,7 @@ pub fn build_select_session_callback(
                     SessionOwner::Project(project_id) => {
                         current.open_project_terminal(project_id, Some(tab_id));
                     }
+                    SessionOwner::HomeTerminal => current.open_home_terminal(tab_id),
                     SessionOwner::Scratch => current.open_scratch_terminal(tab_id),
                     SessionOwner::HostLogin => current.open_host_login_terminal(tab_id),
                 });
@@ -155,7 +159,7 @@ pub fn build_select_session_callback(
                 });
                 close_overlays(deps);
             }
-            SessionOwner::HostLogin => {}
+            SessionOwner::HomeTerminal | SessionOwner::HostLogin => {}
         },
     })
 }
@@ -262,6 +266,7 @@ fn resolve_close_tab_outcome(result: Result<(), ClientApiError>) -> CloseTabReso
 fn url_targets_tab(url: &UrlState, tab_id: &str) -> bool {
     url.project_tab() == Some(tab_id)
         || url.scratch_tab() == Some(tab_id)
+        || url.home_terminal_tab() == Some(tab_id)
         || url.host_login_tab() == Some(tab_id)
 }
 
@@ -508,6 +513,30 @@ pub fn reconcile_url_with_tabs(
         });
         if !alive {
             leave_scratch(deps);
+        }
+        return;
+    }
+    if let Some(home_tab) = current.home_terminal_tab() {
+        let next_tab = deps.all_tabs.with_untracked(|tabs| {
+            let alive = tabs
+                .iter()
+                .any(|tab| tab.id == home_tab && tab.owner.is_home_terminal());
+            if alive {
+                Some(Ok(()))
+            } else {
+                tabs.iter()
+                    .rev()
+                    .find(|tab| tab.owner.is_home_terminal())
+                    .map(|tab| Err(tab.id.clone()))
+            }
+        });
+        match next_tab {
+            Some(Ok(())) => {}
+            Some(Err(replacement)) => {
+                deps.set_url_state
+                    .update(|state| state.open_home_terminal(replacement));
+            }
+            None => leave_scratch(deps),
         }
         return;
     }
@@ -831,6 +860,7 @@ fn request_owner(request: &SessionRequest) -> SessionOwner {
             owner.clone()
         }
         SessionRequest::HostShell { project_id, .. } => SessionOwner::Project(project_id.clone()),
+        SessionRequest::HomeTerminal { .. } => SessionOwner::HomeTerminal,
     }
 }
 
@@ -838,7 +868,9 @@ fn progress_message(request: &SessionRequest) -> String {
     match request {
         SessionRequest::LaunchVm { label, .. } => format!("Starting {label}…"),
         SessionRequest::AttachVm { vm_id, .. } => format!("Attaching {vm_id}…"),
-        SessionRequest::HostShell { label, .. } => format!("Opening {label}…"),
+        SessionRequest::HostShell { label, .. } | SessionRequest::HomeTerminal { label } => {
+            format!("Opening {label}…")
+        }
     }
 }
 
@@ -867,11 +899,11 @@ async fn send_session_request(
             api::open_tab(project_id, &payload).await
         }
         SessionRequest::LaunchVm {
-            owner: SessionOwner::Scratch | SessionOwner::HostLogin,
+            owner: SessionOwner::HomeTerminal | SessionOwner::Scratch | SessionOwner::HostLogin,
             ..
         }
         | SessionRequest::AttachVm {
-            owner: SessionOwner::HostLogin,
+            owner: SessionOwner::HomeTerminal | SessionOwner::HostLogin,
             ..
         } => Err(ClientApiError::RequestBuild),
         SessionRequest::AttachVm {
@@ -914,6 +946,9 @@ async fn send_session_request(
                 },
             )
             .await
+        }
+        SessionRequest::HomeTerminal { .. } => {
+            api::open_home_terminal_tab(&OpenHomeTerminalRequest { cols, rows }).await
         }
     }
 }
@@ -1117,6 +1152,11 @@ mod tests {
         scratch_url.open_scratch_terminal(String::from("scratch-2"));
         assert!(!super::url_targets_tab(&scratch_url, "scratch-1"));
         assert!(super::url_targets_tab(&scratch_url, "scratch-2"));
+
+        let mut home_url = UrlState::parse_path("/");
+        home_url.open_home_terminal(String::from("home-2"));
+        assert!(!super::url_targets_tab(&home_url, "home-1"));
+        assert!(super::url_targets_tab(&home_url, "home-2"));
 
         let mut login_url = UrlState::parse_path("/");
         login_url.open_host_login_terminal(String::from("login-2"));

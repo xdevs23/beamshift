@@ -343,7 +343,7 @@ fn resolve_server_draft_change_signal(
 
 fn project_id_sql_for_table(table: &str) -> Option<&'static str> {
     match table {
-        "projects" => Some("SELECT id FROM projects WHERE rowid = ?1;"),
+        "projects" => Some("SELECT id FROM projects WHERE rowid = ?1 AND is_implicit = 0;"),
         "project_worktrees" => Some("SELECT project_id FROM project_worktrees WHERE rowid = ?1;"),
         "task_claims" => Some("SELECT project_id FROM task_claims WHERE rowid = ?1;"),
         "task_checkouts" => Some("SELECT project_id FROM task_checkouts WHERE rowid = ?1;"),

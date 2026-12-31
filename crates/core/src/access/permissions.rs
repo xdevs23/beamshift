@@ -30,6 +30,7 @@ pub const NS_ACCESS_ROLES: NamespaceId = NamespaceId::constant::<16>();
 pub const NS_ACCESS_LINKS: NamespaceId = NamespaceId::constant::<17>();
 pub const NS_HOST_NETWORK: NamespaceId = NamespaceId::constant::<18>();
 pub const NS_HOST_VMS: NamespaceId = NamespaceId::constant::<19>();
+pub const NS_HOST_SHELL: NamespaceId = NamespaceId::constant::<20>();
 
 pub const PERMISSION_NAMESPACE_DECLS: &[NamespaceDecl] = &[
     NamespaceDecl::root(NS_PROJECTS, "projects"),
@@ -48,6 +49,7 @@ pub const PERMISSION_NAMESPACE_DECLS: &[NamespaceDecl] = &[
     NamespaceDecl::child(NS_HOST_HARNESSES, NS_HOST, "harnesses"),
     NamespaceDecl::child(NS_HOST_NETWORK, NS_HOST, "network"),
     NamespaceDecl::child(NS_HOST_VMS, NS_HOST, "vms"),
+    NamespaceDecl::child(NS_HOST_SHELL, NS_HOST, "shell"),
     NamespaceDecl::root(NS_ACCESS, "access"),
     NamespaceDecl::child(NS_ACCESS_ROLES, NS_ACCESS, "roles"),
     NamespaceDecl::child(NS_ACCESS_LINKS, NS_ACCESS, "links"),
@@ -416,6 +418,12 @@ define_permissions! {
         id: 31,
         namespace: NS_HOST_VMS,
         name: "stop",
+        target_kind: None,
+    },
+    HostShellUse => {
+        id: 32,
+        namespace: NS_HOST_SHELL,
+        name: "use",
         target_kind: None,
     },
 }

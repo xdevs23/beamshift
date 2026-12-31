@@ -2,7 +2,7 @@
 
 use leptos::prelude::*;
 
-use crate::icons::IconSquareDashed;
+use crate::icons::{IconSquareDashed, IconTerminal};
 use crate::styles::TILE_BASE;
 
 const TILE_SMALL: &str =
@@ -84,6 +84,24 @@ pub fn ScratchTile(size: TileSize) -> impl IntoView {
         TileSize::Small => view! {
             <span class=SCRATCH_TILE_SMALL aria-hidden="true">
                 <IconSquareDashed class="!w-3 !h-3 stroke-2" />
+            </span>
+        }
+        .into_any(),
+    }
+}
+
+#[component]
+pub fn HomeTerminalTile(size: TileSize) -> impl IntoView {
+    match size {
+        TileSize::Regular => view! {
+            <span class=SCRATCH_TILE aria-hidden="true">
+                <IconTerminal class="!w-3.5 !h-3.5" />
+            </span>
+        }
+        .into_any(),
+        TileSize::Small => view! {
+            <span class=SCRATCH_TILE_SMALL aria-hidden="true">
+                <IconTerminal class="!w-3 !h-3 stroke-2" />
             </span>
         }
         .into_any(),

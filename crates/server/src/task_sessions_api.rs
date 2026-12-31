@@ -120,7 +120,7 @@ pub async fn get_project_session_mutex(
 
     let store = Arc::clone(&context.store);
     let pid_lookup = pid.clone();
-    let project = task::spawn_blocking(move || store.get_project(&pid_lookup))
+    let project = task::spawn_blocking(move || store.get_explicit_project(&pid_lookup))
         .await
         .map_err(|_| ApiError::internal("storage task failed"))?
         .map_err(ApiError::from_store)?

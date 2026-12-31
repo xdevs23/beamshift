@@ -175,7 +175,7 @@ async fn load_task_session_context(
     let pid = project_id.clone();
     task::spawn_blocking(move || -> Result<LoadedTaskSessionContext, ApiError> {
         let project = store
-            .get_project(&pid)
+            .get_explicit_project(&pid)
             .map_err(ApiError::from_store)?
             .ok_or_else(|| ApiError::not_found("project_not_found", "Project not found."))?;
         let git_repo = git_repos::resolve_project_git_repo(&project).ok_or_else(|| {
@@ -349,7 +349,7 @@ async fn load_task_checkout_for_prune(
     let pid = project_id.clone();
     task::spawn_blocking(move || {
         let project = store
-            .get_project(&pid)
+            .get_explicit_project(&pid)
             .map_err(ApiError::from_store)?
             .ok_or_else(|| ApiError::not_found("project_not_found", "Project not found."))?;
         let checkout = store
@@ -573,7 +573,7 @@ pub async fn list_project_branches(
     let pid = project_id.clone();
     task::spawn_blocking(move || -> Result<ProjectBranchesResponse, ApiError> {
         let project = store
-            .get_project(&pid)
+            .get_explicit_project(&pid)
             .map_err(ApiError::from_store)?
             .ok_or_else(|| ApiError::not_found("project_not_found", "Project not found."))?;
         let Some(git_repo) = git_repos::resolve_project_git_repo(&project) else {
@@ -664,7 +664,7 @@ async fn load_git_backed_project(
     let pid = project_id.clone();
     task::spawn_blocking(move || -> Result<_, ApiError> {
         let project = store
-            .get_project(&pid)
+            .get_explicit_project(&pid)
             .map_err(ApiError::from_store)?
             .ok_or_else(|| ApiError::not_found("project_not_found", "Project not found."))?;
         let git_repo = git_repos::resolve_project_git_repo(&project).ok_or_else(|| {

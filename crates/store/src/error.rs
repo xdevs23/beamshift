@@ -138,6 +138,7 @@ pub enum StoredValueError {
     ImportedTurnCount { raw: i64 },
     TerminalSessionImportMode(UnknownTerminalSessionImportMode),
     ProjectSourceKind(UnknownProjectSourceKind),
+    ProjectImplicitFlag { raw: i64 },
     DraftScopeKind(UnknownDraftScopeKind),
     DraftClearedFlag { raw: i64 },
     DraftRevision { raw: i64 },
@@ -158,48 +159,28 @@ pub enum StoredValueError {
 impl fmt::Display for StoredValueError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::TaskStatus { raw } => {
-                write!(formatter, "stored task status is invalid: {raw}")
-            }
+            Self::TaskStatus { raw } => fmt_invalid_str(formatter, "task status", raw),
             Self::SubtaskStatus { id, raw } => {
                 write!(formatter, "sub-task #{id} has invalid stored status: {raw}")
             }
-            Self::TaskTrack { raw } => {
-                write!(formatter, "stored task track is invalid: {raw}")
-            }
-            Self::TaskType { raw } => {
-                write!(formatter, "stored task type is invalid: {raw}")
-            }
-            Self::AuthorKind { raw } => {
-                write!(formatter, "stored author kind is invalid: {raw}")
-            }
-            Self::TaskEvidenceKind { raw } => {
-                write!(formatter, "stored task evidence kind is invalid: {raw}")
-            }
+            Self::TaskTrack { raw } => fmt_invalid_str(formatter, "task track", raw),
+            Self::TaskType { raw } => fmt_invalid_str(formatter, "task type", raw),
+            Self::AuthorKind { raw } => fmt_invalid_str(formatter, "author kind", raw),
+            Self::TaskEvidenceKind { raw } => fmt_invalid_str(formatter, "task evidence kind", raw),
             Self::TaskRequestStatus { raw } => {
-                write!(formatter, "stored task request status is invalid: {raw}")
+                fmt_invalid_str(formatter, "task request status", raw)
             }
-            Self::TaskRelationKind { raw } => {
-                write!(formatter, "stored task relation kind is invalid: {raw}")
-            }
-            Self::DraftKind { raw } => {
-                write!(formatter, "stored draft kind is invalid: {raw}")
-            }
-            Self::DraftStatus { raw } => {
-                write!(formatter, "stored draft status is invalid: {raw}")
-            }
+            Self::TaskRelationKind { raw } => fmt_invalid_str(formatter, "task relation kind", raw),
+            Self::DraftKind { raw } => fmt_invalid_str(formatter, "draft kind", raw),
+            Self::DraftStatus { raw } => fmt_invalid_str(formatter, "draft status", raw),
             Self::DraftTarget { id } => {
                 write!(
                     formatter,
                     "stored draft {id} must target exactly one task or milestone"
                 )
             }
-            Self::BoardEventKind { raw } => {
-                write!(formatter, "stored board event kind is invalid: {raw}")
-            }
-            Self::CommentBlockKind { raw } => {
-                write!(formatter, "stored comment block kind is invalid: {raw}")
-            }
+            Self::BoardEventKind { raw } => fmt_invalid_str(formatter, "board event kind", raw),
+            Self::CommentBlockKind { raw } => fmt_invalid_str(formatter, "comment block kind", raw),
             Self::CommentBlockPayload { id } => {
                 write!(
                     formatter,
@@ -213,22 +194,19 @@ impl fmt::Display for StoredValueError {
                 )
             }
             Self::TurnCompletedFlag { raw } => {
-                write!(formatter, "stored turn completed flag is invalid: {raw}")
+                fmt_invalid_int(formatter, "turn completed flag", *raw)
             }
-            Self::PendingForkFlag { raw } => {
-                write!(formatter, "stored pending fork flag is invalid: {raw}")
-            }
+            Self::PendingForkFlag { raw } => fmt_invalid_int(formatter, "pending fork flag", *raw),
             Self::HistoryTruncatedFlag { raw } => {
-                write!(formatter, "stored history truncated flag is invalid: {raw}")
+                fmt_invalid_int(formatter, "history truncated flag", *raw)
             }
             Self::ImportedTurnCount { raw } => {
-                write!(formatter, "stored imported turn count is invalid: {raw}")
+                fmt_invalid_int(formatter, "imported turn count", *raw)
             }
-            Self::TerminalSessionImportMode(err) => {
-                write!(formatter, "stored {err}")
-            }
-            Self::ProjectSourceKind(err) => {
-                write!(formatter, "stored {err}")
+            Self::TerminalSessionImportMode(err) => write!(formatter, "stored {err}"),
+            Self::ProjectSourceKind(err) => write!(formatter, "stored {err}"),
+            Self::ProjectImplicitFlag { raw } => {
+                fmt_invalid_int(formatter, "project is_implicit flag", *raw)
             }
             Self::DraftScopeKind(err) => write!(formatter, "stored {err}"),
             Self::DraftClearedFlag { raw } => {
@@ -241,23 +219,28 @@ impl fmt::Display for StoredValueError {
             Self::Namespace(err) => write!(formatter, "stored {err}"),
             Self::ModelRole(err) => write!(formatter, "stored {err}"),
             Self::ModelRoleEntryKind { raw } => {
-                write!(formatter, "stored model role entry kind is invalid: {raw}")
+                fmt_invalid_str(formatter, "model role entry kind", raw)
             }
             Self::ModelRoleEntryRow => {
                 formatter.write_str("stored model role default row is invalid")
             }
             Self::ModelCurationSource(err) => write!(formatter, "stored {err}"),
             Self::ModelCurationFlag { raw } => {
-                write!(
-                    formatter,
-                    "stored model curation boolean flag is invalid: {raw}"
-                )
+                fmt_invalid_int(formatter, "model curation boolean flag", *raw)
             }
             Self::ClaimIsolationMode(err) => write!(formatter, "stored {err}"),
             Self::ClaimRevocationReason(err) => write!(formatter, "stored {err}"),
             Self::ClaimOwnerSubject(err) => write!(formatter, "stored {err}"),
         }
     }
+}
+
+fn fmt_invalid_str(formatter: &mut fmt::Formatter<'_>, label: &str, raw: &str) -> fmt::Result {
+    write!(formatter, "stored {label} is invalid: {raw}")
+}
+
+fn fmt_invalid_int(formatter: &mut fmt::Formatter<'_>, label: &str, raw: i64) -> fmt::Result {
+    write!(formatter, "stored {label} is invalid: {raw}")
 }
 
 fn fmt_draft_stored_value(
@@ -306,7 +289,8 @@ impl Error for StoredValueError {
             | Self::DraftLinkId { .. }
             | Self::ModelRoleEntryKind { .. }
             | Self::ModelRoleEntryRow
-            | Self::ModelCurationFlag { .. } => None,
+            | Self::ModelCurationFlag { .. }
+            | Self::ProjectImplicitFlag { .. } => None,
         }
     }
 }

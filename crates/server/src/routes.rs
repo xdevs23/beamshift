@@ -54,6 +54,7 @@ use crate::harness_auth_api;
 use crate::harness_consent_api;
 use crate::harness_policy::HarnessPolicy;
 use crate::headless_sessions_api;
+use crate::home_terminal_api;
 use crate::host_tls_api;
 use crate::hostdo_api;
 use crate::http_compression;
@@ -182,6 +183,10 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         .route("/api/projects/{id}/tabs", post(api::open_tab))
         .route("/api/scratch/tabs", post(api::open_scratch_tab))
         .route(
+            "/api/home-terminal/tabs",
+            post(home_terminal_api::open_home_terminal_tab),
+        )
+        .route(
             "/api/projects/{id}/files/{*rel_path}",
             get(files_api::serve_project_file),
         )
@@ -236,7 +241,13 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
 
 const BROWSER_PAGE_ROOT: &str = "/";
 const BROWSER_PAGE_EXACT: [&str; 1] = ["/scratch"];
-const BROWSER_PAGE_PREFIXES: [&str; 4] = ["/p/", "/projects/", "/scratch/", "/login/"];
+const BROWSER_PAGE_PREFIXES: [&str; 5] = [
+    "/p/",
+    "/projects/",
+    "/scratch/",
+    "/home-terminal/",
+    "/login/",
+];
 
 pub fn is_browser_page_path(path: &str) -> bool {
     path == BROWSER_PAGE_ROOT

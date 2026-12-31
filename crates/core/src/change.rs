@@ -27,6 +27,7 @@ pub enum ChangeScope {
     Global,
     Projects,
     Project(ProjectId),
+    HomeTerminal,
     Scratch,
     HostHarnesses,
     HostCommands,

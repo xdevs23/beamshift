@@ -314,7 +314,9 @@ fn App() -> impl IntoView {
         let (wanted, in_special) = url_state.with(|state| {
             (
                 state.project_id().map(str::to_owned),
-                state.is_scratch_workspace() || state.host_login_tab().is_some(),
+                state.is_scratch_workspace()
+                    || state.home_terminal_tab().is_some()
+                    || state.host_login_tab().is_some(),
             )
         });
         if in_special {
@@ -327,6 +329,9 @@ fn App() -> impl IntoView {
     let workspace = Memo::new(move |_| {
         if url_state.with(UrlState::is_scratch_workspace) {
             return Workspace::Scratch;
+        }
+        if url_state.with(|state| state.home_terminal_tab().is_some()) {
+            return Workspace::HomeTerminal;
         }
         if url_state.with(|state| state.host_login_tab().is_some()) {
             return Workspace::HostLogin;
@@ -522,10 +527,11 @@ fn App() -> impl IntoView {
     });
 
     let active_tab = Memo::new(move |_| {
-        let (wanted_tab, wanted_scratch, wanted_login) = url_state.with(|state| {
+        let (wanted_tab, wanted_scratch, wanted_home, wanted_login) = url_state.with(|state| {
             (
                 state.project_tab().map(str::to_owned),
                 state.scratch_tab().map(str::to_owned),
+                state.home_terminal_tab().map(str::to_owned),
                 state.host_login_tab().map(str::to_owned),
             )
         });
@@ -533,6 +539,13 @@ fn App() -> impl IntoView {
             return all_tabs.with(|list| {
                 list.iter()
                     .find(|tab| tab.id == scratch_tab && tab.owner.scratch().is_some())
+                    .cloned()
+            });
+        }
+        if let Some(home_tab) = wanted_home {
+            return all_tabs.with(|list| {
+                list.iter()
+                    .find(|tab| tab.id == home_tab && tab.owner.is_home_terminal())
                     .cloned()
             });
         }
@@ -601,6 +614,7 @@ fn App() -> impl IntoView {
                 access.can_project_vm_use(&project.id)
                     || access.can_project_shell_local(&project.id)
             }
+            Workspace::HomeTerminal => access.can_host_shell_use(),
             Workspace::Scratch => access.can_host_scratch_use(),
             Workspace::HostLogin | Workspace::Empty => false,
         })
@@ -764,8 +778,17 @@ fn App() -> impl IntoView {
             switcher_dialog.set(Some(SwitcherDialog::AllSessions));
         }
     });
-    let toggle_new_tab =
-        build_toggle_new_tab(open_popover, set_open_popover, workspace, open_scratch_chat);
+    let open_home_terminal = Callback::new(move |()| {
+        let label = crate::project_display::host_shell_label(all_vms.get_untracked().as_ref());
+        open_session.run(SessionRequest::HomeTerminal { label });
+    });
+    let toggle_new_tab = build_toggle_new_tab(
+        open_popover,
+        set_open_popover,
+        workspace,
+        open_scratch_chat,
+        open_home_terminal,
+    );
     let on_open_tab = build_open_tab_callback(open_session);
     let on_attach_vm = Callback::new(move |vm_id: String| {
         if let Some(owner) = workspace.with_untracked(Workspace::session_owner) {
@@ -1135,6 +1158,7 @@ enum StageTargetKey {
     Dashboard,
     ScratchTerminal,
     ScratchChat,
+    HomeTerminal,
     HostLogin,
     Project { id: String, stage: Stage },
 }
@@ -1145,6 +1169,7 @@ impl StageTargetKey {
             WorkspaceTarget::None => Self::Dashboard,
             WorkspaceTarget::Scratch { .. } => Self::ScratchTerminal,
             WorkspaceTarget::ScratchChat { .. } => Self::ScratchChat,
+            WorkspaceTarget::HomeTerminal { .. } => Self::HomeTerminal,
             WorkspaceTarget::HostLogin { .. } => Self::HostLogin,
             WorkspaceTarget::Project { id, stage, .. } => Self::Project {
                 id: id.clone(),
@@ -1175,6 +1200,7 @@ fn derive_permitted_route_decision(
         StageTargetKey::ScratchTerminal | StageTargetKey::ScratchChat => {
             resolved.can_host_scratch_use()
         }
+        StageTargetKey::HomeTerminal => resolved.can_host_shell_use(),
         StageTargetKey::HostLogin => resolved.can_host_harnesses_manage(),
         StageTargetKey::Project { id, stage } => resolved.can_project_stage(id, *stage),
     };
@@ -1187,9 +1213,9 @@ fn derive_permitted_route_decision(
     match target {
         StageTargetKey::Dashboard => StageRouteDecision::Dashboard,
         StageTargetKey::ScratchChat => StageRouteDecision::ScratchChat,
-        StageTargetKey::ScratchTerminal | StageTargetKey::HostLogin => {
-            StageRouteDecision::Stage(Stage::Sessions)
-        }
+        StageTargetKey::ScratchTerminal
+        | StageTargetKey::HomeTerminal
+        | StageTargetKey::HostLogin => StageRouteDecision::Stage(Stage::Sessions),
         StageTargetKey::Project { stage, .. } => StageRouteDecision::Stage(*stage),
     }
 }
@@ -1815,10 +1841,12 @@ fn setup_title_sync(
                 WorkspaceTarget::None => String::from("Overview · Beamshift"),
                 WorkspaceTarget::Project { .. } => match workspace.get() {
                     Workspace::Project(project) => format!("{} · Beamshift", project.name),
-                    Workspace::Scratch | Workspace::HostLogin | Workspace::Empty => {
-                        String::from("Beamshift")
-                    }
+                    Workspace::HomeTerminal
+                    | Workspace::Scratch
+                    | Workspace::HostLogin
+                    | Workspace::Empty => String::from("Beamshift"),
                 },
+                WorkspaceTarget::HomeTerminal { .. } => String::from("Home terminal · Beamshift"),
                 WorkspaceTarget::Scratch { .. } | WorkspaceTarget::ScratchChat { .. } => {
                     active_scratch.get().map_or_else(
                         || String::from("Scratch · Beamshift"),
@@ -1837,11 +1865,19 @@ fn build_toggle_new_tab(
     set_open_popover: WriteSignal<PopoverKind>,
     workspace: Memo<Workspace>,
     open_scratch_chat: Callback<()>,
+    open_home_terminal: Callback<()>,
 ) -> Callback<()> {
     Callback::new(move |()| {
-        if workspace.with_untracked(|current| *current == Workspace::Scratch) {
-            open_scratch_chat.run(());
-            return;
+        match workspace.get_untracked() {
+            Workspace::Scratch => {
+                open_scratch_chat.run(());
+                return;
+            }
+            Workspace::HomeTerminal => {
+                open_home_terminal.run(());
+                return;
+            }
+            Workspace::Project(_) | Workspace::HostLogin | Workspace::Empty => {}
         }
         let next = if open_popover.get_untracked() == PopoverKind::NewTab {
             PopoverKind::None

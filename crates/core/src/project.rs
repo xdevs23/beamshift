@@ -5,6 +5,8 @@ use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
 
+pub const IMPLICIT_HOME_PROJECT_ID: &str = "__beamshift_home__";
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ProjectId(String);
 
@@ -12,6 +14,16 @@ impl ProjectId {
     #[must_use]
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into())
+    }
+
+    #[must_use]
+    pub fn implicit_home() -> Self {
+        Self(String::from(IMPLICIT_HOME_PROJECT_ID))
+    }
+
+    #[must_use]
+    pub fn is_implicit_home(&self) -> bool {
+        self.0 == IMPLICIT_HOME_PROJECT_ID
     }
 
     #[must_use]
@@ -93,6 +105,7 @@ pub struct Project {
     pub root_path: String,
     pub source_kind: ProjectSourceKind,
     pub remote_url: Option<String>,
+    pub is_implicit: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -129,6 +142,12 @@ pub trait ProjectStore: Send + Sync {
     fn list_projects(&self) -> Result<Vec<Project>, Self::Error>;
 
     fn get_project(&self, id: &ProjectId) -> Result<Option<Project>, Self::Error>;
+
+    fn get_explicit_project(&self, id: &ProjectId) -> Result<Option<Project>, Self::Error> {
+        Ok(self.get_project(id)?.filter(|project| !project.is_implicit))
+    }
+
+    fn ensure_implicit_home_project(&self, home_dir: &str) -> Result<Project, Self::Error>;
 
     fn create_project(&self, input: &NewProject) -> Result<Project, Self::Error>;
 

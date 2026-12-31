@@ -660,7 +660,7 @@ pub async fn enforce_coding_conversation_launch_guards(
     let (project, worktree_id, wt_is_primary) =
         task::spawn_blocking(move || -> Result<_, ApiError> {
             let project = store
-                .get_project(&pid)
+                .get_explicit_project(&pid)
                 .map_err(ApiError::from_store)?
                 .ok_or_else(|| ApiError::not_found("project_not_found", "Project not found."))?;
             let worktree_id = match conversation_id {
@@ -764,6 +764,7 @@ mod tests {
             root_path: String::from("/tmp/local-attach-root"),
             source_kind: ProjectSourceKind::Local,
             remote_url: None,
+            is_implicit: false,
             created_at: 1,
             updated_at: 1,
         };
@@ -885,6 +886,7 @@ mod tests {
             root_path: project_root.to_string_lossy().into_owned(),
             source_kind: ProjectSourceKind::Local,
             remote_url: None,
+            is_implicit: false,
             created_at: 1,
             updated_at: 1,
         };

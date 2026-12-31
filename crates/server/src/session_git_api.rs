@@ -205,7 +205,7 @@ pub(crate) fn resolve_target_repo_dir(
     raw_worktree_id: Option<&str>,
 ) -> Result<ResolvedGitTarget, ApiError> {
     let project = store
-        .get_project(project_id)
+        .get_explicit_project(project_id)
         .map_err(ApiError::from_store)?
         .ok_or_else(|| ApiError::not_found("project_not_found", "Project not found."))?;
     let requested_wt = raw_worktree_id

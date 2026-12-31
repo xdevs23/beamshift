@@ -53,6 +53,7 @@ mod harness_auth_api;
 mod harness_consent_api;
 mod harness_policy;
 mod headless_sessions_api;
+mod home_terminal_api;
 mod host_tls_api;
 mod hostdo_api;
 mod hostdo_reconcile;

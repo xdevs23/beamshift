@@ -439,6 +439,7 @@ fn scope_covers(changed: &ChangeScope, project_id: Option<&ProjectId>) -> bool {
         ChangeScope::Project(changed_project) => project_id == Some(changed_project),
         ChangeScope::Scratch => project_id.is_none(),
         ChangeScope::Projects
+        | ChangeScope::HomeTerminal
         | ChangeScope::HostHarnesses
         | ChangeScope::HostCommands
         | ChangeScope::HostDashboard

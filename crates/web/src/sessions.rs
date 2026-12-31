@@ -28,6 +28,7 @@ const MILLIS_PER_SEC: u32 = 1_000;
 pub enum Workspace {
     Empty,
     Project(ProjectRecord),
+    HomeTerminal,
     Scratch,
     HostLogin,
 }
@@ -37,6 +38,7 @@ impl Workspace {
         match self {
             Self::Empty => false,
             Self::Project(project) => tab.owner.project_id() == Some(project.id.as_str()),
+            Self::HomeTerminal => tab.owner.is_home_terminal(),
             Self::Scratch => tab.owner.scratch().is_some(),
             Self::HostLogin => tab.owner.host_login_harness().is_some(),
         }
@@ -44,7 +46,7 @@ impl Workspace {
 
     pub fn owns_vm(&self, vm: &RunningVmSummary, worktrees: &[ProjectWorktreeRecord]) -> bool {
         match self {
-            Self::Empty | Self::HostLogin => false,
+            Self::Empty | Self::HomeTerminal | Self::HostLogin => false,
             Self::Project(project) => {
                 if vm.scratch.is_some() {
                     return false;
@@ -72,6 +74,7 @@ impl Workspace {
         match self {
             Self::Empty | Self::HostLogin => None,
             Self::Project(project) => Some(SessionOwner::Project(project.id.clone())),
+            Self::HomeTerminal => Some(SessionOwner::HomeTerminal),
             Self::Scratch => Some(SessionOwner::Scratch),
         }
     }
@@ -80,6 +83,7 @@ impl Workspace {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionOwner {
     Project(String),
+    HomeTerminal,
     Scratch,
     HostLogin,
 }
@@ -106,6 +110,9 @@ pub enum SessionRequest {
         branch: Option<String>,
         create_worktree: bool,
     },
+    HomeTerminal {
+        label: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +125,7 @@ pub enum SessionTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionPlace {
     Project(ProjectRecord),
+    HomeTerminal { workdir: Option<String> },
     Scratch(ScratchSummary),
     HostLogin { harness: HarnessId },
 }
@@ -126,6 +134,7 @@ impl SessionPlace {
     pub fn owner(&self) -> SessionOwner {
         match self {
             Self::Project(project) => SessionOwner::Project(project.id.clone()),
+            Self::HomeTerminal { .. } => SessionOwner::HomeTerminal,
             Self::Scratch(_) => SessionOwner::Scratch,
             Self::HostLogin { .. } => SessionOwner::HostLogin,
         }
@@ -195,6 +204,9 @@ impl SessionEntry {
                 project.name.as_str(),
                 project_subtitle(project).as_str().to_owned(),
             ),
+            SessionPlace::HomeTerminal { workdir } => {
+                ("Home", workdir.clone().unwrap_or_else(|| String::from("~")))
+            }
             SessionPlace::Scratch(scratch) => (scratch.name.as_str(), scratch.path.clone()),
             SessionPlace::HostLogin { harness } => (harness.as_str(), String::from("Host login")),
         };
@@ -347,6 +359,9 @@ fn tab_entry(
     now_secs: u64,
 ) -> Option<SessionEntry> {
     let place = match &tab.owner {
+        TabOwnerWire::HomeTerminal => SessionPlace::HomeTerminal {
+            workdir: tab.workdir.clone(),
+        },
         TabOwnerWire::Scratch(scratch) => SessionPlace::Scratch(scratch.clone()),
         TabOwnerWire::HostLogin { harness } => SessionPlace::HostLogin {
             harness: harness.clone(),
@@ -385,9 +400,10 @@ fn tab_entry(
                 .get(&project.id)
                 .and_then(|list| find_tab_worktree_branch(tab, vms, list))
         }
-        SessionPlace::Project(_) | SessionPlace::Scratch(_) | SessionPlace::HostLogin { .. } => {
-            None
-        }
+        SessionPlace::Project(_)
+        | SessionPlace::HomeTerminal { .. }
+        | SessionPlace::Scratch(_)
+        | SessionPlace::HostLogin { .. } => None,
     };
     let tab_age = u64::try_from(tab.created_at / i64::from(MILLIS_PER_SEC))
         .ok()
@@ -755,5 +771,45 @@ mod tests {
         );
         assert_eq!(entries[1].runtime, SessionRuntime::Vm);
         Ok(())
+    }
+
+    #[test]
+    fn collect_sessions_includes_home_terminal_without_explicit_project() {
+        let home_tab = TabSummary {
+            id: String::from("tab-home-1"),
+            owner: TabOwnerWire::HomeTerminal,
+            kind: TabKindWire::Local,
+            label: String::from("zsh"),
+            entrypoint: None,
+            vm_id: None,
+            workdir: Some(String::from("/home/tester")),
+            title: None,
+            state: TabStateWire::Running,
+            created_at: 9_950_000,
+        };
+        assert!(super::Workspace::HomeTerminal.owns_tab(&home_tab));
+        assert!(
+            !super::Workspace::Project(sample_project("proj-a", "Alpha", "/work/alpha"))
+                .owns_tab(&home_tab)
+        );
+        assert!(!super::Workspace::Scratch.owns_tab(&home_tab));
+
+        let entries = collect_sessions(&[home_tab], &[], &[], &[], &HashMap::new(), 10_000);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].target,
+            SessionTarget::Tab(String::from("tab-home-1"))
+        );
+        assert_eq!(
+            entries[0].place,
+            super::SessionPlace::HomeTerminal {
+                workdir: Some(String::from("/home/tester")),
+            }
+        );
+        assert_eq!(entries[0].runtime, SessionRuntime::Host);
+        assert_eq!(entries[0].label(), "zsh · host");
+        assert!(entries[0].matches_query("home"));
+        assert!(entries[0].matches_query("zsh"));
+        assert!(entries[0].matches_query("tester"));
     }
 }

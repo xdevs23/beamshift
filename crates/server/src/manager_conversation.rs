@@ -155,7 +155,7 @@ pub(crate) fn ensure_project_exists(
     project_id: &ProjectId,
 ) -> Result<(), ConversationServiceError> {
     let project = store
-        .get_project(project_id)
+        .get_explicit_project(project_id)
         .map_err(ConversationServiceError::Store)?;
     if project.is_some() {
         Ok(())

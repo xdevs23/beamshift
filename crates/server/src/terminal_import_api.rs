@@ -564,7 +564,7 @@ fn resolve_project_scan_paths(
     requested_worktree_id: Option<&str>,
 ) -> Result<ProjectScanScope, ApiError> {
     let Some(project) = store
-        .get_project(project_id)
+        .get_explicit_project(project_id)
         .map_err(ApiError::from_store)?
     else {
         return Err(ApiError::not_found(

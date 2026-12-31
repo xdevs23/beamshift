@@ -259,7 +259,7 @@ fn ensure_draft_project_exists(store: &SqliteStore, key: &DraftKey) -> Result<()
         return Ok(());
     };
     if store
-        .get_project(project_id)
+        .get_explicit_project(project_id)
         .map_err(ApiError::from_store)?
         .is_none()
     {

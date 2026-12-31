@@ -4,7 +4,10 @@ use beamshift_core::project::{NewProject, Project, ProjectId};
 use beamshift_core::worktree::{NewProjectWorktree, ProjectWorktree, WorktreeId, WorktreeStore};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, Transaction, params};
 
-use crate::{ManagedGitStoreError, SqliteStore, StoreError, insert_project_in_tx, unix_millis_now};
+use crate::{
+    ManagedGitStoreError, SqliteStore, StoreError, ensure_project_exists, insert_project_in_tx,
+    unix_millis_now,
+};
 
 impl WorktreeStore for SqliteStore {
     type Error = StoreError;
@@ -89,6 +92,7 @@ impl WorktreeStore for SqliteStore {
         let now = unix_millis_now()?;
         let input = input.clone();
         self.transact(move |transaction| {
+            ensure_project_exists(transaction, &input.project_id)?;
             insert_worktree_in_tx(transaction, "create_worktree", &input, now)
         })
     }
@@ -453,7 +457,7 @@ mod tests {
         }
 
         let store = SqliteStore::open(&dir.path)?;
-        assert_eq!(store.status()?.schema_version, SchemaVersion::new(61));
+        assert_eq!(store.status()?.schema_version, SchemaVersion::new(62));
 
         let legacy_project = ProjectId::new("proj-legacy");
         let legacy = store.get_worktree(&WorktreeId::new("wt-legacy"))?;

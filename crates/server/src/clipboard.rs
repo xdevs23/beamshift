@@ -915,6 +915,9 @@ async fn authorize_clipboard_stream(
         Err(_) => return Some(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
     };
     let authorized = match &tab.owner {
+        TabOwner::Project(project_id) if project_id.is_implicit_home() => {
+            session.allows_untargeted(Permission::HostShellUse)
+        }
         TabOwner::Project(project_id) => {
             session.allows_project(Permission::ProjectVmUse, project_id)
         }

@@ -441,6 +441,11 @@ impl ResolvedAccess {
     }
 
     #[must_use]
+    pub fn can_host_shell_use(&self) -> bool {
+        self.can_untargeted(&["host", "shell"], "use")
+    }
+
+    #[must_use]
     pub fn can_host_vms_stop(&self) -> bool {
         self.can_untargeted(&["host", "vms"], "stop")
     }
@@ -550,6 +555,7 @@ impl ResolvedAccess {
         self.can_any_project(&["project", "vm"], "read")
             || self.can_any_project(&["project", "shell"], "local")
             || self.can_host_scratch_use()
+            || self.can_host_shell_use()
     }
 
     #[must_use]
@@ -636,6 +642,20 @@ impl ResolvedAccess {
                     && let Some((project_id, stage)) = self.first_permitted_project_stage(projects)
                 {
                     next.enter_project_stage(project_id, stage);
+                    changed = true;
+                }
+            }
+            WorkspaceTarget::HomeTerminal { .. } => {
+                if !self.can_host_shell_use() {
+                    if self.can_host_dashboard_read() {
+                        next.switch_project(None);
+                    } else if let Some((project_id, stage)) =
+                        self.first_permitted_project_stage(projects)
+                    {
+                        next.enter_project_stage(project_id, stage);
+                    } else {
+                        next.switch_project(None);
+                    }
                     changed = true;
                 }
             }
@@ -908,6 +928,12 @@ impl AccessCtx {
     #[must_use]
     pub fn can_host_scratch_use(self) -> bool {
         self.with_resolved(ResolvedAccess::can_host_scratch_use)
+            .unwrap_or(false)
+    }
+
+    #[must_use]
+    pub fn can_host_shell_use(self) -> bool {
+        self.with_resolved(ResolvedAccess::can_host_shell_use)
             .unwrap_or(false)
     }
 
@@ -1209,6 +1235,7 @@ pub(crate) mod tests {
                 ns(14, Some(9), "harnesses"),
                 ns(18, Some(9), "network"),
                 ns(19, Some(9), "vms"),
+                ns(20, Some(9), "shell"),
                 ns(15, None, "access"),
                 ns(16, Some(15), "roles"),
                 ns(17, Some(15), "links"),
@@ -1245,6 +1272,7 @@ pub(crate) mod tests {
                 perm(29, 17, "write", false),
                 perm(30, 18, "read", false),
                 perm(31, 19, "stop", false),
+                perm(32, 20, "use", false),
             ],
             implications: vec![
                 imp(1, 3),
@@ -1621,6 +1649,44 @@ pub(crate) mod tests {
         assert!(
             dag.get(&11)
                 .is_some_and(|entry| !entry.direct_global && entry.implied_global_by.contains(&10))
+        );
+    }
+
+    #[test]
+    fn host_shell_use_gates_tab_reading_and_home_terminal_route() {
+        let with_home = ResolvedAccess::from_me(MeResponse {
+            link_id: 1,
+            label: None,
+            role_id: 1,
+            role_name: String::from("Owner"),
+            effective: EffectivePermissionsDto {
+                global_permission_ids: vec![32],
+                project_permission_ids: BTreeMap::new(),
+            },
+            schema: builtin_schema(),
+        });
+        assert!(with_home.can_host_shell_use());
+        assert!(with_home.can_read_tabs());
+        let home_url = UrlState::parse_path("/home-terminal/tab-home-1");
+        assert_eq!(with_home.reconcile_url_for_access(&home_url, &[]), None);
+
+        let without_home = ResolvedAccess::from_me(MeResponse {
+            link_id: 2,
+            label: None,
+            role_id: 2,
+            role_name: String::from("Dashboard"),
+            effective: EffectivePermissionsDto {
+                global_permission_ids: vec![23],
+                project_permission_ids: BTreeMap::new(),
+            },
+            schema: builtin_schema(),
+        });
+        assert!(!without_home.can_host_shell_use());
+        assert!(!without_home.can_read_tabs());
+        let reconciled = without_home.reconcile_url_for_access(&home_url, &[]);
+        assert_eq!(
+            reconciled.as_ref().map(|url| &url.target),
+            Some(&super::WorkspaceTarget::None)
         );
     }
 }

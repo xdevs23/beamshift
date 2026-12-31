@@ -1327,7 +1327,7 @@ async fn load_project_or_not_found(
 ) -> Result<Project, ManagerApiError> {
     run_storage(store, move |store| {
         store
-            .get_project(&project_id)
+            .get_explicit_project(&project_id)
             .map_err(|err| ManagerApiError::from_store(&err))?
             .ok_or(ManagerApiError::ProjectNotFound)
     })

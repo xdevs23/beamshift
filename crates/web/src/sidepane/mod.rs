@@ -784,7 +784,9 @@ pub fn setup_sidepane_url_sync(sidepane: SidepaneCtx) {
         let current = sidepane.url_state.with(|state| BoardUrlSnapshot {
             stage: state.stage(),
             project_id: state.project_id().map(str::to_owned),
-            in_scratch: state.scratch_tab().is_some() || state.host_login_tab().is_some(),
+            in_scratch: state.scratch_tab().is_some()
+                || state.home_terminal_tab().is_some()
+                || state.host_login_tab().is_some(),
             item: state.board_item(),
         });
         sync_sidepane_with_url(sidepane, previous.as_ref(), &current);

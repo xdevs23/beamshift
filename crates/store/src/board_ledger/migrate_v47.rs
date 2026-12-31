@@ -27,7 +27,7 @@ use crate::{StoreError, StoredValueError};
 use super::error::BoardLedgerStoreError;
 use super::fact_kind::parse_draft_kind;
 use super::service::LEGACY_CURSOR_CEILING_META_KEY;
-use super::write::append_entry_in_tx;
+use super::write::append_migrated_entry_in_tx;
 
 pub(crate) fn migrate_v47_in_tx(tx: &Transaction<'_>) -> Result<(), StoreError> {
     let _legacy_floor = seed_board_entries_sequence(tx)?;
@@ -745,7 +745,7 @@ fn append_migration_entry(
         planned.facts,
     )
     .map_err(BoardLedgerStoreError::InvalidStoredEntry)?;
-    match append_entry_in_tx(tx, &entry, None)? {
+    match append_migrated_entry_in_tx(tx, &entry)? {
         BoardLedgerAppendResult::Appended(committed) => Ok(committed.row_id.as_i64()),
         BoardLedgerAppendResult::Conflict {
             current_latest_row_id,

@@ -92,6 +92,7 @@ fn MainPaneFooter(ctx: SwitcherCtx) -> impl IntoView {
     let can_new_session = Memo::new(move |_| {
         access.is_some_and(|a| {
             a.can_host_scratch_use()
+                || a.can_host_shell_use()
                 || a.can_any_project(&["project", "vm"], "use")
                 || a.can_any_project(&["project", "shell"], "local")
         })

@@ -2101,6 +2101,7 @@ mod tests {
             root_path: root.to_owned(),
             source_kind: ProjectSourceKind::Local,
             remote_url: None,
+            is_implicit: false,
             created_at: 0,
             updated_at: 0,
         }

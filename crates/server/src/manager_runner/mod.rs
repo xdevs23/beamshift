@@ -89,7 +89,8 @@ use crate::scratch_cleanup::ScratchCleanup;
 use crate::title_generator::is_title_gen_session_key;
 
 use events::{
-    ActiveSteerCommitGate, CANCELLED_TOOL_ERROR, SteerCommitGate, TurnDispatchKind, TurnStreamState,
+    ActiveSteerCommitGate, CANCELLED_TOOL_ERROR, SteerCommitGate, TurnDispatchKind,
+    TurnStreamState, harness_background_task_to_dto,
 };
 use prompt::{
     DirectSubagentStatus, ResolvedTurnConfig, SessionSeed, TrailingSlashCommand,
@@ -1956,11 +1957,25 @@ impl ManagerRunner {
         turn_id: TurnId,
         harness: HarnessId,
         peer_id: Uuid,
+        seed: Option<&LiveTurnSnapshot>,
     ) -> ScheduledTurn {
         let change_scope = self.lookup_conversation_change_scope(conv_id).await;
         let turn_cancel = CancellationToken::new();
         let (done_tx, done_rx) = watch::channel(false);
         let steer_gate = Arc::new(SteerCommitGate::new());
+        let activity_state = if seed.is_some_and(|snapshot| snapshot.waiting_for_background) {
+            TurnActivityState::WaitingForBackground
+        } else {
+            TurnActivityState::Foreground
+        };
+        let background_tasks = seed.map_or_else(Vec::new, |snapshot| {
+            snapshot
+                .background_tasks
+                .iter()
+                .cloned()
+                .map(harness_background_task_to_dto)
+                .collect()
+        });
         {
             let mut guard = lock_unpoison(&self.active_turns);
             if guard
@@ -1979,8 +1994,8 @@ impl ManagerRunner {
                         dispatch_kind: None,
                         turn_accepted: true,
                         did_cold_boot: false,
-                        activity_state: TurnActivityState::Foreground,
-                        background_tasks: Vec::new(),
+                        activity_state,
+                        background_tasks,
                         run_status: None,
                         cancel: turn_cancel.clone(),
                         cancel_sent: false,
@@ -2430,7 +2445,7 @@ impl ManagerRunner {
             scratch_dir_recreated: false,
         };
         let scheduled = self
-            .register_reattached_turn(conv_id, turn_id.clone(), harness.clone(), peer_id)
+            .register_reattached_turn(conv_id, turn_id.clone(), harness.clone(), peer_id, None)
             .await;
         self.record_turn_dispatch_kind(conv_id, turn_id, TurnDispatchKind::Continuation);
         self.record_turn_dispatch_context(
@@ -2762,7 +2777,13 @@ impl ManagerRunner {
         if let Some(first_turn) = turns_to_reattach.first() {
             let first_turn_id = TurnId::new(first_turn.turn_id.clone());
             let scheduled = self
-                .register_reattached_turn(conv_id, first_turn_id, harness.clone(), peer_id)
+                .register_reattached_turn(
+                    conv_id,
+                    first_turn_id,
+                    harness.clone(),
+                    peer_id,
+                    Some(first_turn),
+                )
                 .await;
             self.sync_vm_busy_state(conv_id).await;
             let runner = Arc::clone(self);
@@ -3005,7 +3026,7 @@ impl ManagerRunner {
         &self,
         conv_id: ConversationId,
         previous_turn_id: &TurnId,
-        next_turn_id: &TurnId,
+        next_turn: &LiveTurnSnapshot,
     ) -> Arc<SteerCommitGate> {
         let next_gate = Arc::new(SteerCommitGate::new());
         let mut guard = lock_unpoison(&self.active_turns);
@@ -3013,9 +3034,19 @@ impl ManagerRunner {
             .get_mut(&conv_id)
             .filter(|handle| handle.turn_id == *previous_turn_id)
         {
-            handle.turn_id = next_turn_id.clone();
+            handle.turn_id = TurnId::new(next_turn.turn_id.clone());
             handle.dispatch_kind = None;
-            handle.activity_state = TurnActivityState::Foreground;
+            handle.activity_state = if next_turn.waiting_for_background {
+                TurnActivityState::WaitingForBackground
+            } else {
+                TurnActivityState::Foreground
+            };
+            handle.background_tasks = next_turn
+                .background_tasks
+                .iter()
+                .cloned()
+                .map(harness_background_task_to_dto)
+                .collect();
             handle.cancel_sent = false;
             handle.steer_gate = Arc::clone(&next_gate);
         }
@@ -3071,14 +3102,14 @@ impl ManagerRunner {
             if turn_cancel.is_cancelled() || self.detach_signal.is_cancelled() {
                 break;
             }
-            let current_turn_id = TurnId::new(live_turn.turn_id);
+            let current_turn_id = TurnId::new(live_turn.turn_id.clone());
             let current_steer_gate = if let Some(gate) = initial_steer_gate.take() {
                 gate
             } else {
-                let next_gate =
-                    self.rotate_reattached_turn_handle(conv_id, &turn_id, &current_turn_id);
+                let next_gate = self.rotate_reattached_turn_handle(conv_id, &turn_id, &live_turn);
                 drop_guard.turn_id = current_turn_id.clone();
                 turn_id = current_turn_id.clone();
+                self.sync_vm_busy_state(conv_id).await;
                 next_gate
             };
 

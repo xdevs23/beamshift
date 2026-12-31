@@ -1410,6 +1410,8 @@ async fn disconnect_preserves_sessions_and_replays_buffered_events_on_reconnect(
                     first_available_seq: 2,
                     last_seq: 3,
                     buffered_count: 2,
+                    background_tasks: Vec::new(),
+                    waiting_for_background: false,
                 }),
                 completed_unacked_turns: Vec::new(),
             },
@@ -1425,6 +1427,8 @@ async fn disconnect_preserves_sessions_and_replays_buffered_events_on_reconnect(
                     first_available_seq: 1,
                     last_seq: 1,
                     buffered_count: 1,
+                    background_tasks: Vec::new(),
+                    waiting_for_background: false,
                 }),
                 completed_unacked_turns: Vec::new(),
             },
@@ -1664,6 +1668,8 @@ async fn resume_after_partial_ack_reports_first_available_seq_and_replays_remain
                 first_available_seq: 3,
                 last_seq: 3,
                 buffered_count: 1,
+                background_tasks: Vec::new(),
+                waiting_for_background: false,
             }),
             completed_unacked_turns: Vec::new(),
         }]
@@ -1754,6 +1760,8 @@ async fn starting_new_turn_preserves_unacked_completed_turn_for_resume_and_snaps
                 first_available_seq: 1,
                 last_seq: 1,
                 buffered_count: 1,
+                background_tasks: Vec::new(),
+                waiting_for_background: false,
             }),
             completed_unacked_turns: vec![LiveTurnSnapshot {
                 turn_id: String::from("t-1"),
@@ -1762,6 +1770,8 @@ async fn starting_new_turn_preserves_unacked_completed_turn_for_resume_and_snaps
                 first_available_seq: 1,
                 last_seq: 3,
                 buffered_count: 3,
+                background_tasks: Vec::new(),
+                waiting_for_background: false,
             }],
         }]
     );
@@ -1793,6 +1803,8 @@ async fn starting_new_turn_preserves_unacked_completed_turn_for_resume_and_snaps
                 first_available_seq: 1,
                 last_seq: 3,
                 buffered_count: 3,
+                background_tasks: Vec::new(),
+                waiting_for_background: false,
             }],
         }]
     );
@@ -2322,6 +2334,8 @@ async fn out_of_turn_continuation_events_register_relay_and_replay_across_reconn
             first_available_seq: 1,
             last_seq: 4,
             buffered_count: 4,
+            background_tasks: Vec::new(),
+            waiting_for_background: false,
         })
     );
 

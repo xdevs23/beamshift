@@ -10625,6 +10625,8 @@ mod session_routes_tests {
                     first_available_seq: 1,
                     last_seq: 2,
                     buffered_count: 2,
+                    background_tasks: Vec::new(),
+                    waiting_for_background: false,
                 }),
                 completed_unacked_turns: Vec::new(),
             }],
@@ -11267,6 +11269,8 @@ mod session_routes_tests {
                 first_available_seq: 1,
                 last_seq: 4,
                 buffered_count: 4,
+                background_tasks: Vec::new(),
+                waiting_for_background: false,
             }),
         )
         .await?;
@@ -11558,6 +11562,8 @@ mod session_routes_tests {
                 first_available_seq: 1,
                 last_seq: 2,
                 buffered_count: 2,
+                background_tasks: Vec::new(),
+                waiting_for_background: false,
             }),
         )
         .await?;
@@ -11730,6 +11736,8 @@ mod session_routes_tests {
                 first_available_seq: 1,
                 last_seq: 3,
                 buffered_count: 3,
+                background_tasks: Vec::new(),
+                waiting_for_background: false,
             }),
         )
         .await?;
@@ -11813,6 +11821,8 @@ mod session_routes_tests {
                 first_available_seq: 1,
                 last_seq: 2,
                 buffered_count: 2,
+                background_tasks: Vec::new(),
+                waiting_for_background: false,
             }),
         )
         .await?;
@@ -11918,6 +11928,8 @@ mod session_routes_tests {
                 first_available_seq: 1,
                 last_seq: 3,
                 buffered_count: 3,
+                background_tasks: Vec::new(),
+                waiting_for_background: false,
             }),
         )
         .await?;
@@ -12764,6 +12776,8 @@ mod session_routes_tests {
                 first_available_seq: 1,
                 last_seq: 3,
                 buffered_count: 3,
+                background_tasks: Vec::new(),
+                waiting_for_background: false,
             }),
         )
         .await?;
@@ -12832,6 +12846,8 @@ mod session_routes_tests {
                 first_available_seq: 1,
                 last_seq: 2,
                 buffered_count: 2,
+                background_tasks: Vec::new(),
+                waiting_for_background: false,
             }),
         )
         .await?;
@@ -12931,6 +12947,8 @@ mod session_routes_tests {
                 first_available_seq: 1,
                 last_seq: 1,
                 buffered_count: 1,
+                background_tasks: Vec::new(),
+                waiting_for_background: false,
             }),
         )
         .await?;

@@ -1487,7 +1487,7 @@ fn backend_background_tasks_survive_resolved_results_followups_and_idle_waiting_
         vec!["bg-by-id", "bg-2", "bg-1"]
     );
     assert_eq!(
-        active_concerns(0, 0, waiting_idle.len()),
+        active_concerns(0, 0, 0, waiting_idle.len()),
         vec![ActivityConcern::Background]
     );
 

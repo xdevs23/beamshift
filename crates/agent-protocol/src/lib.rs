@@ -455,6 +455,10 @@ pub struct LiveTurnSnapshot {
     pub first_available_seq: u64,
     pub last_seq: u64,
     pub buffered_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background_tasks: Vec<HarnessBackgroundTask>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting_for_background: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1188,6 +1192,15 @@ mod tests {
                         first_available_seq: 7,
                         last_seq: 9,
                         buffered_count: 3,
+                        background_tasks: vec![HarnessBackgroundTask {
+                            id: String::from("bg-snap-1"),
+                            call_id: Some(String::from("toolu-snap-1")),
+                            tool_name: String::from("Bash"),
+                            command: String::from("cargo test"),
+                            full_command: String::from("cargo test --workspace"),
+                            started_at_ms: 1_700_000_000_123,
+                        }],
+                        waiting_for_background: true,
                     }),
                     completed_unacked_turns: vec![LiveTurnSnapshot {
                         turn_id: String::from("turn-prev"),
@@ -1196,6 +1209,8 @@ mod tests {
                         first_available_seq: 1,
                         last_seq: 4,
                         buffered_count: 4,
+                        background_tasks: Vec::new(),
+                        waiting_for_background: false,
                     }],
                 },
                 LiveSessionSnapshot {
@@ -1210,6 +1225,10 @@ mod tests {
         };
         let encoded_snapshot = serde_json::to_string(&snapshot)?;
         assert!(encoded_snapshot.contains(r#""origin":"continuation""#));
+        assert!(encoded_snapshot.contains(r#""waiting_for_background":true"#));
+        assert!(encoded_snapshot.contains(r#""id":"bg-snap-1""#));
+        assert!(!encoded_snapshot.contains(r#""waiting_for_background":false"#));
+        assert!(!encoded_snapshot.contains(r#""background_tasks":[]"#));
         let decoded_snapshot: AgentdToHost = serde_json::from_str(&encoded_snapshot)?;
         assert_eq!(decoded_snapshot, snapshot);
 
@@ -1217,6 +1236,8 @@ mod tests {
             r#"{"turn_id":"legacy-1","completed":false,"last_seq":2,"buffered_count":2}"#,
         )?;
         assert_eq!(legacy_turn_snapshot.origin, TurnOrigin::Prompt);
+        assert!(legacy_turn_snapshot.background_tasks.is_empty());
+        assert!(!legacy_turn_snapshot.waiting_for_background);
 
         let minimal_snapshot: AgentdToHost = serde_json::from_str(
             r#"{"type":"active_sessions_snapshot","sessions":[{"session_id":"s0","harness":"cc"}]}"#,

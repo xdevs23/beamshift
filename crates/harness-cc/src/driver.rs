@@ -474,7 +474,7 @@ async fn discover_claude(program: OsString) -> Result<HarnessDiscovery, DriverEr
         return Err(err);
     }
 
-    let response = wait_control_response(&mut child, &init_id).await;
+    let response = wait_control_response(&mut child, &init_id, None).await;
     child.terminate().await;
     let outcome = response?;
 
@@ -723,6 +723,7 @@ struct WaitControlOutcome {
 async fn wait_control_response(
     child: &mut ChildProcess,
     request_id: &str,
+    mut background_tasks: Option<&mut ClaudeBackgroundTaskTracker>,
 ) -> Result<WaitControlOutcome, DriverError> {
     let mut seen_session_id = None;
     let mut seen_init_model = None;
@@ -740,14 +741,23 @@ async fn wait_control_response(
         }
         let incoming: ClaudeIncoming =
             serde_json::from_str(&line).map_err(|source| DriverError::Deserialize { source })?;
-        if let Some(sid) = incoming.session_id {
+        if let Some(sid) = incoming.session_id.clone() {
             seen_session_id = Some(sid);
         }
-        if incoming.kind == "system"
-            && incoming.subtype.as_deref() == Some("init")
-            && let Some(model) = incoming.model.as_deref().and_then(non_empty_trimmed)
-        {
-            seen_init_model = Some(model.to_owned());
+        if incoming.kind == "system" {
+            if incoming.subtype.as_deref() == Some("init")
+                && let Some(model) = incoming.model.as_deref().and_then(non_empty_trimmed)
+            {
+                seen_init_model = Some(model.to_owned());
+            }
+            if let Some(tracker) = background_tasks.as_deref_mut()
+                && tracker.observe_system_event(&incoming)
+            {
+                debug!(
+                    active_background_tasks = tracker.len(),
+                    "updated claude background tasks while waiting for control_response"
+                );
+            }
         }
         if incoming.kind == "control_response"
             && let Some(envelope) = incoming.response
@@ -964,7 +974,7 @@ async fn start_claude_session(
         return Err(err);
     }
 
-    let outcome = match wait_control_response(&mut child, &init_id).await {
+    let outcome = match wait_control_response(&mut child, &init_id, None).await {
         Ok(res) => res,
         Err(err) => {
             child.terminate().await;
@@ -1003,8 +1013,7 @@ async fn start_claude_session(
         next_control_id: 2,
         active_turn: None,
         last_reported_model_alias: None,
-        active_background_tasks: BTreeMap::new(),
-        recent_tool_calls: HashMap::new(),
+        background_tasks: ClaudeBackgroundTaskTracker::default(),
     };
     let task = tokio::spawn(actor.run(cmd_rx));
     Ok(StartedSession {
@@ -1072,11 +1081,152 @@ fn map_claude_task_type(task_type: Option<&str>) -> Option<&str> {
     }
 }
 
+struct TrackedClaudeBackgroundTask {
+    task: HarnessBackgroundTask,
+    has_explicit_tool_name: bool,
+    has_explicit_command: bool,
+}
+
+#[derive(Default)]
+struct ClaudeBackgroundTaskTracker {
+    tasks: BTreeMap<String, TrackedClaudeBackgroundTask>,
+    recent_tool_calls: HashMap<String, (String, String)>,
+}
+
+impl ClaudeBackgroundTaskTracker {
+    fn is_empty(&self) -> bool {
+        self.tasks.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.tasks.len()
+    }
+
+    fn snapshot(&self) -> Vec<HarnessBackgroundTask> {
+        self.tasks
+            .values()
+            .map(|tracked| tracked.task.clone())
+            .collect()
+    }
+
+    fn clear_all(&mut self) {
+        self.tasks.clear();
+        self.recent_tool_calls.clear();
+    }
+
+    fn clear_tasks(&mut self) {
+        self.tasks.clear();
+    }
+
+    fn clear_recent_tool_calls(&mut self) {
+        self.recent_tool_calls.clear();
+    }
+
+    fn observe_system_event(&mut self, incoming: &ClaudeIncoming) -> bool {
+        match incoming.subtype.as_deref() {
+            Some("task_started") => {
+                let Some(task_id) = incoming.task_id.as_deref().and_then(non_empty_trimmed) else {
+                    return false;
+                };
+                let tracked =
+                    build_claude_background_task(task_id, incoming, &self.recent_tool_calls);
+                let replaced = self.tasks.insert(task_id.to_owned(), tracked);
+                debug!(
+                    task_id,
+                    replaced = replaced.is_some(),
+                    "recorded claude background task start"
+                );
+                true
+            }
+            Some("task_progress") => self.apply_task_progress(incoming),
+            Some("task_notification") => {
+                let Some(task_id) = incoming.task_id.as_deref().and_then(non_empty_trimmed) else {
+                    return false;
+                };
+                let removed = self.tasks.remove(task_id).is_some();
+                debug!(
+                    task_id,
+                    status = incoming.status.as_deref(),
+                    removed,
+                    "processed claude background task notification"
+                );
+                removed
+            }
+            _ => false,
+        }
+    }
+
+    fn apply_task_progress(&mut self, incoming: &ClaudeIncoming) -> bool {
+        let Some(task_id) = incoming.task_id.as_deref().and_then(non_empty_trimmed) else {
+            return false;
+        };
+        if let Some(existing) = self.tasks.get_mut(task_id) {
+            let mut changed = false;
+            if existing.task.call_id.is_none()
+                && let Some(call_id) = incoming.tool_use_id.as_deref().and_then(non_empty_trimmed)
+            {
+                existing.task.call_id = Some(call_id.to_owned());
+                changed = true;
+            }
+            let recorded = existing
+                .task
+                .call_id
+                .as_deref()
+                .and_then(|id| self.recent_tool_calls.get(id));
+            if !existing.has_explicit_tool_name
+                && let Some(better_tool) = recorded
+                    .and_then(|(name, _)| non_empty_trimmed(name))
+                    .or_else(|| map_claude_task_type(incoming.task_type.as_deref()))
+                    .or_else(|| {
+                        incoming
+                            .last_tool_name
+                            .as_deref()
+                            .and_then(non_empty_trimmed)
+                    })
+            {
+                better_tool.clone_into(&mut existing.task.tool_name);
+                existing.has_explicit_tool_name = true;
+                changed = true;
+            }
+            if !existing.has_explicit_command {
+                let parsed_input = recorded
+                    .and_then(|(_, raw)| serde_json::from_str::<ClaudeToolCommandInput>(raw).ok())
+                    .unwrap_or_default();
+                let explicit_command = parsed_input
+                    .command
+                    .as_deref()
+                    .or(parsed_input.cmd.as_deref())
+                    .and_then(non_empty_trimmed)
+                    .or_else(|| {
+                        parsed_input
+                            .description
+                            .as_deref()
+                            .or(parsed_input.prompt.as_deref())
+                            .and_then(non_empty_trimmed)
+                    })
+                    .or_else(|| incoming.description.as_deref().and_then(non_empty_trimmed));
+                if let Some(desc) = explicit_command {
+                    desc.clone_into(&mut existing.task.full_command);
+                    first_non_empty_line(desc)
+                        .unwrap_or(desc)
+                        .clone_into(&mut existing.task.command);
+                    existing.has_explicit_command = true;
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+        let tracked = build_claude_background_task(task_id, incoming, &self.recent_tool_calls);
+        drop(self.tasks.insert(task_id.to_owned(), tracked));
+        true
+    }
+}
+
 fn build_claude_background_task(
     task_id: &str,
     incoming: &ClaudeIncoming,
     recent_tool_calls: &HashMap<String, (String, String)>,
-) -> HarnessBackgroundTask {
+) -> TrackedClaudeBackgroundTask {
     let call_id = incoming
         .tool_use_id
         .as_deref()
@@ -1087,7 +1237,7 @@ fn build_claude_background_task(
         .and_then(|(_, raw)| serde_json::from_str::<ClaudeToolCommandInput>(raw).ok())
         .unwrap_or_default();
     let mapped_type = map_claude_task_type(incoming.task_type.as_deref());
-    let tool_name = recorded
+    let explicit_tool_name = recorded
         .and_then(|(name, _)| non_empty_trimmed(name))
         .or(mapped_type)
         .or_else(|| {
@@ -1095,10 +1245,10 @@ fn build_claude_background_task(
                 .last_tool_name
                 .as_deref()
                 .and_then(non_empty_trimmed)
-        })
-        .unwrap_or("Task")
-        .to_owned();
-    let full_command = parsed_input
+        });
+    let has_explicit_tool_name = explicit_tool_name.is_some();
+    let tool_name = explicit_tool_name.unwrap_or("Task").to_owned();
+    let explicit_command = parsed_input
         .command
         .as_deref()
         .or(parsed_input.cmd.as_deref())
@@ -1110,20 +1260,26 @@ fn build_claude_background_task(
                 .or(parsed_input.prompt.as_deref())
                 .and_then(non_empty_trimmed)
         })
-        .or_else(|| incoming.description.as_deref().and_then(non_empty_trimmed))
+        .or_else(|| incoming.description.as_deref().and_then(non_empty_trimmed));
+    let has_explicit_command = explicit_command.is_some();
+    let full_command = explicit_command
         .or(mapped_type)
         .unwrap_or(task_id)
         .to_owned();
     let command = first_non_empty_line(&full_command)
         .unwrap_or(&full_command)
         .to_owned();
-    HarnessBackgroundTask {
-        id: task_id.to_owned(),
-        call_id,
-        tool_name,
-        command,
-        full_command,
-        started_at_ms: current_unix_millis(),
+    TrackedClaudeBackgroundTask {
+        task: HarnessBackgroundTask {
+            id: task_id.to_owned(),
+            call_id,
+            tool_name,
+            command,
+            full_command,
+            started_at_ms: current_unix_millis(),
+        },
+        has_explicit_tool_name,
+        has_explicit_command,
     }
 }
 
@@ -1521,8 +1677,7 @@ struct ClaudeSessionActor {
     next_control_id: u64,
     active_turn: Option<ActiveClaudeTurn>,
     last_reported_model_alias: Option<(String, String)>,
-    active_background_tasks: BTreeMap<String, HarnessBackgroundTask>,
-    recent_tool_calls: HashMap<String, (String, String)>,
+    background_tasks: ClaudeBackgroundTaskTracker,
 }
 
 impl ClaudeSessionActor {
@@ -1600,8 +1755,7 @@ impl ClaudeSessionActor {
                 false
             }
             SessionCommand::Close { reply } => {
-                self.active_background_tasks.clear();
-                self.recent_tool_calls.clear();
+                self.background_tasks.clear_all();
                 self.child.terminate().await;
                 reply_oneshot(reply, Ok(()));
                 true
@@ -1638,7 +1792,9 @@ impl ClaudeSessionActor {
                 },
             };
             self.child.send_json(&control)?;
-            let outcome = wait_control_response(&mut self.child, &req_id).await?;
+            let outcome =
+                wait_control_response(&mut self.child, &req_id, Some(&mut self.background_tasks))
+                    .await?;
             if let Some(sid) = outcome.session_id {
                 self.update_session_id(sid, Some(turn_id));
             }
@@ -1648,14 +1804,17 @@ impl ClaudeSessionActor {
         Ok(())
     }
 
-    fn finish_idle_waiting_oob_turn(&mut self) {
+    fn finish_oob_turn(&mut self) {
         if self
             .active_turn
             .as_ref()
-            .is_some_and(|turn| turn.is_out_of_turn() && turn.is_waiting_for_background())
+            .is_some_and(ActiveClaudeTurn::is_out_of_turn)
             && let Some(mut turn) = self.active_turn.take()
         {
-            turn.flush_all(self.events.as_ref(), &mut self.recent_tool_calls);
+            turn.flush_all(
+                self.events.as_ref(),
+                &mut self.background_tasks.recent_tool_calls,
+            );
             emit_turn_event(
                 self.events.as_ref(),
                 &turn.turn_id,
@@ -1665,11 +1824,25 @@ impl ClaudeSessionActor {
     }
 
     fn emit_background_tasks_updated(&self, turn_id: &str) {
-        let tasks = self.active_background_tasks.values().cloned().collect();
+        let tasks = self.background_tasks.snapshot();
         emit_turn_event(
             self.events.as_ref(),
             turn_id,
             HarnessTurnEvent::BackgroundTasksUpdated { tasks },
+        );
+    }
+
+    fn open_waiting_oob_turn(&mut self) {
+        let oob_id = format!("{OUT_OF_TURN_ID_PREFIX}{}", Uuid::new_v4());
+        self.active_turn = Some(ActiveClaudeTurn::new_out_of_turn(
+            oob_id.clone(),
+            BackgroundWaitState::Waiting,
+        ));
+        self.emit_background_tasks_updated(&oob_id);
+        emit_turn_event(
+            self.events.as_ref(),
+            &oob_id,
+            HarnessTurnEvent::TurnWaitingForBackground,
         );
     }
 
@@ -1683,16 +1856,20 @@ impl ClaudeSessionActor {
             turn_id.clone(),
             BackgroundWaitState::Foreground,
         ));
-        if !self.active_background_tasks.is_empty() {
+        if !self.background_tasks.is_empty() {
             self.emit_background_tasks_updated(&turn_id);
         }
     }
 
     async fn start_turn(&mut self, request: TurnRequest) -> Result<(), DriverError> {
-        self.finish_idle_waiting_oob_turn();
-        if self.active_turn.is_some() {
+        if self
+            .active_turn
+            .as_ref()
+            .is_some_and(|turn| !turn.is_out_of_turn())
+        {
             return Err(DriverError::TurnAlreadyRunning);
         }
+        self.finish_oob_turn();
         self.apply_model_and_effort(request.model, request.reasoning_effort, &request.turn_id)
             .await?;
 
@@ -1706,7 +1883,7 @@ impl ClaudeSessionActor {
         self.child.send_json(&user_msg)?;
         let turn_id = request.turn_id;
         self.active_turn = Some(ActiveClaudeTurn::new(turn_id.clone()));
-        if !self.active_background_tasks.is_empty() {
+        if !self.background_tasks.is_empty() {
             self.emit_background_tasks_updated(&turn_id);
         }
         Ok(())
@@ -1736,7 +1913,10 @@ impl ClaudeSessionActor {
         let user_msg = build_user_message(&request.prompt, prepared);
         self.child.send_json(&user_msg)?;
         let flushed_seq = if let Some(turn) = self.active_turn.as_mut() {
-            turn.flush_streams_for_steer(self.events.as_ref(), &mut self.recent_tool_calls);
+            turn.flush_streams_for_steer(
+                self.events.as_ref(),
+                &mut self.background_tasks.recent_tool_calls,
+            );
             turn.resume_from_background_if_waiting(self.events.as_ref());
             self.events.current_event_seq(&turn.turn_id)
         } else {
@@ -1746,12 +1926,16 @@ impl ClaudeSessionActor {
     }
 
     async fn start_command(&mut self, request: SlashCommandRequest) -> Result<(), DriverError> {
-        self.finish_idle_waiting_oob_turn();
-        if self.active_turn.is_some() {
+        if self
+            .active_turn
+            .as_ref()
+            .is_some_and(|turn| !turn.is_out_of_turn())
+        {
             return Err(DriverError::TurnAlreadyRunning);
         }
         let command_name =
             validate_advertised_command(&self.spec.harness, &request.name, &self.known_commands)?;
+        self.finish_oob_turn();
         self.apply_model_and_effort(request.model, request.reasoning_effort, &request.turn_id)
             .await?;
         let text = format_slash_command_prompt(&command_name, &request.args);
@@ -1765,7 +1949,7 @@ impl ClaudeSessionActor {
         self.child.send_json(&user_msg)?;
         let turn_id = request.turn_id;
         self.active_turn = Some(ActiveClaudeTurn::new(turn_id.clone()));
-        if !self.active_background_tasks.is_empty() {
+        if !self.background_tasks.is_empty() {
             self.emit_background_tasks_updated(&turn_id);
         }
         Ok(())
@@ -1797,12 +1981,15 @@ impl ClaudeSessionActor {
                 );
             }
             if let Some(mut waiting_turn) = self.active_turn.take() {
-                waiting_turn.flush_all(self.events.as_ref(), &mut self.recent_tool_calls);
-                if !self.active_background_tasks.is_empty() {
-                    self.active_background_tasks.clear();
+                waiting_turn.flush_all(
+                    self.events.as_ref(),
+                    &mut self.background_tasks.recent_tool_calls,
+                );
+                if !self.background_tasks.is_empty() {
+                    self.background_tasks.clear_tasks();
                     self.emit_background_tasks_updated(&waiting_turn.turn_id);
                 }
-                self.recent_tool_calls.clear();
+                self.background_tasks.clear_recent_tool_calls();
                 emit_turn_event(
                     self.events.as_ref(),
                     &waiting_turn.turn_id,
@@ -1866,7 +2053,7 @@ impl ClaudeSessionActor {
             new_child.terminate().await;
             return Err(err);
         }
-        let outcome = match wait_control_response(&mut new_child, &req_id).await {
+        let outcome = match wait_control_response(&mut new_child, &req_id, None).await {
             Ok(res) => res,
             Err(err) => {
                 new_child.terminate().await;
@@ -1875,8 +2062,7 @@ impl ClaudeSessionActor {
         };
         let mut old_child = std::mem::replace(&mut self.child, new_child);
         old_child.terminate().await;
-        self.active_background_tasks.clear();
-        self.recent_tool_calls.clear();
+        self.background_tasks.clear_all();
         self.spec = next_spec;
         let (init_models, init_commands) = match outcome.payload {
             Some(data) => (data.models, data.commands),
@@ -1959,9 +2145,9 @@ impl ClaudeSessionActor {
                 self.update_session_id(sid, None);
             }
             if incoming.kind == "system" {
-                if self.observe_background_task_system_event(&incoming) {
+                if self.background_tasks.observe_system_event(&incoming) {
                     debug!(
-                        active_background_tasks = self.active_background_tasks.len(),
+                        active_background_tasks = self.background_tasks.len(),
                         "updated claude background tasks during compact"
                     );
                 }
@@ -2010,135 +2196,46 @@ impl ClaudeSessionActor {
         }
     }
 
-    fn observe_background_task_system_event(&mut self, incoming: &ClaudeIncoming) -> bool {
-        match incoming.subtype.as_deref() {
-            Some("task_started") => {
-                let Some(task_id) = incoming.task_id.as_deref().and_then(non_empty_trimmed) else {
-                    return false;
-                };
-                let task = build_claude_background_task(task_id, incoming, &self.recent_tool_calls);
-                let replaced = self
-                    .active_background_tasks
-                    .insert(task_id.to_owned(), task);
-                debug!(
-                    task_id,
-                    replaced = replaced.is_some(),
-                    "recorded claude background task start"
-                );
-                true
-            }
-            Some("task_progress") => self.apply_task_progress(incoming),
-            Some("task_notification") => {
-                let Some(task_id) = incoming.task_id.as_deref().and_then(non_empty_trimmed) else {
-                    return false;
-                };
-                let removed = self.active_background_tasks.remove(task_id).is_some();
-                debug!(
-                    task_id,
-                    status = incoming.status.as_deref(),
-                    removed,
-                    "processed claude background task notification"
-                );
-                removed
-            }
-            _ => false,
-        }
-    }
-
-    fn apply_task_progress(&mut self, incoming: &ClaudeIncoming) -> bool {
-        let Some(task_id) = incoming.task_id.as_deref().and_then(non_empty_trimmed) else {
-            return false;
-        };
-        if let Some(existing) = self.active_background_tasks.get_mut(task_id) {
-            let mut changed = false;
-            if existing.call_id.is_none()
-                && let Some(call_id) = incoming.tool_use_id.as_deref().and_then(non_empty_trimmed)
-            {
-                existing.call_id = Some(call_id.to_owned());
-                changed = true;
-            }
-            if existing.tool_name == "Task"
-                && let Some(better_tool) = map_claude_task_type(incoming.task_type.as_deref())
-                    .or_else(|| {
-                        incoming
-                            .last_tool_name
-                            .as_deref()
-                            .and_then(non_empty_trimmed)
-                    })
-            {
-                better_tool.clone_into(&mut existing.tool_name);
-                changed = true;
-            }
-            let command_is_fallback = existing.full_command.is_empty()
-                || existing.full_command == task_id
-                || existing.command.is_empty()
-                || existing.command == task_id;
-            if command_is_fallback
-                && let Some(desc) = incoming.description.as_deref().and_then(non_empty_trimmed)
-            {
-                desc.clone_into(&mut existing.full_command);
-                first_non_empty_line(desc)
-                    .unwrap_or(desc)
-                    .clone_into(&mut existing.command);
-                changed = true;
-            }
-            return changed;
-        }
-        let task = build_claude_background_task(task_id, incoming, &self.recent_tool_calls);
-        drop(
-            self.active_background_tasks
-                .insert(task_id.to_owned(), task),
-        );
-        true
-    }
-
     fn handle_system_event(&mut self, incoming: &ClaudeIncoming) {
         match incoming.subtype.as_deref() {
             Some("init") => {
                 self.observe_runtime_model(incoming.model.as_deref());
             }
             Some("task_started") => {
-                if self.observe_background_task_system_event(incoming) {
+                if self.background_tasks.observe_system_event(incoming) {
                     if let Some(turn_id) = self.active_turn.as_ref().map(|t| t.turn_id.clone()) {
                         self.emit_background_tasks_updated(&turn_id);
                     } else {
-                        let oob_id = format!("{OUT_OF_TURN_ID_PREFIX}{}", Uuid::new_v4());
-                        self.active_turn = Some(ActiveClaudeTurn::new_out_of_turn(
-                            oob_id.clone(),
-                            BackgroundWaitState::Waiting,
-                        ));
-                        self.emit_background_tasks_updated(&oob_id);
-                        emit_turn_event(
-                            self.events.as_ref(),
-                            &oob_id,
-                            HarnessTurnEvent::TurnWaitingForBackground,
-                        );
+                        self.open_waiting_oob_turn();
                     }
                 }
             }
             Some("task_progress") => {
-                if self.observe_background_task_system_event(incoming)
+                if self.background_tasks.observe_system_event(incoming)
                     && let Some(turn_id) = self.active_turn.as_ref().map(|t| t.turn_id.clone())
                 {
                     self.emit_background_tasks_updated(&turn_id);
                 }
             }
             Some("task_notification") => {
-                let removed = self.observe_background_task_system_event(incoming);
+                let removed = self.background_tasks.observe_system_event(incoming);
                 if removed
                     && let Some(turn_id) = self.active_turn.as_ref().map(|t| t.turn_id.clone())
                 {
                     self.emit_background_tasks_updated(&turn_id);
                 }
-                if self.active_background_tasks.is_empty()
+                if self.background_tasks.is_empty()
                     && self
                         .active_turn
                         .as_ref()
                         .is_some_and(ActiveClaudeTurn::is_waiting_for_background)
                     && let Some(mut turn) = self.active_turn.take()
                 {
-                    turn.flush_all(self.events.as_ref(), &mut self.recent_tool_calls);
-                    self.recent_tool_calls.clear();
+                    turn.flush_all(
+                        self.events.as_ref(),
+                        &mut self.background_tasks.recent_tool_calls,
+                    );
+                    self.background_tasks.clear_recent_tool_calls();
                     emit_turn_event(
                         self.events.as_ref(),
                         &turn.turn_id,
@@ -2151,7 +2248,7 @@ impl ClaudeSessionActor {
                     incoming,
                     self.active_turn.as_mut(),
                     self.events.as_ref(),
-                    &mut self.recent_tool_calls,
+                    &mut self.background_tasks.recent_tool_calls,
                 );
             }
         }
@@ -2225,7 +2322,11 @@ impl ClaudeSessionActor {
 
     fn handle_stream_event(&mut self, event: ClaudeStreamEvent) {
         if let Some(turn) = &mut self.active_turn {
-            turn.handle_stream_event(event, self.events.as_ref(), &mut self.recent_tool_calls);
+            turn.handle_stream_event(
+                event,
+                self.events.as_ref(),
+                &mut self.background_tasks.recent_tool_calls,
+            );
         }
     }
 
@@ -2296,12 +2397,18 @@ impl ClaudeSessionActor {
         };
         let cancelled = turn.cancel_requested || subtype == Some("interrupted");
         if is_error != Some(true) && !cancelled && queued_turn_count.unwrap_or(0) > 0 {
-            turn.flush_all(self.events.as_ref(), &mut self.recent_tool_calls);
+            turn.flush_all(
+                self.events.as_ref(),
+                &mut self.background_tasks.recent_tool_calls,
+            );
             turn.saw_stream_events = false;
             return;
         }
-        if is_error != Some(true) && !cancelled && !self.active_background_tasks.is_empty() {
-            turn.flush_all(self.events.as_ref(), &mut self.recent_tool_calls);
+        if is_error != Some(true) && !cancelled && !self.background_tasks.is_empty() {
+            turn.flush_all(
+                self.events.as_ref(),
+                &mut self.background_tasks.recent_tool_calls,
+            );
             turn.saw_stream_events = false;
             if !turn.is_waiting_for_background() {
                 turn.background_wait = BackgroundWaitState::Waiting;
@@ -2313,19 +2420,23 @@ impl ClaudeSessionActor {
             }
             return;
         }
-        if cancelled && !self.active_background_tasks.is_empty() {
-            self.active_background_tasks.clear();
+        if cancelled && !self.background_tasks.is_empty() {
+            self.background_tasks.clear_tasks();
             let turn_id = turn.turn_id.clone();
             self.emit_background_tasks_updated(&turn_id);
         }
         let Some(mut turn) = self.active_turn.take() else {
             return;
         };
-        turn.flush_all(self.events.as_ref(), &mut self.recent_tool_calls);
-        if self.active_background_tasks.is_empty() {
-            self.recent_tool_calls.clear();
+        turn.flush_all(
+            self.events.as_ref(),
+            &mut self.background_tasks.recent_tool_calls,
+        );
+        if self.background_tasks.is_empty() {
+            self.background_tasks.clear_recent_tool_calls();
         }
-        let event = if is_error == Some(true) && !cancelled {
+        let is_error_result = is_error == Some(true) && !cancelled;
+        let event = if is_error_result {
             let message = result
                 .filter(|msg| !msg.is_empty())
                 .or_else(|| (!errors.is_empty()).then(|| errors.join("; ")))
@@ -2335,24 +2446,29 @@ impl ClaudeSessionActor {
             HarnessTurnEvent::TurnCompleted { cancelled }
         };
         emit_turn_event(self.events.as_ref(), &turn.turn_id, event);
+        if is_error_result && !self.background_tasks.is_empty() {
+            self.open_waiting_oob_turn();
+        }
     }
 
     fn fail_active_turn(&mut self, message: String) {
         if let Some(mut turn) = self.active_turn.take() {
-            turn.flush_all(self.events.as_ref(), &mut self.recent_tool_calls);
-            if !self.active_background_tasks.is_empty() {
-                self.active_background_tasks.clear();
+            turn.flush_all(
+                self.events.as_ref(),
+                &mut self.background_tasks.recent_tool_calls,
+            );
+            if !self.background_tasks.is_empty() {
+                self.background_tasks.clear_tasks();
                 self.emit_background_tasks_updated(&turn.turn_id);
             }
-            self.recent_tool_calls.clear();
+            self.background_tasks.clear_recent_tool_calls();
             emit_turn_event(
                 self.events.as_ref(),
                 &turn.turn_id,
                 HarnessTurnEvent::TurnFailed { message },
             );
         } else {
-            self.active_background_tasks.clear();
-            self.recent_tool_calls.clear();
+            self.background_tasks.clear_all();
         }
     }
 
@@ -4930,6 +5046,366 @@ done
         );
 
         started.handle.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn claude_set_model_control_response_processes_background_task_notification()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use beamshift_harness::TurnRequest;
+        use std::sync::Arc;
+
+        let dir = TempDirGuard::new("beamshift-cc-set-model-bg")?;
+        let script = dir.0.join("fake-claude-set-model-bg");
+        write_executable_test_script(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      printf '%s\n' '{"type":"control_response","session_id":"cc-sm-1","response":{"subtype":"success","request_id":"init-1","response":{"models":[],"commands":[]}}}'
+      ;;
+    *'"text":"kick-off"'*)
+      printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
+      printf '%s\n' '{"type":"system","subtype":"task_started","task_id":"b-sm","description":"watch build","task_type":"local_bash"}'
+      ;;
+    *'"subtype":"set_model"'*)
+      req_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '%s\n' '{"type":"system","subtype":"task_notification","task_id":"b-sm","status":"completed"}'
+      printf '{"type":"control_response","session_id":"cc-sm-1","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$req_id"
+      ;;
+    *'"text":"after-switch"'*)
+      printf '%s\n' '{"type":"assistant","message":{"model":"claude-opus-4-6","content":[{"type":"text","text":"Switched cleanly."}]}}'
+      printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
+      ;;
+  esac
+done
+"#,
+        )?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx));
+        let started = super::start_claude_session(
+            bg_test_spec(&dir.0)?,
+            script.into_os_string(),
+            sink,
+            false,
+        )
+        .await?;
+        started
+            .handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("t-1"),
+                prompt: String::from("kick-off"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+
+        assert!(
+            !recv_until_event(&mut rx, |ev| {
+                ev.turn_id.starts_with(super::OUT_OF_TURN_ID_PREFIX)
+                    && ev.event == HarnessTurnEvent::TurnWaitingForBackground
+            })
+            .await?
+            .is_empty()
+        );
+
+        started
+            .handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("t-2"),
+                prompt: String::from("after-switch"),
+                attachments: Vec::new(),
+                model: Some(String::from("claude-opus-4-6")),
+                reasoning_effort: None,
+            })
+            .await?;
+
+        let second_events = recv_until_event(&mut rx, |ev| {
+            ev.turn_id == "t-2"
+                && matches!(
+                    ev.event,
+                    HarnessTurnEvent::TurnCompleted { cancelled: false }
+                )
+        })
+        .await?;
+        assert!(second_events.iter().any(|ev| {
+            ev.turn_id.starts_with(super::OUT_OF_TURN_ID_PREFIX)
+                && matches!(
+                    ev.event,
+                    HarnessTurnEvent::TurnCompleted { cancelled: false }
+                )
+        }));
+        assert!(!second_events.iter().any(|ev| {
+            ev.turn_id == "t-2"
+                && matches!(
+                    ev.event,
+                    HarnessTurnEvent::BackgroundTasksUpdated { .. }
+                        | HarnessTurnEvent::TurnWaitingForBackground
+                )
+        }));
+
+        started.handle.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn claude_start_turn_preempts_foreground_oob_turn_and_reemits_active_background_tasks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use beamshift_harness::TurnRequest;
+        use std::sync::Arc;
+
+        let dir = TempDirGuard::new("beamshift-cc-fg-oob")?;
+        let script = dir.0.join("fake-claude-fg-oob");
+        write_executable_test_script(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      printf '%s\n' '{"type":"control_response","session_id":"cc-fg-1","response":{"subtype":"success","request_id":"init-1","response":{"models":[],"commands":[]}}}'
+      ;;
+    *'"text":"kick-fg-oob"'*)
+      printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
+      printf '%s\n' '{"type":"system","subtype":"task_started","task_id":"b-fg","description":"long build","task_type":"local_bash"}'
+      printf '%s\n' '{"type":"assistant","message":{"model":"claude-sonnet-4-6","content":[{"type":"text","text":"Progress update while still running."}]}}'
+      ;;
+    *'"text":"next-prompt"'*)
+      printf '%s\n' '{"type":"system","subtype":"task_notification","task_id":"b-fg","status":"completed"}'
+      printf '%s\n' '{"type":"assistant","message":{"model":"claude-sonnet-4-6","content":[{"type":"text","text":"Handled next prompt."}]}}'
+      printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'
+      ;;
+  esac
+done
+"#,
+        )?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx));
+        let started = super::start_claude_session(
+            bg_test_spec(&dir.0)?,
+            script.into_os_string(),
+            sink,
+            false,
+        )
+        .await?;
+        started
+            .handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("t-fg-1"),
+                prompt: String::from("kick-fg-oob"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+
+        let oob_progress = recv_until_event(&mut rx, |ev| {
+            ev.turn_id.starts_with(super::OUT_OF_TURN_ID_PREFIX)
+                && matches!(
+                    &ev.event,
+                    HarnessTurnEvent::TextEnd { content, .. }
+                        if content == "Progress update while still running."
+                )
+        })
+        .await?;
+        let oob_id = oob_progress
+            .last()
+            .map(|ev| ev.turn_id.clone())
+            .ok_or("expected foreground oob turn id")?;
+
+        started
+            .handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("t-fg-2"),
+                prompt: String::from("next-prompt"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+
+        let events = recv_until_event(&mut rx, |ev| {
+            ev.turn_id == "t-fg-2"
+                && matches!(
+                    ev.event,
+                    HarnessTurnEvent::TurnCompleted { cancelled: false }
+                )
+        })
+        .await?;
+        assert!(events.iter().any(|ev| {
+            ev.turn_id == oob_id
+                && matches!(
+                    ev.event,
+                    HarnessTurnEvent::TurnCompleted { cancelled: false }
+                )
+        }));
+        assert!(events.iter().any(|ev| {
+            ev.turn_id == "t-fg-2"
+                && matches!(
+                    &ev.event,
+                    HarnessTurnEvent::BackgroundTasksUpdated { tasks }
+                        if tasks.len() == 1 && tasks[0].id == "b-fg"
+                )
+        }));
+
+        started.handle.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn claude_error_result_with_active_background_task_hands_off_to_waiting_oob_turn()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use beamshift_harness::TurnRequest;
+        use std::sync::Arc;
+
+        let dir = TempDirGuard::new("beamshift-cc-err-bg")?;
+        let script = dir.0.join("fake-claude-err-bg");
+        write_executable_test_script(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      printf '%s\n' '{"type":"control_response","session_id":"cc-err-bg-1","response":{"subtype":"success","request_id":"init-1","response":{"models":[],"commands":[]}}}'
+      ;;
+    *'"text":"fail-with-bg"'*)
+      printf '%s\n' '{"type":"system","subtype":"task_started","task_id":"b-survive","description":"cargo build","task_type":"local_bash"}'
+      printf '%s\n' '{"type":"result","subtype":"error","is_error":true,"result":"API overloaded"}'
+      printf '%s\n' '{"type":"system","subtype":"task_notification","task_id":"b-survive","status":"completed"}'
+      ;;
+  esac
+done
+"#,
+        )?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(ChannelSink(tx));
+        let started = super::start_claude_session(
+            bg_test_spec(&dir.0)?,
+            script.into_os_string(),
+            sink,
+            false,
+        )
+        .await?;
+        started
+            .handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("t-err-1"),
+                prompt: String::from("fail-with-bg"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+
+        let events = recv_until_event(&mut rx, |ev| {
+            ev.turn_id.starts_with(super::OUT_OF_TURN_ID_PREFIX)
+                && matches!(
+                    ev.event,
+                    HarnessTurnEvent::TurnCompleted { cancelled: false }
+                )
+        })
+        .await?;
+
+        let failed_pos = events
+            .iter()
+            .position(|ev| {
+                ev.turn_id == "t-err-1"
+                    && matches!(
+                        &ev.event,
+                        HarnessTurnEvent::TurnFailed { message } if message == "API overloaded"
+                    )
+            })
+            .ok_or("expected TurnFailed on t-err-1")?;
+        let oob_bg_pos = events
+            .iter()
+            .position(|ev| {
+                ev.turn_id.starts_with(super::OUT_OF_TURN_ID_PREFIX)
+                    && matches!(
+                        &ev.event,
+                        HarnessTurnEvent::BackgroundTasksUpdated { tasks }
+                            if tasks.len() == 1 && tasks[0].id == "b-survive"
+                    )
+            })
+            .ok_or("expected BackgroundTasksUpdated on waiting oob turn")?;
+        let oob_wait_pos = events
+            .iter()
+            .position(|ev| {
+                ev.turn_id.starts_with(super::OUT_OF_TURN_ID_PREFIX)
+                    && ev.event == HarnessTurnEvent::TurnWaitingForBackground
+            })
+            .ok_or("expected TurnWaitingForBackground on waiting oob turn")?;
+        assert!(failed_pos < oob_bg_pos);
+        assert!(oob_bg_pos < oob_wait_pos);
+
+        started.handle.close().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn claude_task_progress_preserves_explicit_task_tool_name_and_upgrades_fallback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut tracker = super::ClaudeBackgroundTaskTracker::default();
+        drop(tracker.recent_tool_calls.insert(
+            String::from("toolu_task_1"),
+            (
+                String::from("Task"),
+                String::from(r#"{"description":"Audit module"}"#),
+            ),
+        ));
+
+        let explicit_start: super::ClaudeIncoming = serde_json::from_value(serde_json::json!({
+            "type": "system",
+            "subtype": "task_started",
+            "task_id": "t-explicit",
+            "tool_use_id": "toolu_task_1",
+            "description": "Audit module"
+        }))?;
+        assert!(tracker.observe_system_event(&explicit_start));
+
+        let explicit_progress: super::ClaudeIncoming = serde_json::from_value(serde_json::json!({
+            "type": "system",
+            "subtype": "task_progress",
+            "task_id": "t-explicit",
+            "last_tool_name": "Read",
+            "description": "Reading lib.rs"
+        }))?;
+        assert!(!tracker.observe_system_event(&explicit_progress));
+
+        let fallback_start: super::ClaudeIncoming = serde_json::from_value(serde_json::json!({
+            "type": "system",
+            "subtype": "task_started",
+            "task_id": "t-fallback"
+        }))?;
+        assert!(tracker.observe_system_event(&fallback_start));
+
+        let fallback_progress: super::ClaudeIncoming = serde_json::from_value(serde_json::json!({
+            "type": "system",
+            "subtype": "task_progress",
+            "task_id": "t-fallback",
+            "last_tool_name": "Bash",
+            "description": "Running cargo check"
+        }))?;
+        assert!(tracker.observe_system_event(&fallback_progress));
+
+        let tasks = tracker.snapshot();
+        assert_eq!(tasks.len(), 2);
+        let explicit = tasks
+            .iter()
+            .find(|task| task.id == "t-explicit")
+            .ok_or("missing t-explicit")?;
+        assert_eq!(explicit.tool_name, "Task");
+        assert_eq!(explicit.command, "Audit module");
+
+        let fallback = tasks
+            .iter()
+            .find(|task| task.id == "t-fallback")
+            .ok_or("missing t-fallback")?;
+        assert_eq!(fallback.tool_name, "Bash");
+        assert_eq!(fallback.command, "Running cargo check");
         Ok(())
     }
 }

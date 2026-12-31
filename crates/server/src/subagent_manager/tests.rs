@@ -2134,6 +2134,8 @@ async fn start_active_parent_turn_via_reconnect_for(
                     first_available_seq: 1,
                     last_seq: 0,
                     buffered_count: 0,
+                    background_tasks: Vec::new(),
+                    waiting_for_background: false,
                 }),
                 completed_unacked_turns: Vec::new(),
             }],
@@ -5792,6 +5794,8 @@ fn live_active_turn_snapshot(
             first_available_seq: 1,
             last_seq,
             buffered_count: 0,
+            background_tasks: Vec::new(),
+            waiting_for_background: false,
         }),
         completed_unacked_turns: Vec::new(),
     }
@@ -6267,6 +6271,76 @@ async fn stopping_review_group_blocks_concurrent_lens_spawn_and_registration()
             .stopping_review_groups
             .contains_key(&group.id)
     );
+
+    drop(ws);
+    fx.finish().await
+}
+
+#[tokio::test]
+async fn subagent_waiting_for_background_cancels_turn_to_deliver_parent_steering()
+-> Result<(), SubagentTestError> {
+    let fx = SubagentFixture::new("beamshift-subagent-bg-wait-steer").await?;
+    let project_root = TempDirGuard::new("beamshift-subagent-bg-wait-proj")?;
+    fs::create_dir_all(project_root.path.join("src"))?;
+    fs::write(project_root.path.join("src/lib.rs"), "pub fn check() {}\n")?;
+    let (coding_conv_id, coding_principal) =
+        setup_coding_subagent_caller(&fx, &project_root.path).await?;
+    let mut ws = fx.connect_mock_peer(coding_conv_id).await?;
+    let (run, started, turn_1, _) =
+        spawn_reviewer_for_compaction_test(&fx, &coding_principal, &mut ws).await?;
+
+    send_agentd_msg(
+        &mut ws,
+        &AgentdToHost::TurnEvent {
+            session_key: started.session_key.clone(),
+            turn_id: turn_1.clone(),
+            event_seq: Some(1),
+            event: HarnessTurnEvent::TurnWaitingForBackground,
+        },
+    )
+    .await?;
+
+    let sent: SendMessageOutput = fx
+        .call_ok(
+            &coding_principal,
+            BoardTool::SubagentSendMessage,
+            json!({
+                "subagent_id": run.id.as_i64(),
+                "message": "Stop waiting and submit your result."
+            }),
+        )
+        .await?;
+    assert!(sent.queued);
+
+    loop {
+        match recv_host_command(&mut ws).await? {
+            HostToAgentd::CancelTurn {
+                session_key,
+                turn_id,
+                ..
+            } if session_key == started.session_key && turn_id == turn_1 => break,
+            HostToAgentd::AckTurnEvents { .. } => {}
+            _ => {
+                return Err(SubagentTestError::Unexpected(
+                    "expected CancelTurn for background-waiting subagent",
+                ));
+            }
+        }
+    }
+
+    send_agentd_msg(
+        &mut ws,
+        &AgentdToHost::TurnEvent {
+            session_key: started.session_key.clone(),
+            turn_id: turn_1,
+            event_seq: Some(2),
+            event: HarnessTurnEvent::TurnCompleted { cancelled: true },
+        },
+    )
+    .await?;
+
+    let (_, steer_prompt) = accept_turn(&mut ws, &started.session_key).await?;
+    assert_eq!(steer_prompt, "Stop waiting and submit your result.");
 
     drop(ws);
     fx.finish().await

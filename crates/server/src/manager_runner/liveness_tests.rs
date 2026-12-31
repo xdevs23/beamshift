@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use beamshift_actor::lock_unpoison;
-use beamshift_agent_protocol::{HarnessBackgroundTask, HarnessTurnEvent, LiveSessionSnapshot};
+use beamshift_agent_protocol::{
+    HarnessBackgroundTask, HarnessTurnEvent, LiveSessionSnapshot, LiveTurnSnapshot, TurnOrigin,
+};
 use beamshift_contracts::{HarnessId, InvalidHarnessId, ManagerBackgroundTaskDto};
 use beamshift_core::board::{BoardStore, NewTask, TaskStatus, TaskTrack};
 use beamshift_core::board_draft::{
@@ -1123,6 +1125,139 @@ async fn background_tasks_and_waiting_for_background_pin_vm_and_surface_in_snaps
     assert!(!fixture.runner.has_background_work(conv.id));
     assert!(fixture.pool.evict_if_idle(conv.id).await);
 
+    fixture.finish().await;
+    Ok(())
+}
+
+fn sample_reattach_bg_task(
+    id: &str,
+    call_id: Option<&str>,
+    tool_name: &str,
+    command: &str,
+    full_command: &str,
+    started_at_ms: i64,
+) -> (HarnessBackgroundTask, ManagerBackgroundTaskDto) {
+    let task = HarnessBackgroundTask {
+        id: id.to_owned(),
+        call_id: call_id.map(str::to_owned),
+        tool_name: tool_name.to_owned(),
+        command: command.to_owned(),
+        full_command: full_command.to_owned(),
+        started_at_ms,
+    };
+    let dto = ManagerBackgroundTaskDto {
+        id: task.id.clone(),
+        call_id: task.call_id.clone(),
+        tool_name: task.tool_name.clone(),
+        command: task.command.clone(),
+        full_command: task.full_command.clone(),
+        started_at_ms: task.started_at_ms,
+    };
+    (task, dto)
+}
+
+#[tokio::test]
+async fn reattach_seeds_background_snapshot_and_rotation_clears_or_replaces_it()
+-> Result<(), LivenessTestError> {
+    let fixture = LivenessFixture::new("beamshift-liveness-reattach-bg").await?;
+    let project_id = fixture.create_project("proj-reattach-bg")?;
+    let conv = fixture.store.create_conversation(&project_id)?;
+    let cc = HarnessId::parse("cc")?;
+    let peer_id = Uuid::new_v4();
+
+    let (first_task, first_expected) = sample_reattach_bg_task(
+        "bg-reattach-1",
+        Some("toolu-r1"),
+        "Bash",
+        "cargo test",
+        "cargo test --workspace",
+        1_700_000_001_000,
+    );
+    let first_snapshot = LiveTurnSnapshot {
+        turn_id: String::from("turn-r1"),
+        origin: TurnOrigin::Prompt,
+        completed: false,
+        first_available_seq: 0,
+        last_seq: 3,
+        buffered_count: 0,
+        background_tasks: vec![first_task],
+        waiting_for_background: true,
+    };
+
+    let first_turn_id = TurnId::new(first_snapshot.turn_id.clone());
+    let mut scheduled = fixture
+        .runner
+        .register_reattached_turn(
+            conv.id,
+            first_turn_id.clone(),
+            cc,
+            peer_id,
+            Some(&first_snapshot),
+        )
+        .await;
+
+    assert!(fixture.runner.is_waiting_for_background(conv.id));
+    assert!(!fixture.runner.is_turn_running(conv.id));
+    assert!(fixture.runner.has_background_work(conv.id));
+    assert_eq!(
+        fixture.runner.background_tasks(conv.id),
+        vec![first_expected]
+    );
+
+    let second_snapshot = LiveTurnSnapshot {
+        turn_id: String::from("turn-r2"),
+        origin: TurnOrigin::Continuation,
+        completed: false,
+        first_available_seq: 1,
+        last_seq: 1,
+        buffered_count: 1,
+        background_tasks: Vec::new(),
+        waiting_for_background: false,
+    };
+    let second_gate =
+        fixture
+            .runner
+            .rotate_reattached_turn_handle(conv.id, &first_turn_id, &second_snapshot);
+    let second_turn_id = TurnId::new(second_snapshot.turn_id.clone());
+    scheduled.guard.turn_id = second_turn_id.clone();
+    drop(second_gate);
+
+    assert!(!fixture.runner.is_waiting_for_background(conv.id));
+    assert!(fixture.runner.is_turn_running(conv.id));
+    assert!(fixture.runner.background_tasks(conv.id).is_empty());
+
+    let (third_task, third_expected) = sample_reattach_bg_task(
+        "bg-reattach-3",
+        None,
+        "Agent",
+        "Inspect build",
+        "Inspect build",
+        1_700_000_002_000,
+    );
+    let third_snapshot = LiveTurnSnapshot {
+        turn_id: String::from("turn-r3"),
+        origin: TurnOrigin::Continuation,
+        completed: false,
+        first_available_seq: 1,
+        last_seq: 2,
+        buffered_count: 2,
+        background_tasks: vec![third_task],
+        waiting_for_background: true,
+    };
+    let third_gate =
+        fixture
+            .runner
+            .rotate_reattached_turn_handle(conv.id, &second_turn_id, &third_snapshot);
+    scheduled.guard.turn_id = TurnId::new(third_snapshot.turn_id);
+    drop(third_gate);
+
+    assert!(fixture.runner.is_waiting_for_background(conv.id));
+    assert_eq!(
+        fixture.runner.background_tasks(conv.id),
+        vec![third_expected]
+    );
+
+    drop(scheduled);
     fixture.finish().await;
     Ok(())
 }

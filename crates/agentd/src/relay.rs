@@ -10,7 +10,8 @@ use std::task::{Context, Poll};
 use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::{
     AGENT_PROTOCOL_VERSION, AgentCapability, AgentErrorCode, AgentdToHost, DiscoveredModelAlias,
-    HarnessTurnEvent, LiveSessionSnapshot, LiveTurnSnapshot, SessionKey, TurnOrigin,
+    HarnessBackgroundTask, HarnessTurnEvent, LiveSessionSnapshot, LiveTurnSnapshot, SessionKey,
+    TurnOrigin,
 };
 use beamshift_contracts::{HarnessId, SlashCommandDescriptor};
 use beamshift_harness::{DriverError, DriverTurnEvent};
@@ -26,6 +27,8 @@ struct TurnReplayBuffer {
     completed: bool,
     awaiting_resume: bool,
     forwarded_through_seq: u64,
+    background_tasks: Vec<HarnessBackgroundTask>,
+    waiting_for_background: bool,
     events: VecDeque<(u64, HarnessTurnEvent)>,
 }
 
@@ -38,6 +41,8 @@ impl TurnReplayBuffer {
             completed: false,
             awaiting_resume,
             forwarded_through_seq: 0,
+            background_tasks: Vec::new(),
+            waiting_for_background: false,
             events: VecDeque::new(),
         }
     }
@@ -58,6 +63,8 @@ impl TurnReplayBuffer {
             first_available_seq: self.first_available_seq(),
             last_seq: self.last_seq(),
             buffered_count: self.events.len(),
+            background_tasks: self.background_tasks.clone(),
+            waiting_for_background: self.waiting_for_background,
         }
     }
 
@@ -727,11 +734,22 @@ impl OutboundRelay {
         };
         let seq = turn.next_seq;
         turn.next_seq = turn.next_seq.saturating_add(1);
-        if matches!(
-            event.event,
-            HarnessTurnEvent::TurnCompleted { .. } | HarnessTurnEvent::TurnFailed { .. }
-        ) {
-            turn.completed = true;
+        match &event.event {
+            HarnessTurnEvent::BackgroundTasksUpdated { tasks } => {
+                turn.background_tasks.clone_from(tasks);
+            }
+            HarnessTurnEvent::TurnWaitingForBackground => {
+                turn.waiting_for_background = true;
+            }
+            HarnessTurnEvent::TurnResumedFromBackground => {
+                turn.waiting_for_background = false;
+            }
+            HarnessTurnEvent::TurnCompleted { .. } | HarnessTurnEvent::TurnFailed { .. } => {
+                turn.completed = true;
+                turn.waiting_for_background = false;
+                turn.background_tasks.clear();
+            }
+            _ => {}
         }
         turn.events.push_back((seq, event.event.clone()));
         let should_forward = !turn.awaiting_resume;
@@ -943,8 +961,12 @@ fn reply_request_id(message: &AgentdToHost) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use beamshift_agent_protocol::{AgentErrorCode, AgentdToHost, SessionKey};
+    use beamshift_agent_protocol::{
+        AgentErrorCode, AgentdToHost, HarnessBackgroundTask, HarnessTurnEvent, LiveTurnSnapshot,
+        SessionKey,
+    };
     use beamshift_contracts::HarnessId;
+    use beamshift_harness::DriverTurnEvent;
     use tokio::sync::{mpsc, oneshot};
 
     use super::{MAX_PENDING_REPLIES, OutboundRelay, StartedSessionRegistration};
@@ -1099,5 +1121,127 @@ mod tests {
             received_ids.last().map(String::as_str),
             Some(format!("cap-{}", MAX_PENDING_REPLIES + 9).as_str())
         );
+    }
+
+    fn reconnect_active_turn_snapshot(
+        relay: &OutboundRelay,
+        prev_tx: mpsc::UnboundedSender<AgentdToHost>,
+    ) -> Result<(mpsc::UnboundedSender<AgentdToHost>, LiveTurnSnapshot), String> {
+        relay.detach_connection(&prev_tx);
+        drop(prev_tx);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        relay.attach_connection(tx.clone());
+        assert!(matches!(rx.try_recv(), Ok(AgentdToHost::Hello { .. })));
+        let Ok(AgentdToHost::ActiveSessionsSnapshot { sessions }) = rx.try_recv() else {
+            return Err(String::from("expected ActiveSessionsSnapshot"));
+        };
+        let active = sessions
+            .into_iter()
+            .next()
+            .and_then(|session| session.active_turn)
+            .ok_or_else(|| String::from("expected active_turn in snapshot"))?;
+        Ok((tx, active))
+    }
+
+    #[test]
+    fn snapshot_preserves_background_tasks_and_waiting_state_after_earlier_events_acked()
+    -> Result<(), String> {
+        let relay = OutboundRelay::new();
+        let primary = SessionKey::primary();
+        let harness = HarnessId::parse("cc").map_err(|err| err.to_string())?;
+        let instance_id = relay.allocate_instance_id();
+
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        relay.attach_connection(tx1.clone());
+        assert!(matches!(rx1.try_recv(), Ok(AgentdToHost::Hello { .. })));
+        assert!(matches!(
+            rx1.try_recv(),
+            Ok(AgentdToHost::ActiveSessionsSnapshot { .. })
+        ));
+        drop(rx1);
+
+        relay.register_session_and_emit_ready(StartedSessionRegistration {
+            request_id: String::from("req-ready"),
+            session_key: primary.clone(),
+            instance_id,
+            worker_generation: 1,
+            session_id: String::from("sess-bg"),
+            harness,
+            commands: Vec::new(),
+        });
+        relay.record_turn_started_and_accept(
+            String::from("req-turn"),
+            &primary,
+            instance_id,
+            String::from("turn-bg-1"),
+        );
+
+        let task = HarnessBackgroundTask {
+            id: String::from("bg-1"),
+            call_id: Some(String::from("toolu-1")),
+            tool_name: String::from("Bash"),
+            command: String::from("cargo test"),
+            full_command: String::from("cargo test --workspace"),
+            started_at_ms: 1_700_000_000_500,
+        };
+        for event in [
+            HarnessTurnEvent::BackgroundTasksUpdated {
+                tasks: vec![task.clone()],
+            },
+            HarnessTurnEvent::TurnWaitingForBackground,
+            HarnessTurnEvent::TextEnd {
+                stream_id: String::from("s-1"),
+                content: String::from("Waiting for background command."),
+            },
+        ] {
+            relay.emit_turn_event(
+                &primary,
+                instance_id,
+                DriverTurnEvent {
+                    turn_id: String::from("turn-bg-1"),
+                    event,
+                },
+            );
+        }
+
+        relay.ack_turn_events(&primary, "turn-bg-1", 3);
+        let (tx2, active) = reconnect_active_turn_snapshot(&relay, tx1)?;
+        assert_eq!(active.turn_id, "turn-bg-1");
+        assert_eq!(active.buffered_count, 0);
+        assert_eq!(active.last_seq, 3);
+        assert!(active.waiting_for_background);
+        assert_eq!(active.background_tasks, vec![task.clone()]);
+
+        relay.emit_turn_event(
+            &primary,
+            instance_id,
+            DriverTurnEvent {
+                turn_id: String::from("turn-bg-1"),
+                event: HarnessTurnEvent::TurnResumedFromBackground,
+            },
+        );
+        let (tx3, resumed) = reconnect_active_turn_snapshot(&relay, tx2)?;
+        assert!(!resumed.waiting_for_background);
+        assert_eq!(resumed.background_tasks, vec![task]);
+
+        for event in [
+            HarnessTurnEvent::TurnWaitingForBackground,
+            HarnessTurnEvent::TurnCompleted { cancelled: false },
+        ] {
+            relay.emit_turn_event(
+                &primary,
+                instance_id,
+                DriverTurnEvent {
+                    turn_id: String::from("turn-bg-1"),
+                    event,
+                },
+            );
+        }
+        let (tx4, completed) = reconnect_active_turn_snapshot(&relay, tx3)?;
+        assert!(completed.completed);
+        assert!(!completed.waiting_for_background);
+        assert!(completed.background_tasks.is_empty());
+        drop(tx4);
+        Ok(())
     }
 }

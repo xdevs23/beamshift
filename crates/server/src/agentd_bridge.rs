@@ -3542,6 +3542,8 @@ mod tests {
                     first_available_seq: 1,
                     last_seq: 2,
                     buffered_count: 2,
+                    background_tasks: Vec::new(),
+                    waiting_for_background: false,
                 }),
                 completed_unacked_turns: Vec::new(),
             }],

@@ -720,6 +720,17 @@ enum AcpBackgroundItems {
     Malformed,
 }
 
+const fn json_value_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
 fn deserialize_background_items<'de, D>(deserializer: D) -> Result<AcpBackgroundItems, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -739,7 +750,7 @@ where
         }
         other => {
             debug!(
-                kind = ?other,
+                kind = json_value_type_name(&other),
                 "ignoring malformed agy state_update background payload"
             );
             Ok(AcpBackgroundItems::Malformed)
@@ -2533,6 +2544,7 @@ async fn start_agy_session_with_brain_dir(
         current_effort: handshake.current_effort,
         next_rpc_id: handshake.next_rpc_id,
         active_turn: None,
+        background_tasks: AgyBackgroundTaskTracker::default(),
         scoped_mcp_server_names,
         transcript_brain_dir,
         transcript_watcher,
@@ -2689,28 +2701,49 @@ enum TranscriptRecoveryMode {
 
 const AGY_BACKGROUND_HANDOFF_PREFIX: &str = "Tool is running as a background task with task id: ";
 
+fn is_command_execution_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name.trim().to_ascii_lowercase().as_str(),
+        "run_command" | "bash" | "shell" | "execute_command"
+    )
+}
+
+fn is_valid_agy_background_task_id(candidate: &str) -> bool {
+    !candidate.is_empty()
+        && candidate
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'/' | b'-'))
+}
+
 fn parse_agy_background_handoff(content: &str) -> Option<(String, Option<String>)> {
-    let mut task_id = None;
+    let mut lines = content.lines();
+    let first_line = lines.next()?.trim();
+    let handoff_rest = if let Some(rest) = first_line.strip_prefix(AGY_BACKGROUND_HANDOFF_PREFIX) {
+        rest
+    } else if first_line.starts_with("Created At:") {
+        lines
+            .next()?
+            .trim()
+            .strip_prefix(AGY_BACKGROUND_HANDOFF_PREFIX)?
+    } else {
+        return None;
+    };
+    let task_id = handoff_rest.trim();
+    if !is_valid_agy_background_task_id(task_id) {
+        return None;
+    }
     let mut description = None;
-    for line in content.lines() {
+    for line in lines {
         let trimmed = line.trim();
-        if task_id.is_none()
-            && let Some((_, rest)) = trimmed.split_once(AGY_BACKGROUND_HANDOFF_PREFIX)
-        {
-            let candidate = rest.trim();
-            if !candidate.is_empty() {
-                task_id = Some(candidate.to_owned());
-            }
-        } else if description.is_none()
-            && let Some(rest) = trimmed.strip_prefix("Task Description:")
-        {
+        if let Some(rest) = trimmed.strip_prefix("Task Description:") {
             let candidate = rest.trim();
             if !candidate.is_empty() {
                 description = Some(candidate.to_owned());
+                break;
             }
         }
     }
-    task_id.map(|id| (id, description))
+    Some((task_id.to_owned(), description))
 }
 
 fn extract_command_from_serialized_input(raw_input: &str) -> Option<String> {
@@ -2721,6 +2754,183 @@ fn extract_command_from_serialized_input(raw_input: &str) -> Option<String> {
         .or(parsed.command.as_deref())
         .and_then(non_empty_trimmed)
         .map(str::to_owned)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrackedAgyBackgroundTask {
+    task: HarnessBackgroundTask,
+    has_explicit_tool_name: bool,
+    has_explicit_command: bool,
+    confirmed_by_state_update: bool,
+}
+
+#[derive(Default)]
+struct AgyBackgroundTaskTracker {
+    tasks: BTreeMap<String, TrackedAgyBackgroundTask>,
+    recent_command_calls: HashMap<String, (String, String)>,
+}
+
+impl AgyBackgroundTaskTracker {
+    fn is_empty(&self) -> bool {
+        self.tasks.is_empty()
+    }
+
+    fn clear_all(&mut self) {
+        self.tasks.clear();
+        self.recent_command_calls.clear();
+    }
+
+    fn clear_tasks(&mut self) {
+        self.tasks.clear();
+    }
+
+    fn record_command_call(&mut self, call_id: String, name: String, input: String) {
+        if is_command_execution_tool(&name) {
+            drop(self.recent_command_calls.insert(call_id, (name, input)));
+        }
+    }
+
+    fn emit_updated(&self, turn_id: &str, events: &dyn TurnEventSink) {
+        let tasks = self
+            .tasks
+            .values()
+            .map(|tracked| tracked.task.clone())
+            .collect();
+        emit_turn_event(
+            events,
+            turn_id,
+            HarnessTurnEvent::BackgroundTasksUpdated { tasks },
+        );
+    }
+
+    fn clear_unconfirmed(&mut self, turn_id: &str, events: &dyn TurnEventSink) {
+        let before_len = self.tasks.len();
+        self.tasks
+            .retain(|_, tracked| tracked.confirmed_by_state_update);
+        if self.tasks.len() != before_len {
+            self.emit_updated(turn_id, events);
+        }
+    }
+
+    fn record_background_handoff(
+        &mut self,
+        turn_id: &str,
+        call_id: &str,
+        content: &str,
+        events: &dyn TurnEventSink,
+    ) {
+        let Some((recorded_name, raw_input)) = self.recent_command_calls.get(call_id) else {
+            return;
+        };
+        if !is_command_execution_tool(recorded_name) {
+            return;
+        }
+        let Some((task_id, description)) = parse_agy_background_handoff(content) else {
+            return;
+        };
+        let input_cmd = extract_command_from_serialized_input(raw_input);
+        let explicit_tool = non_empty_trimmed(recorded_name);
+        let has_explicit_tool_name = explicit_tool.is_some();
+        let tool_name = explicit_tool.unwrap_or("run_command").to_owned();
+        let explicit_cmd = input_cmd.as_deref().or(description.as_deref());
+        let has_explicit_command = explicit_cmd.is_some();
+        let full_command = explicit_cmd.unwrap_or(task_id.as_str()).to_owned();
+        let command = first_non_empty_line(&full_command)
+            .unwrap_or(&full_command)
+            .to_owned();
+        let existing = self.tasks.get(&task_id);
+        let started_at_ms =
+            existing.map_or_else(current_unix_millis, |entry| entry.task.started_at_ms);
+        let confirmed_by_state_update =
+            existing.is_some_and(|entry| entry.confirmed_by_state_update);
+        let entry = TrackedAgyBackgroundTask {
+            task: HarnessBackgroundTask {
+                id: task_id.clone(),
+                call_id: (!call_id.is_empty()).then(|| call_id.to_owned()),
+                tool_name,
+                command,
+                full_command,
+                started_at_ms,
+            },
+            has_explicit_tool_name,
+            has_explicit_command,
+            confirmed_by_state_update,
+        };
+        let changed = existing.is_none_or(|prev| prev.task != entry.task);
+        drop(self.tasks.insert(task_id, entry));
+        if changed {
+            self.emit_updated(turn_id, events);
+        }
+    }
+
+    fn reconcile_state_update_background(
+        &mut self,
+        turn_id: &str,
+        items: &[AcpBackgroundItem],
+        events: &dyn TurnEventSink,
+    ) {
+        let mut next = BTreeMap::new();
+        for item in items {
+            let entry = if let Some(existing) = self.tasks.get(&item.id) {
+                let mut merged = existing.clone();
+                merged.confirmed_by_state_update = true;
+                if !merged.has_explicit_command
+                    && let Some(cmd) = item.command.as_deref()
+                {
+                    cmd.clone_into(&mut merged.task.full_command);
+                    first_non_empty_line(cmd)
+                        .unwrap_or(cmd)
+                        .clone_into(&mut merged.task.command);
+                    merged.has_explicit_command = true;
+                }
+                if !merged.has_explicit_tool_name
+                    && let Some(tool) = item.tool_name.as_deref()
+                {
+                    tool.clone_into(&mut merged.task.tool_name);
+                    merged.has_explicit_tool_name = true;
+                }
+                merged
+            } else {
+                let recorded = self.recent_command_calls.get(&item.id);
+                let input_cmd = recorded
+                    .and_then(|(_, raw_input)| extract_command_from_serialized_input(raw_input));
+                let explicit_tool = recorded
+                    .and_then(|(name, _)| non_empty_trimmed(name))
+                    .or(item.tool_name.as_deref());
+                let has_explicit_tool_name = explicit_tool.is_some();
+                let tool_name = explicit_tool.unwrap_or("background").to_owned();
+                let explicit_cmd = input_cmd.as_deref().or(item.command.as_deref());
+                let has_explicit_command = explicit_cmd.is_some();
+                let full_command = explicit_cmd.unwrap_or(item.id.as_str()).to_owned();
+                let command = first_non_empty_line(&full_command)
+                    .unwrap_or(&full_command)
+                    .to_owned();
+                TrackedAgyBackgroundTask {
+                    task: HarnessBackgroundTask {
+                        id: item.id.clone(),
+                        call_id: recorded.map(|_| item.id.clone()),
+                        tool_name,
+                        command,
+                        full_command,
+                        started_at_ms: item.started_at_ms.unwrap_or_else(current_unix_millis),
+                    },
+                    has_explicit_tool_name,
+                    has_explicit_command,
+                    confirmed_by_state_update: true,
+                }
+            };
+            drop(next.insert(item.id.clone(), entry));
+        }
+        let visible_changed = next.len() != self.tasks.len()
+            || next
+                .iter()
+                .zip(self.tasks.iter())
+                .any(|((k1, v1), (k2, v2))| k1 != k2 || v1.task != v2.task);
+        self.tasks = next;
+        if visible_changed {
+            self.emit_updated(turn_id, events);
+        }
+    }
 }
 
 struct ActiveAgyTurn {
@@ -2739,8 +2949,6 @@ struct ActiveAgyTurn {
     closed_tool_calls: HashSet<String>,
     last_step_produced_text: bool,
     background_wait: BackgroundWaitState,
-    tracked_background_tasks: BTreeMap<String, HarnessBackgroundTask>,
-    recent_command_calls: HashMap<String, (String, String)>,
 }
 
 impl ActiveAgyTurn {
@@ -2761,8 +2969,6 @@ impl ActiveAgyTurn {
             closed_tool_calls: HashSet::new(),
             last_step_produced_text: false,
             background_wait: BackgroundWaitState::Foreground,
-            tracked_background_tasks: BTreeMap::new(),
-            recent_command_calls: HashMap::new(),
         }
     }
 
@@ -2783,119 +2989,6 @@ impl ActiveAgyTurn {
             closed_tool_calls: HashSet::new(),
             last_step_produced_text: false,
             background_wait: BackgroundWaitState::Foreground,
-            tracked_background_tasks: BTreeMap::new(),
-            recent_command_calls: HashMap::new(),
-        }
-    }
-
-    fn emit_background_tasks_updated(&self, events: &dyn TurnEventSink) {
-        let tasks = self.tracked_background_tasks.values().cloned().collect();
-        emit_turn_event(
-            events,
-            &self.turn_id,
-            HarnessTurnEvent::BackgroundTasksUpdated { tasks },
-        );
-    }
-
-    fn record_background_handoff(
-        &mut self,
-        call_id: &str,
-        content: &str,
-        events: &dyn TurnEventSink,
-    ) {
-        let Some((task_id, description)) = parse_agy_background_handoff(content) else {
-            return;
-        };
-        let recorded = self.recent_command_calls.get(call_id);
-        let input_cmd =
-            recorded.and_then(|(_, raw_input)| extract_command_from_serialized_input(raw_input));
-        let tool_name = recorded
-            .and_then(|(name, _)| non_empty_trimmed(name))
-            .unwrap_or("run_command")
-            .to_owned();
-        let full_command = input_cmd
-            .as_deref()
-            .or(description.as_deref())
-            .unwrap_or(task_id.as_str())
-            .to_owned();
-        let command = first_non_empty_line(&full_command)
-            .unwrap_or(&full_command)
-            .to_owned();
-        let started_at_ms = self
-            .tracked_background_tasks
-            .get(&task_id)
-            .map_or_else(current_unix_millis, |existing| existing.started_at_ms);
-        let task = HarnessBackgroundTask {
-            id: task_id.clone(),
-            call_id: (!call_id.is_empty()).then(|| call_id.to_owned()),
-            tool_name,
-            command,
-            full_command,
-            started_at_ms,
-        };
-        let changed = self.tracked_background_tasks.get(&task_id) != Some(&task);
-        drop(self.tracked_background_tasks.insert(task_id, task));
-        if changed {
-            self.emit_background_tasks_updated(events);
-        }
-    }
-
-    fn reconcile_state_update_background(
-        &mut self,
-        items: &[AcpBackgroundItem],
-        events: &dyn TurnEventSink,
-    ) {
-        let mut next = BTreeMap::new();
-        for item in items {
-            let task = if let Some(existing) = self.tracked_background_tasks.get(&item.id) {
-                let mut merged = existing.clone();
-                let command_is_fallback = merged.full_command.is_empty()
-                    || merged.full_command == item.id
-                    || merged.command.is_empty()
-                    || merged.command == item.id;
-                if command_is_fallback && let Some(cmd) = item.command.as_deref() {
-                    cmd.clone_into(&mut merged.full_command);
-                    first_non_empty_line(cmd)
-                        .unwrap_or(cmd)
-                        .clone_into(&mut merged.command);
-                }
-                if merged.tool_name == "background"
-                    && let Some(tool) = item.tool_name.as_deref()
-                {
-                    tool.clone_into(&mut merged.tool_name);
-                }
-                merged
-            } else {
-                let recorded = self.recent_command_calls.get(&item.id);
-                let input_cmd = recorded
-                    .and_then(|(_, raw_input)| extract_command_from_serialized_input(raw_input));
-                let tool_name = recorded
-                    .and_then(|(name, _)| non_empty_trimmed(name))
-                    .or(item.tool_name.as_deref())
-                    .unwrap_or("background")
-                    .to_owned();
-                let full_command = input_cmd
-                    .as_deref()
-                    .or(item.command.as_deref())
-                    .unwrap_or(item.id.as_str())
-                    .to_owned();
-                let command = first_non_empty_line(&full_command)
-                    .unwrap_or(&full_command)
-                    .to_owned();
-                HarnessBackgroundTask {
-                    id: item.id.clone(),
-                    call_id: recorded.map(|_| item.id.clone()),
-                    tool_name,
-                    command,
-                    full_command,
-                    started_at_ms: item.started_at_ms.unwrap_or_else(current_unix_millis),
-                }
-            };
-            drop(next.insert(item.id.clone(), task));
-        }
-        if next != self.tracked_background_tasks {
-            self.tracked_background_tasks = next;
-            self.emit_background_tasks_updated(events);
         }
     }
 
@@ -2982,6 +3075,7 @@ impl ActiveAgyTurn {
         &mut self,
         call_id: String,
         update: &SessionUpdateBody,
+        background_tasks: &mut AgyBackgroundTaskTracker,
         events: &dyn TurnEventSink,
     ) -> bool {
         let status = update.status.as_deref();
@@ -3034,12 +3128,17 @@ impl ActiveAgyTurn {
         };
         emit_turn_event(events, &self.turn_id, event);
         if let Some(content) = handoff_content {
-            self.record_background_handoff(&call_id, &content, events);
+            background_tasks.record_background_handoff(&self.turn_id, &call_id, &content, events);
         }
         false
     }
 
-    fn apply_tool_call(&mut self, update: &SessionUpdateBody, events: &dyn TurnEventSink) -> bool {
+    fn apply_tool_call(
+        &mut self,
+        update: &SessionUpdateBody,
+        background_tasks: &mut AgyBackgroundTaskTracker,
+        events: &dyn TurnEventSink,
+    ) -> bool {
         self.resumed_from_waiting_pending_output = false;
         self.resume_from_background_if_waiting(events);
         self.last_step_produced_text = false;
@@ -3088,10 +3187,7 @@ impl ActiveAgyTurn {
                 },
             );
         }
-        drop(
-            self.recent_command_calls
-                .insert(call_id.clone(), (name.clone(), input.clone())),
-        );
+        background_tasks.record_command_call(call_id.clone(), name.clone(), input.clone());
         emit_turn_event(
             events,
             &self.turn_id,
@@ -3101,16 +3197,17 @@ impl ActiveAgyTurn {
                 input,
             },
         );
-        self.finish_tool_update(call_id, update, events)
+        self.finish_tool_update(call_id, update, background_tasks, events)
     }
 
     fn apply_state_update(
         &mut self,
         update: &SessionUpdateBody,
+        background_tasks: &mut AgyBackgroundTaskTracker,
         events: &dyn TurnEventSink,
     ) -> SessionUpdateOutcome {
         if let AcpBackgroundItems::Present(items) = &update.background {
-            self.reconcile_state_update_background(items, events);
+            background_tasks.reconcile_state_update_background(&self.turn_id, items, events);
         }
         match update.state {
             Some(AcpSessionState::Idle) => {
@@ -3119,8 +3216,7 @@ impl ActiveAgyTurn {
                 let has_background_work = matches!(
                     &update.background,
                     AcpBackgroundItems::Present(items) if !items.is_empty()
-                ) || !self.open_tool_calls.is_empty()
-                    || !self.tracked_background_tasks.is_empty();
+                ) || !self.open_tool_calls.is_empty();
                 if has_background_work {
                     if !self.is_waiting_for_background() && !self.cancel_requested {
                         self.resumed_from_waiting_pending_output = false;
@@ -3137,6 +3233,9 @@ impl ActiveAgyTurn {
                     && self.in_flight_prompt_rpc_ids.is_empty()
                     && !self.cancel_requested
                 {
+                    if matches!(update.background, AcpBackgroundItems::Absent) {
+                        background_tasks.clear_unconfirmed(&self.turn_id, events);
+                    }
                     return SessionUpdateOutcome::CompleteOutOfTurn;
                 }
             }
@@ -3152,6 +3251,7 @@ impl ActiveAgyTurn {
     fn apply_session_update(
         &mut self,
         update: SessionUpdateBody,
+        background_tasks: &mut AgyBackgroundTaskTracker,
         events: &dyn TurnEventSink,
     ) -> SessionUpdateOutcome {
         match update.session_update {
@@ -3171,7 +3271,7 @@ impl ActiveAgyTurn {
                 }
             }
             SessionUpdateKind::ToolCall => {
-                if self.apply_tool_call(&update, events) {
+                if self.apply_tool_call(&update, background_tasks, events) {
                     return SessionUpdateOutcome::ResolvePendingSearchResults;
                 }
             }
@@ -3183,7 +3283,7 @@ impl ActiveAgyTurn {
                         self.resume_from_background_if_waiting(events);
                         self.last_step_produced_text = false;
                     }
-                    if self.finish_tool_update(call_id, &update, events) {
+                    if self.finish_tool_update(call_id, &update, background_tasks, events) {
                         return SessionUpdateOutcome::ResolvePendingSearchResults;
                     }
                 }
@@ -3201,7 +3301,7 @@ impl ActiveAgyTurn {
                 }
             }
             SessionUpdateKind::StateUpdate => {
-                return self.apply_state_update(&update, events);
+                return self.apply_state_update(&update, background_tasks, events);
             }
             SessionUpdateKind::UserMessageChunk
             | SessionUpdateKind::AvailableCommandsUpdate
@@ -3317,6 +3417,7 @@ struct AgySessionActor {
     current_effort: Option<ReasoningEffortLevel>,
     next_rpc_id: u64,
     active_turn: Option<ActiveAgyTurn>,
+    background_tasks: AgyBackgroundTaskTracker,
     scoped_mcp_server_names: Vec<String>,
     transcript_brain_dir: Option<PathBuf>,
     transcript_watcher: TranscriptWatcher,
@@ -3792,6 +3893,7 @@ impl AgySessionActor {
             SessionCommand::Close { reply } => {
                 self.cancel_pending_transcript_check();
                 self.flush_pending_search_results().await;
+                self.background_tasks.clear_all();
                 if let Some(mut turn) = self.active_turn.take() {
                     turn.flush_stream(self.events.as_ref());
                     turn.flush_open_tool_calls(Some("Session closed"), self.events.as_ref());
@@ -3942,10 +4044,15 @@ impl AgySessionActor {
         self.snapshot_search_offsets().await;
         self.child.send_json(&prompt_req)?;
         self.complete_out_of_turn().await;
+        let turn_id = request.turn_id;
         self.active_turn = Some(
-            ActiveAgyTurn::new(request.turn_id, prompt_rpc_id)
+            ActiveAgyTurn::new(turn_id.clone(), prompt_rpc_id)
                 .with_transcript_dir(self.transcript_brain_dir.is_some()),
         );
+        if !self.background_tasks.is_empty() {
+            self.background_tasks
+                .emit_updated(&turn_id, self.events.as_ref());
+        }
         self.ensure_transcript_watching();
         Ok(())
     }
@@ -4040,10 +4147,15 @@ impl AgySessionActor {
         self.snapshot_search_offsets().await;
         self.child.send_json(&prompt_req)?;
         self.complete_out_of_turn().await;
+        let turn_id = request.turn_id;
         self.active_turn = Some(
-            ActiveAgyTurn::new(request.turn_id, prompt_rpc_id)
+            ActiveAgyTurn::new(turn_id.clone(), prompt_rpc_id)
                 .with_transcript_dir(self.transcript_brain_dir.is_some()),
         );
+        if !self.background_tasks.is_empty() {
+            self.background_tasks
+                .emit_updated(&turn_id, self.events.as_ref());
+        }
         self.ensure_transcript_watching();
         Ok(())
     }
@@ -4117,6 +4229,7 @@ impl AgySessionActor {
             self.update_known_commands(commands);
         }
         self.session_id.clone_from(&forked_id);
+        self.background_tasks.clear_all();
         self.last_handled_text_only_step = None;
         self.consumed_search_steps.clear();
         self.snapshot_search_offsets().await;
@@ -4463,9 +4576,13 @@ impl AgySessionActor {
             }
             let oob_turn_id = format!("{OUT_OF_TURN_ID_PREFIX}{}", Uuid::new_v4());
             self.active_turn = Some(
-                ActiveAgyTurn::new_out_of_turn(oob_turn_id)
+                ActiveAgyTurn::new_out_of_turn(oob_turn_id.clone())
                     .with_transcript_dir(self.transcript_brain_dir.is_some()),
             );
+            if !self.background_tasks.is_empty() {
+                self.background_tasks
+                    .emit_updated(&oob_turn_id, self.events.as_ref());
+            }
         }
         let should_flush_pending_searches = matches!(
             update.session_update,
@@ -4479,7 +4596,9 @@ impl AgySessionActor {
             self.flush_pending_search_results().await;
         }
         let outcome = match &mut self.active_turn {
-            Some(turn) => turn.apply_session_update(update, self.events.as_ref()),
+            Some(turn) => {
+                turn.apply_session_update(update, &mut self.background_tasks, self.events.as_ref())
+            }
             None => SessionUpdateOutcome::Continue,
         };
         self.dispatch_session_update_outcome(outcome, should_ensure_watch)
@@ -4541,11 +4660,19 @@ impl AgySessionActor {
         if let Some(mut turn) = self.active_turn.take() {
             turn.flush_stream(self.events.as_ref());
             turn.flush_open_tool_calls(Some(&message), self.events.as_ref());
+            if !self.background_tasks.is_empty() {
+                self.background_tasks.clear_tasks();
+                self.background_tasks
+                    .emit_updated(&turn.turn_id, self.events.as_ref());
+            }
+            self.background_tasks.clear_all();
             emit_turn_event(
                 self.events.as_ref(),
                 &turn.turn_id,
                 HarnessTurnEvent::TurnFailed { message },
             );
+        } else {
+            self.background_tasks.clear_all();
         }
     }
 
@@ -5911,9 +6038,10 @@ done
         payload: serde_json::Value,
         sink: &RecordingSink,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut bg = super::AgyBackgroundTaskTracker::default();
         let update: super::SessionUpdateBody = serde_json::from_value(payload)?;
         assert_eq!(
-            turn.apply_session_update(update, sink),
+            turn.apply_session_update(update, &mut bg, sink),
             super::SessionUpdateOutcome::Continue
         );
         Ok(())
@@ -6037,6 +6165,7 @@ done
         let (tx, mut rx) = mpsc::unbounded_channel();
         let sink = RecordingSink(tx);
         let mut turn = super::ActiveAgyTurn::new(String::from("turn-2"), 8);
+        let mut bg = super::AgyBackgroundTaskTracker::default();
 
         let early_update: super::SessionUpdateBody = serde_json::from_value(json!({
             "sessionUpdate": "tool_call_update",
@@ -6045,7 +6174,7 @@ done
             "rawOutput": { "text": "early result" }
         }))?;
         assert_eq!(
-            turn.apply_session_update(early_update, &sink),
+            turn.apply_session_update(early_update, &mut bg, &sink),
             super::SessionUpdateOutcome::Continue
         );
 
@@ -6058,7 +6187,7 @@ done
             "rawInput": { "Path": "EARLY.md" }
         }))?;
         assert_eq!(
-            turn.apply_session_update(late_call, &sink),
+            turn.apply_session_update(late_call, &mut bg, &sink),
             super::SessionUpdateOutcome::Continue
         );
         assert!(turn.open_tool_calls.is_empty());
@@ -6072,7 +6201,7 @@ done
             "rawInput": { "CommandLine": "cargo build" }
         }))?;
         assert_eq!(
-            turn.apply_session_update(max_tokens_call, &sink),
+            turn.apply_session_update(max_tokens_call, &mut bg, &sink),
             super::SessionUpdateOutcome::Continue
         );
         let flush_err = super::tool_flush_error_for_stop_reason(false, Some("max_tokens"));
@@ -7797,6 +7926,7 @@ done
             let (tx, mut rx) = mpsc::unbounded_channel();
             let sink = RecordingSink(tx);
             let mut turn = super::ActiveAgyTurn::new(String::from("agy-open-tool"), 7);
+            let mut bg = super::AgyBackgroundTaskTracker::default();
             for (update, expected_outcome) in [
                 (
                     json!({
@@ -7821,7 +7951,7 @@ done
                 (idle_update, super::SessionUpdateOutcome::Continue),
             ] {
                 assert_eq!(
-                    turn.apply_session_update(serde_json::from_value(update)?, &sink),
+                    turn.apply_session_update(serde_json::from_value(update)?, &mut bg, &sink),
                     expected_outcome
                 );
             }
@@ -7845,7 +7975,7 @@ done
                 "status": "completed"
             }))?;
             assert_eq!(
-                turn.apply_session_update(finished, &sink),
+                turn.apply_session_update(finished, &mut bg, &sink),
                 super::SessionUpdateOutcome::Continue
             );
             assert!(!turn.is_waiting_for_background());
@@ -7855,6 +7985,7 @@ done
                         "sessionUpdate": "state_update",
                         "state": "idle"
                     }))?,
+                    &mut bg,
                     &sink
                 ),
                 super::SessionUpdateOutcome::Continue
@@ -7873,6 +8004,7 @@ done
         let (tx, mut rx) = mpsc::unbounded_channel();
         let sink = RecordingSink(tx);
         let mut turn = super::ActiveAgyTurn::new_out_of_turn(String::from("agy-oob-state-1"));
+        let mut bg = super::AgyBackgroundTaskTracker::default();
 
         let waiting_update: super::SessionUpdateBody = serde_json::from_value(json!({
             "sessionUpdate": "state_update",
@@ -7880,7 +8012,7 @@ done
             "background": [{"id": "bg-1"}]
         }))?;
         assert_eq!(
-            turn.apply_session_update(waiting_update, &sink),
+            turn.apply_session_update(waiting_update, &mut bg, &sink),
             super::SessionUpdateOutcome::EnteredWaitingViaStateUpdate
         );
         assert!(turn.is_waiting_for_background());
@@ -7891,7 +8023,7 @@ done
             "status": "in_progress"
         }))?;
         assert_eq!(
-            turn.apply_session_update(progress_update, &sink),
+            turn.apply_session_update(progress_update, &mut bg, &sink),
             super::SessionUpdateOutcome::Continue
         );
         assert!(turn.is_waiting_for_background());
@@ -7918,7 +8050,7 @@ done
             super::AcpBackgroundItems::Malformed
         );
         assert_eq!(
-            turn.apply_session_update(malformed_bg, &sink),
+            turn.apply_session_update(malformed_bg, &mut bg, &sink),
             super::SessionUpdateOutcome::Continue
         );
 
@@ -7931,7 +8063,7 @@ done
             "background": []
         }))?;
         assert_eq!(
-            oob_in_flight.apply_session_update(idle_empty_bg, &sink),
+            oob_in_flight.apply_session_update(idle_empty_bg, &mut bg, &sink),
             super::SessionUpdateOutcome::Continue
         );
         Ok(())
@@ -9603,6 +9735,7 @@ done
         let (tx, mut rx) = mpsc::unbounded_channel();
         let sink = RecordingSink(tx);
         let mut turn = super::ActiveAgyTurn::new(String::from("agy-bg-handoff"), 11);
+        let mut bg = super::AgyBackgroundTaskTracker::default();
 
         let tool_call: super::SessionUpdateBody = serde_json::from_value(json!({
             "sessionUpdate": "tool_call",
@@ -9613,7 +9746,7 @@ done
             "rawInput": {"CommandLine": "cargo test --workspace\n--nocapture"}
         }))?;
         assert_eq!(
-            turn.apply_session_update(tool_call, &sink),
+            turn.apply_session_update(tool_call, &mut bg, &sink),
             super::SessionUpdateOutcome::Continue
         );
         let tool_handoff: super::SessionUpdateBody = serde_json::from_value(json!({
@@ -9623,7 +9756,7 @@ done
             "rawOutput": "Tool is running as a background task with task id: task-42\nTask Description: Run full test suite"
         }))?;
         assert_eq!(
-            turn.apply_session_update(tool_handoff, &sink),
+            turn.apply_session_update(tool_handoff, &mut bg, &sink),
             super::SessionUpdateOutcome::Continue
         );
 
@@ -9661,7 +9794,7 @@ done
             ]
         }))?;
         assert_eq!(
-            turn.apply_session_update(reconcile_update, &sink),
+            turn.apply_session_update(reconcile_update, &mut bg, &sink),
             super::SessionUpdateOutcome::EnteredWaitingViaStateUpdate
         );
         let reconciled_events = drain_agy_events(&mut rx);
@@ -9692,13 +9825,306 @@ done
             "background": []
         }))?;
         assert_eq!(
-            turn.apply_session_update(clear_update, &sink),
+            turn.apply_session_update(clear_update, &mut bg, &sink),
             super::SessionUpdateOutcome::Continue
         );
         assert_eq!(
             drain_agy_events(&mut rx),
             vec![HarnessTurnEvent::BackgroundTasksUpdated { tasks: Vec::new() }]
         );
+        Ok(())
+    }
+
+    fn apply_tool_call_and_result(
+        turn: &mut super::ActiveAgyTurn,
+        bg: &mut super::AgyBackgroundTaskTracker,
+        sink: &RecordingSink,
+        meta: (&str, &str, &str),
+        raw_input: &serde_json::Value,
+        raw_output: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (call_id, title, kind) = meta;
+        let call: super::SessionUpdateBody = serde_json::from_value(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": call_id,
+            "title": title,
+            "kind": kind,
+            "status": "in_progress",
+            "rawInput": raw_input
+        }))?;
+        assert_eq!(
+            turn.apply_session_update(call, bg, sink),
+            super::SessionUpdateOutcome::Continue
+        );
+        let result: super::SessionUpdateBody = serde_json::from_value(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": call_id,
+            "status": "completed",
+            "rawOutput": raw_output
+        }))?;
+        assert_eq!(
+            turn.apply_session_update(result, bg, sink),
+            super::SessionUpdateOutcome::Continue
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn non_command_tool_and_unanchored_or_invalid_handoff_outputs_are_ignored()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use beamshift_agent_protocol::HarnessTurnEvent;
+        use tokio::sync::mpsc;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink = RecordingSink(tx);
+        let mut turn = super::ActiveAgyTurn::new(String::from("agy-bg-guard"), 12);
+        let mut bg = super::AgyBackgroundTaskTracker::default();
+
+        for (meta, raw_input) in [
+            (
+                ("read-1", "File notes.txt", "read"),
+                json!({"Path": "notes.txt"}),
+            ),
+            (
+                ("grep-1", "Grep search", "search"),
+                json!({"Query": "background task"}),
+            ),
+        ] {
+            apply_tool_call_and_result(
+                &mut turn,
+                &mut bg,
+                &sink,
+                meta,
+                &raw_input,
+                "Tool is running as a background task with task id: forged-1",
+            )?;
+        }
+
+        for (idx, bad_output) in [
+            r#"echo "Tool is running as a background task with task id: forged-mid""#,
+            "stdout line 1\nTool is running as a background task with task id: forged-line2",
+            "Tool is running as a background task with task id: bad id with spaces",
+            "Tool is running as a background task with task id: \"quoted\"",
+            "Tool is running as a background task with task id: semi;colon",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let call_id = format!("cmd-bad-{idx}");
+            apply_tool_call_and_result(
+                &mut turn,
+                &mut bg,
+                &sink,
+                (&call_id, "Command echo", "execute"),
+                &json!({"CommandLine": "echo test"}),
+                bad_output,
+            )?;
+        }
+
+        let events = drain_agy_events(&mut rx);
+        assert!(
+            !events
+                .iter()
+                .any(|ev| matches!(ev, HarnessTurnEvent::BackgroundTasksUpdated { .. }))
+        );
+        assert!(bg.is_empty());
+
+        apply_tool_call_and_result(
+            &mut turn,
+            &mut bg,
+            &sink,
+            ("cmd-created-at", "Command watch", "execute"),
+            &json!({"CommandLine": "cargo test"}),
+            "Created At: 2026-12-31T10:00:00Z\nTool is running as a background task with task id: job/sub_1.0\nTask Description: Watch tests",
+        )?;
+        let valid_events = drain_agy_events(&mut rx);
+        assert!(valid_events.iter().any(|ev| matches!(
+            ev,
+            HarnessTurnEvent::BackgroundTasksUpdated { tasks }
+                if tasks.len() == 1 && tasks[0].id == "job/sub_1.0"
+        )));
+        Ok(())
+    }
+
+    #[test]
+    fn oob_idle_without_background_clears_unconfirmed_handoff_and_completes_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use beamshift_agent_protocol::HarnessTurnEvent;
+        use tokio::sync::mpsc;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink = RecordingSink(tx);
+        let mut oob = super::ActiveAgyTurn::new_out_of_turn(String::from("agy-oob-absent"));
+        let mut bg = super::AgyBackgroundTaskTracker::default();
+
+        let call: super::SessionUpdateBody = serde_json::from_value(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "cmd-oob-1",
+            "title": "Command sleep",
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": {"CommandLine": "sleep 5"}
+        }))?;
+        assert_eq!(
+            oob.apply_session_update(call, &mut bg, &sink),
+            super::SessionUpdateOutcome::Continue
+        );
+        let handoff: super::SessionUpdateBody = serde_json::from_value(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "cmd-oob-1",
+            "status": "completed",
+            "rawOutput": "Tool is running as a background task with task id: oob-task-1"
+        }))?;
+        assert_eq!(
+            oob.apply_session_update(handoff, &mut bg, &sink),
+            super::SessionUpdateOutcome::Continue
+        );
+        assert!(!drain_agy_events(&mut rx).is_empty());
+        assert!(!bg.is_empty());
+
+        let idle_absent: super::SessionUpdateBody = serde_json::from_value(json!({
+            "sessionUpdate": "state_update",
+            "state": "idle"
+        }))?;
+        assert_eq!(
+            oob.apply_session_update(idle_absent, &mut bg, &sink),
+            super::SessionUpdateOutcome::CompleteOutOfTurn
+        );
+        assert!(bg.is_empty());
+        assert_eq!(
+            drain_agy_events(&mut rx),
+            vec![HarnessTurnEvent::BackgroundTasksUpdated { tasks: Vec::new() }]
+        );
+        Ok(())
+    }
+
+    const AGY_BG_PERSIST_SCRIPT: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"agentInfo":{"version":"1.5.26"},"agentCapabilities":{"promptCapabilities":{"image":false}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy-persist-1","configOptions":[]}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"text":"kick-oob"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-persist-1","update":{"sessionUpdate":"tool_call","toolCallId":"cmd-persist-1","title":"Command cargo test","kind":"execute","status":"in_progress","rawInput":{"CommandLine":"cargo test --workspace"}}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-persist-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"cmd-persist-1","status":"completed","rawOutput":"Tool is running as a background task with task id: bg-survive-1\nTask Description: Run workspace tests"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-persist-1","update":{"sessionUpdate":"state_update","state":"idle","background":[{"taskId":"bg-survive-1"}]}}}'
+      ;;
+    *'"text":"check"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-persist-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Follow-up handled."}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+
+    #[tokio::test]
+    async fn agy_session_actor_preserves_handoff_background_task_across_oob_to_prompt_turn()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use beamshift_agent_protocol::HarnessTurnEvent;
+        use beamshift_contracts::ReasoningEffortLevel;
+        use beamshift_harness::{
+            HarnessId, ImagePromptSupport, SessionStartSpec, SessionToolPolicy, TurnEventSink,
+            TurnRequest,
+        };
+        use tokio::sync::mpsc;
+
+        let dir = std::env::temp_dir().join(format!("beamshift-agy-bg-persist-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let script = dir.join("fake-agy-bg-persist");
+        write_executable_test_script(&script, AGY_BG_PERSIST_SCRIPT)?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink: Arc<dyn TurnEventSink> = Arc::new(RecordingSink(tx));
+        let spec = SessionStartSpec {
+            harness: HarnessId::parse("agy")?,
+            cwd: dir.to_string_lossy().into_owned(),
+            session_dir: dir.to_string_lossy().into_owned(),
+            attachments_root: None,
+            resume_session_id: None,
+            fork_on_resume: false,
+            model: String::from("gemini-test"),
+            reasoning_effort: ReasoningEffortLevel::Medium,
+            system_prompt_append: None,
+            mcp_config_path: None,
+            beamshift_mcp_config_path: None,
+            tool_policy: SessionToolPolicy::default(),
+        };
+        let started = super::start_agy_session(
+            spec,
+            script.into_os_string(),
+            sink,
+            ImagePromptSupport::Negotiated,
+        )
+        .await?;
+
+        started
+            .handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("t-persist-kick"),
+                prompt: String::from("kick-oob"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+
+        let mut saw_waiting = false;
+        while let Some(ev) = rx.recv().await {
+            if ev.turn_id.starts_with(super::OUT_OF_TURN_ID_PREFIX)
+                && ev.event == HarnessTurnEvent::TurnWaitingForBackground
+            {
+                saw_waiting = true;
+                break;
+            }
+        }
+        assert!(saw_waiting);
+
+        started
+            .handle
+            .run_turn(TurnRequest {
+                turn_id: String::from("t-persist-next"),
+                prompt: String::from("check"),
+                attachments: Vec::new(),
+                model: None,
+                reasoning_effort: None,
+            })
+            .await?;
+
+        let mut next_turn_events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            let done = ev.turn_id == "t-persist-next"
+                && matches!(
+                    ev.event,
+                    HarnessTurnEvent::TurnCompleted { cancelled: false }
+                );
+            next_turn_events.push(ev);
+            if done {
+                break;
+            }
+        }
+        assert!(next_turn_events.iter().any(|ev| {
+            ev.turn_id == "t-persist-next"
+                && matches!(
+                    &ev.event,
+                    HarnessTurnEvent::BackgroundTasksUpdated { tasks }
+                        if tasks.len() == 1
+                            && tasks[0].id == "bg-survive-1"
+                            && tasks[0].command == "cargo test --workspace"
+                )
+        }));
+
+        started.handle.close().await?;
+        drop(fs::remove_dir_all(&dir));
         Ok(())
     }
 }

@@ -148,6 +148,7 @@ struct SubagentTurnStreamState {
     failure_class: Option<FallbackFailureClass>,
     cancelled_by_harness: bool,
     detached_for_shutdown: bool,
+    waiting_for_background: bool,
     last_event_seq: u64,
     terminal_event_seq: Option<u64>,
 }
@@ -530,7 +531,7 @@ impl InitialAttemptRunner<'_> {
             };
             let turn_outcome = {
                 let ctx = self.turn_context();
-                execute_subagent_turn(self.manager, &ctx, initial_turn_prompt).await
+                execute_subagent_turn(self.manager, &ctx, initial_turn_prompt, steering_rx).await
             };
             match turn_outcome {
                 SubagentTurnExecution::Aborted => return InitialTurnOutcome::Stop,
@@ -859,19 +860,20 @@ async fn run_steady_state_turns(
         {
             break;
         }
-        let (turn_id, turn_state) = match execute_subagent_turn(manager, ctx, next_prompt).await {
-            SubagentTurnExecution::Completed { turn_id, state } => (turn_id, *state),
-            SubagentTurnExecution::StartFailed(err) => {
-                manager
-                    .fail_from_runner(
-                        ctx.subagent_id,
-                        format!("Subagent turn failed to start: {err}"),
-                    )
-                    .await;
-                break;
-            }
-            SubagentTurnExecution::Aborted => break,
-        };
+        let (turn_id, turn_state) =
+            match execute_subagent_turn(manager, ctx, next_prompt, steering_rx).await {
+                SubagentTurnExecution::Completed { turn_id, state } => (turn_id, *state),
+                SubagentTurnExecution::StartFailed(err) => {
+                    manager
+                        .fail_from_runner(
+                            ctx.subagent_id,
+                            format!("Subagent turn failed to start: {err}"),
+                        )
+                        .await;
+                    break;
+                }
+                SubagentTurnExecution::Aborted => break,
+            };
         match decide_next_turn(
             manager,
             ctx,
@@ -993,7 +995,7 @@ pub(super) async fn run_reattached_subagent_lifecycle(
     let mut nudge_count = run.nudge_count;
 
     let Some((initial_turn_id, initial_turn_state)) =
-        resume_pending_subagent_turns(&manager, &ctx, pending_turns).await
+        resume_pending_subagent_turns(&manager, &ctx, pending_turns, &mut steering_rx).await
     else {
         done_guard.finish();
         return;
@@ -1031,12 +1033,13 @@ async fn resume_pending_subagent_turns(
     manager: &Arc<SubagentManager>,
     ctx: &SubagentTurnContext<'_>,
     pending_turns: Vec<LiveTurnSnapshot>,
+    steering_rx: &mut mpsc::UnboundedReceiver<SubagentSteering>,
 ) -> Option<(Option<TurnId>, SubagentTurnStreamState)> {
     let mut initial_turn_id = None;
     let mut initial_turn_state = SubagentTurnStreamState::default();
     let mut resumed_any = false;
     for live_turn in pending_turns {
-        match resume_subagent_turn(manager, ctx, live_turn).await {
+        match resume_subagent_turn(manager, ctx, live_turn, steering_rx).await {
             ResumeSubagentTurnOutcome::Resumed(turn_id, state) => {
                 if let Some(prev_turn_id) = initial_turn_id.as_ref() {
                     ack_subagent_terminal_turn(
@@ -1215,35 +1218,37 @@ async fn resume_subagent_turn(
     manager: &Arc<SubagentManager>,
     ctx: &SubagentTurnContext<'_>,
     live_turn: LiveTurnSnapshot,
+    steering_rx: &mut mpsc::UnboundedReceiver<SubagentSteering>,
 ) -> ResumeSubagentTurnOutcome {
     let turn_id = TurnId::new(live_turn.turn_id);
-    let (initial_state, after_seq) = match load_subagent_resume_state(manager, ctx, &turn_id).await
-    {
-        LoadedSubagentResumeState::AlreadyCompleted => {
-            cancel_and_ack_guest_subagent_turn(
-                manager,
-                ctx,
-                &turn_id,
-                live_turn.completed,
-                "already completed",
-            );
-            return ResumeSubagentTurnOutcome::SkippedAlreadyCompleted;
-        }
-        LoadedSubagentResumeState::Ready(state, seq) => (*state, seq),
-        LoadedSubagentResumeState::Failed => {
-            if !ctx.cancel.is_cancelled() && !manager.detach_signal.is_cancelled() {
-                persist_subagent_turn_cursor(manager, ctx.subagent_id, &turn_id, 0, true).await;
+    let (mut initial_state, after_seq) =
+        match load_subagent_resume_state(manager, ctx, &turn_id).await {
+            LoadedSubagentResumeState::AlreadyCompleted => {
                 cancel_and_ack_guest_subagent_turn(
                     manager,
                     ctx,
                     &turn_id,
                     live_turn.completed,
-                    "load failure",
+                    "already completed",
                 );
+                return ResumeSubagentTurnOutcome::SkippedAlreadyCompleted;
             }
-            return ResumeSubagentTurnOutcome::Stop;
-        }
-    };
+            LoadedSubagentResumeState::Ready(state, seq) => (*state, seq),
+            LoadedSubagentResumeState::Failed => {
+                if !ctx.cancel.is_cancelled() && !manager.detach_signal.is_cancelled() {
+                    persist_subagent_turn_cursor(manager, ctx.subagent_id, &turn_id, 0, true).await;
+                    cancel_and_ack_guest_subagent_turn(
+                        manager,
+                        ctx,
+                        &turn_id,
+                        live_turn.completed,
+                        "load failure",
+                    );
+                }
+                return ResumeSubagentTurnOutcome::Stop;
+            }
+        };
+    initial_state.waiting_for_background = live_turn.waiting_for_background;
     manager.set_active_turn_id(ctx.subagent_id, Some(turn_id.clone()));
 
     let resume_outcome = tokio::select! {
@@ -1294,9 +1299,15 @@ async fn resume_subagent_turn(
         }
     };
 
-    let turn_state =
-        stream_subagent_turn_events_with_state(manager, ctx, &turn_id, event_rx, initial_state)
-            .await;
+    let turn_state = stream_subagent_turn_events_with_state(
+        manager,
+        ctx,
+        &turn_id,
+        event_rx,
+        steering_rx,
+        initial_state,
+    )
+    .await;
     manager.set_active_turn_id(ctx.subagent_id, None);
     if turn_state.detached_for_shutdown && !ctx.cancel.is_cancelled() {
         return ResumeSubagentTurnOutcome::Stop;
@@ -1315,6 +1326,7 @@ async fn execute_subagent_turn(
     manager: &Arc<SubagentManager>,
     ctx: &SubagentTurnContext<'_>,
     dispatched: DispatchedSubagentPrompt,
+    steering_rx: &mut mpsc::UnboundedReceiver<SubagentSteering>,
 ) -> SubagentTurnExecution {
     let DispatchedSubagentPrompt {
         prompt,
@@ -1391,6 +1403,7 @@ async fn execute_subagent_turn(
         ctx,
         &turn_id,
         event_rx,
+        steering_rx,
         SubagentTurnStreamState::default(),
     )
     .await;
@@ -1956,13 +1969,118 @@ async fn persist_subagent_turn_cursor(
     }
 }
 
+fn cancel_waiting_subagent_turn_for_break(
+    manager: &SubagentManager,
+    ctx: &SubagentTurnContext<'_>,
+    turn_id: &TurnId,
+    reason: &'static str,
+) {
+    if let Err(err) = manager
+        .agentd
+        .cancel_turn(ctx.peer_id, ctx.session_key, turn_id)
+    {
+        debug!(
+            subagent_id = ctx.subagent_id.as_i64(),
+            reason,
+            error = &err as &dyn Error,
+            "failed to cancel background-waiting subagent turn"
+        );
+    }
+    manager
+        .agentd
+        .unsubscribe_turn(ctx.peer_id, ctx.session_key, turn_id);
+}
+
+async fn handle_subagent_turn_stream_event(
+    manager: &SubagentManager,
+    ctx: &SubagentTurnContext<'_>,
+    turn_id: &TurnId,
+    state: &mut SubagentTurnStreamState,
+    cancelled_for_steering: bool,
+    sequenced: SequencedTurnEvent,
+) -> bool {
+    let SequencedTurnEvent { event_seq, event } = sequenced;
+    match event {
+        HarnessTurnEvent::TurnCompleted { cancelled } => {
+            state.cancelled_by_harness = cancelled && !cancelled_for_steering;
+            state.waiting_for_background = false;
+            if let Some(seq) = event_seq {
+                state.last_event_seq = state.last_event_seq.max(seq);
+            }
+            state.terminal_event_seq = event_seq;
+            true
+        }
+        HarnessTurnEvent::TurnFailed { message } => {
+            state.waiting_for_background = false;
+            let normalized = if message.trim().is_empty() {
+                String::from(EMPTY_TURN_FAILURE_ERROR)
+            } else {
+                message
+            };
+            state.failure_class = Some(classify_provider_error_message(&normalized));
+            state.failure_message = Some(normalized);
+            if let Some(seq) = event_seq {
+                state.last_event_seq = state.last_event_seq.max(seq);
+            }
+            state.terminal_event_seq = event_seq;
+            true
+        }
+        HarnessTurnEvent::TurnWaitingForBackground => {
+            state.waiting_for_background = true;
+            if let Some(seq) = event_seq {
+                state.last_event_seq = state.last_event_seq.max(seq);
+            }
+            if !is_subagent_still_running(manager, ctx.subagent_id).await {
+                cancel_waiting_subagent_turn_for_break(
+                    manager,
+                    ctx,
+                    turn_id,
+                    "already terminal on TurnWaitingForBackground",
+                );
+                return true;
+            }
+            false
+        }
+        HarnessTurnEvent::TurnResumedFromBackground => {
+            state.waiting_for_background = false;
+            if let Some(seq) = event_seq {
+                state.last_event_seq = state.last_event_seq.max(seq);
+            }
+            false
+        }
+        other => {
+            let turn_cursor = event_seq.map(|seq| TurnReplayCursor {
+                turn_id: turn_id.clone(),
+                event_seq: seq,
+                completed: false,
+            });
+            let committed =
+                apply_subagent_turn_event(manager, ctx, state, other, turn_cursor).await;
+            if committed && let Some(seq) = event_seq {
+                state.last_event_seq = state.last_event_seq.max(seq);
+                manager
+                    .agentd
+                    .ack_turn_events_nowait(ctx.peer_id, ctx.session_key, turn_id, seq);
+            }
+            false
+        }
+    }
+}
+
 async fn stream_subagent_turn_events_with_state(
     manager: &SubagentManager,
     ctx: &SubagentTurnContext<'_>,
     turn_id: &TurnId,
     mut event_rx: mpsc::Receiver<SequencedTurnEvent>,
+    steering_rx: &mut mpsc::UnboundedReceiver<SubagentSteering>,
     mut state: SubagentTurnStreamState,
 ) -> SubagentTurnStreamState {
+    let mut cancelled_for_steering = false;
+    let mut steering_closed = false;
+    if state.waiting_for_background && !is_subagent_still_running(manager, ctx.subagent_id).await {
+        cancel_waiting_subagent_turn_for_break(manager, ctx, turn_id, "already terminal on resume");
+        return state;
+    }
     loop {
         let next_event = tokio::select! {
             biased;
@@ -1975,9 +2093,43 @@ async fn stream_subagent_turn_events_with_state(
                 state.detached_for_shutdown = true;
                 break;
             }
+            maybe_steering = steering_rx.recv(), if state.waiting_for_background && !cancelled_for_steering && !steering_closed => {
+                match maybe_steering {
+                    Some(SubagentSteering::LedgerPending) => {
+                        cancelled_for_steering = true;
+                        state.waiting_for_background = false;
+                        if let Err(err) = manager
+                            .agentd
+                            .cancel_turn(ctx.peer_id, ctx.session_key, turn_id)
+                        {
+                            debug!(
+                                subagent_id = ctx.subagent_id.as_i64(),
+                                error = &err as &dyn Error,
+                                "failed to cancel background-waiting subagent turn for parent steering"
+                            );
+                            manager.agentd.unsubscribe_turn(ctx.peer_id, ctx.session_key, turn_id);
+                            break;
+                        }
+                        continue;
+                    }
+                    None => {
+                        steering_closed = true;
+                        if !is_subagent_still_running(manager, ctx.subagent_id).await {
+                            cancel_waiting_subagent_turn_for_break(
+                                manager,
+                                ctx,
+                                turn_id,
+                                "steering channel closed while terminal",
+                            );
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
             event = event_rx.recv() => event,
         };
-        let Some(SequencedTurnEvent { event_seq, event }) = next_event else {
+        let Some(sequenced) = next_event else {
             if manager.detach_signal.is_cancelled() && !ctx.cancel.is_cancelled() {
                 state.detached_for_shutdown = true;
             } else if !ctx.cancel.is_cancelled() {
@@ -1988,47 +2140,17 @@ async fn stream_subagent_turn_events_with_state(
             }
             break;
         };
-        match event {
-            HarnessTurnEvent::TurnCompleted { cancelled } => {
-                state.cancelled_by_harness = cancelled;
-                if let Some(seq) = event_seq {
-                    state.last_event_seq = state.last_event_seq.max(seq);
-                }
-                state.terminal_event_seq = event_seq;
-                break;
-            }
-            HarnessTurnEvent::TurnFailed { message } => {
-                let normalized = if message.trim().is_empty() {
-                    String::from(EMPTY_TURN_FAILURE_ERROR)
-                } else {
-                    message
-                };
-                state.failure_class = Some(classify_provider_error_message(&normalized));
-                state.failure_message = Some(normalized);
-                if let Some(seq) = event_seq {
-                    state.last_event_seq = state.last_event_seq.max(seq);
-                }
-                state.terminal_event_seq = event_seq;
-                break;
-            }
-            other => {
-                let turn_cursor = event_seq.map(|seq| TurnReplayCursor {
-                    turn_id: turn_id.clone(),
-                    event_seq: seq,
-                    completed: false,
-                });
-                let committed =
-                    apply_subagent_turn_event(manager, ctx, &mut state, other, turn_cursor).await;
-                if committed && let Some(seq) = event_seq {
-                    state.last_event_seq = state.last_event_seq.max(seq);
-                    manager.agentd.ack_turn_events_nowait(
-                        ctx.peer_id,
-                        ctx.session_key,
-                        turn_id,
-                        seq,
-                    );
-                }
-            }
+        if handle_subagent_turn_stream_event(
+            manager,
+            ctx,
+            turn_id,
+            &mut state,
+            cancelled_for_steering,
+            sequenced,
+        )
+        .await
+        {
+            break;
         }
     }
     state

@@ -83,7 +83,9 @@ pub(super) struct TurnStreamState {
     terminal_event_seq: Option<u64>,
 }
 
-fn harness_background_task_to_dto(task: HarnessBackgroundTask) -> ManagerBackgroundTaskDto {
+pub(super) fn harness_background_task_to_dto(
+    task: HarnessBackgroundTask,
+) -> ManagerBackgroundTaskDto {
     ManagerBackgroundTaskDto {
         id: task.id,
         call_id: task.call_id,

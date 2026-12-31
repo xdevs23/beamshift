@@ -68,6 +68,9 @@ impl GitPromptCtx {
     }
 
     pub(super) fn apply_prompts(self, next: Vec<GitPromptRecord>) {
+        if self.prompts.with_untracked(|current| *current == next) {
+            return;
+        }
         let next_active_id = next.first().map(|item| item.id.clone());
         self.prompts.set(next);
         self.form
@@ -99,6 +102,7 @@ impl GitPromptCtx {
         }
         let value = match &prompt.kind {
             GitPromptKind::HostKeyConfirm { .. } | GitPromptKind::Confirm => None,
+            GitPromptKind::Notice => return,
             GitPromptKind::Secret | GitPromptKind::Text | GitPromptKind::Unknown => Some(input),
         };
         self.send_decision(prompt.id, GitPromptRespondActionWire::Submit, value);
@@ -177,8 +181,11 @@ pub fn setup_git_prompts_loader(
             if req_seq.try_get_untracked() != Some(seq) {
                 return;
             }
-            if let Ok(response) = fetched {
-                ctx.apply_prompts(response.prompts);
+            match fetched {
+                Ok(response) => ctx.apply_prompts(response.prompts),
+                Err(err) => {
+                    leptos::logging::warn!("could not load pending Git prompts: {err}");
+                }
             }
         });
     });
@@ -190,6 +197,7 @@ pub(crate) fn prompt_heading(kind: &GitPromptKind, prompt: &str) -> &'static str
     match kind {
         GitPromptKind::HostKeyConfirm { .. } => "Verify SSH host key",
         GitPromptKind::Confirm => "Confirm Git prompt",
+        GitPromptKind::Notice => "Confirm security key",
         GitPromptKind::Secret => {
             if is_passphrase_prompt(prompt) {
                 "SSH key passphrase"
@@ -206,6 +214,7 @@ pub(crate) fn prompt_submit_label(kind: &GitPromptKind) -> &'static str {
     match kind {
         GitPromptKind::HostKeyConfirm { .. } => "Trust host & continue",
         GitPromptKind::Confirm
+        | GitPromptKind::Notice
         | GitPromptKind::Secret
         | GitPromptKind::Text
         | GitPromptKind::Unknown => "Continue",
@@ -231,6 +240,7 @@ pub(crate) fn operation_summary(operation: GitPromptOperationWire, target: Optio
 pub(crate) fn can_submit_prompt(kind: &GitPromptKind, input: &str) -> bool {
     match kind {
         GitPromptKind::HostKeyConfirm { .. } | GitPromptKind::Confirm => true,
+        GitPromptKind::Notice => false,
         GitPromptKind::Secret | GitPromptKind::Text | GitPromptKind::Unknown => !input.is_empty(),
     }
 }

@@ -18,6 +18,10 @@ pub(crate) fn classify_prompt(raw_prompt: &str, ssh_askpass_prompt: Option<&str>
         .map(str::trim)
         .filter(|value| !value.is_empty());
 
+    if askpass_mode.is_some_and(|mode| mode.eq_ignore_ascii_case("none")) {
+        return GitPromptKind::Notice;
+    }
+
     if is_host_key_prompt(&lower) {
         let (key_type, fingerprint) = parse_host_key_fingerprint(&prompt);
         return GitPromptKind::HostKeyConfirm {
@@ -33,12 +37,12 @@ pub(crate) fn classify_prompt(raw_prompt: &str, ssh_askpass_prompt: Option<&str>
         return GitPromptKind::Confirm;
     }
 
-    if is_secret_prompt(&lower) {
-        return GitPromptKind::Secret;
-    }
-
     if is_username_prompt(&lower) {
         return GitPromptKind::Text;
+    }
+
+    if is_secret_prompt(&lower) {
+        return GitPromptKind::Secret;
     }
 
     GitPromptKind::Secret

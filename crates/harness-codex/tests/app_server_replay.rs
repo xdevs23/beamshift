@@ -8,9 +8,10 @@ use beamshift_contracts::ReasoningEffortLevel;
 use beamshift_harness::{HarnessModel, SessionCommand, SlashCommandRequest, TurnRequest};
 use replay_support::wire::{
     CapturedApprovalPolicy, CapturedModelListParams, CapturedRequest, CapturedSandboxMode,
-    CapturedSandboxPolicy, CapturedThreadCompactStartParams, CapturedThreadForkParams,
-    CapturedTurnInterruptParams, ExpectedTurnStart, assert_all_approval_decline_replies,
-    assert_initialize_handshake, assert_thread_start_line, assert_turn_start_line, decode_line,
+    CapturedSandboxPolicy, CapturedThreadCompactStartParams, CapturedThreadConfig,
+    CapturedThreadForkParams, CapturedTurnInterruptParams, ExpectedTurnStart,
+    assert_all_approval_decline_replies, assert_initialize_handshake, assert_thread_start_line,
+    assert_turn_start_line, decode_line,
 };
 use replay_support::{ReplayError, ReplaySandbox, event_sink_pair};
 use tokio::sync::mpsc::error::TryRecvError;
@@ -368,6 +369,9 @@ fn expected_fork_request(
             model: Some("gpt-6.1-sol".to_owned()),
             approval_policy: CapturedApprovalPolicy::Never,
             sandbox: CapturedSandboxMode::DangerFullAccess,
+            config: CapturedThreadConfig {
+                default_mode_request_user_input: false,
+            },
         },
     }
 }

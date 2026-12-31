@@ -62,15 +62,12 @@ fn collect_drawer_tabbable(container: &Element) -> Vec<HtmlElement> {
     result
 }
 
-fn trap_drawer_tab(dialog_ref: NodeRef<html::Aside>, backwards: bool) {
-    let Some(dialog) = dialog_ref.try_get_untracked().flatten() else {
-        return;
-    };
-    let container: &Element = dialog.as_ref();
+pub(crate) fn trap_tab_in_element(container: &Element, backwards: bool) {
     let tabbable = collect_drawer_tabbable(container);
     if tabbable.is_empty() {
-        let html_el: &HtmlElement = dialog.as_ref();
-        focus_html_element(html_el);
+        if let Ok(html_el) = container.clone().dyn_into::<HtmlElement>() {
+            focus_html_element(&html_el);
+        }
         return;
     }
     let active = web_sys::window()
@@ -88,6 +85,14 @@ fn trap_drawer_tab(dialog_ref: NodeRef<html::Aside>, backwards: bool) {
         (None, true) => tabbable.len() - 1,
     };
     focus_html_element(&tabbable[next_idx]);
+}
+
+fn trap_drawer_tab(dialog_ref: NodeRef<html::Aside>, backwards: bool) {
+    let Some(dialog) = dialog_ref.try_get_untracked().flatten() else {
+        return;
+    };
+    let container: &Element = dialog.as_ref();
+    trap_tab_in_element(container, backwards);
 }
 
 fn attach_drawer_keydown(

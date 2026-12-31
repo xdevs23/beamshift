@@ -102,7 +102,11 @@ pub(crate) fn run_askpass_cli() -> ExitCode {
         &mut handle,
     ) {
         Ok(true) => ExitCode::SUCCESS,
-        Ok(false) | Err(_) => ExitCode::FAILURE,
+        Ok(false) => ExitCode::FAILURE,
+        Err(err) => {
+            drop(writeln!(io::stderr(), "beamshift-git-askpass: {err}"));
+            ExitCode::FAILURE
+        }
     }
 }
 

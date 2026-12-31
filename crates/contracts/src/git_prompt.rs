@@ -40,6 +40,7 @@ pub enum GitPromptKind {
         fingerprint: Option<String>,
     },
     Confirm,
+    Notice,
     Secret,
     Text,
     #[serde(other)]

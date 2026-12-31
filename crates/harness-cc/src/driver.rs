@@ -4055,11 +4055,18 @@ done
     #[tokio::test]
     async fn start_claude_session_default_mode_disallows_ask_user_question()
     -> Result<(), Box<dyn std::error::Error>> {
-        use std::sync::{Arc, Mutex};
+        use std::sync::Arc;
 
-        use beamshift_contracts::ReasoningEffortLevel;
-        use beamshift_harness::{SessionStartSpec, TurnEventSink};
-        use tokio::sync::mpsc;
+        use beamshift_contracts::{ReasoningEffortLevel, SlashCommandDescriptor};
+        use beamshift_harness::{DriverTurnEvent, SessionStartSpec, TurnEventSink};
+
+        struct NoopSink;
+
+        impl TurnEventSink for NoopSink {
+            fn emit(&self, _event: DriverTurnEvent) {}
+
+            fn update_commands(&self, _commands: Vec<SlashCommandDescriptor>) {}
+        }
 
         struct TempDirGuard(PathBuf);
 
@@ -4092,11 +4099,7 @@ done
             ),
         )?;
 
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let sink: Arc<dyn TurnEventSink> = Arc::new(RecordingSink {
-            tx,
-            aliases: Arc::new(Mutex::new(Vec::new())),
-        });
+        let sink: Arc<dyn TurnEventSink> = Arc::new(NoopSink);
         let spec = SessionStartSpec {
             harness: HarnessId::parse("cc")?,
             cwd: dir.0.to_string_lossy().into_owned(),

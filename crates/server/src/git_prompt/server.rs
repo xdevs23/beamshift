@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use beamshift_contracts::GitPromptRecord;
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -198,9 +198,11 @@ async fn handle_askpass_connection(
         owner: config.owner.clone(),
         record,
         operation_cancelled: Arc::clone(&config.operation_cancelled),
+        op_cancel: config.op_cancel.clone(),
         responder: tx,
     });
 
+    let mut eof_buf = [0_u8; 1];
     let response = tokio::select! {
         biased;
         () = config.op_cancel.cancelled() => {
@@ -213,6 +215,11 @@ async fn handle_askpass_connection(
             },
             Ok(PromptDecision::Cancel) | Err(_) => AskpassSocketResponse::Cancel,
         },
+        read_res = reader.read(&mut eof_buf) => {
+            debug!(?read_res, "git askpass peer closed before prompt response");
+            config.broker.remove_prompt(&prompt_id);
+            return;
+        }
     };
 
     if let Ok(mut encoded) = serde_json::to_vec(&response) {
@@ -229,6 +236,9 @@ async fn handle_askpass_connection(
 pub(crate) fn ensure_askpass_symlink(run_dir: &Path) -> Result<PathBuf, GitPromptStartError> {
     let exe = env::current_exe().map_err(GitPromptStartError::LocateCurrentExe)?;
     let link_path = run_dir.join(ASKPASS_BIN_NAME);
+    if !exe.exists() && link_path.exists() {
+        return Ok(link_path);
+    }
     if fs::read_link(&link_path).ok().as_deref() == Some(exe.as_path()) {
         return Ok(link_path);
     }

@@ -114,6 +114,17 @@ fn classify_secret_text_confirm_and_redact_credentials() {
         GitPromptKind::Text
     );
     assert_eq!(
+        classify_prompt("Username for 'https://git.shopping.example': ", None),
+        GitPromptKind::Text
+    );
+    assert_eq!(
+        classify_prompt(
+            "Confirm user presence for key ED25519-SK SHA256:abc",
+            Some("none")
+        ),
+        GitPromptKind::Notice
+    );
+    assert_eq!(
         classify_prompt("Proceed with connection?", Some("confirm")),
         GitPromptKind::Confirm
     );
@@ -147,16 +158,13 @@ fn debug_formatting_redacts_secrets_and_tokens() {
 }
 
 #[test]
-fn interactive_ssh_command_strips_batch_mode_and_keeps_strict_checking() {
+fn interactive_ssh_command_strips_batch_mode_and_preserves_host_policy() {
     let default_cmd = build_interactive_ssh_command(None);
-    assert_eq!(
-        default_cmd,
-        "ssh -o BatchMode=no -o StrictHostKeyChecking=ask"
-    );
+    assert_eq!(default_cmd, "ssh -o BatchMode=no");
     assert!(
         !default_cmd
             .to_ascii_lowercase()
-            .contains("stricthostkeychecking=no")
+            .contains("stricthostkeychecking")
     );
     assert!(!default_cmd.to_ascii_lowercase().contains("accept-new"));
 
@@ -166,7 +174,11 @@ fn interactive_ssh_command_strips_batch_mode_and_keeps_strict_checking() {
     assert!(stripped.starts_with("ssh -o BatchMode=no "));
     assert!(stripped.contains("'/tmp/my keys/id_ed25519'"));
     assert!(stripped.contains("-p 2222"));
-    assert!(stripped.contains("-o StrictHostKeyChecking=ask"));
+    assert!(
+        !stripped
+            .to_ascii_lowercase()
+            .contains("stricthostkeychecking")
+    );
     assert!(!stripped.to_ascii_lowercase().contains("batchmode=yes"));
 
     let custom_strict = build_interactive_ssh_command(Some("ssh -o StrictHostKeyChecking=yes"));

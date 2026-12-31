@@ -138,6 +138,7 @@ pub(super) struct PendingPrompt {
     pub(super) owner: GitPromptOwner,
     pub(super) record: GitPromptRecord,
     pub(super) operation_cancelled: Arc<AtomicBool>,
+    pub(super) op_cancel: CancellationToken,
     pub(super) responder: oneshot::Sender<PromptDecision>,
 }
 
@@ -151,6 +152,7 @@ pub(crate) struct GitPromptExecContext {
     askpass_path: PathBuf,
     socket_path: PathBuf,
     token_file: PathBuf,
+    inherit_ssh_command: bool,
     cancel: CancellationToken,
 }
 
@@ -161,7 +163,10 @@ impl GitPromptExecContext {
     }
 
     pub(crate) fn apply_to_command<'a>(&self, cmd: &'a mut Command) -> &'a mut Command {
-        let inherited_ssh = env::var("GIT_SSH_COMMAND").ok();
+        let inherited_ssh = self
+            .inherit_ssh_command
+            .then(|| env::var("GIT_SSH_COMMAND").ok())
+            .flatten();
         let ssh_command = build_interactive_ssh_command(inherited_ssh.as_deref());
         cmd.env("GIT_SSH_COMMAND", ssh_command)
             .env("SSH_ASKPASS", &self.askpass_path)
@@ -261,6 +266,7 @@ impl GitPromptBroker {
         let cancelled_by_user = Arc::new(AtomicBool::new(false));
         let expected_uid = geteuid().as_raw();
         let session_id = owner.session_id;
+        let inherit_ssh_command = !matches!(owner.operation, GitPromptOperation::Clone);
         let accept_config = AcceptPromptsConfig {
             broker: Arc::clone(self),
             listener,
@@ -286,6 +292,7 @@ impl GitPromptBroker {
                 askpass_path,
                 socket_path,
                 token_file,
+                inherit_ssh_command,
                 cancel: op_cancel,
             },
         })
@@ -316,7 +323,7 @@ impl GitPromptBroker {
         prompt_id: &str,
         request: GitPromptRespondRequest,
     ) -> Result<GitPromptRespondResponse, GitPromptRespondError> {
-        let (decision, responder, operation_cancelled, session_id) = {
+        let (decision, responder, operation_cancelled, op_cancel, session_id) = {
             let mut guard = lock_unpoison(&self.state);
             let Some(existing) = guard.prompts.get(prompt_id) else {
                 return Err(GitPromptRespondError::NotFound);
@@ -333,14 +340,19 @@ impl GitPromptBroker {
                 decision,
                 removed.responder,
                 removed.operation_cancelled,
+                removed.op_cancel,
                 removed.owner.session_id,
             )
         };
 
-        if matches!(decision, PromptDecision::Cancel) {
+        let is_cancel = matches!(decision, PromptDecision::Cancel);
+        if is_cancel {
             operation_cancelled.store(true, Ordering::SeqCst);
         }
         let delivered = responder.send(decision).is_ok();
+        if is_cancel {
+            op_cancel.cancel();
+        }
         self.notify_session(session_id);
         if !delivered {
             return Err(GitPromptRespondError::AlreadyResolved);
@@ -412,6 +424,7 @@ fn build_prompt_decision(
                 };
                 Ok(PromptDecision::Submit(SecretValue::from_string(value)))
             }
+            GitPromptKind::Notice => Err(GitPromptRespondError::EmptyValue),
             GitPromptKind::Secret | GitPromptKind::Text | GitPromptKind::Unknown => {
                 let Some(value) = raw_value else {
                     return Err(GitPromptRespondError::EmptyValue);

@@ -127,12 +127,20 @@ pub struct CapturedModelListParams {
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapturedThreadConfig {
+    #[serde(rename = "features.default_mode_request_user_input")]
+    pub default_mode_request_user_input: bool,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CapturedThreadStartParams {
     pub cwd: String,
     pub model: Option<String>,
     pub approval_policy: CapturedApprovalPolicy,
     pub sandbox: CapturedSandboxMode,
+    pub config: CapturedThreadConfig,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
@@ -146,6 +154,7 @@ pub struct CapturedThreadForkParams {
     pub model: Option<String>,
     pub approval_policy: CapturedApprovalPolicy,
     pub sandbox: CapturedSandboxMode,
+    pub config: CapturedThreadConfig,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
@@ -282,6 +291,9 @@ pub fn assert_thread_start_line(line: &str, expected_cwd: &str) -> Result<(), Re
                 model: Some("gpt-6.1-sol".to_owned()),
                 approval_policy: CapturedApprovalPolicy::Never,
                 sandbox: CapturedSandboxMode::DangerFullAccess,
+                config: CapturedThreadConfig {
+                    default_mode_request_user_input: false,
+                },
             },
         }
     );

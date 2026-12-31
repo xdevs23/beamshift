@@ -3,6 +3,8 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -386,6 +388,13 @@ fn neutralization_value_for_key(key: &str) -> Option<&'static str> {
         if var.eq_ignore_ascii_case("helper") {
             return Some("");
         }
+    } else if section.eq_ignore_ascii_case("http") {
+        if var.eq_ignore_ascii_case("proxy") {
+            return Some("");
+        }
+        if var.eq_ignore_ascii_case("sslverify") {
+            return Some("true");
+        }
     } else if section.eq_ignore_ascii_case("gpg") {
         if var.eq_ignore_ascii_case("program") {
             return Some("");
@@ -562,6 +571,16 @@ fn read_stderr_capped_and_drain(
 }
 
 fn kill_and_reap(child: &mut Child) -> io::Result<ExitStatus> {
+    #[cfg(unix)]
+    if let Ok(pgid) = i32::try_from(child.id())
+        && let Err(err) = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pgid),
+            nix::sys::signal::Signal::SIGKILL,
+        )
+        && err != nix::errno::Errno::ESRCH
+    {
+        warn!(%err, pgid, "failed to terminate git process group");
+    }
     if let Err(err) = child.kill()
         && err.kind() != io::ErrorKind::InvalidInput
     {
@@ -722,6 +741,8 @@ fn run_command_with_wait_window(
     let wait_deadline = WaitDeadline::from_wait(wait);
     wait_deadline.check_ready()?;
 
+    #[cfg(unix)]
+    let cmd = cmd.process_group(0);
     let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

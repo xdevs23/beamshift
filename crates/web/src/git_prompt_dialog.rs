@@ -8,9 +8,10 @@ use leptos::html;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
-use web_sys::{EventTarget, KeyboardEvent};
+use web_sys::{Element, EventTarget, KeyboardEvent};
 
 use crate::board_draft_modal::focus_element;
+use crate::drawer_shell::trap_tab_in_element;
 use crate::icons::{IconClose, IconEye, IconEyeOff, IconKeyRound, IconShieldAlert};
 use crate::styles::{BTN, BTN_PRIMARY, FIELD, ICON_BTN};
 
@@ -37,18 +38,30 @@ impl Drop for CaptureEscapeGuard {
     }
 }
 
-fn attach_escape_listener(ctx: GitPromptCtx) -> Option<CaptureEscapeGuard> {
+fn attach_dialog_keydown_listener(
+    ctx: GitPromptCtx,
+    dialog_ref: NodeRef<html::Form>,
+) -> Option<CaptureEscapeGuard> {
     let window = web_sys::window()?;
     let target: EventTarget = window.into();
     let callback = Closure::<dyn FnMut(KeyboardEvent)>::new(move |event: KeyboardEvent| {
         if !ctx.prompts.with_untracked(|list| !list.is_empty()) {
             return;
         }
-        if event.key() == "Escape" {
+        let key = event.key();
+        if key == "Escape" {
             event.prevent_default();
             event.stop_propagation();
             event.stop_immediate_propagation();
             ctx.cancel_active();
+        } else if key == "Tab" {
+            event.prevent_default();
+            event.stop_propagation();
+            event.stop_immediate_propagation();
+            if let Some(form) = dialog_ref.try_get_untracked().flatten() {
+                let container: &Element = form.as_ref();
+                trap_tab_in_element(container, event.shift_key());
+            }
         }
     });
     match target.add_event_listener_with_callback_and_bool(
@@ -58,10 +71,25 @@ fn attach_escape_listener(ctx: GitPromptCtx) -> Option<CaptureEscapeGuard> {
     ) {
         Ok(()) => Some(CaptureEscapeGuard { target, callback }),
         Err(err) => {
-            web_sys::console::warn_2(&"git prompt escape listener attach failed".into(), &err);
+            web_sys::console::warn_2(&"git prompt keydown listener attach failed".into(), &err);
             None
         }
     }
+}
+
+fn should_expand_host_key_message(
+    host: Option<&str>,
+    fingerprint: Option<&str>,
+    raw_prompt: &str,
+) -> bool {
+    if host.is_none() || fingerprint.is_none() {
+        return true;
+    }
+    let lower = raw_prompt.to_ascii_lowercase();
+    lower.contains("different type")
+        || lower.contains("warning")
+        || lower.contains("offending")
+        || lower.contains("already known")
 }
 
 #[component]
@@ -71,29 +99,36 @@ fn HostKeyDetails(
     fingerprint: Option<String>,
     raw_prompt: String,
 ) -> impl IntoView {
+    let expand_message =
+        should_expand_host_key_message(host.as_deref(), fingerprint.as_deref(), &raw_prompt);
     view! {
         <div class="flex flex-col gap-3">
-            <div class="rounded-[11px] bg-well shadow-[inset_0_0_0_1px_var(--border)] overflow-hidden">
-                {host.map(|value| view! {
-                    <div class="px-3.5 py-2.5 grid grid-cols-[104px_minmax(0,1fr)] max-sm:grid-cols-1 max-sm:gap-0.5 gap-2.5 text-[12.5px] items-baseline">
-                        <span class="text-text-muted font-medium">"Host"</span>
-                        <span class="font-mono text-text-strong select-all break-all">{value}</span>
-                    </div>
-                })}
-                {key_type.map(|value| view! {
-                    <div class="px-3.5 py-2.5 grid grid-cols-[104px_minmax(0,1fr)] max-sm:grid-cols-1 max-sm:gap-0.5 gap-2.5 text-[12.5px] items-baseline bg-[color-mix(in_oklch,var(--surface)_45%,var(--well))]">
-                        <span class="text-text-muted font-medium">"Key type"</span>
-                        <span class="font-mono text-text-strong">{value}</span>
-                    </div>
-                })}
-                {fingerprint.map(|value| view! {
-                    <div class="px-3.5 py-2.5 grid grid-cols-[104px_minmax(0,1fr)] max-sm:grid-cols-1 max-sm:gap-0.5 gap-2.5 text-[12.5px] items-baseline border-t border-divider">
-                        <span class="text-text-muted font-medium">"Fingerprint"</span>
-                        <span class="font-mono font-medium text-text-strong select-all break-all">{value}</span>
-                    </div>
-                })}
-            </div>
-            <details class="rounded-[10px] bg-surface shadow-[inset_0_0_0_1px_var(--border)]">
+            {(host.is_some() || key_type.is_some() || fingerprint.is_some()).then(|| view! {
+                <div class="rounded-[11px] bg-well shadow-[inset_0_0_0_1px_var(--border)] overflow-hidden">
+                    {host.map(|value| view! {
+                        <div class="px-3.5 py-2.5 grid grid-cols-[104px_minmax(0,1fr)] max-sm:grid-cols-1 max-sm:gap-0.5 gap-2.5 text-[12.5px] items-baseline">
+                            <span class="text-text-muted font-medium">"Host"</span>
+                            <span class="font-mono text-text-strong select-all break-all">{value}</span>
+                        </div>
+                    })}
+                    {key_type.map(|value| view! {
+                        <div class="px-3.5 py-2.5 grid grid-cols-[104px_minmax(0,1fr)] max-sm:grid-cols-1 max-sm:gap-0.5 gap-2.5 text-[12.5px] items-baseline bg-[color-mix(in_oklch,var(--surface)_45%,var(--well))]">
+                            <span class="text-text-muted font-medium">"Key type"</span>
+                            <span class="font-mono text-text-strong">{value}</span>
+                        </div>
+                    })}
+                    {fingerprint.map(|value| view! {
+                        <div class="px-3.5 py-2.5 grid grid-cols-[104px_minmax(0,1fr)] max-sm:grid-cols-1 max-sm:gap-0.5 gap-2.5 text-[12.5px] items-baseline border-t border-divider">
+                            <span class="text-text-muted font-medium">"Fingerprint"</span>
+                            <span class="font-mono font-medium text-text-strong select-all break-all">{value}</span>
+                        </div>
+                    })}
+                </div>
+            })}
+            <details
+                class="rounded-[10px] bg-surface shadow-[inset_0_0_0_1px_var(--border)]"
+                open=expand_message
+            >
                 <summary class="px-3 py-2 max-md:min-h-11 max-md:flex max-md:items-center pointer-coarse:min-h-11 pointer-coarse:flex pointer-coarse:items-center text-[12px] font-medium text-text-muted cursor-pointer select-none hover:text-text-strong">
                     "SSH message"
                 </summary>
@@ -277,6 +312,16 @@ fn GitPromptBody(
                         {prompt_text}
                     </pre>
                 }.into_any(),
+                GitPromptKind::Notice => view! {
+                    <div class="p-3.5 rounded-[11px] bg-well shadow-[inset_0_0_0_1px_var(--border)] flex flex-col gap-2">
+                        <p class="font-mono text-[12.5px] leading-[1.5] text-text-strong whitespace-pre-wrap break-words">
+                            {prompt_text}
+                        </p>
+                        <span class="bs-shimmer-live text-[12px] font-medium">
+                            "Waiting for confirmation…"
+                        </span>
+                    </div>
+                }.into_any(),
                 GitPromptKind::Secret | GitPromptKind::Unknown => view! {
                     <PromptInputSection
                         ctx=ctx
@@ -311,10 +356,13 @@ fn GitPromptFooter(
     ctx: GitPromptCtx,
     kind: GitPromptKind,
     submit_label: &'static str,
+    cancel_ref: NodeRef<html::Button>,
 ) -> impl IntoView {
+    let show_submit = !matches!(kind, GitPromptKind::Notice);
     view! {
         <div class="px-[22px] max-md:px-4 pt-3.5 pb-[18px] max-md:pb-[max(18px,env(safe-area-inset-bottom))] bg-surface shadow-[inset_0_1px_0_0_var(--divider)] flex items-center justify-end gap-2 max-md:flex-col-reverse max-md:items-stretch">
             <button
+                node_ref=cancel_ref
                 type="button"
                 class=format!("{BTN} max-md:min-h-11 max-md:w-full")
                 disabled=move || ctx.submitting.get().is_some()
@@ -328,49 +376,59 @@ fn GitPromptFooter(
                     }
                 }}
             </button>
-            <button
-                type="submit"
-                class=format!("{BTN_PRIMARY} max-md:min-h-11 max-md:w-full font-semibold")
-                disabled=move || {
-                    ctx.submitting.get().is_some()
-                        || !ctx.form.with(|state| can_submit_prompt(&kind, &state.input))
-                }
-            >
-                {move || {
-                    if ctx.submitting.get() == Some(GitPromptRespondActionWire::Submit) {
-                        "Continuing…"
-                    } else {
-                        submit_label
+            {show_submit.then(|| view! {
+                <button
+                    type="submit"
+                    class=format!("{BTN_PRIMARY} max-md:min-h-11 max-md:w-full font-semibold")
+                    disabled=move || {
+                        ctx.submitting.get().is_some()
+                            || !ctx.form.with(|state| can_submit_prompt(&kind, &state.input))
                     }
-                }}
-            </button>
+                >
+                    {move || {
+                        if ctx.submitting.get() == Some(GitPromptRespondActionWire::Submit) {
+                            "Continuing…"
+                        } else {
+                            submit_label
+                        }
+                    }}
+                </button>
+            })}
         </div>
     }
 }
 
 #[component]
 pub fn GitPromptDialog(ctx: GitPromptCtx) -> impl IntoView {
+    let dialog_ref = NodeRef::<html::Form>::new();
     let input_ref = NodeRef::<html::Input>::new();
-    let escape_holder = StoredValue::new_local(attach_escape_listener(ctx));
+    let cancel_ref = NodeRef::<html::Button>::new();
+    let escape_holder = StoredValue::new_local(attach_dialog_keydown_listener(ctx, dialog_ref));
 
-    let focus_input = Effect::new(move |_| {
-        let active_kind = ctx
-            .prompts
-            .with(|list| list.first().map(|item| item.kind.clone()));
-        if matches!(
+    let focus_dialog = Effect::new(move |_| {
+        let active_kind = ctx.prompts.with(|list| {
+            list.first()
+                .filter(|item| !item.id.is_empty())
+                .map(|item| item.kind.clone())
+        });
+        let Some(active_kind) = active_kind else {
+            return;
+        };
+        let wants_input = matches!(
             active_kind,
-            Some(GitPromptKind::Secret | GitPromptKind::Text | GitPromptKind::Unknown)
-        ) {
-            request_animation_frame(move || {
-                if let Some(input) = input_ref.try_get_untracked().flatten() {
-                    focus_element(&input);
-                }
-            });
-        }
+            GitPromptKind::Secret | GitPromptKind::Text | GitPromptKind::Unknown
+        );
+        request_animation_frame(move || {
+            if wants_input && let Some(input) = input_ref.try_get_untracked().flatten() {
+                focus_element(&input);
+            } else if let Some(cancel_btn) = cancel_ref.try_get_untracked().flatten() {
+                focus_element(&cancel_btn);
+            }
+        });
     });
 
     on_cleanup(move || {
-        focus_input.stop();
+        focus_dialog.stop();
         escape_holder.update_value(|slot| *slot = None);
     });
 
@@ -401,6 +459,7 @@ pub fn GitPromptDialog(ctx: GitPromptCtx) -> impl IntoView {
                         aria-labelledby="git-prompt-title"
                     >
                         <form
+                            node_ref=dialog_ref
                             class="w-[min(480px,100%)] rounded-[16px] bg-glass-sheet backdrop-blur-2xl shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border-strong),0_28px_68px_-18px_var(--shade)] overflow-hidden motion-safe:animate-rise max-md:w-full max-md:h-[100dvh] max-md:rounded-none max-md:flex max-md:flex-col"
                             on:submit=on_submit
                         >
@@ -421,6 +480,7 @@ pub fn GitPromptDialog(ctx: GitPromptCtx) -> impl IntoView {
                                 ctx=ctx
                                 kind=kind_for_submit
                                 submit_label=submit_label
+                                cancel_ref=cancel_ref
                             />
                         </form>
                     </div>

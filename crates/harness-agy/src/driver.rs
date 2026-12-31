@@ -6569,7 +6569,11 @@ done
 
         let wire_old = run_eager_mcp_case(&dir, &mcp_path, "1.5.25", None, None, "old").await?;
         let old_req = find_rpc_method(&wire_old, "session/new")?;
-        assert!(old_req["params"].get("_meta").is_none());
+        assert!(
+            old_req["params"]["_meta"]["antigravity"]
+                .get("eagerMcpServers")
+                .is_none()
+        );
 
         fs::remove_dir_all(&dir)?;
         Ok(())
@@ -9256,8 +9260,9 @@ done
     -> Result<(), Box<dyn std::error::Error>> {
         let mut spec = agy_steer_test_spec(Path::new("/tmp"))?;
         let init_caps = super::AgyInitCapabilities {
+            supports_image_prompt: false,
+            supports_eager_mcp_servers: false,
             supports_system_prompt_append: true,
-            ..super::AgyInitCapabilities::default()
         };
 
         let meta = super::build_session_meta(&spec, &[], init_caps)

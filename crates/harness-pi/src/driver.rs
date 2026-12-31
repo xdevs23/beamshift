@@ -3418,20 +3418,6 @@ done
         assert!(!args.iter().any(|arg| arg == "--no-mcp"));
         assert!(!args.iter().any(|arg| arg == "--no-session"));
 
-        let mut writable_spec = read_only_spec.clone();
-        writable_spec.tool_policy.read_only = false;
-        let writable_args = super::build_pi_session_args(&writable_spec);
-        let writable_exclude_idx = writable_args
-            .iter()
-            .position(|arg| arg == "--exclude-tools")
-            .ok_or("missing --exclude-tools in writable mode")?;
-        assert_eq!(
-            writable_args
-                .get(writable_exclude_idx + 1)
-                .map(String::as_str),
-            Some(super::PI_EXCLUDED_QUESTION_TOOLS)
-        );
-
         let mut empty_session_dir_spec = read_only_spec.clone();
         empty_session_dir_spec.session_dir = String::new();
         let empty_session_args = super::build_pi_session_args(&empty_session_dir_spec);
@@ -3446,6 +3432,38 @@ done
         assert!(!disabled_args.iter().any(|arg| arg == "--tools"));
         assert!(!disabled_args.iter().any(|arg| arg == "--exclude-tools"));
         assert!(!disabled_args.iter().any(|arg| arg == "builtin:mcp"));
+        Ok(())
+    }
+
+    #[test]
+    fn build_pi_session_args_excludes_question_tools_in_writable_mode()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use beamshift_contracts::ReasoningEffortLevel;
+        use beamshift_harness::SessionStartSpec;
+
+        let spec = SessionStartSpec {
+            harness: HarnessId::parse("pi")?,
+            cwd: String::from("/workspace"),
+            session_dir: String::from("/sessions"),
+            attachments_root: None,
+            resume_session_id: None,
+            fork_on_resume: false,
+            model: String::from("demo/m1"),
+            reasoning_effort: ReasoningEffortLevel::Medium,
+            system_prompt_append: None,
+            mcp_config_path: None,
+            beamshift_mcp_config_path: None,
+            tool_policy: beamshift_harness::SessionToolPolicy::default(),
+        };
+        let args = super::build_pi_session_args(&spec);
+        let exclude_idx = args
+            .iter()
+            .position(|arg| arg == "--exclude-tools")
+            .ok_or("missing --exclude-tools in writable mode")?;
+        assert_eq!(
+            args.get(exclude_idx + 1).map(String::as_str),
+            Some(super::PI_EXCLUDED_QUESTION_TOOLS)
+        );
         Ok(())
     }
 

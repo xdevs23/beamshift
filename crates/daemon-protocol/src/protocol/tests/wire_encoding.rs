@@ -508,3 +508,29 @@ fn host_command_launch_spec_and_host_login_owner_roundtrip() -> Result<(), Box<d
     assert_eq!(decoded_owner, owner_wire);
     Ok(())
 }
+
+#[test]
+fn tab_released_event_roundtrips_with_owner_and_accepts_legacy_payload()
+-> Result<(), Box<dyn Error>> {
+    use crate::protocol::TabOwnerWire;
+
+    let with_owner = ServerEvent::TabReleased {
+        tab_id: String::from("tab-42"),
+        owner: Some(TabOwnerWire::Project {
+            project_id: String::from("proj-42"),
+        }),
+    };
+    let encoded = serde_json::to_string(&with_owner)?;
+    assert_eq!(serde_json::from_str::<ServerEvent>(&encoded)?, with_owner);
+
+    let legacy_without_owner: ServerEvent =
+        serde_json::from_str(r#"{"TabReleased":{"tab_id":"tab-legacy"}}"#)?;
+    assert_eq!(
+        legacy_without_owner,
+        ServerEvent::TabReleased {
+            tab_id: String::from("tab-legacy"),
+            owner: None,
+        }
+    );
+    Ok(())
+}

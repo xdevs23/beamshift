@@ -543,10 +543,41 @@ impl StopVmRouteFixture {
         prefix: &str,
         harnesses: Arc<crate::harness_policy::HarnessPolicy>,
     ) -> Result<(Self, beamshift_ledger::reactivity::DeferSignal), ApiTestError> {
+        Self::new_with_builder(prefix, harnesses, |data_dir, shutdown| async move {
+            connect_ping_only_daemon(&data_dir, shutdown).await
+        })
+        .await
+    }
+
+    pub(crate) async fn new_with_daemon<F, Fut>(
+        prefix: &str,
+        connect_daemon: F,
+    ) -> Result<(Self, beamshift_ledger::reactivity::DeferSignal), ApiTestError>
+    where
+        F: FnOnce(PathBuf, CancellationToken) -> Fut,
+        Fut: std::future::Future<
+                Output = Result<(DaemonClient, tokio::task::JoinHandle<()>), ApiTestError>,
+            >,
+    {
+        let harnesses = test_harness_policy()?;
+        Self::new_with_builder(prefix, harnesses, connect_daemon).await
+    }
+
+    async fn new_with_builder<F, Fut>(
+        prefix: &str,
+        harnesses: Arc<crate::harness_policy::HarnessPolicy>,
+        connect_daemon: F,
+    ) -> Result<(Self, beamshift_ledger::reactivity::DeferSignal), ApiTestError>
+    where
+        F: FnOnce(PathBuf, CancellationToken) -> Fut,
+        Fut: std::future::Future<
+                Output = Result<(DaemonClient, tokio::task::JoinHandle<()>), ApiTestError>,
+            >,
+    {
         let dir = TempDir::new(prefix)?;
         let store = Arc::new(SqliteStore::open(&dir.path)?);
         let shutdown = CancellationToken::new();
-        let (daemon, daemon_task) = connect_ping_only_daemon(&dir.path, shutdown.clone()).await?;
+        let (daemon, daemon_task) = connect_daemon(dir.path.clone(), shutdown.clone()).await?;
         let (bus, defer_signal) = ChangeHub::new();
         let bus = Arc::new(bus);
         let guest_credentials =

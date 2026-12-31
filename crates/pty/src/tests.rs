@@ -470,3 +470,89 @@ async fn open_tab_spawns_host_command_and_reports_exit_status()
     assert_eq!(runtime.try_begin_idle_shutdown(), Ok(()));
     Ok(())
 }
+
+#[tokio::test]
+async fn close_tab_notifies_active_subscriber_and_releases_clipboard_with_owner()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use beamshift_contracts::TermServerMessage;
+    use beamshift_core::change::{ChangeBus, ChangeSignal};
+    use beamshift_core::terminal::{
+        ClipboardLifecycle, TabExitHook, TabId, TabMeta, TerminalBackend,
+    };
+    use tokio::time::timeout;
+
+    struct RecordingHooks {
+        released: Mutex<Vec<(TabId, TabOwner)>>,
+    }
+
+    impl ChangeBus for RecordingHooks {
+        fn publish(&self, _signal: ChangeSignal) {}
+    }
+
+    impl ClipboardLifecycle for RecordingHooks {
+        fn bind_vm(&self, _tab_id: &TabId, _vm_id: &str) {}
+
+        fn release_tab(&self, tab_id: &TabId, owner: &TabOwner) {
+            self.released
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((tab_id.clone(), owner.clone()));
+        }
+    }
+
+    impl TabExitHook for RecordingHooks {
+        fn tab_exited(&self, _meta: &TabMeta) {}
+    }
+
+    let hooks = Arc::new(RecordingHooks {
+        released: Mutex::new(Vec::new()),
+    });
+    let runtime = PtyRuntime::new(
+        sample_toolchain(),
+        Arc::clone(&hooks) as Arc<dyn ChangeBus>,
+        Some(Arc::clone(&hooks) as Arc<dyn ClipboardLifecycle>),
+        Arc::clone(&hooks) as Arc<dyn TabExitHook>,
+    );
+    let size = TerminalSize::new(80, 24).ok_or("invalid terminal size")?;
+    let project_id = ProjectId::new("proj-close-notify");
+    let tab_id = TabId::new("close-notify-tab-1");
+    let opened = runtime.open_tab_with_host_files(
+        tab_id.clone(),
+        LaunchSpec::LocalShell {
+            project_id: project_id.clone(),
+            project_path: std::env::temp_dir().to_string_lossy().into_owned(),
+            label: String::from("shell"),
+        },
+        size,
+        &[],
+        &sample_toolchain(),
+    )?;
+    assert_eq!(opened.id, tab_id);
+
+    let mut subscription = runtime.subscribe(&tab_id)?;
+    assert!(runtime.close_tab(&tab_id)?);
+
+    let mut saw_closed = false;
+    for _ in 0..16 {
+        match timeout(Duration::from_secs(2), subscription.updates.recv()).await? {
+            Ok(TermServerMessage::Closed) => {
+                saw_closed = true;
+                break;
+            }
+            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        }
+    }
+    assert!(saw_closed);
+
+    let released = hooks
+        .released
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(released, vec![(tab_id, TabOwner::Project(project_id))]);
+    Ok(())
+}

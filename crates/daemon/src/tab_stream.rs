@@ -51,6 +51,7 @@ impl HistoryFetchSlot {
 struct TabUpdates<'a> {
     term: broadcast::Receiver<TermServerMessage>,
     clipboard: watch::Receiver<Option<ClipboardStoreUpdate>>,
+    clipboard_open: bool,
     history_requests: &'a HistoryFetchSlot,
 }
 
@@ -93,6 +94,7 @@ pub async fn serve(
             TabUpdates {
                 term: updates,
                 clipboard: clipboard_stores,
+                clipboard_open: true,
                 history_requests: &history_requests,
             },
             writer,
@@ -140,9 +142,13 @@ async fn pump_outbound(
         let Some(message) = outbound else {
             return Ok(());
         };
+        let is_closed = matches!(message, TabStreamOutbound::Term(TermServerMessage::Closed));
         tokio::select! {
             () = stop.cancelled() => return Ok(()),
             written = writer.write(&message) => written?,
+        }
+        if is_closed {
+            return Ok(());
         }
     }
 }
@@ -171,14 +177,36 @@ async fn next_outbound(
                 Ok(message) => return Some(TabStreamOutbound::Term(message)),
                 Err(RecvError::Lagged(skipped)) => {
                     debug!(tab = %tab_id, skipped, "terminal subscriber lagged, resending the screen");
-                    let fresh = pty.subscribe(tab_id).ok()?;
-                    updates.term = fresh.updates;
-                    return Some(TabStreamOutbound::Term(fresh.snapshot));
+                    match pty.subscribe(tab_id) {
+                        Ok(fresh) => {
+                            updates.term = fresh.updates;
+                            return Some(TabStreamOutbound::Term(fresh.snapshot));
+                        }
+                        Err(PtyError::TabNotFound { .. }) => {
+                            return Some(TabStreamOutbound::Term(TermServerMessage::Closed));
+                        }
+                        Err(err) => {
+                            warn!(
+                                tab = %tab_id,
+                                error = &err as &dyn Error,
+                                "failed to resubscribe lagged terminal"
+                            );
+                            return None;
+                        }
+                    }
                 }
-                Err(RecvError::Closed) => return None,
+                Err(RecvError::Closed) => {
+                    if matches!(pty.get_tab(tab_id), Ok(None)) {
+                        return Some(TabStreamOutbound::Term(TermServerMessage::Closed));
+                    }
+                    return None;
+                }
             },
-            stored = updates.clipboard.changed() => {
-                stored.ok()?;
+            stored = updates.clipboard.changed(), if updates.clipboard_open => {
+                if stored.is_err() {
+                    updates.clipboard_open = false;
+                    continue;
+                }
                 let latest = updates.clipboard.borrow_and_update().clone();
                 if let Some(update) = latest {
                     debug!(tab = %tab_id, seq = update.seq, "forwarding OSC 52 clipboard text");
@@ -229,7 +257,22 @@ fn apply_inbound(
 
 #[cfg(test)]
 mod tests {
-    use super::{HistoryFetchRequest, HistoryFetchSlot};
+    use std::error::Error;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use beamshift_contracts::TermServerMessage;
+    use beamshift_core::project::ProjectId;
+    use beamshift_core::terminal::{LaunchSpec, TabId, TerminalBackend, TerminalSize};
+    use beamshift_daemon_protocol::frame::{FrameReader, FrameWriter};
+    use beamshift_daemon_protocol::protocol::{SubscribeTabInit, TabStreamOutbound};
+    use beamshift_isolated_vm::VmToolchain;
+    use tokio::net::UnixStream;
+    use tokio::time::timeout;
+
+    use super::{HistoryFetchRequest, HistoryFetchSlot, serve};
+    use crate::context::DaemonContext;
 
     #[tokio::test]
     async fn history_fetch_slot_keeps_only_latest_request_without_blocking() {
@@ -249,5 +292,75 @@ mod tests {
                 end_line: 20,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn closing_active_tab_emits_closed_frame_and_ends_stream() -> Result<(), Box<dyn Error>> {
+        let context = Arc::new(DaemonContext::new(PathBuf::from(
+            "/tmp/beamshift-tab-stream-close.sock",
+        )));
+        let size = TerminalSize::new(80, 24).ok_or("invalid terminal size")?;
+        let tab_id = TabId::new("stream-close-tab-1");
+        let opened = context.pty.open_tab_with_host_files(
+            tab_id.clone(),
+            LaunchSpec::LocalShell {
+                project_id: ProjectId::new("proj-stream-close"),
+                project_path: std::env::temp_dir().to_string_lossy().into_owned(),
+                label: String::from("shell"),
+            },
+            size,
+            &[],
+            &VmToolchain::with_default_nix(),
+        )?;
+        assert_eq!(opened.id, tab_id);
+
+        let (server_stream, client_stream) = UnixStream::pair()?;
+        let (server_read, server_write) = server_stream.into_split();
+        let (client_read, _client_write) = client_stream.into_split();
+        let pty = Arc::clone(&context.pty);
+        let serve_tab_id = tab_id.clone();
+        let serve_task = tokio::spawn(async move {
+            serve(
+                &pty,
+                serve_tab_id,
+                FrameReader::new(server_read),
+                FrameWriter::new(server_write),
+            )
+            .await
+        });
+
+        let mut client_reader = FrameReader::new(client_read);
+        let init = timeout(
+            Duration::from_secs(2),
+            client_reader.read::<SubscribeTabInit>(),
+        )
+        .await??;
+        assert!(matches!(init, Some(SubscribeTabInit::Ready { .. })));
+
+        assert!(context.pty.close_tab(&tab_id)?);
+
+        let mut saw_closed = false;
+        let mut saw_eof = false;
+        for _ in 0..16 {
+            match timeout(
+                Duration::from_secs(2),
+                client_reader.read::<TabStreamOutbound>(),
+            )
+            .await??
+            {
+                Some(TabStreamOutbound::Term(TermServerMessage::Closed)) => {
+                    saw_closed = true;
+                }
+                Some(_) => {}
+                None => {
+                    saw_eof = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_closed);
+        assert!(saw_eof);
+        serve_task.await??;
+        Ok(())
     }
 }

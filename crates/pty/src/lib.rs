@@ -170,10 +170,10 @@ impl PtyRuntime {
     pub fn shutdown_all(&self) {
         let drained = lock_unpoison(&self.tabs).begin_shutdown();
         for (tab_id, session) in drained {
+            let owner = lock_unpoison(&session.inner).meta.owner.clone();
+            session.notify_closed();
             session.terminate_child();
-            if let Some(cb) = self.clipboard.as_ref() {
-                cb.release_tab(&tab_id);
-            }
+            self.release_clipboard(&tab_id, &owner);
         }
     }
 
@@ -185,15 +185,20 @@ impl PtyRuntime {
         host_files: &[VmHostFile],
         toolchain: &VmToolchain,
     ) -> Result<TabMeta, PtyError> {
-        let reservation = self.reserve_opening(tab_id)?;
+        let owner = spec.owner();
+        let reservation = self.reserve_opening(tab_id, &owner)?;
         self.open_reserved_tab(reservation, spec, size, host_files, toolchain)
     }
 
-    fn reserve_opening(&self, tab_id: TabId) -> Result<OpeningReservation<'_>, PtyError> {
+    fn reserve_opening(
+        &self,
+        tab_id: TabId,
+        owner: &TabOwner,
+    ) -> Result<OpeningReservation<'_>, PtyError> {
         let cancelled_tab = tab_id.clone();
         OpeningReservation::reserve(&self.tabs, tab_id).inspect_err(|err| {
             if matches!(err, PtyError::OpenCancelled { .. }) {
-                self.release_clipboard(&cancelled_tab);
+                self.release_clipboard(&cancelled_tab, owner);
             }
         })
     }
@@ -207,7 +212,9 @@ impl PtyRuntime {
         toolchain: &VmToolchain,
     ) -> Result<TabMeta, PtyError> {
         let tab_id = reservation.tab_id().clone();
-        let created_at = unix_millis_now().inspect_err(|_| self.release_clipboard(&tab_id))?;
+        let owner = spec.owner();
+        let created_at =
+            unix_millis_now().inspect_err(|_| self.release_clipboard(&tab_id, &owner))?;
         let (command, command_label) =
             self.prepare_clipboard_command(&tab_id, &spec, host_files, toolchain)?;
         let (meta, watch_workdir) = build_initial_meta(spec, tab_id.clone(), created_at);
@@ -226,14 +233,14 @@ impl PtyRuntime {
                 pixel_height: 0,
             })
             .map_err(|err| {
-                self.release_clipboard(&tab_id);
+                self.release_clipboard(&tab_id, &meta.owner);
                 PtyError::OpenPty {
                     detail: err.to_string(),
                 }
             })?;
 
         let mut child = pair.slave.spawn_command(command).map_err(|err| {
-            self.release_clipboard(&tab_id);
+            self.release_clipboard(&tab_id, &meta.owner);
             PtyError::SpawnCommand {
                 command: command_label,
                 detail: err.to_string(),
@@ -245,7 +252,7 @@ impl PtyRuntime {
         let (reader, writer_tx) = match open_pty_streams(&tab_id, &*pair.master) {
             Ok(streams) => streams,
             Err(err) => {
-                self.abandon_spawned_child(&tab_id, &mut *killer, &mut *child);
+                self.abandon_spawned_child(&tab_id, &meta.owner, &mut *killer, &mut *child);
                 return Err(err);
             }
         };
@@ -290,7 +297,7 @@ impl PtyRuntime {
             if let Err(wait_err) = child.wait() {
                 warn!(tab = %tab_id, %wait_err, "failed to reap PTY child of a refused terminal tab");
             }
-            self.release_clipboard(&tab_id);
+            self.release_clipboard(&tab_id, &meta.owner);
             return Err(err);
         }
 
@@ -497,21 +504,22 @@ impl PtyRuntime {
         match Self::build_command(spec, host_files, toolchain) {
             Ok(built) => Ok(built),
             Err(err) => {
-                self.release_clipboard(tab_id);
+                self.release_clipboard(tab_id, &spec.owner());
                 Err(err)
             }
         }
     }
 
-    fn release_clipboard(&self, tab_id: &TabId) {
+    fn release_clipboard(&self, tab_id: &TabId, owner: &TabOwner) {
         if let Some(cb) = self.clipboard.as_ref() {
-            cb.release_tab(tab_id);
+            cb.release_tab(tab_id, owner);
         }
     }
 
     fn abandon_spawned_child(
         &self,
         tab_id: &TabId,
+        owner: &TabOwner,
         killer: &mut dyn ChildKiller,
         child: &mut dyn Child,
     ) {
@@ -521,7 +529,7 @@ impl PtyRuntime {
         if let Err(err) = child.wait() {
             warn!(tab = %tab_id, %err, "failed to reap PTY child after stream setup failed");
         }
-        self.release_clipboard(tab_id);
+        self.release_clipboard(tab_id, owner);
     }
 }
 
@@ -549,7 +557,8 @@ impl TerminalBackend for PtyRuntime {
     }
 
     fn open_tab(&self, spec: LaunchSpec, size: TerminalSize) -> Result<TabMeta, Self::Error> {
-        let reservation = self.reserve_opening(TabId::new(Uuid::new_v4().to_string()))?;
+        let owner = spec.owner();
+        let reservation = self.reserve_opening(TabId::new(Uuid::new_v4().to_string()), &owner)?;
         let toolchain = lock_unpoison(&self.toolchain).clone();
         self.open_reserved_tab(reservation, spec, size, &[], &toolchain)
     }
@@ -569,6 +578,9 @@ impl TerminalBackend for PtyRuntime {
             }
             (session, parked)
         };
+
+        let owner = lock_unpoison(&session.inner).meta.owner.clone();
+        session.notify_closed();
 
         let keep_booting = parked
             && {
@@ -591,7 +603,7 @@ impl TerminalBackend for PtyRuntime {
                 debug!(tab = %id, "closed tab left background boots before its boot state refreshed");
             }
             session.terminate_child();
-            self.release_clipboard(id);
+            self.release_clipboard(id, &owner);
         }
 
         self.bus.publish(ChangeSignal::new(ChangeTopic::Tabs));
@@ -715,6 +727,12 @@ impl SessionHandle {
     fn is_launch_still_booting(&self) -> bool {
         let guard = lock_unpoison(&self.inner);
         guard.boot_phase == BootPhase::Booting && !guard.closed
+    }
+
+    fn notify_closed(&self) {
+        if let Err(err) = self.tx.send(TermServerMessage::Closed) {
+            debug!(%err, "no terminal subscriber received the closure");
+        }
     }
 
     fn terminate_child(&self) {
@@ -1095,7 +1113,7 @@ fn spawn_reader_thread(mut ctx: ReaderContext) {
         };
         if was_background {
             if let Some(cb) = ctx.clipboard.as_ref() {
-                cb.release_tab(&ctx.tab_id);
+                cb.release_tab(&ctx.tab_id, &exited_meta.owner);
             }
         } else {
             ctx.handle.notify.notify_one();

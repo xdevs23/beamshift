@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use beamshift_actor::lock_unpoison;
 use beamshift_core::change::{ChangeBus, ChangeSignal, ChangeTopic};
 use beamshift_core::host_command::HostCommandId;
-use beamshift_core::terminal::{ClipboardLifecycle, TabExitHook, TabId, TabMeta};
+use beamshift_core::terminal::{ClipboardLifecycle, TabExitHook, TabId, TabMeta, TabOwner};
 use beamshift_daemon_protocol::protocol::{HostCommandRequestWire, ServerEvent};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
@@ -186,9 +186,10 @@ impl ClipboardLifecycle for ServerEventRelay {
         });
     }
 
-    fn release_tab(&self, tab_id: &TabId) {
+    fn release_tab(&self, tab_id: &TabId, owner: &TabOwner) {
         self.relay_if_attached(ServerEvent::TabReleased {
             tab_id: tab_id.as_str().to_owned(),
+            owner: Some(owner.clone().into()),
         });
     }
 }

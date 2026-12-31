@@ -27,7 +27,7 @@ pub struct SessionActionDeps {
     pub set_url_state: WriteSignal<UrlState>,
     pub set_open_popover: WriteSignal<PopoverKind>,
     pub switcher_dialog: RwSignal<Option<SwitcherDialog>>,
-    pub all_tabs: ReadSignal<Vec<TabSummary>>,
+    pub all_tabs: RwSignal<Vec<TabSummary>>,
     pub recent_projects: Memo<Vec<ProjectRecord>>,
     pub set_tabs_rev: WriteSignal<u64>,
     pub set_worktrees_rev: WriteSignal<u64>,
@@ -237,9 +237,164 @@ pub fn build_select_project_callback(deps: SessionActionDeps) -> Callback<String
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CloseTabResolution {
+    ConfirmedClosed,
+    Failed { message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CloseTabSideEffects {
+    reconcile_url: bool,
+    refresh_tabs: bool,
+    error_toast: Option<String>,
+}
+
+fn resolve_close_tab_outcome(result: Result<(), ClientApiError>) -> CloseTabResolution {
+    match result {
+        Ok(()) => CloseTabResolution::ConfirmedClosed,
+        Err(err) if err.is_server_code(404, "tab_not_found") => CloseTabResolution::ConfirmedClosed,
+        Err(err) => CloseTabResolution::Failed {
+            message: err.to_string(),
+        },
+    }
+}
+
+pub fn prune_closed_tab_ids(closed_tab_ids: &mut HashSet<String>, all_tabs: &[TabSummary]) {
+    closed_tab_ids.retain(|closed_id| all_tabs.iter().any(|tab| tab.id == *closed_id));
+}
+
+fn rollback_reopened_tabs_state(
+    closed_tab_ids: &mut HashSet<String>,
+    reopened: &[TabSummary],
+    previous_active: &[(String, ActiveTabMemory)],
+    mut update_project_ui: impl FnMut(&str, &mut dyn FnMut(&mut ProjectUiState)),
+) {
+    closed_tab_ids.retain(|id| reopened.iter().all(|tab| tab.id != *id));
+    for tab in reopened {
+        if let (Some(project_id), Some(vm_id)) = (tab.owner.project_id(), &tab.vm_id) {
+            update_project_ui(project_id, &mut |state| state.remember_open_vm(vm_id));
+        }
+    }
+    for (project_id, previous) in previous_active {
+        update_project_ui(project_id, &mut |state| {
+            state.restore_active_tab(previous.clone());
+        });
+    }
+}
+
+fn apply_close_tab_resolution_to_state(
+    tab_id: &str,
+    closing: &[TabSummary],
+    previous_active: &[(String, ActiveTabMemory)],
+    resolution: CloseTabResolution,
+    all_tabs: &mut Vec<TabSummary>,
+    closed_tab_ids: &mut HashSet<String>,
+    update_project_ui: impl FnMut(&str, &mut dyn FnMut(&mut ProjectUiState)),
+) -> CloseTabSideEffects {
+    match resolution {
+        CloseTabResolution::ConfirmedClosed => {
+            all_tabs.retain(|tab| tab.id != tab_id);
+            CloseTabSideEffects {
+                reconcile_url: true,
+                refresh_tabs: true,
+                error_toast: None,
+            }
+        }
+        CloseTabResolution::Failed { message } => {
+            rollback_reopened_tabs_state(
+                closed_tab_ids,
+                closing,
+                previous_active,
+                update_project_ui,
+            );
+            CloseTabSideEffects {
+                reconcile_url: false,
+                refresh_tabs: true,
+                error_toast: Some(message),
+            }
+        }
+    }
+}
+
+fn remove_tab_and_reconcile(
+    deps: SessionActionDeps,
+    harness_auth: HarnessAuthCtx,
+    active_project: Memo<Option<ProjectRecord>>,
+    tab_id: &str,
+) {
+    if deps.all_tabs.is_disposed() {
+        return;
+    }
+    deps.all_tabs.update(|tabs| {
+        tabs.retain(|tab| tab.id != tab_id);
+    });
+    reconcile_url_with_tabs(deps, harness_auth, active_project.get_untracked());
+    deps.set_tabs_rev.update(|rev| *rev = rev.wrapping_add(1));
+}
+
+fn apply_close_tab_resolution(
+    deps: SessionActionDeps,
+    harness_auth: HarnessAuthCtx,
+    active_project: Memo<Option<ProjectRecord>>,
+    tab_id: &str,
+    closing: &[TabSummary],
+    previous_active: &[(String, ActiveTabMemory)],
+    resolution: CloseTabResolution,
+) {
+    if deps.all_tabs.is_disposed() {
+        return;
+    }
+    let mut effects = CloseTabSideEffects {
+        reconcile_url: false,
+        refresh_tabs: false,
+        error_toast: None,
+    };
+    deps.all_tabs.update(|all_tabs| {
+        deps.closed_tab_ids.update_value(|closed_tab_ids| {
+            effects = apply_close_tab_resolution_to_state(
+                tab_id,
+                closing,
+                previous_active,
+                resolution,
+                all_tabs,
+                closed_tab_ids,
+                |project_id, mutate| ProjectUiState::update(project_id, mutate),
+            );
+        });
+    });
+    if effects.reconcile_url {
+        reconcile_url_with_tabs(deps, harness_auth, active_project.get_untracked());
+    }
+    if let Some(message) = effects.error_toast {
+        deps.show_toast.run((message, true));
+    }
+    if effects.refresh_tabs {
+        deps.set_tabs_rev.update(|rev| *rev = rev.wrapping_add(1));
+    }
+}
+
+pub fn build_terminal_closed_callback(
+    deps: SessionActionDeps,
+    harness_auth: HarnessAuthCtx,
+    active_project: Memo<Option<ProjectRecord>>,
+) -> Callback<String> {
+    Callback::new(move |tab_id: String| {
+        if deps.all_tabs.is_disposed() {
+            return;
+        }
+        let closing = collect_tabs(deps, |tab| tab.id == tab_id);
+        if !closing.is_empty() {
+            forget_closed_tabs(deps, &closing);
+        }
+        remove_tab_and_reconcile(deps, harness_auth, active_project, &tab_id);
+    })
+}
+
 pub fn build_close_tab_callback(
     deps: SessionActionDeps,
     harness_auth: HarnessAuthCtx,
+    active_project: Memo<Option<ProjectRecord>>,
 ) -> Callback<String> {
     Callback::new(move |tab_id: String| {
         if harness_auth.finish_host_login_and_return(&tab_id, true) {
@@ -249,10 +404,16 @@ pub fn build_close_tab_callback(
         let previous_active = active_tab_memories(&closing);
         forget_closed_tabs(deps, &closing);
         spawn_local(async move {
-            if let Err(err) = api::close_tab(&tab_id).await {
-                remember_reopened_tabs(deps, &closing, previous_active);
-                deps.show_toast.run((err.to_string(), true));
-            }
+            let resolution = resolve_close_tab_outcome(api::close_tab(&tab_id).await);
+            apply_close_tab_resolution(
+                deps,
+                harness_auth,
+                active_project,
+                &tab_id,
+                &closing,
+                &previous_active,
+                resolution,
+            );
         });
     })
 }
@@ -362,29 +523,50 @@ pub fn reconcile_url_with_tabs(
     let Some(project) = active_project else {
         return;
     };
-    let wanted_tab = current.project_tab();
     let saved = ProjectUiState::load(&project.id);
-    let tab_valid = deps.all_tabs.with_untracked(|tabs| {
-        wanted_tab.is_some_and(|wanted| {
-            tabs.iter()
-                .any(|tab| tab.id == wanted && tab.owner.project_id() == Some(project.id.as_str()))
-        })
+    let resume_pending = is_resume_vm_pending(deps, &project.id, &saved);
+    let next_tab = deps.all_tabs.with_untracked(|tabs| {
+        reconciled_project_tab(&current, &project.id, tabs, &saved, resume_pending)
+    });
+    if let ProjectTabReconciliation::Set(fallback) = next_tab {
+        deps.set_url_state
+            .update(|state| state.set_project_tab(fallback));
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProjectTabReconciliation {
+    Unchanged,
+    Set(Option<String>),
+}
+
+fn reconciled_project_tab(
+    current: &UrlState,
+    project_id: &str,
+    tabs: &[TabSummary],
+    saved: &ProjectUiState,
+    resume_vm_pending: bool,
+) -> ProjectTabReconciliation {
+    let wanted_tab = current.project_tab();
+    let tab_valid = wanted_tab.is_some_and(|wanted| {
+        tabs.iter()
+            .any(|tab| tab.id == wanted && tab.owner.project_id() == Some(project_id))
     });
     let in_terminal = current.is_terminal_mode();
-    if !tab_valid && in_terminal && is_resume_vm_pending(deps, &project.id, &saved) {
-        return;
+    if !tab_valid && in_terminal && resume_vm_pending {
+        return ProjectTabReconciliation::Unchanged;
     }
     let fallback = if tab_valid {
         wanted_tab.map(str::to_owned)
     } else if in_terminal {
-        deps.all_tabs
-            .with_untracked(|tabs| saved.pick_tab(tabs, &project.id))
+        saved.pick_tab(tabs, project_id)
     } else {
         None
     };
-    if wanted_tab != fallback.as_deref() {
-        deps.set_url_state
-            .update(|state| state.set_project_tab(fallback));
+    if wanted_tab == fallback.as_deref() {
+        ProjectTabReconciliation::Unchanged
+    } else {
+        ProjectTabReconciliation::Set(fallback)
     }
 }
 
@@ -589,23 +771,6 @@ fn active_tab_memories(tabs: &[TabSummary]) -> Vec<(String, ActiveTabMemory)> {
         .collect()
 }
 
-fn remember_reopened_tabs(
-    deps: SessionActionDeps,
-    reopened: &[TabSummary],
-    previous_active: Vec<(String, ActiveTabMemory)>,
-) {
-    deps.closed_tab_ids
-        .update_value(|ids| ids.retain(|id| reopened.iter().all(|tab| tab.id != *id)));
-    for tab in reopened {
-        if let (Some(project_id), Some(vm_id)) = (tab.owner.project_id(), &tab.vm_id) {
-            ProjectUiState::update(project_id, |state| state.remember_open_vm(vm_id));
-        }
-    }
-    for (project_id, previous) in previous_active {
-        ProjectUiState::update(&project_id, |state| state.restore_active_tab(previous));
-    }
-}
-
 fn forget_closed_tabs(deps: SessionActionDeps, closed: &[TabSummary]) {
     deps.closed_tab_ids
         .update_value(|ids| ids.extend(closed.iter().map(|tab| tab.id.clone())));
@@ -749,5 +914,209 @@ async fn send_session_request(
             )
             .await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, HashSet};
+
+    use beamshift_contracts::{TabKindWire, TabOwnerWire, TabStateWire, TabSummary};
+
+    use super::{
+        CloseTabResolution, CloseTabSideEffects, ProjectTabReconciliation,
+        apply_close_tab_resolution_to_state, prune_closed_tab_ids, reconciled_project_tab,
+        resolve_close_tab_outcome,
+    };
+    use crate::api::ClientApiError;
+    use crate::client_state::ProjectUiState;
+    use crate::url_state::UrlState;
+
+    fn sample_tab(id: &str, project_id: &str, vm_id: Option<&str>) -> TabSummary {
+        TabSummary {
+            id: id.to_owned(),
+            owner: TabOwnerWire::Project {
+                project_id: project_id.to_owned(),
+            },
+            kind: if vm_id.is_some() {
+                TabKindWire::Vm
+            } else {
+                TabKindWire::Local
+            },
+            label: String::from("shell"),
+            entrypoint: None,
+            vm_id: vm_id.map(ToOwned::to_owned),
+            workdir: None,
+            title: None,
+            state: TabStateWire::Running,
+            created_at: 1,
+        }
+    }
+
+    #[test]
+    fn close_tab_404_not_found_removes_tab_reconciles_url_without_rollback_or_toast() {
+        let closing_tab = sample_tab("tab-1", "proj-1", Some("vm-1"));
+        let remaining_tab = sample_tab("tab-2", "proj-1", None);
+        let mut all_tabs = vec![closing_tab.clone(), remaining_tab];
+        let mut closed_tab_ids = HashSet::from([String::from("tab-1")]);
+        let mut project_states = HashMap::<String, ProjectUiState>::new();
+        let mut initial_state = ProjectUiState::default();
+        initial_state.remember_open_vm("vm-1");
+        initial_state.remember_active_tab(&closing_tab);
+        let previous_active = vec![(String::from("proj-1"), initial_state.active_tab_memory())];
+        initial_state.forget_tab(&closing_tab);
+        drop(project_states.insert(String::from("proj-1"), initial_state));
+
+        let resolution = resolve_close_tab_outcome(Err(ClientApiError::Server {
+            status: 404,
+            code: Some(String::from("tab_not_found")),
+            message: String::from("Tab not found."),
+            details: None,
+        }));
+        assert_eq!(resolution, CloseTabResolution::ConfirmedClosed);
+
+        let effects = apply_close_tab_resolution_to_state(
+            "tab-1",
+            &[closing_tab],
+            &previous_active,
+            resolution,
+            &mut all_tabs,
+            &mut closed_tab_ids,
+            |project_id, mutate| {
+                mutate(project_states.entry(project_id.to_owned()).or_default());
+            },
+        );
+        assert_eq!(
+            effects,
+            CloseTabSideEffects {
+                reconcile_url: true,
+                refresh_tabs: true,
+                error_toast: None,
+            }
+        );
+        assert_eq!(
+            all_tabs
+                .iter()
+                .map(|tab| tab.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tab-2"]
+        );
+        assert!(closed_tab_ids.contains("tab-1"));
+        assert!(
+            project_states
+                .get("proj-1")
+                .is_some_and(|state| state.open_vm_ids().is_empty())
+        );
+
+        let mut url = UrlState::parse_path("/");
+        url.open_project_terminal(String::from("proj-1"), Some(String::from("tab-1")));
+        let saved = project_states.get("proj-1").cloned().unwrap_or_default();
+        assert_eq!(
+            reconciled_project_tab(&url, "proj-1", &all_tabs, &saved, false),
+            ProjectTabReconciliation::Set(Some(String::from("tab-2")))
+        );
+    }
+
+    #[test]
+    fn close_tab_transient_error_rolls_back_shows_toast_and_triggers_resync() {
+        let closing_tab = sample_tab("tab-1", "proj-1", Some("vm-1"));
+        let mut all_tabs = vec![closing_tab.clone()];
+        let mut closed_tab_ids = HashSet::from([String::from("tab-1")]);
+        let mut project_states = HashMap::<String, ProjectUiState>::new();
+        let mut initial_state = ProjectUiState::default();
+        initial_state.remember_open_vm("vm-1");
+        initial_state.remember_active_tab(&closing_tab);
+        let previous_active = vec![(String::from("proj-1"), initial_state.active_tab_memory())];
+        initial_state.forget_tab(&closing_tab);
+        drop(project_states.insert(String::from("proj-1"), initial_state));
+
+        let resolution = resolve_close_tab_outcome(Err(ClientApiError::Network));
+        assert_eq!(
+            resolution,
+            CloseTabResolution::Failed {
+                message: ClientApiError::Network.to_string(),
+            }
+        );
+
+        let effects = apply_close_tab_resolution_to_state(
+            "tab-1",
+            &[closing_tab],
+            &previous_active,
+            resolution,
+            &mut all_tabs,
+            &mut closed_tab_ids,
+            |project_id, mutate| {
+                mutate(project_states.entry(project_id.to_owned()).or_default());
+            },
+        );
+        assert_eq!(
+            effects,
+            CloseTabSideEffects {
+                reconcile_url: false,
+                refresh_tabs: true,
+                error_toast: Some(ClientApiError::Network.to_string()),
+            }
+        );
+        assert!(!closed_tab_ids.contains("tab-1"));
+        assert_eq!(
+            project_states
+                .get("proj-1")
+                .map(|state| state.open_vm_ids().to_vec()),
+            Some(vec![String::from("vm-1")])
+        );
+    }
+
+    #[test]
+    fn close_tab_ok_removes_tab_and_refreshes_tabs_rev() {
+        let closing_tab = sample_tab("tab-1", "proj-1", None);
+        let mut all_tabs = vec![closing_tab.clone()];
+        let mut closed_tab_ids = HashSet::from([String::from("tab-1")]);
+        let mut project_states = HashMap::<String, ProjectUiState>::new();
+
+        let resolution = resolve_close_tab_outcome(Ok(()));
+        assert_eq!(resolution, CloseTabResolution::ConfirmedClosed);
+
+        let effects = apply_close_tab_resolution_to_state(
+            "tab-1",
+            &[closing_tab],
+            &[],
+            resolution,
+            &mut all_tabs,
+            &mut closed_tab_ids,
+            |project_id, mutate| {
+                mutate(project_states.entry(project_id.to_owned()).or_default());
+            },
+        );
+        assert_eq!(
+            effects,
+            CloseTabSideEffects {
+                reconcile_url: true,
+                refresh_tabs: true,
+                error_toast: None,
+            }
+        );
+        assert!(all_tabs.is_empty());
+
+        let mut url = UrlState::parse_path("/");
+        url.open_project_terminal(String::from("proj-1"), Some(String::from("tab-1")));
+        assert_eq!(
+            reconciled_project_tab(&url, "proj-1", &all_tabs, &ProjectUiState::default(), false),
+            ProjectTabReconciliation::Set(None)
+        );
+    }
+
+    #[test]
+    fn prune_closed_tab_ids_drops_entries_absent_from_all_tabs() {
+        let mut closed =
+            HashSet::from([String::from("tab-gone"), String::from("tab-still-closing")]);
+        let live_tabs = vec![
+            sample_tab("tab-still-closing", "proj-1", None),
+            sample_tab("tab-open", "proj-1", None),
+        ];
+        prune_closed_tab_ids(&mut closed, &live_tabs);
+        assert_eq!(closed, HashSet::from([String::from("tab-still-closing")]));
+
+        prune_closed_tab_ids(&mut closed, &[sample_tab("tab-open", "proj-1", None)]);
+        assert!(closed.is_empty());
     }
 }

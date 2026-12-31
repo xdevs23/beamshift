@@ -879,6 +879,7 @@ pub enum TermServerMessage {
     Exited {
         code: i32,
     },
+    Closed,
     ClipboardRequest {
         request_id: String,
         op: ClipboardOp,
@@ -1926,6 +1927,13 @@ mod tests {
                 has_more: false,
                 unavailable: false,
             }
+        );
+
+        let encoded_closed = serde_json::to_string(&TermServerMessage::Closed)?;
+        assert_eq!(encoded_closed, r#"{"type":"closed"}"#);
+        assert_eq!(
+            serde_json::from_str::<TermServerMessage>(&encoded_closed)?,
+            TermServerMessage::Closed
         );
         Ok(())
     }

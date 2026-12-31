@@ -54,7 +54,7 @@ pub(super) fn queue_or_send_pasted_text(
     set_retry_rev: WriteSignal<u64>,
     text: String,
 ) -> bool {
-    if grid.borrow().exited.is_some() || !reconnect.borrow().alive {
+    if !grid.borrow().lifecycle.should_reconnect() || !reconnect.borrow().alive {
         return false;
     }
     let socket = conn.borrow().as_ref().map(|live| live.socket.clone());

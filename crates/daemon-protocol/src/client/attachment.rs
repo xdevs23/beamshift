@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_core::host_command::{HostCommandId, NewHostCommandRequest};
-use beamshift_core::terminal::{TabId, TabMeta};
+use beamshift_core::terminal::{TabId, TabMeta, TabOwner};
 use tokio::net::UnixStream;
 use tracing::debug;
 
@@ -26,11 +26,21 @@ pub struct ServerEventStream {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonEvent {
     TabsChanged,
-    TabVmBound { tab_id: TabId, vm_id: String },
-    TabReleased { tab_id: TabId },
-    TabExited { meta: Box<TabMeta> },
+    TabVmBound {
+        tab_id: TabId,
+        vm_id: String,
+    },
+    TabReleased {
+        tab_id: TabId,
+        owner: Option<TabOwner>,
+    },
+    TabExited {
+        meta: Box<TabMeta>,
+    },
     HostCommandPending(Box<NewHostCommandRequest>),
-    HostCommandCancelled { id: HostCommandId },
+    HostCommandCancelled {
+        id: HostCommandId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,8 +106,9 @@ impl ServerEventStream {
                     tab_id: TabId::new(tab_id),
                     vm_id,
                 },
-                ServerEvent::TabReleased { tab_id } => DaemonEvent::TabReleased {
+                ServerEvent::TabReleased { tab_id, owner } => DaemonEvent::TabReleased {
                     tab_id: TabId::new(tab_id),
+                    owner: owner.map(TabOwner::from),
                 },
                 ServerEvent::TabExited { meta } => DaemonEvent::TabExited {
                     meta: Box::new((*meta).into()),

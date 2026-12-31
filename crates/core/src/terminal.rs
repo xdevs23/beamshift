@@ -160,6 +160,18 @@ pub enum LaunchSpec {
     },
 }
 
+impl LaunchSpec {
+    #[must_use]
+    pub fn owner(&self) -> TabOwner {
+        match self {
+            Self::LaunchVm { owner, .. }
+            | Self::AttachVm { owner, .. }
+            | Self::HostCommand { owner, .. } => owner.clone(),
+            Self::LocalShell { project_id, .. } => TabOwner::Project(project_id.clone()),
+        }
+    }
+}
+
 pub trait TerminalBackend: Send + Sync {
     type Error: Error + Send + Sync + 'static;
 
@@ -185,7 +197,7 @@ pub trait TerminalBackend: Send + Sync {
 pub trait ClipboardLifecycle: Send + Sync {
     fn bind_vm(&self, tab_id: &TabId, vm_id: &str);
 
-    fn release_tab(&self, tab_id: &TabId);
+    fn release_tab(&self, tab_id: &TabId, owner: &TabOwner);
 }
 
 pub trait TabExitHook: Send + Sync {

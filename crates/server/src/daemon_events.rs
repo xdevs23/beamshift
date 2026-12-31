@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -414,7 +417,7 @@ impl DaemonEventHandler {
                 self.mcp_auth.bind_vm(&tab_id, &vm_id).await;
                 self.agentd.bind_vm(&tab_id, &vm_id).await;
             }
-            DaemonEvent::TabReleased { tab_id } => {
+            DaemonEvent::TabReleased { tab_id, owner } => {
                 self.local_attachments.release_tab(&tab_id).await;
                 self.clipboard.release_tab(&tab_id).await;
                 self.mcp_auth
@@ -432,10 +435,13 @@ impl DaemonEventHandler {
                 })
                 .await;
                 let removed = lock_unpoison(&self.tab_snapshots).remove(&tab_id);
-                if let Some(snapshot) = removed {
+                let resolved_owner = owner
+                    .as_ref()
+                    .or_else(|| removed.as_ref().map(|snapshot| &snapshot.owner));
+                if let Some(owner) = resolved_owner {
                     self.bus.push(ChangeSignal::scoped(
                         ChangeTopic::Tabs,
-                        scope_for_tab_owner(&snapshot.owner),
+                        scope_for_tab_owner(owner),
                     ));
                 }
                 self.trigger_rollout_check();

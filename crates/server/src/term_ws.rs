@@ -121,7 +121,7 @@ async fn serve_terminal(
     let direct_replies = DirectReplySlot::default();
     let stop = socket_guard.token().child_token();
     let to_daemon = async {
-        pump_browser_to_daemon(
+        let browser_disconnected = pump_browser_to_daemon(
             stream,
             writer,
             &context.daemon,
@@ -130,12 +130,15 @@ async fn serve_terminal(
             &stop,
         )
         .await;
-        stop.cancel();
+        if browser_disconnected {
+            stop.cancel();
+        }
     };
     let to_browser = async {
         pump_daemon_to_browser(
             reader,
             &mut sink,
+            &context.daemon,
             &tab_id,
             &context.clipboard,
             &direct_replies,
@@ -169,19 +172,19 @@ async fn pump_browser_to_daemon(
     tab_id: &TabId,
     direct_replies: &DirectReplySlot,
     stop: &CancellationToken,
-) {
+) -> bool {
     loop {
         let incoming = tokio::select! {
-            () = stop.cancelled() => return,
+            () = stop.cancelled() => return false,
             incoming = stream.next() => incoming,
         };
         let text = match incoming {
             Some(Ok(Message::Text(text))) => text,
             Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Binary(_))) => continue,
-            Some(Ok(Message::Close(_))) | None => return,
+            Some(Ok(Message::Close(_))) | None => return true,
             Some(Err(error)) => {
                 debug!(tab = %tab_id, %error, "terminal WebSocket ended");
-                return;
+                return true;
             }
         };
         let Ok(message) = serde_json::from_str::<TermClientMessage>(text.as_str()) else {
@@ -189,12 +192,12 @@ async fn pump_browser_to_daemon(
             continue;
         };
         let sent = tokio::select! {
-            () = stop.cancelled() => return,
+            () = stop.cancelled() => return false,
             sent = forward_client_message(&mut terminal, daemon, tab_id, direct_replies, message) => sent,
         };
         if let Err(err) = sent {
             warn!(tab = %tab_id, error = &err as &dyn Error, "failed to forward terminal input");
-            return;
+            return false;
         }
     }
 }
@@ -202,6 +205,7 @@ async fn pump_browser_to_daemon(
 async fn pump_daemon_to_browser(
     mut terminal: TabStreamReader,
     sink: &mut SplitSink<WebSocket, Message>,
+    daemon: &DaemonClient,
     tab_id: &TabId,
     clipboard: &ClipboardBroker,
     direct_replies: &DirectReplySlot,
@@ -216,7 +220,22 @@ async fn pump_daemon_to_browser(
                 Ok(Some(TabStreamMessage::ClipboardCopy { text })) => {
                     TermServerMessage::ClipboardCopy { text }
                 }
-                Ok(None) => return,
+                Ok(None) => {
+                    let tab_removed = tokio::select! {
+                        () = stop.cancelled() => return,
+                        lookup = daemon.get_tab(tab_id) => matches!(lookup, Ok(None)),
+                    };
+                    if tab_removed {
+                        let sent = tokio::select! {
+                            () = stop.cancelled() => return,
+                            sent = send_term_message(sink, &TermServerMessage::Closed) => sent,
+                        };
+                        if sent.is_err() {
+                            debug!(tab = %tab_id, "failed to send terminal closure frame");
+                        }
+                    }
+                    return;
+                }
                 Err(err) => {
                     debug!(tab = %tab_id, error = &err as &dyn Error, "terminal daemon stream ended");
                     return;
@@ -226,11 +245,12 @@ async fn pump_daemon_to_browser(
         if matches!(message, TermServerMessage::ClipboardCopy { .. }) {
             clipboard.clear_staged(tab_id, None);
         }
+        let is_closed = matches!(message, TermServerMessage::Closed);
         let sent = tokio::select! {
             () = stop.cancelled() => return,
             sent = send_term_message(sink, &message) => sent,
         };
-        if sent.is_err() {
+        if sent.is_err() || is_closed {
             return;
         }
     }
@@ -325,63 +345,4 @@ async fn send_term_message(
 }
 
 #[cfg(test)]
-mod tests {
-    use beamshift_contracts::{TermClientMessage, TermServerMessage};
-    use beamshift_daemon_protocol::protocol::TabStreamInbound;
-
-    use super::{ClientForwardPlan, DirectReplySlot, plan_client_message};
-
-    #[test]
-    fn fetch_history_lines_returns_unavailable_reply_when_daemon_lacks_capability() {
-        let plan = plan_client_message(
-            TermClientMessage::FetchHistoryLines {
-                start_line: 40,
-                end_line: 80,
-            },
-            true,
-            false,
-        );
-        assert_eq!(
-            plan,
-            ClientForwardPlan::ReplyDirect(TermServerMessage::HistoryLines {
-                start_line: 40,
-                history_base: 0,
-                history_size: 0,
-                lines: Vec::new(),
-                has_more: false,
-                unavailable: true,
-            })
-        );
-
-        let supported = plan_client_message(
-            TermClientMessage::FetchHistoryLines {
-                start_line: 40,
-                end_line: 80,
-            },
-            true,
-            true,
-        );
-        assert_eq!(
-            supported,
-            ClientForwardPlan::SendInbound(TabStreamInbound::FetchHistoryLines {
-                start_line: 40,
-                end_line: 80,
-            })
-        );
-    }
-
-    #[tokio::test]
-    async fn direct_reply_slot_delivers_latest_refusal_without_blocking() {
-        let slot = DirectReplySlot::default();
-        let refusal = TermServerMessage::HistoryLines {
-            start_line: 5,
-            history_base: 0,
-            history_size: 0,
-            lines: Vec::new(),
-            has_more: false,
-            unavailable: true,
-        };
-        slot.replace(refusal.clone());
-        assert_eq!(slot.next().await, refusal);
-    }
-}
+mod tests;

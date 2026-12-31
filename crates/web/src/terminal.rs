@@ -147,6 +147,31 @@ struct PendingLinkMousePress {
     mod_bits: u8,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct TerminalLifecycleState {
+    exited: Option<i32>,
+    closed: bool,
+}
+
+impl TerminalLifecycleState {
+    const fn reset_for_new_tab(&mut self) {
+        self.exited = None;
+        self.closed = false;
+    }
+
+    const fn mark_exited(&mut self, code: i32) {
+        self.exited = Some(code);
+    }
+
+    const fn mark_closed(&mut self) {
+        self.closed = true;
+    }
+
+    const fn should_reconnect(self) -> bool {
+        self.exited.is_none() && !self.closed
+    }
+}
+
 struct TermGridState {
     cols: u16,
     rows: u16,
@@ -156,7 +181,7 @@ struct TermGridState {
     cursor: TermCursor,
     modes: TermModes,
     lines: Vec<TermRow>,
-    exited: Option<i32>,
+    lifecycle: TerminalLifecycleState,
     focused: bool,
     cell_width: f64,
     dark: bool,
@@ -204,7 +229,7 @@ impl TermGridState {
             },
             modes: TermModes::default(),
             lines: Vec::new(),
-            exited: None,
+            lifecycle: TerminalLifecycleState::default(),
             focused: true,
             cell_width: FALLBACK_CELL_WIDTH_PX,
             dark: true,
@@ -403,16 +428,16 @@ struct TermReconnectState {
 
 impl TermReconnectState {
     fn new_shared(
+        window: Option<&Window>,
         grid: Rc<RefCell<TermGridState>>,
         set_retry_rev: WriteSignal<u64>,
     ) -> Rc<RefCell<Self>> {
-        let window = web_sys::window();
         Rc::new_cyclic(|reconnect| {
             RefCell::new(Self {
                 alive: true,
                 was_hidden: false,
                 attempts: 0,
-                retry_timer: window.as_ref().map(|window| {
+                retry_timer: window.map(|window| {
                     BrowserTimer::new(
                         window,
                         reconnect,
@@ -424,13 +449,13 @@ impl TermReconnectState {
                         },
                     )
                 }),
-                connect_timer: window.as_ref().map(|window| {
+                connect_timer: window.map(|window| {
                     BrowserTimer::new(
                         window,
                         reconnect,
                         |state: &mut Self| state.connect_timer.as_mut(),
                         move |reconnect| {
-                            if grid.borrow().exited.is_none() {
+                            if grid.borrow().lifecycle.should_reconnect() {
                                 schedule_term_retry(reconnect);
                             }
                         },
@@ -471,6 +496,12 @@ impl TermReconnectState {
         self.pending_pastes.clear();
     }
 
+    fn stop_retries(&mut self) {
+        self.clear_timers();
+        self.attempts = 0;
+        self.pending_pastes.clear();
+    }
+
     fn teardown(&mut self) {
         self.alive = false;
         self.clear_timers();
@@ -486,6 +517,7 @@ struct TermUiSignals {
     retry_rev: WriteSignal<u64>,
     link_context_menu: RwSignal<Option<LinkContextMenuState>>,
     on_toast: Callback<(String, bool)>,
+    on_tab_closed: Callback<String>,
 }
 
 #[component]
@@ -494,6 +526,7 @@ pub fn TerminalStage(
     theme: ReadSignal<ThemeMode>,
     reconnect_rev: ReadSignal<u64>,
     on_backdrop_click: Callback<()>,
+    on_tab_closed: Callback<String>,
     on_toast: Callback<(String, bool)>,
     voice: VoiceController,
     attachments: AttachmentController,
@@ -507,7 +540,7 @@ pub fn TerminalStage(
     let link_context_menu = RwSignal::new(Option::<LinkContextMenuState>::None);
     let grid = TermGridState::new_shared(touch_selection_layout);
     let conn = StoredValue::new_local(Rc::new(RefCell::new(Option::<LiveTermConn>::None)));
-    let ui = TermStageUi::new(link_context_menu, on_toast);
+    let ui = TermStageUi::new(link_context_menu, on_toast, on_tab_closed);
     let (reconnect, path_scanner) = setup_terminal_effects(
         tab_id,
         theme,
@@ -613,6 +646,7 @@ impl TermStageUi {
     fn new(
         link_context_menu: RwSignal<Option<LinkContextMenuState>>,
         on_toast: Callback<(String, bool)>,
+        on_tab_closed: Callback<String>,
     ) -> Self {
         let (exited_code, set_exited_code) = signal(Option::<i32>::None);
         let (hovered_url, set_hovered_url) = signal(Option::<String>::None);
@@ -627,6 +661,7 @@ impl TermStageUi {
                 retry_rev: set_retry_rev,
                 link_context_menu,
                 on_toast,
+                on_tab_closed,
             },
         }
     }
@@ -913,7 +948,9 @@ fn setup_terminal_effects(
     let (reconnect_rev, term_retry_rev) = sync_revs;
     let canvas_ref = paste_ctx.canvas_ref;
     let browser_clipboard = paste_ctx.clipboard;
+    let window = web_sys::window();
     let reconnect = StoredValue::new_local(TermReconnectState::new_shared(
+        window.as_ref(),
         grid.get_value(),
         ui.retry_rev,
     ));
@@ -945,7 +982,7 @@ fn setup_terminal_effects(
         let _sync = reconnect_rev.get();
         let same_tab = prev_tab.as_ref().is_some_and(|prev| *prev == current_tab);
 
-        if same_tab && grid.with_value(|state| state.borrow().exited.is_some()) {
+        if same_tab && grid.with_value(|state| !state.borrow().lifecycle.should_reconnect()) {
             return current_tab;
         }
 
@@ -1068,6 +1105,7 @@ fn reset_terminal_for_tab_switch(
     path_scanner.with_value(|state| state.borrow_mut().cancel());
     grid.with_value(|state| {
         let mut guard = state.borrow_mut();
+        guard.lifecycle.reset_for_new_tab();
         guard.path_checks.reset_for_tab(next_tab);
         guard.clear_pointer_press_state();
     });
@@ -2570,7 +2608,7 @@ fn connect_terminal_socket(
         if options.is_reconnect {
             guard.selection_cache.clear();
         } else {
-            guard.exited = None;
+            guard.lifecycle.reset_for_new_tab();
             guard.history_base = 0;
             guard.history_size = 0;
             guard.display_offset = 0;
@@ -2614,6 +2652,7 @@ fn connect_terminal_socket(
 
     let close_auto_scroller = Rc::clone(&options.auto_scroller);
     let msg_ctx = TermMessageHandlerCtx {
+        tab_id: tab_id.to_owned(),
         canvas_ref,
         grid: Rc::clone(grid_rc),
         clipboard: Rc::clone(clipboard_rc),
@@ -2634,7 +2673,7 @@ fn connect_terminal_socket(
         close_auto_scroller.borrow_mut().stop();
         close_grid.borrow_mut().clear_history_request_in_flight();
         close_reconnect.borrow_mut().clear_connect_timer();
-        if close_grid.borrow().exited.is_some() {
+        if !close_grid.borrow().lifecycle.should_reconnect() {
             return;
         }
         schedule_term_retry(&close_reconnect);
@@ -2655,6 +2694,7 @@ fn connect_terminal_socket(
 }
 
 struct TermMessageHandlerCtx {
+    tab_id: String,
     canvas_ref: NodeRef<html::Canvas>,
     grid: Rc<RefCell<TermGridState>>,
     clipboard: Rc<BrowserClipboard>,
@@ -2682,8 +2722,11 @@ fn handle_terminal_socket_message(event: &MessageEvent, ctx: &TermMessageHandler
             ctx.osc52_copies.write_latest(text);
         }
         message => {
-            if matches!(message, TermServerMessage::Exited { .. }) {
-                ctx.reconnect.borrow_mut().pending_pastes.clear();
+            if matches!(
+                message,
+                TermServerMessage::Exited { .. } | TermServerMessage::Closed
+            ) {
+                ctx.reconnect.borrow_mut().stop_retries();
                 ctx.auto_scroller.borrow_mut().stop();
             }
             match apply_server_message(&ctx.grid, message, ctx.ui) {
@@ -2710,6 +2753,10 @@ fn handle_terminal_socket_message(event: &MessageEvent, ctx: &TermMessageHandler
                     if let Some(canvas) = ctx.canvas_ref.try_get_untracked().flatten() {
                         paint_canvas(&canvas, &ctx.grid.borrow());
                     }
+                }
+                ServerMessageOutcome::Closed => {
+                    ctx.path_scanner.borrow_mut().cancel();
+                    ctx.ui.on_tab_closed.run(ctx.tab_id.clone());
                 }
                 ServerMessageOutcome::Ignored => {}
             }
@@ -2752,7 +2799,7 @@ fn request_term_resync(
     grid_rc: &Rc<RefCell<TermGridState>>,
     set_retry_rev: WriteSignal<u64>,
 ) {
-    if grid_rc.borrow().exited.is_some() {
+    if !grid_rc.borrow().lifecycle.should_reconnect() {
         return;
     }
     let should_fire = {
@@ -3081,6 +3128,7 @@ enum ServerMessageOutcome {
     FrameUpdated { lines_changed: bool },
     HistoryFilled { should_continue: bool },
     Exited,
+    Closed,
     Ignored,
 }
 
@@ -3230,9 +3278,13 @@ fn apply_server_message(
             ServerMessageOutcome::HistoryFilled { should_continue }
         }
         TermServerMessage::Exited { code } => {
-            state.exited = Some(code);
+            state.lifecycle.mark_exited(code);
             ui.exited_code.set(Some(code));
             ServerMessageOutcome::Exited
+        }
+        TermServerMessage::Closed => {
+            state.lifecycle.mark_closed();
+            ServerMessageOutcome::Closed
         }
         TermServerMessage::ClipboardRequest { .. }
         | TermServerMessage::ClipboardCopy { .. }
@@ -3500,7 +3552,7 @@ fn paint_canvas(canvas: &HtmlCanvasElement, state: &TermGridState) {
         );
     }
 
-    if state.cursor.visible && state.exited.is_none() {
+    if state.cursor.visible && state.lifecycle.should_reconnect() {
         paint_cursor(&ctx, state.cursor, cell_w, palette.cursor, state.focused);
     }
 
@@ -3878,8 +3930,17 @@ fn get_ctx(canvas: &HtmlCanvasElement) -> Option<CanvasRenderingContext2d> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use beamshift_contracts::TermServerMessage;
+    use leptos::prelude::*;
+
     use super::{
-        CellPos, is_terminal_font_family, point_inside_rect, update_pointer_cell_after_mouse_up,
+        CanvasCursorState, CellPos, LinkContextMenuState, ServerMessageOutcome, TermGridState,
+        TermReconnectState, TermUiSignals, TouchSelectionLayout, apply_server_message,
+        is_terminal_font_family, point_inside_rect, request_term_resync,
+        update_pointer_cell_after_mouse_up,
     };
 
     #[test]
@@ -3923,5 +3984,47 @@ mod tests {
             false,
         );
         assert_eq!(pointer_cell, Some(CellPos { row: 2, col: 7 }));
+    }
+
+    #[test]
+    fn closed_server_message_stops_reconnect_retries_until_tab_switch() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let touch_layout = RwSignal::new(Option::<TouchSelectionLayout>::None);
+            let grid = Rc::new(RefCell::new(TermGridState::new(
+                touch_layout,
+                CanvasCursorState::new(),
+            )));
+            let (exited_code, set_exited_code) = signal(Option::<i32>::None);
+            let (_hovered_url, set_hovered_url) = signal(Option::<String>::None);
+            let (retry_rev, set_retry_rev) = signal(0_u64);
+            let link_context_menu = RwSignal::new(Option::<LinkContextMenuState>::None);
+            let ui = TermUiSignals {
+                exited_code: set_exited_code,
+                hovered_url: set_hovered_url,
+                retry_rev: set_retry_rev,
+                link_context_menu,
+                on_toast: Callback::new(|_: (String, bool)| {}),
+                on_tab_closed: Callback::new(|_: String| {}),
+            };
+            let reconnect = TermReconnectState::new_shared(None, Rc::clone(&grid), set_retry_rev);
+
+            assert!(grid.borrow().lifecycle.should_reconnect());
+            request_term_resync(&reconnect, &grid, set_retry_rev);
+            assert_eq!(retry_rev.get_untracked(), 1);
+
+            let outcome = apply_server_message(&grid, TermServerMessage::Closed, ui);
+            assert!(matches!(outcome, ServerMessageOutcome::Closed));
+            assert!(!grid.borrow().lifecycle.should_reconnect());
+            assert_eq!(exited_code.get_untracked(), None);
+
+            request_term_resync(&reconnect, &grid, set_retry_rev);
+            assert_eq!(retry_rev.get_untracked(), 1);
+
+            grid.borrow_mut().lifecycle.reset_for_new_tab();
+            assert!(grid.borrow().lifecycle.should_reconnect());
+            request_term_resync(&reconnect, &grid, set_retry_rev);
+            assert_eq!(retry_rev.get_untracked(), 2);
+        });
     }
 }

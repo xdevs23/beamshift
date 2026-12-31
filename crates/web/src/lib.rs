@@ -125,8 +125,8 @@ use manager::{CodingSessionViewProps, HeadlessChatLaunchCtx, ManagerMaterializer
 use session_actions::{
     SessionActionDeps, build_close_tab_callback, build_open_session_callback,
     build_select_project_callback, build_select_session_callback, build_stop_vm_callback,
-    open_project_sessions_in_mode, reconcile_url_with_tabs, setup_vanished_vm_tracking,
-    setup_vm_reattach,
+    build_terminal_closed_callback, open_project_sessions_in_mode, prune_closed_tab_ids,
+    reconcile_url_with_tabs, setup_vanished_vm_tracking, setup_vm_reattach,
 };
 use session_import::{SessionImportCtx, SessionImportModal};
 use sessions::{
@@ -209,7 +209,7 @@ fn App() -> impl IntoView {
     let worktrees_loading_projects = RwSignal::new(HashSet::<String>::new());
     let project_form_submitting = RwSignal::new(false);
     let recent_project_ids = RwSignal::new(recall_recent_projects());
-    let (all_tabs, set_all_tabs) = signal(Vec::<TabSummary>::new());
+    let all_tabs = RwSignal::new(Vec::<TabSummary>::new());
     let (headless_sessions, set_headless_sessions) =
         signal(Option::<Vec<HeadlessSessionSummary>>::None);
     let tabs_fresh = RwSignal::new(false);
@@ -384,7 +384,7 @@ fn App() -> impl IntoView {
         access,
         tabs_rev,
         projects_loaded,
-        set_all_tabs,
+        set_all_tabs: all_tabs.write_only(),
         tabs_fresh,
         active_project,
         session_deps,
@@ -773,7 +773,9 @@ fn App() -> impl IntoView {
         }
     });
 
-    let on_close_tab = build_close_tab_callback(session_deps, harness_auth);
+    let on_close_tab = build_close_tab_callback(session_deps, harness_auth, active_project);
+    let on_terminal_closed =
+        build_terminal_closed_callback(session_deps, harness_auth, active_project);
 
     let on_stop_vm = build_stop_vm_callback(session_deps, stopping_vm, set_stopping_vm);
 
@@ -966,6 +968,7 @@ fn App() -> impl IntoView {
         open_session,
         on_switch_to_headless_chat,
         on_active_scratch_change,
+        on_terminal_closed,
         toggle_new_tab,
         show_toast,
     };
@@ -1073,6 +1076,7 @@ struct WorkspaceStageDeps {
     open_session: Callback<SessionRequest>,
     on_switch_to_headless_chat: Callback<()>,
     on_active_scratch_change: Callback<Option<ScratchSummary>>,
+    on_terminal_closed: Callback<String>,
     toggle_new_tab: Callback<()>,
     show_toast: Callback<(String, bool)>,
 }
@@ -1343,6 +1347,7 @@ fn ActiveWorkspaceStage(deps: WorkspaceStageDeps) -> impl IntoView {
                                 theme=deps.theme
                                 reconnect_rev=deps.terminal_sync_rev
                                 on_backdrop_click=deps.close_popovers
+                                on_tab_closed=deps.on_terminal_closed
                                 on_toast=deps.show_toast
                                 voice=deps.voice
                                 attachments=deps.attachments
@@ -1566,6 +1571,9 @@ fn setup_tabs_loader(deps: &TabsLoaderDeps) {
             }
             match fetched {
                 Ok(list) => {
+                    session_deps
+                        .closed_tab_ids
+                        .update_value(|closed| prune_closed_tab_ids(closed, &list));
                     set_all_tabs.set(list);
                     tabs_fresh.set(true);
                     if reconcile {

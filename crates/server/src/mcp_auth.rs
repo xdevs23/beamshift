@@ -2194,6 +2194,13 @@ fn verify_jwt(signing_key: &McpSigningKey, token: &str) -> Result<McpPrincipal, 
     })
 }
 
+const RETIRED_MANUAL_SESSION_PERMISSIONS: [McpPermission; 4] = [
+    McpPermission::BoardTasksCreate,
+    McpPermission::BoardTasksEditFields,
+    McpPermission::BoardTasksSetTrack,
+    McpPermission::BoardMilestonesWrite,
+];
+
 fn validate_and_clamp_jwt_claims(
     sub: &McpSubject,
     role: McpRole,
@@ -2221,6 +2228,10 @@ fn validate_and_clamp_jwt_claims(
             && permissions.contains(&McpPermission::SubagentsManage)
         {
             return Err(McpAuthError::InvalidClaims);
+        }
+        if role == McpRole::ManualSession {
+            permissions
+                .retain(|permission| !RETIRED_MANUAL_SESSION_PERMISSIONS.contains(permission));
         }
         if !subagent_claims_within_role_bounds(
             role,

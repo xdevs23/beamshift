@@ -2051,8 +2051,7 @@ const LEGACY_REMOVED_MANUAL_PERMISSIONS: [beamshift_core::mcp_auth::McpPermissio
 ];
 
 #[test]
-fn verify_jwt_clamps_legacy_manual_session_permissions_and_rejects_forged_subagents()
--> Result<(), SubagentAuthTestError> {
+fn verify_jwt_clamps_legacy_manual_session_permissions() -> Result<(), SubagentAuthTestError> {
     use beamshift_core::mcp_auth::McpPermission;
 
     let key = test_signing_key(0x91);
@@ -2092,19 +2091,66 @@ fn verify_jwt_clamps_legacy_manual_session_permissions_and_rejects_forged_subage
         assert!(verified.has_permission(McpPermission::BoardEvidenceWrite));
         assert!(verified.has_permission(McpPermission::BoardRequestsCreate));
     }
+    Ok(())
+}
 
-    for legacy_perm in LEGACY_REMOVED_MANUAL_PERMISSIONS {
+#[test]
+fn verify_jwt_clamps_retired_manual_subagent_permissions_and_rejects_forged()
+-> Result<(), SubagentAuthTestError> {
+    use beamshift_core::mcp_auth::McpPermission;
+
+    let key = test_signing_key(0x91);
+    let mut legacy_subagent_perms: Vec<String> = LEGACY_REMOVED_MANUAL_PERMISSIONS
+        .iter()
+        .map(|perm| perm.as_str().to_owned())
+        .collect();
+    legacy_subagent_perms.push(McpPermission::BoardTasksRead.as_str().to_owned());
+    legacy_subagent_perms.push(McpPermission::SubagentSubmitResult.as_str().to_owned());
+    let legacy_subagent = JwtClaims {
+        iss: String::from(JWT_ISSUER),
+        jti: String::from("jti-legacy-sub-411"),
+        sub: String::from("subagent:411"),
+        project_id: String::from("proj-1"),
+        role: String::from("manual_session"),
+        role_id: None,
+        link_id: None,
+        author_label: String::from("LegacySub"),
+        perms: legacy_subagent_perms,
+        tracks: vec![String::from("manual")],
+        target_statuses: vec![String::from("in_review")],
+        subtask_target_statuses: Some(vec![String::from("done")]),
+        task_id: None,
+        subagent_depth: 1,
+        iat: 1_700_000_000,
+    };
+    let legacy_sub_token = encode(
+        &Header::new(Algorithm::HS256),
+        &legacy_subagent,
+        &EncodingKey::from_secret(&key.0),
+    )?;
+    let verified_legacy_sub = verify_jwt(&key, &legacy_sub_token)?;
+    for perm in LEGACY_REMOVED_MANUAL_PERMISSIONS {
+        assert!(!verified_legacy_sub.has_permission(perm));
+    }
+    assert!(verified_legacy_sub.has_permission(McpPermission::BoardTasksRead));
+    assert!(verified_legacy_sub.has_permission(McpPermission::SubagentSubmitResult));
+
+    for forbidden_perm in [
+        McpPermission::BoardDraftsWrite,
+        McpPermission::BoardSnippetsWrite,
+        McpPermission::SchedulesManageOwn,
+    ] {
         let forged_subagent = JwtClaims {
             iss: String::from(JWT_ISSUER),
-            jti: format!("jti-forged-sub-{}", legacy_perm.as_str()),
-            sub: String::from("subagent:411"),
+            jti: format!("jti-forged-sub-{}", forbidden_perm.as_str()),
+            sub: String::from("subagent:412"),
             project_id: String::from("proj-1"),
             role: String::from("manual_session"),
             role_id: None,
             link_id: None,
             author_label: String::from("ForgedSub"),
             perms: vec![
-                legacy_perm.as_str().to_owned(),
+                forbidden_perm.as_str().to_owned(),
                 McpPermission::SubagentSubmitResult.as_str().to_owned(),
             ],
             tracks: vec![String::from("manual")],

@@ -93,6 +93,10 @@ pub(super) enum SpineNode {
         id: ChainStableId,
         items: Vec<QuietStep>,
     },
+    ErrorGroup {
+        id: ToolStableId,
+        tools: Vec<ToolExecution>,
+    },
     Milestone(ToolExecution),
     Approval {
         target: String,
@@ -131,12 +135,16 @@ impl SpineNode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolPlacement {
     Thinking,
+    Error,
     Milestone,
     Collapsible(CollapsibleToolKind),
 }
 
 fn classify_tool_for_spine(tool: &ToolExecution) -> ToolPlacement {
-    if tool.status == ToolRunStatus::Error || tool.draft_id.is_some() || tool.draft_path.is_some() {
+    if tool.status == ToolRunStatus::Error {
+        return ToolPlacement::Error;
+    }
+    if tool.draft_id.is_some() || tool.draft_path.is_some() {
         return ToolPlacement::Milestone;
     }
     if tool.kind == ManagerToolKind::Think {
@@ -239,10 +247,31 @@ fn flush_quiet_run(buf: &mut Vec<QuietStep>, out: &mut Vec<SpineNode>) {
     }
 }
 
+fn flush_error_run(buf: &mut Vec<ToolExecution>, out: &mut Vec<SpineNode>) {
+    match buf.len() {
+        0 => {}
+        1 => {
+            if let Some(tool) = buf.pop() {
+                out.push(SpineNode::Milestone(tool));
+            }
+        }
+        _ => {
+            if let Some(first) = buf.first() {
+                let id = first.stable_id();
+                out.push(SpineNode::ErrorGroup {
+                    id,
+                    tools: std::mem::take(buf),
+                });
+            }
+        }
+    }
+}
+
 #[must_use]
 pub(super) fn group_trace_entries(entries: Vec<RawTraceEntry>) -> Vec<SpineNode> {
     let mut nodes = Vec::new();
     let mut quiet = Vec::new();
+    let mut errors = Vec::new();
 
     for entry in entries {
         match entry {
@@ -252,21 +281,29 @@ pub(super) fn group_trace_entries(entries: Vec<RawTraceEntry>) -> Vec<SpineNode>
                 ended_at_ms,
             } => match classify_tool_for_spine(&tool) {
                 ToolPlacement::Collapsible(kind) => {
+                    flush_error_run(&mut errors, &mut nodes);
                     quiet.push(QuietStep::Tool(CollapsibleTool { kind, tool }));
                 }
                 ToolPlacement::Thinking => {
+                    flush_error_run(&mut errors, &mut nodes);
                     quiet.push(QuietStep::Thinking(thinking_step_from_tool(
                         tool,
                         started_at_ms,
                         ended_at_ms,
                     )));
                 }
+                ToolPlacement::Error => {
+                    flush_quiet_run(&mut quiet, &mut nodes);
+                    errors.push(tool);
+                }
                 ToolPlacement::Milestone => {
                     flush_quiet_run(&mut quiet, &mut nodes);
+                    flush_error_run(&mut errors, &mut nodes);
                     nodes.push(SpineNode::Milestone(tool));
                 }
             },
             RawTraceEntry::Thinking(step) => {
+                flush_error_run(&mut errors, &mut nodes);
                 quiet.push(QuietStep::Thinking(step));
             }
             RawTraceEntry::Approval {
@@ -275,6 +312,7 @@ pub(super) fn group_trace_entries(entries: Vec<RawTraceEntry>) -> Vec<SpineNode>
                 decision,
             } => {
                 flush_quiet_run(&mut quiet, &mut nodes);
+                flush_error_run(&mut errors, &mut nodes);
                 nodes.push(SpineNode::Approval {
                     target,
                     reason,
@@ -283,10 +321,12 @@ pub(super) fn group_trace_entries(entries: Vec<RawTraceEntry>) -> Vec<SpineNode>
             }
             RawTraceEntry::Stopped { block_id, detail } => {
                 flush_quiet_run(&mut quiet, &mut nodes);
+                flush_error_run(&mut errors, &mut nodes);
                 nodes.push(SpineNode::Stopped { block_id, detail });
             }
             RawTraceEntry::TurnError { block_id, message } => {
                 flush_quiet_run(&mut quiet, &mut nodes);
+                flush_error_run(&mut errors, &mut nodes);
                 nodes.push(SpineNode::TurnError { block_id, message });
             }
             RawTraceEntry::SkillInjection {
@@ -295,6 +335,7 @@ pub(super) fn group_trace_entries(entries: Vec<RawTraceEntry>) -> Vec<SpineNode>
                 items,
             } => {
                 flush_quiet_run(&mut quiet, &mut nodes);
+                flush_error_run(&mut errors, &mut nodes);
                 nodes.push(SpineNode::SkillInjection {
                     block_id,
                     phase,
@@ -305,6 +346,7 @@ pub(super) fn group_trace_entries(entries: Vec<RawTraceEntry>) -> Vec<SpineNode>
     }
 
     flush_quiet_run(&mut quiet, &mut nodes);
+    flush_error_run(&mut errors, &mut nodes);
     nodes
 }
 
@@ -1311,6 +1353,27 @@ mod tests {
 
         let boundary_nodes = [
             SpineNode::Milestone(done_tool(2, ManagerToolKind::BoardWrite, "Updated #252")),
+            SpineNode::ErrorGroup {
+                id: ToolStableId::Block(10),
+                tools: vec![
+                    sample_tool(
+                        10,
+                        ManagerToolKind::FileRead,
+                        "Read a.rs",
+                        "a.rs",
+                        ToolRunStatus::Error,
+                        Some("not found"),
+                    ),
+                    sample_tool(
+                        11,
+                        ManagerToolKind::FileRead,
+                        "Read b.rs",
+                        "b.rs",
+                        ToolRunStatus::Error,
+                        Some("not found"),
+                    ),
+                ],
+            },
             SpineNode::Approval {
                 target: String::from("git push"),
                 reason: String::from("Push"),
@@ -1328,6 +1391,66 @@ mod tests {
         for node in &boundary_nodes {
             assert!(!node.is_quiet());
         }
+    }
+
+    #[test]
+    fn consecutive_failed_tools_collapse_into_error_groups_while_single_errors_stay_milestones()
+    -> Result<(), &'static str> {
+        let err_tool = |block_id: i64, kind: ManagerToolKind, label: &str| {
+            raw_tool(sample_tool(
+                block_id,
+                kind,
+                label,
+                label,
+                ToolRunStatus::Error,
+                Some("failed"),
+            ))
+        };
+
+        let entries = vec![
+            raw_tool(done_tool(1, ManagerToolKind::FileRead, "a.rs")),
+            raw_tool(done_tool(2, ManagerToolKind::FileRead, "b.rs")),
+            err_tool(3, ManagerToolKind::BoardRead, "Git status (sub-a)"),
+            err_tool(4, ManagerToolKind::BoardRead, "Git status (sub-b)"),
+            err_tool(5, ManagerToolKind::BoardRead, "Git status (sub-c)"),
+            raw_tool(done_tool(6, ManagerToolKind::FileRead, "c.rs")),
+            err_tool(7, ManagerToolKind::Command, "cargo test"),
+            raw_tool(done_tool(8, ManagerToolKind::BoardWrite, "Updated #1")),
+            err_tool(9, ManagerToolKind::FileRead, "Read x.nix"),
+            err_tool(10, ManagerToolKind::Search, "Glob *.nix in crates"),
+            RawTraceEntry::Stopped {
+                block_id: 11,
+                detail: None,
+            },
+            err_tool(12, ManagerToolKind::Edit, "Edited foo.rs"),
+            err_tool(13, ManagerToolKind::Edit, "Edited bar.rs"),
+        ];
+
+        let nodes = group_trace_entries(entries);
+        assert!(matches!(
+            nodes.as_slice(),
+            [
+                SpineNode::ToolChain { tools: quiet1, .. },
+                SpineNode::ErrorGroup { id: err_id1, tools: errs1 },
+                SpineNode::Tool(quiet2),
+                SpineNode::Milestone(single_err),
+                SpineNode::Milestone(board_write),
+                SpineNode::ErrorGroup { id: err_id2, tools: errs2 },
+                SpineNode::Stopped { block_id: 11, .. },
+                SpineNode::ErrorGroup { id: err_id3, tools: errs3 },
+            ] if quiet1.len() == 2
+                && *err_id1 == ToolStableId::Call(String::from("call-3"))
+                && errs1.len() == 3
+                && quiet2.kind == CollapsibleToolKind::FileRead
+                && single_err.status == ToolRunStatus::Error
+                && single_err.block_id == 7
+                && board_write.kind == ManagerToolKind::BoardWrite
+                && *err_id2 == ToolStableId::Call(String::from("call-9"))
+                && errs2.len() == 2
+                && *err_id3 == ToolStableId::Call(String::from("call-12"))
+                && errs3.len() == 2
+        ));
+        Ok(())
     }
 
     #[test]

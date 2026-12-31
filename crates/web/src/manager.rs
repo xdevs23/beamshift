@@ -8,6 +8,7 @@ mod composer;
 mod composer_scroll;
 mod dictate;
 pub(crate) mod discovery_status;
+mod error_groups;
 mod exploration;
 mod live_tail;
 mod loading_state;

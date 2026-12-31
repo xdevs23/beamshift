@@ -259,6 +259,8 @@ fn manager_overlays_and_expanded_keys_round_trip() -> Result<(), InvalidHarnessI
         ExpandKey::Chain(ChainStableId::Tool(ToolStableId::Call(String::from(
             "call:1,2",
         )))),
+        ExpandKey::ErrorGroup(ToolStableId::Call(String::from("err-group-1"))),
+        ExpandKey::ErrorGroup(ToolStableId::Block(77)),
         ExpandKey::Chain(ChainStableId::Thinking(ThinkingStableId::TurnSlot {
             turn_anchor: 12,
             ordinal: 3,

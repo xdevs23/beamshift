@@ -26,6 +26,7 @@ use crate::icons::{
 use crate::manager::attachments::conversation_attachments_base_url;
 use crate::manager::boot_status::{format_run_detail, format_stage_label};
 use crate::manager::chain_summary::CollapsibleTool;
+use crate::manager::error_groups::ErrorGroupRow;
 use crate::manager::exploration::{
     ActivityChainRow, ExplorationFileScope, StandaloneToolRow, ToolChainRow,
 };
@@ -623,7 +624,8 @@ fn spine_node_has_active_indicator(node: &SpineNode) -> bool {
             QuietStep::Thinking(step) => step.streaming,
             QuietStep::Tool(tool) => tool.is_running(),
         }),
-        SpineNode::Approval { .. }
+        SpineNode::ErrorGroup { .. }
+        | SpineNode::Approval { .. }
         | SpineNode::Stopped { .. }
         | SpineNode::TurnError { .. }
         | SpineNode::SkillInjection { .. } => false,
@@ -2014,6 +2016,15 @@ fn SpineRun(
                                 expanded=expanded
                                 file_scope=file_scope
                                 inline_working=inline_working
+                            />
+                        }
+                        .into_any(),
+                        SpineNode::ErrorGroup { id, tools } => view! {
+                            <ErrorGroupRow
+                                id=id
+                                tools=tools
+                                has_next=has_next
+                                expanded=expanded
                             />
                         }
                         .into_any(),

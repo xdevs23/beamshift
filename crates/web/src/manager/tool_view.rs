@@ -46,6 +46,7 @@ pub enum ChainStableId {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ExpandKey {
     Chain(ChainStableId),
+    ErrorGroup(ToolStableId),
     ThinkingStep(ThinkingStableId),
     Tool(ToolStableId),
     SchemaBatch(ToolStableId),
@@ -149,12 +150,46 @@ impl ToolExecution {
         }
     }
 
-    pub fn display_summary(&self) -> String {
-        if self.status == ToolRunStatus::Error
-            && let Some(err_out) = self.output.as_deref()
-            && let Some(first) = first_non_empty_line(err_out)
+    pub fn error_target_context(&self) -> Option<String> {
+        let base_label = self.label.trim();
+        let raw_summary = first_non_empty_line(&self.summary)?;
+        let candidate = if !base_label.is_empty()
+            && let Some(rest) = raw_summary.strip_prefix(base_label)
+            && let Some(after_sep) = rest.trim_start().strip_prefix('\u{00b7}')
         {
-            return first.to_owned();
+            after_sep.trim()
+        } else {
+            raw_summary
+        };
+        if candidate.is_empty() {
+            return None;
+        }
+        if !base_label.is_empty()
+            && (base_label.contains(candidate) || base_label.eq_ignore_ascii_case(candidate))
+        {
+            return None;
+        }
+        Some(candidate.to_owned())
+    }
+
+    pub fn error_reason(&self) -> Option<String> {
+        self.output
+            .as_deref()
+            .and_then(first_non_empty_line)
+            .map(str::to_owned)
+    }
+
+    pub fn display_summary(&self) -> String {
+        if self.status == ToolRunStatus::Error {
+            let target = self.error_target_context();
+            let reason = self.error_reason();
+            return match (target, reason) {
+                (Some(t), Some(r)) if t != r => format!("{t} \u{00b7} {r}"),
+                (Some(t), Some(_)) => t,
+                (None, Some(r)) => r,
+                (Some(t), None) => format!("{t} \u{00b7} Interrupted"),
+                (None, None) => self.output_preview(),
+            };
         }
         if let Some(first) = first_non_empty_line(&self.summary) {
             return first.to_owned();
@@ -621,7 +656,7 @@ fn MilestoneToolBody(
                     aria-expanded=move || {
                         aria_expanded_str(raw_key.with_value(|key| is_expanded(expanded, key)))
                     }
-                    class="ml-auto h-7 px-2.5 rounded-[8px] text-[12px] font-medium inline-flex items-center gap-1.5 text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors"
+                    class="ml-auto h-7 [@media(pointer:coarse)]:min-h-11 px-2.5 rounded-[8px] text-[12px] font-medium inline-flex items-center gap-1.5 text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors"
                     on:click=move |_| raw_key.with_value(|key| toggle_expand(expanded, key))
                 >
                     <IconBraces class="!w-3.5 !h-3.5" />
@@ -630,6 +665,49 @@ fn MilestoneToolBody(
             </div>
             <Show when=move || raw_key.with_value(|key| is_expanded(expanded, key))>
                 <MilestoneRawJson data=data />
+            </Show>
+        </div>
+    }
+}
+
+#[component]
+pub(super) fn ErrorToolDetailBody(
+    tool: StoredValue<ToolExecution>,
+    raw_key: StoredValue<ExpandKey>,
+    expanded: RwSignal<HashSet<ExpandKey>>,
+    #[prop(default = "px-3 pb-2.5 pt-1 flex flex-col gap-2 min-w-0")] container_class: &'static str,
+) -> impl IntoView {
+    let body = StoredValue::new(tool.with_value(|exec| MilestoneBodyData::from_tool(exec.clone())));
+    let command_text = body.with_value(|data| data.command_text.clone());
+    let formatted_output = body.with_value(|data| data.formatted_output.clone());
+    view! {
+        <div class=container_class>
+            {command_text.map(|command| {
+                view! {
+                    <div class="min-w-0">
+                        <div class="text-[11.5px] font-medium text-text-muted mb-1">"Command"</div>
+                        <pre class="font-mono text-[12px] leading-[1.6] text-text-strong bg-well rounded-[8px] px-3 py-2 overflow-x-auto whitespace-pre-wrap break-all max-h-60">
+                            {command}
+                        </pre>
+                    </div>
+                }
+            })}
+            {render_milestone_output(true, false, false, formatted_output.as_deref())}
+            <div class="flex items-center gap-1.5 flex-wrap">
+                <button
+                    type="button"
+                    aria-expanded=move || {
+                        aria_expanded_str(raw_key.with_value(|key| is_expanded(expanded, key)))
+                    }
+                    class="ml-auto h-7 [@media(pointer:coarse)]:min-h-11 px-2.5 rounded-[8px] text-[12px] font-medium inline-flex items-center gap-1.5 text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors"
+                    on:click=move |_| raw_key.with_value(|key| toggle_expand(expanded, key))
+                >
+                    <IconBraces class="!w-3.5 !h-3.5" />
+                    <span>"Raw JSON"</span>
+                </button>
+            </div>
+            <Show when=move || raw_key.with_value(|key| is_expanded(expanded, key))>
+                <MilestoneRawJson data=body />
             </Show>
         </div>
     }
@@ -836,9 +914,9 @@ fn milestone_classes(status: ToolRunStatus) -> MilestoneClasses {
         "rounded-[11px] bg-surface/70 shadow-[inset_0_0_0_1px_var(--border-strong)] overflow-hidden min-w-0"
     };
     let head = if is_error {
-        "w-full min-h-[34px] px-[11px] py-1.5 flex items-center gap-2 min-w-0 bg-danger-bg hover:opacity-95 cursor-pointer transition-colors text-left"
+        "w-full min-h-[34px] [@media(pointer:coarse)]:min-h-11 px-[11px] py-1.5 flex items-center gap-2 min-w-0 bg-danger-bg hover:opacity-95 cursor-pointer transition-colors text-left"
     } else {
-        "w-full min-h-[34px] px-[11px] py-1.5 flex items-center gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
+        "w-full min-h-[34px] [@media(pointer:coarse)]:min-h-11 px-[11px] py-1.5 flex items-center gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors text-left"
     };
     MilestoneClasses { node, card, head }
 }
@@ -856,6 +934,11 @@ fn milestone_shimmer_parts(
     };
     let label_tooltip = label.clone();
     let summary_tooltip = summary.clone();
+    let summary_text = if is_error && !summary.is_empty() {
+        format!("\u{00b7} {summary}")
+    } else {
+        summary
+    };
     let segments = vec![
         ShimmerSegment::new(
             label,
@@ -868,7 +951,7 @@ fn milestone_shimmer_parts(
         )
         .with_title(label_tooltip),
         ShimmerSegment::new(
-            summary,
+            summary_text,
             "text-[13px]",
             if is_error {
                 "text-danger-text/90"
@@ -1490,5 +1573,99 @@ pub(super) mod tests {
         assert_eq!(tool.display_label(), "Submitted result");
         tool.status = ToolRunStatus::Error;
         assert_eq!(tool.display_label(), "Submitted result failed");
+    }
+
+    #[test]
+    fn error_display_preserves_target_and_reason_without_duplication() {
+        let read_err = sample_tool(
+            1,
+            ManagerToolKind::FileRead,
+            "Read public/flake.nix",
+            "public/flake.nix",
+            ToolRunStatus::Error,
+            Some("file does not exist\nstack trace"),
+        );
+        assert_eq!(read_err.display_label(), "Read public/flake.nix failed");
+        assert_eq!(read_err.display_summary(), "file does not exist");
+
+        let git_err = sample_tool(
+            2,
+            ManagerToolKind::BoardRead,
+            "Git status (sub-repo)",
+            "Git status (sub-repo)",
+            ToolRunStatus::Error,
+            Some("Workspace directory is not a Git repository."),
+        );
+        assert_eq!(git_err.display_label(), "Git status (sub-repo) failed");
+        assert_eq!(
+            git_err.display_summary(),
+            "Workspace directory is not a Git repository."
+        );
+
+        let legacy_read_err = sample_tool(
+            3,
+            ManagerToolKind::FileRead,
+            "flake.nix",
+            "public/flake.nix",
+            ToolRunStatus::Error,
+            Some("file does not exist"),
+        );
+        assert_eq!(legacy_read_err.display_label(), "flake.nix failed");
+        assert_eq!(
+            legacy_read_err.display_summary(),
+            "public/flake.nix · file does not exist"
+        );
+
+        let legacy_git_err = sample_tool(
+            4,
+            ManagerToolKind::BoardRead,
+            "Git status",
+            "Git status · sub-repo",
+            ToolRunStatus::Error,
+            Some("Workspace directory is not a Git repository."),
+        );
+        assert_eq!(legacy_git_err.display_label(), "Git status failed");
+        assert_eq!(
+            legacy_git_err.display_summary(),
+            "sub-repo · Workspace directory is not a Git repository."
+        );
+
+        let edit_err = sample_tool(
+            5,
+            ManagerToolKind::Edit,
+            "Edited spine.rs",
+            "crates/web/src/manager/spine.rs",
+            ToolRunStatus::Error,
+            Some("Target text not found"),
+        );
+        assert_eq!(edit_err.display_label(), "Edited spine.rs failed");
+        assert_eq!(
+            edit_err.display_summary(),
+            "crates/web/src/manager/spine.rs · Target text not found"
+        );
+
+        let glob_err = sample_tool(
+            6,
+            ManagerToolKind::Search,
+            "Glob *.nix in crates",
+            "*.nix in crates",
+            ToolRunStatus::Error,
+            Some("Directory does not exist"),
+        );
+        assert_eq!(glob_err.display_label(), "Glob *.nix in crates failed");
+        assert_eq!(glob_err.display_summary(), "Directory does not exist");
+
+        let interrupted_err = sample_tool(
+            7,
+            ManagerToolKind::BoardWrite,
+            "Created task",
+            "Fix login flow",
+            ToolRunStatus::Error,
+            None,
+        );
+        assert_eq!(
+            interrupted_err.display_summary(),
+            "Fix login flow · Interrupted"
+        );
     }
 }

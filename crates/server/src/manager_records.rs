@@ -1249,8 +1249,8 @@ mod tests {
         };
         assert_eq!(git_name, "git_status");
         assert_eq!(git_pres.kind, ManagerToolKind::BoardRead);
-        assert_eq!(git_pres.label, "Git status");
-        assert_eq!(git_pres.summary, "Git status · crates/server");
+        assert_eq!(git_pres.label, "Git status (crates/server)");
+        assert_eq!(git_pres.summary, "Git status (crates/server)");
         Ok(())
     }
 }

@@ -66,6 +66,8 @@ struct ToolCallInputFields {
         default,
         alias = "DirectoryPath",
         alias = "SearchDirectory",
+        alias = "SearchPath",
+        alias = "search_path",
         alias = "Dir",
         deserialize_with = "deserialize_lossy_opt"
     )]
@@ -94,6 +96,15 @@ struct ToolCallInputFields {
     name: Option<String>,
     #[serde(default, alias = "Summary", deserialize_with = "deserialize_lossy_opt")]
     summary: Option<String>,
+    #[serde(
+        default,
+        rename = "toolSummary",
+        alias = "tool_summary",
+        deserialize_with = "deserialize_lossy_opt"
+    )]
+    tool_summary: Option<String>,
+    #[serde(default, alias = "Action", deserialize_with = "deserialize_lossy_opt")]
+    action: Option<String>,
     #[serde(
         default,
         rename = "CommandLine",
@@ -382,6 +393,10 @@ struct PresentationContext<'a> {
     status_label: Option<&'a str>,
     task_type_label: Option<&'static str>,
     description: Option<&'a str>,
+    tool_summary: Option<&'a str>,
+    action: Option<&'a str>,
+    mcp_server: Option<&'a str>,
+    mcp_tool: Option<&'a str>,
     mcp_schema_prefixes: &'a [&'a str],
 }
 
@@ -483,17 +498,19 @@ fn resolve_tool_call(raw_name: &str, input: &str) -> (String, ToolCallInputField
     let is_mcp_wrapper = trimmed == "call_mcp_tool" || mcp_title_tool.is_some();
 
     if is_mcp_wrapper {
-        if let Some(server) = outer_fields
+        let server_name = outer_fields
             .server_name
             .as_deref()
+            .and_then(non_empty_trimmed);
+        let inner_name = outer_fields
+            .tool_name
+            .as_deref()
             .and_then(non_empty_trimmed)
+            .or(mcp_title_tool);
+        if let Some(server) = server_name
             && is_beamshift_mcp_server_name(server)
-            && let Some(inner_name) = outer_fields
-                .tool_name
-                .as_deref()
-                .and_then(non_empty_trimmed)
-                .or(mcp_title_tool)
-            && let Some(board_tool) = parse_board_tool(inner_name)
+            && let Some(tool_name) = inner_name
+            && let Some(board_tool) = parse_board_tool(tool_name)
         {
             let fields = outer_fields
                 .arguments
@@ -502,7 +519,21 @@ fn resolve_tool_call(raw_name: &str, input: &str) -> (String, ToolCallInputField
                 .unwrap_or(outer_fields);
             return (board_tool.as_str().to_owned(), fields);
         }
-        return (trimmed.to_owned(), outer_fields);
+        let mut fields = outer_fields
+            .arguments
+            .as_ref()
+            .and_then(|val| serde_json::from_value::<ToolCallInputFields>(val.clone()).ok())
+            .unwrap_or_default();
+        if fields.server_name.is_none() {
+            fields.server_name = outer_fields.server_name;
+        }
+        if fields.tool_name.is_none() {
+            fields.tool_name = inner_name.map(str::to_owned).or(outer_fields.tool_name);
+        }
+        if fields.tool_summary.is_none() {
+            fields.tool_summary = outer_fields.tool_summary;
+        }
+        return (trimmed.to_owned(), fields);
     }
 
     if outer_fields
@@ -789,6 +820,44 @@ fn extract_draft_presentation(
     DraftPresentation { id, kind, path }
 }
 
+fn extract_presentation_task_id(
+    board_tool: Option<BoardTool>,
+    fields: &ToolCallInputFields,
+    enrichment: Option<&ToolResultEnrichment>,
+) -> Option<i64> {
+    fields
+        .task_id
+        .or(if board_tool == Some(BoardTool::CreateTaskRelation) {
+            enrichment
+                .and_then(|item| item.task_id)
+                .or(fields.from_task_id)
+        } else if board_tool.is_some_and(is_primary_task_tool) {
+            fields.id
+        } else {
+            None
+        })
+        .or(enrichment.and_then(|item| item.task_id))
+}
+
+fn extract_presentation_description(
+    board_tool: Option<BoardTool>,
+    fields: &ToolCallInputFields,
+) -> Option<String> {
+    first_non_empty([
+        fields.description.as_deref(),
+        fields.body.as_deref(),
+        (board_tool == Some(BoardTool::AddSnippet))
+            .then_some(fields.content.as_deref())
+            .flatten(),
+        fields.question.as_deref(),
+        fields.thought.as_deref(),
+        fields.summary.as_deref(),
+        fields.prompt.as_deref(),
+        fields.message.as_deref(),
+    ])
+    .map(str::to_owned)
+}
+
 pub(super) fn build_tool_presentation(
     raw_name: &str,
     input: &str,
@@ -806,85 +875,53 @@ pub(super) fn build_tool_presentation(
         cleaned_path.as_deref(),
         mcp_schema_prefixes,
     );
-
-    let task_id = fields
-        .task_id
-        .or(if board_tool == Some(BoardTool::CreateTaskRelation) {
-            enrichment
-                .and_then(|item| item.task_id)
-                .or(fields.from_task_id)
-        } else if board_tool.is_some_and(is_primary_task_tool) {
-            fields.id
-        } else {
-            None
-        })
-        .or(enrichment.and_then(|item| item.task_id));
-
+    let task_id = extract_presentation_task_id(board_tool, &fields, enrichment);
     let draft = extract_draft_presentation(board_tool, &fields, enrichment);
-
     let status_label = fields
         .status
         .as_deref()
         .and_then(non_empty_trimmed)
         .map(format_status_label);
     let task_type_label = format_task_type_label(fields.task_type.as_deref());
-
-    let description = first_non_empty([
-        fields.description.as_deref(),
-        fields.body.as_deref(),
-        (board_tool == Some(BoardTool::AddSnippet))
-            .then_some(fields.content.as_deref())
-            .flatten(),
-        fields.question.as_deref(),
-        fields.thought.as_deref(),
-        fields.summary.as_deref(),
-        fields.prompt.as_deref(),
-        fields.message.as_deref(),
-    ])
-    .map(str::to_owned);
-
+    let description = extract_presentation_description(board_tool, &fields);
     let query = first_non_empty([
         fields.query.as_deref(),
         fields.pattern.as_deref(),
         fields.glob.as_deref(),
         extract_legacy_web_search_query(raw_name),
     ]);
-    let url = fields.url.as_deref().and_then(non_empty_trimmed);
     let title = first_non_empty([
         fields.title.as_deref(),
         fields.label.as_deref(),
         fields.name.as_deref(),
         enrichment.and_then(|item| item.title.as_deref()),
     ]);
-    let command = extract_command(raw_name, &fields);
-
-    let git_ref = first_non_empty([fields.rev.as_deref(), fields.base_ref.as_deref()]);
-    let git_staged = fields.staged.unwrap_or(false);
-    let task_key = enrichment.and_then(|item| item.task_key.as_deref());
-    let relation = extract_relation_fields(&fields, enrichment);
-
     let ctx = PresentationContext {
         kind,
         canonical: &canonical,
         board_tool,
         input,
         task_id,
-        task_key,
+        task_key: enrichment.and_then(|item| item.task_key.as_deref()),
         snippet_id: fields.snippet_id,
         schedule_id: fields.schedule_id,
         subagent_id: fields.subagent_id,
         subagent_role: fields.role.as_deref().and_then(non_empty_trimmed),
-        relation,
+        relation: extract_relation_fields(&fields, enrichment),
         path: cleaned_path.as_deref(),
-        git_ref,
-        git_staged,
+        git_ref: first_non_empty([fields.rev.as_deref(), fields.base_ref.as_deref()]),
+        git_staged: fields.staged.unwrap_or(false),
         query,
-        url,
+        url: fields.url.as_deref().and_then(non_empty_trimmed),
         title,
-        command,
+        command: extract_command(raw_name, &fields),
         status_label: status_label.as_deref(),
         task_type_label,
         description: description.as_deref(),
+        tool_summary: fields.tool_summary.as_deref().and_then(non_empty_trimmed),
+        action: fields.action.as_deref().and_then(non_empty_trimmed),
+        mcp_server: fields.server_name.as_deref().and_then(non_empty_trimmed),
+        mcp_tool: fields.tool_name.as_deref().and_then(non_empty_trimmed),
         mcp_schema_prefixes,
     };
     let label = build_tool_label(&ctx);
@@ -1032,42 +1069,114 @@ fn first_line_owned(raw: &str) -> String {
     first_non_empty_line(raw).unwrap_or_default().to_owned()
 }
 
+fn search_verb(canonical: &str) -> &'static str {
+    match canonical {
+        "glob" | "fs_glob" => "Glob",
+        "grep" | "grep_search" | "fs_grep" => "Grep",
+        "ls" | "list_dir" | "list_files" | "fs_list_dir" => "List",
+        "find" | "find_files" | "find_by_name" => "Find",
+        _ => "Search",
+    }
+}
+
+fn build_search_label(canonical: &str, query: Option<&str>, path: Option<&str>) -> String {
+    let verb = search_verb(canonical);
+    match (query, path) {
+        (Some(q), Some(dir)) if dir != "." => format!("{verb} {} in {dir}", first_line_owned(q)),
+        (Some(q), _) => format!("{verb} {}", first_line_owned(q)),
+        (None, Some(dir)) => format!("{verb} {dir}"),
+        (None, None) => {
+            if verb == "List" {
+                String::from("List files")
+            } else {
+                verb.to_owned()
+            }
+        }
+    }
+}
+
+fn format_git_tool_label(
+    base: &str,
+    ref_ctx: Option<&str>,
+    path: Option<&str>,
+    join_colon: bool,
+) -> String {
+    match (ref_ctx, path) {
+        (Some(rev), Some(p)) if join_colon => format!("{base} ({rev}:{p})"),
+        (Some(rev), Some(p)) => format!("{base} ({rev}, {p})"),
+        (Some(rev), None) => format!("{base} ({rev})"),
+        (None, Some(p)) => format!("{base} ({p})"),
+        (None, None) => base.to_owned(),
+    }
+}
+
+fn build_git_tool_display(ctx: &PresentationContext<'_>) -> Option<String> {
+    match ctx.board_tool {
+        Some(BoardTool::GitStatus) => {
+            Some(format_git_tool_label("Git status", None, ctx.path, false))
+        }
+        Some(BoardTool::GitDiff) => {
+            let ref_ctx = if ctx.git_staged {
+                Some("staged")
+            } else {
+                ctx.git_ref
+            };
+            Some(format_git_tool_label("Git diff", ref_ctx, ctx.path, false))
+        }
+        Some(BoardTool::GitLog) => Some(format_git_tool_label(
+            "Git log",
+            ctx.git_ref,
+            ctx.path,
+            false,
+        )),
+        Some(BoardTool::GitShow) => Some(format_git_tool_label(
+            "Git show",
+            ctx.git_ref,
+            ctx.path,
+            true,
+        )),
+        _ => None,
+    }
+}
+
+fn build_fallback_tool_label(ctx: &PresentationContext<'_>) -> String {
+    if let Some(tool_name) = ctx.mcp_tool {
+        let humanized = humanize_tool_name(tool_name);
+        return match ctx.mcp_server {
+            Some(server) => format!("{server} · {humanized}"),
+            None => humanized,
+        };
+    }
+    if let Some(rest) = ctx.canonical.strip_prefix("mcp__")
+        && let Some((server, tool)) = rest.split_once("__")
+        && let (Some(s), Some(t)) = (non_empty_trimmed(server), non_empty_trimmed(tool))
+    {
+        return format!("{s} · {}", humanize_tool_name(t));
+    }
+    humanize_tool_name(ctx.canonical)
+}
+
+fn is_json_container(raw: &str) -> bool {
+    (raw.starts_with('{') || raw.starts_with('[')) && serde_json::from_str::<Value>(raw).is_ok()
+}
+
 fn build_tool_label(ctx: &PresentationContext<'_>) -> String {
     match ctx.kind {
-        ManagerToolKind::FileRead => ctx.path.map_or_else(
-            || String::from("Read file"),
-            |p| path_basename(p).to_owned(),
-        ),
+        ManagerToolKind::FileRead => ctx
+            .path
+            .map_or_else(|| String::from("Read file"), |p| format!("Read {p}")),
         ManagerToolKind::Schema => ctx.path.map_or_else(
             || String::from("Schema"),
             |p| schema_name_from_path(p).to_owned(),
         ),
-        ManagerToolKind::Search => match ctx.board_tool {
-            Some(BoardTool::FsListDir) => ctx
-                .path
-                .map_or_else(|| String::from("List ."), |p| format!("List {p}")),
-            Some(BoardTool::FsGlob) => ctx.query.map_or_else(
-                || String::from("Glob"),
-                |q| format!("Glob {}", first_line_owned(q)),
-            ),
-            Some(BoardTool::FsGrep) => ctx.query.map_or_else(
-                || String::from("Grep"),
-                |q| format!("Grep {}", first_line_owned(q)),
-            ),
-            _ => {
-                if let Some(query) = ctx.query {
-                    first_line_owned(query)
-                } else if let Some(path) = ctx.path {
-                    path_basename(path).to_owned()
-                } else {
-                    String::from("Search")
-                }
-            }
-        },
+        ManagerToolKind::Search => build_search_label(ctx.canonical, ctx.query, ctx.path),
         ManagerToolKind::Command => ctx
             .command
             .map_or_else(|| String::from("Command"), first_line_owned),
         ManagerToolKind::BoardRead => {
+            if let Some(git_display) = build_git_tool_display(ctx) {
+                return git_display;
+            }
             match (ctx.board_tool, display_task_key(ctx.task_key, ctx.task_id)) {
                 (Some(BoardTool::GetTask), Some(key)) => format!("Task {key}"),
                 (Some(BoardTool::GetTask), None) => String::from("Board task"),
@@ -1096,10 +1205,6 @@ fn build_tool_label(ctx: &PresentationContext<'_>) -> String {
                     Some(title) => format!("Skill {title}"),
                     None => String::from("Load skill"),
                 },
-                (Some(BoardTool::GitStatus), _) => String::from("Git status"),
-                (Some(BoardTool::GitDiff), _) => String::from("Git diff"),
-                (Some(BoardTool::GitLog), _) => String::from("Git log"),
-                (Some(BoardTool::GitShow), _) => String::from("Git show"),
                 _ => String::from("Board overview"),
             }
         }
@@ -1118,7 +1223,7 @@ fn build_tool_label(ctx: &PresentationContext<'_>) -> String {
             |p| format!("Edited {}", path_basename(p)),
         ),
         ManagerToolKind::Think => String::from("Thought"),
-        ManagerToolKind::Other | ManagerToolKind::Unknown => humanize_tool_name(ctx.canonical),
+        ManagerToolKind::Other | ManagerToolKind::Unknown => build_fallback_tool_label(ctx),
     }
 }
 
@@ -1246,18 +1351,14 @@ fn build_tool_summary(ctx: &PresentationContext<'_>) -> String {
         ManagerToolKind::Schema => ctx.path.map_or_else(String::new, |p| {
             schema_display_path(p, ctx.mcp_schema_prefixes).to_owned()
         }),
-        ManagerToolKind::Search => {
-            if ctx.board_tool == Some(BoardTool::FsListDir) {
-                ctx.path.map_or_else(|| String::from("."), str::to_owned)
-            } else {
-                match (ctx.query, ctx.path) {
-                    (Some(query), Some(path)) => format!("{} in {path}", first_line_owned(query)),
-                    (Some(query), None) => first_line_owned(query),
-                    (None, Some(path)) => path.to_owned(),
-                    (None, None) => String::new(),
-                }
+        ManagerToolKind::Search => match (ctx.query, ctx.path) {
+            (Some(query), Some(path)) if path != "." => {
+                format!("{} in {path}", first_line_owned(query))
             }
-        }
+            (Some(query), _) => first_line_owned(query),
+            (None, Some(path)) => path.to_owned(),
+            (None, None) => String::new(),
+        },
         ManagerToolKind::Command => ctx.command.map(first_line_owned).unwrap_or_default(),
         ManagerToolKind::BoardRead => build_board_read_summary(ctx),
         ManagerToolKind::Web => ctx
@@ -1272,7 +1373,9 @@ fn build_tool_summary(ctx: &PresentationContext<'_>) -> String {
             .map(first_line_owned)
             .unwrap_or_default(),
         ManagerToolKind::Other | ManagerToolKind::Unknown => {
-            if let Some(title) = ctx.title {
+            if let Some(summary) = ctx.tool_summary {
+                first_line_owned(summary)
+            } else if let Some(title) = ctx.title {
                 first_line_owned(title)
             } else if let Some(path) = ctx.path {
                 path.to_owned()
@@ -1280,9 +1383,13 @@ fn build_tool_summary(ctx: &PresentationContext<'_>) -> String {
                 first_line_owned(query)
             } else if let Some(command) = ctx.command {
                 first_line_owned(command)
+            } else if let Some(desc) = ctx.description {
+                first_line_owned(desc)
+            } else if let Some(action) = ctx.action {
+                first_line_owned(action)
             } else {
                 let compact = ctx.input.trim();
-                if compact.is_empty() || compact == "{}" {
+                if compact.is_empty() || is_json_container(compact) {
                     String::new()
                 } else {
                     first_line_owned(compact)
@@ -1293,6 +1400,9 @@ fn build_tool_summary(ctx: &PresentationContext<'_>) -> String {
 }
 
 fn build_board_read_summary(ctx: &PresentationContext<'_>) -> String {
+    if let Some(git_display) = build_git_tool_display(ctx) {
+        return git_display;
+    }
     match (ctx.board_tool, display_task_key(ctx.task_key, ctx.task_id)) {
         (Some(BoardTool::GetTask), Some(key)) => format!("Task {key}"),
         (Some(BoardTool::GetTask), None) => String::from("Board task"),
@@ -1328,17 +1438,6 @@ fn build_board_read_summary(ctx: &PresentationContext<'_>) -> String {
             Some(title) => format!("Skill {title}"),
             None => String::from("Skill"),
         },
-        (Some(BoardTool::GitStatus), _) => format_git_tool_summary("Git status", None, ctx.path),
-        (Some(BoardTool::GitDiff), _) => {
-            let ref_ctx = if ctx.git_staged {
-                Some("staged")
-            } else {
-                ctx.git_ref
-            };
-            format_git_tool_summary("Git diff", ref_ctx, ctx.path)
-        }
-        (Some(BoardTool::GitLog), _) => format_git_tool_summary("Git log", ctx.git_ref, ctx.path),
-        (Some(BoardTool::GitShow), _) => format_git_tool_summary("Git show", ctx.git_ref, ctx.path),
         _ => match (ctx.status_label, ctx.task_type_label) {
             (Some(status), Some(task_type)) => {
                 format!("Board overview · {status} · {task_type}")
@@ -1403,20 +1502,10 @@ fn build_milestone_summary(ctx: &PresentationContext<'_>) -> String {
     {
         return format!("Subagent #{id}");
     }
+    if let Some(summary) = ctx.tool_summary {
+        return first_line_owned(summary);
+    }
     String::new()
-}
-
-fn format_git_tool_summary(base: &str, ref_ctx: Option<&str>, path: Option<&str>) -> String {
-    let mut out = String::from(base);
-    if let Some(rev) = ref_ctx {
-        out.push_str(" · ");
-        out.push_str(rev);
-    }
-    if let Some(path) = path {
-        out.push_str(" · ");
-        out.push_str(path);
-    }
-    out
 }
 
 fn path_basename(path: &str) -> &str {
@@ -1480,17 +1569,26 @@ fn clean_quotes(quotes: Vec<String>) -> Vec<String> {
 fn humanize_tool_name(name: &str) -> String {
     let mut output = String::with_capacity(name.len());
     let mut uppercase_next = true;
+    let mut pending_space = false;
     for ch in name.chars() {
-        if ch == '_' || ch == '-' {
-            output.push(' ');
-            uppercase_next = false;
-        } else if uppercase_next {
-            for upper in ch.to_uppercase() {
-                output.push(upper);
+        if ch == '_' || ch == '-' || ch.is_whitespace() {
+            if !output.is_empty() {
+                pending_space = true;
             }
             uppercase_next = false;
         } else {
-            output.push(ch);
+            if pending_space {
+                output.push(' ');
+                pending_space = false;
+            }
+            if uppercase_next {
+                for upper in ch.to_uppercase() {
+                    output.push(upper);
+                }
+                uppercase_next = false;
+            } else {
+                output.push(ch);
+            }
         }
     }
     output
@@ -1643,7 +1741,7 @@ mod tests {
         );
         assert_eq!(read.kind, ManagerToolKind::FileRead);
         assert_eq!(read.kind.category(), ManagerToolCategory::Explore);
-        assert_eq!(read.label, "project-handoff.md");
+        assert_eq!(read.label, "Read .cache/project-handoff.md");
         assert_eq!(read.summary, ".cache/project-handoff.md");
     }
 
@@ -1656,7 +1754,7 @@ mod tests {
             &[],
         );
         assert_eq!(claude_read.kind, ManagerToolKind::FileRead);
-        assert_eq!(claude_read.label, "spine.rs");
+        assert_eq!(claude_read.label, "Read crates/web/src/manager/spine.rs");
         assert_eq!(claude_read.summary, "crates/web/src/manager/spine.rs");
 
         let notebook = build_tool_presentation(
@@ -1686,7 +1784,7 @@ mod tests {
             &[],
         );
         assert_eq!(pi_grep.kind, ManagerToolKind::Search);
-        assert_eq!(pi_grep.label, "ManagerToolKind");
+        assert_eq!(pi_grep.label, "Grep ManagerToolKind in crates");
         assert_eq!(pi_grep.summary, "ManagerToolKind in crates");
 
         let board_overview =
@@ -2396,8 +2494,8 @@ mod tests {
             &[],
         );
         assert_eq!(status.kind, ManagerToolKind::BoardRead);
-        assert_eq!(status.label, "Git status");
-        assert_eq!(status.summary, "Git status · crates/server");
+        assert_eq!(status.label, "Git status (crates/server)");
+        assert_eq!(status.summary, "Git status (crates/server)");
 
         let diff_staged = build_tool_presentation(
             "call_mcp_tool",
@@ -2410,10 +2508,13 @@ mod tests {
             None,
             &[],
         );
-        assert_eq!(diff_staged.label, "Git diff");
+        assert_eq!(
+            diff_staged.label,
+            "Git diff (staged, crates/server/src/lib.rs)"
+        );
         assert_eq!(
             diff_staged.summary,
-            "Git diff · staged · crates/server/src/lib.rs"
+            "Git diff (staged, crates/server/src/lib.rs)"
         );
 
         let diff_ref = build_tool_presentation(
@@ -2422,8 +2523,8 @@ mod tests {
             None,
             &[],
         );
-        assert_eq!(diff_ref.label, "Git diff");
-        assert_eq!(diff_ref.summary, "Git diff · HEAD~1..HEAD");
+        assert_eq!(diff_ref.label, "Git diff (HEAD~1..HEAD)");
+        assert_eq!(diff_ref.summary, "Git diff (HEAD~1..HEAD)");
 
         let log = build_tool_presentation(
             "mcp__beamshift__git_log",
@@ -2431,8 +2532,8 @@ mod tests {
             None,
             &[],
         );
-        assert_eq!(log.label, "Git log");
-        assert_eq!(log.summary, "Git log · main · src");
+        assert_eq!(log.label, "Git log (main, src)");
+        assert_eq!(log.summary, "Git log (main, src)");
 
         let show = build_tool_presentation(
             "git_show",
@@ -2440,8 +2541,8 @@ mod tests {
             None,
             &[],
         );
-        assert_eq!(show.label, "Git show");
-        assert_eq!(show.summary, "Git show · HEAD · src/lib.rs");
+        assert_eq!(show.label, "Git show (HEAD:src/lib.rs)");
+        assert_eq!(show.summary, "Git show (HEAD:src/lib.rs)");
 
         for tool in ["git_status", "git_diff", "git_log", "git_show"] {
             let empty = build_tool_presentation(tool, "{}", None, &[]);
@@ -2514,8 +2615,8 @@ mod tests {
         );
         assert_eq!(git_status.kind, ManagerToolKind::BoardRead);
         assert_eq!(git_status.kind.category(), ManagerToolCategory::Explore);
-        assert_eq!(git_status.label, "Git status");
-        assert_eq!(git_status.summary, "Git status · crates/server");
+        assert_eq!(git_status.label, "Git status (crates/server)");
+        assert_eq!(git_status.summary, "Git status (crates/server)");
 
         let scoped_git_status = build_tool_presentation(
             "Run mcp_beamshift_scoped_0123456789abcdef_git_status",
@@ -2545,8 +2646,8 @@ mod tests {
             &[],
         );
         assert_eq!(scoped_fs_list.kind, ManagerToolKind::Search);
-        assert_eq!(scoped_fs_list.label, "List .");
-        assert_eq!(scoped_fs_list.summary, ".");
+        assert_eq!(scoped_fs_list.label, "List files");
+        assert_eq!(scoped_fs_list.summary, "");
 
         let fs_glob = build_tool_presentation(
             "mcp_beamshift_scoped_0123456789abcdef_fs_glob",
@@ -2556,7 +2657,7 @@ mod tests {
         );
         assert_eq!(fs_glob.kind, ManagerToolKind::Search);
         assert_eq!(fs_glob.kind.category(), ManagerToolCategory::Explore);
-        assert_eq!(fs_glob.label, "Glob **/*.rs");
+        assert_eq!(fs_glob.label, "Glob **/*.rs in crates/server");
         assert_eq!(fs_glob.summary, "**/*.rs in crates/server");
 
         let fs_grep = build_tool_presentation(
@@ -2567,7 +2668,10 @@ mod tests {
         );
         assert_eq!(fs_grep.kind, ManagerToolKind::Search);
         assert_eq!(fs_grep.kind.category(), ManagerToolCategory::Explore);
-        assert_eq!(fs_grep.label, "Grep AgyPermissionPolicy");
+        assert_eq!(
+            fs_grep.label,
+            "Grep AgyPermissionPolicy in crates/harness-agy"
+        );
         assert_eq!(fs_grep.summary, "AgyPermissionPolicy in crates/harness-agy");
 
         assert_eq!(
@@ -2620,5 +2724,103 @@ mod tests {
         assert_eq!(claim_pres.label, "Claimed #125.1");
         assert_eq!(claim_pres.summary, "Claimed subtask");
         assert_eq!(claim_pres.task_id, Some(127));
+    }
+
+    #[test]
+    fn formats_search_file_read_and_fallback_tools_without_raw_json_noise() {
+        let glob_scoped = build_tool_presentation(
+            "glob",
+            &json!({ "pattern": "*.nix", "path": "/project/crates/" }).to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(glob_scoped.kind, ManagerToolKind::Search);
+        assert_eq!(glob_scoped.label, "Glob *.nix in crates");
+        assert_eq!(glob_scoped.summary, "*.nix in crates");
+
+        let glob_root = build_tool_presentation(
+            "glob",
+            &json!({ "pattern": "*.nix", "path": "/project" }).to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(glob_root.label, "Glob *.nix");
+        assert_eq!(glob_root.summary, "*.nix");
+
+        let grep_search = build_tool_presentation(
+            "grep_search",
+            &json!({ "Query": "ErrorGroup", "SearchPath": "/project/crates/web" }).to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(grep_search.kind, ManagerToolKind::Search);
+        assert_eq!(grep_search.label, "Grep ErrorGroup in crates/web");
+        assert_eq!(grep_search.summary, "ErrorGroup in crates/web");
+
+        let list_dir = build_tool_presentation(
+            "list_dir",
+            &json!({ "DirectoryPath": "/project/src" }).to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(list_dir.kind, ManagerToolKind::Search);
+        assert_eq!(list_dir.label, "List src");
+        assert_eq!(list_dir.summary, "src");
+
+        let list_empty = build_tool_presentation("list_dir", "{}", None, &[]);
+        assert_eq!(list_empty.label, "List files");
+        assert_eq!(list_empty.summary, "");
+
+        let read_nested = build_tool_presentation(
+            "read_file",
+            &json!({ "Path": "/project/public/flake.nix" }).to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(read_nested.label, "Read public/flake.nix");
+        assert_eq!(read_nested.summary, "public/flake.nix");
+
+        let with_tool_summary = build_tool_presentation(
+            "custom_mcp_probe",
+            &json!({ "toolSummary": "Inspect workspace state", "depth": 2 }).to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(with_tool_summary.kind, ManagerToolKind::Other);
+        assert_eq!(with_tool_summary.label, "Custom mcp probe");
+        assert_eq!(with_tool_summary.summary, "Inspect workspace state");
+
+        let raw_json_only = build_tool_presentation(
+            "custom_mcp_probe",
+            &json!({ "foo": 1, "bar": true }).to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(raw_json_only.summary, "");
+
+        let foreign_wrapped = build_tool_presentation(
+            "call_mcp_tool",
+            &json!({
+                "ServerName": "github",
+                "ToolName": "list_issues",
+                "Arguments": { "toolSummary": "List open issues", "state": "open" }
+            })
+            .to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(foreign_wrapped.kind, ManagerToolKind::Other);
+        assert_eq!(foreign_wrapped.label, "github · List issues");
+        assert_eq!(foreign_wrapped.summary, "List open issues");
+
+        let foreign_prefixed = build_tool_presentation(
+            "mcp__github__list_issues",
+            &json!({ "state": "open" }).to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(foreign_prefixed.kind, ManagerToolKind::Other);
+        assert_eq!(foreign_prefixed.label, "github · List issues");
+        assert_eq!(foreign_prefixed.summary, "");
     }
 }

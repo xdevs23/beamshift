@@ -750,6 +750,7 @@ fn parse_chain_stable_id(raw: &str) -> Option<ChainStableId> {
 fn encode_expand_key(key: &ExpandKey) -> String {
     match key {
         ExpandKey::Chain(chain) => format!("C:{}", encode_chain_stable_id(chain)),
+        ExpandKey::ErrorGroup(tool) => format!("E:{}", encode_tool_stable_id(tool)),
         ExpandKey::ThinkingStep(thinking) => format!("H:{}", encode_thinking_stable_id(thinking)),
         ExpandKey::Tool(tool) => format!("T:{}", encode_tool_stable_id(tool)),
         ExpandKey::SchemaBatch(tool) => format!("S:{}", encode_tool_stable_id(tool)),
@@ -767,6 +768,9 @@ fn encode_expand_key(key: &ExpandKey) -> String {
 fn parse_expand_key(raw: &str) -> Option<ExpandKey> {
     if let Some(rest) = raw.strip_prefix("C:") {
         return parse_chain_stable_id(rest).map(ExpandKey::Chain);
+    }
+    if let Some(rest) = raw.strip_prefix("E:") {
+        return parse_tool_stable_id(rest).map(ExpandKey::ErrorGroup);
     }
     if let Some(rest) = raw.strip_prefix("H:") {
         return parse_thinking_stable_id(rest).map(ExpandKey::ThinkingStep);

@@ -232,6 +232,9 @@ const PROGRESSIVE_TOOL_PREFIXES: &[(&str, &str)] = &[
     ("Created ", "Creating "),
     ("Updated ", "Updating "),
     ("Moved ", "Moving "),
+    ("Claimed ", "Claiming "),
+    ("Released ", "Releasing "),
+    ("Force-unclaimed ", "Force-unclaiming "),
     ("Commented ", "Commenting "),
     ("Added ", "Adding "),
     ("Opened ", "Opening "),
@@ -245,11 +248,33 @@ const PROGRESSIVE_TOOL_PREFIXES: &[(&str, &str)] = &[
     ("Canceled ", "Canceling "),
     ("Messaged ", "Messaging "),
     ("Stopped ", "Stopping "),
+    ("Started ", "Starting "),
+    ("Load ", "Loading "),
+    ("Read ", "Reading "),
+    ("Glob ", "Globbing "),
+    ("Grep ", "Searching "),
+    ("List ", "Listing "),
+    ("Find ", "Finding "),
+    ("Search ", "Searching "),
+    ("Git ", "Checking git "),
+];
+
+const PROGRESSIVE_TOOL_EXACT: &[(&str, &str)] = &[
+    ("Search", "Searching"),
+    ("Glob", "Globbing"),
+    ("Grep", "Searching"),
+    ("Find", "Finding"),
+    ("List", "Listing"),
 ];
 
 #[must_use]
 pub fn progressive_tool_label(label: &str) -> String {
     let trimmed = label.trim();
+    for &(exact, progressive) in PROGRESSIVE_TOOL_EXACT {
+        if trimmed == exact {
+            return progressive.to_owned();
+        }
+    }
     for &(past, progressive) in PROGRESSIVE_TOOL_PREFIXES {
         if let Some(rest) = trimmed.strip_prefix(past) {
             return format!("{progressive}{rest}");
@@ -1788,6 +1813,28 @@ mod tests {
             super::progressive_tool_label("Spawned researcher"),
             "Spawning researcher"
         );
+        assert_eq!(
+            super::progressive_tool_label("Read public/flake.nix"),
+            "Reading public/flake.nix"
+        );
+        assert_eq!(
+            super::progressive_tool_label("Glob *.nix in crates"),
+            "Globbing *.nix in crates"
+        );
+        assert_eq!(
+            super::progressive_tool_label("Grep Foo in src"),
+            "Searching Foo in src"
+        );
+        assert_eq!(super::progressive_tool_label("List src"), "Listing src");
+        assert_eq!(
+            super::progressive_tool_label("Git status (sub-repo)"),
+            "Checking git status (sub-repo)"
+        );
+        assert_eq!(
+            super::progressive_tool_label("Git diff (main, crates/server)"),
+            "Checking git diff (main, crates/server)"
+        );
+        assert_eq!(super::progressive_tool_label("Search"), "Searching");
         assert_eq!(super::progressive_tool_label("cargo test"), "cargo test");
     }
 

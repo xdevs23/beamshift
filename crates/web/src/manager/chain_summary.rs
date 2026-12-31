@@ -297,8 +297,18 @@ fn tool_display_target(tool: &CollapsibleTool) -> Option<String> {
         CollapsibleToolKind::FileRead | CollapsibleToolKind::Edit => {
             tool_file_path(tool).map(|path| path_basename(&path).to_owned())
         }
-        CollapsibleToolKind::Search
-        | CollapsibleToolKind::Command
+        CollapsibleToolKind::Search => {
+            let summary = tool.tool.summary.trim();
+            if !summary.is_empty() {
+                return Some(summary.to_owned());
+            }
+            let label = tool.tool.label.trim();
+            if !label.is_empty() {
+                return Some(label.to_owned());
+            }
+            None
+        }
+        CollapsibleToolKind::Command
         | CollapsibleToolKind::BoardRead
         | CollapsibleToolKind::Web
         | CollapsibleToolKind::Schema => {
@@ -334,7 +344,12 @@ pub(super) fn step_target_text(tool: &CollapsibleTool) -> String {
     let base = if !summary.is_empty() {
         summary
     } else if !tool.tool.label.trim().is_empty() {
-        tool.tool.label.trim()
+        let raw_label = tool.tool.label.trim();
+        match tool.kind {
+            CollapsibleToolKind::FileRead => raw_label.strip_prefix("Read ").unwrap_or(raw_label),
+            CollapsibleToolKind::Edit => raw_label.strip_prefix("Edited ").unwrap_or(raw_label),
+            _ => raw_label,
+        }
     } else {
         tool.tool.name.as_str()
     };
@@ -745,6 +760,15 @@ const fn running_header_title(kind: CollapsibleToolKind) -> &'static str {
     }
 }
 
+fn has_explicit_search_verb(label: &str) -> bool {
+    label == "List files"
+        || label.starts_with("Glob ")
+        || label.starts_with("Grep ")
+        || label.starts_with("Find ")
+        || label.starts_with("List ")
+        || label.starts_with("Search ")
+}
+
 fn single_tool_title(tool: &CollapsibleTool) -> String {
     let target = tool_display_target(tool);
     match tool.kind {
@@ -752,10 +776,17 @@ fn single_tool_title(tool: &CollapsibleTool) -> String {
             Some(name) => format!("Read {name}"),
             None => String::from("Read file"),
         },
-        CollapsibleToolKind::Search => match target {
-            Some(query) => format!("Searched {query}"),
-            None => String::from("Searched workspace"),
-        },
+        CollapsibleToolKind::Search => {
+            let trimmed_label = tool.tool.label.trim();
+            if has_explicit_search_verb(trimmed_label) {
+                trimmed_label.to_owned()
+            } else {
+                match target {
+                    Some(query) => format!("Searched {query}"),
+                    None => String::from("Searched workspace"),
+                }
+            }
+        }
         CollapsibleToolKind::Edit => match target {
             Some(name) => format!("Edited {name}"),
             None => String::from("Edited file"),
@@ -769,6 +800,8 @@ fn single_tool_title(tool: &CollapsibleTool) -> String {
                 format!("Checked task #{id}")
             } else if tool.tool.name == "board_get_task" {
                 String::from("Checked board task")
+            } else if let Some(label) = target.filter(|item| item != "Board overview") {
+                label
             } else {
                 String::from("Checked board overview")
             }
@@ -2008,6 +2041,67 @@ mod tests {
                 visible_clauses: vec![String::from("Explored 1 file")],
                 hidden_item_count: 1,
             }
+        );
+    }
+
+    #[test]
+    fn verb_prefixed_file_read_search_and_git_labels_do_not_double_verbs_in_chains() {
+        let read = collapsible(
+            301,
+            CollapsibleToolKind::FileRead,
+            "Read public/flake.nix",
+            "public/flake.nix",
+            ToolRunStatus::Done,
+        );
+        assert_eq!(build_standalone_tool_header(&read).title, "Read flake.nix");
+        assert_eq!(super::step_target_text(&read), "public/flake.nix");
+
+        let read_no_summary = collapsible(
+            302,
+            CollapsibleToolKind::FileRead,
+            "Read public/flake.nix",
+            "",
+            ToolRunStatus::Done,
+        );
+        assert_eq!(
+            super::step_target_text(&read_no_summary),
+            "public/flake.nix"
+        );
+
+        let glob = collapsible(
+            303,
+            CollapsibleToolKind::Search,
+            "Glob *.nix in crates",
+            "*.nix in crates",
+            ToolRunStatus::Done,
+        );
+        assert_eq!(
+            build_standalone_tool_header(&glob).title,
+            "Glob *.nix in crates"
+        );
+        assert_eq!(super::step_target_text(&glob), "*.nix in crates");
+
+        let running_glob = collapsible(
+            304,
+            CollapsibleToolKind::Search,
+            "Glob *.nix in crates",
+            "*.nix in crates",
+            ToolRunStatus::Running,
+        );
+        let running_hdr = build_standalone_tool_header(&running_glob);
+        assert_eq!(running_hdr.title, "Searching…");
+        assert_eq!(running_hdr.live_target.as_deref(), Some("*.nix in crates"));
+
+        let git_status = collapsible(
+            305,
+            CollapsibleToolKind::BoardRead,
+            "Git status (sub-repo)",
+            "Git status (sub-repo)",
+            ToolRunStatus::Done,
+        );
+        assert_eq!(
+            build_standalone_tool_header(&git_status).title,
+            "Git status (sub-repo)"
         );
     }
 }

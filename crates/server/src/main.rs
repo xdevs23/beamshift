@@ -133,16 +133,17 @@ use beamshift_isolated_vm::VmToolchain;
 use beamshift_ledger::reactivity::DeferSignal;
 use beamshift_server::build_info::{
     HandoffIdentityDecision, ServerBuildIdentity, current_executable_sha256,
+    current_runtime_env_sha256,
 };
 use beamshift_server::component_rollout::{ComponentRolloutCoordinator, DaemonRolloutBackend};
 use beamshift_server::control::{
     ControlClient, ControlClientError, ControlListenerHandoff, ControlRuntime,
     ControlRuntimeConfig, ControlServer, ControlSocket, ControlSocketError, HANDOFF_DRAIN_GRACE,
     HandoffChildSession, HandoffError, HandoffHandler, HandoffHttpAction, HandoffRequest,
-    ServerLock, ServerRunDirectory, TcpListenerHandoff, TcpListenerHandoffReceiver,
-    UdpSocketHandoff, format_error_chain, format_handoff_skipped_summary, format_handoff_summary,
-    format_startup_summary, resolve_handoff_args_paths, sanitize_handoff_args,
-    spawn_detached_server, write_readiness_announcement,
+    ServerLock, ServerRunDirectory, ServerStatus, TcpListenerHandoff, TcpListenerHandoffReceiver,
+    TlsMode, UdpSocketHandoff, format_error_chain, format_handoff_skipped_summary,
+    format_handoff_summary, format_startup_summary, resolve_handoff_args_paths,
+    sanitize_handoff_args, spawn_detached_server, write_readiness_announcement,
 };
 use beamshift_server::ledger_projection;
 use beamshift_server::{private_files, tls};
@@ -288,7 +289,9 @@ async fn async_main() -> ExitCode {
                 ..
             }) => {
                 let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
-                return match request_running_server_handoff(&control_socket_path, &raw_args).await {
+                return match request_running_server_handoff(&control_socket_path, &args, &raw_args)
+                    .await
+                {
                     Ok(summary) => {
                         print!("{summary}");
                         ExitCode::SUCCESS
@@ -400,25 +403,62 @@ async fn resolve_executable_sha256(handle: task::JoinHandle<io::Result<String>>)
     }
 }
 
-async fn compute_current_executable_sha256() -> Option<String> {
-    resolve_executable_sha256(task::spawn_blocking(current_executable_sha256)).await
+async fn compute_launcher_executable_sha256() -> Option<String> {
+    match task::spawn_blocking(current_executable_sha256).await {
+        Ok(Ok(hash)) => Some(hash),
+        Ok(Err(err)) => {
+            eprintln!(
+                "beamshift-server: warning: failed to compute executable SHA-256, proceeding with handoff: {err}"
+            );
+            None
+        }
+        Err(err) => {
+            eprintln!(
+                "beamshift-server: warning: failed to join executable SHA-256 task, proceeding with handoff: {err}"
+            );
+            None
+        }
+    }
+}
+
+fn launch_flags_match_running(args: &Args, running: &ServerStatus) -> bool {
+    let running_tls_enabled = running.tls_mode != TlsMode::Disabled;
+    if args.tls != running_tls_enabled {
+        return false;
+    }
+    can_reuse_inherited_http_listener(args.bind, running.bind_addr, running.bound_addr)
 }
 
 async fn request_running_server_handoff(
     control_socket_path: &Path,
+    args: &Args,
     raw_args: &[OsString],
 ) -> Result<String, HandoffRequestError> {
     let client = ControlClient::new(control_socket_path.to_path_buf());
-    if let Ok(running_status) = client.status().await {
-        let running_identity = running_status.build_identity();
-        let mut incoming_identity = ServerBuildIdentity::current_metadata();
-        if incoming_identity.needs_executable_sha256_comparison(&running_identity) {
-            incoming_identity.executable_sha256 = compute_current_executable_sha256().await;
+    match client.status().await {
+        Ok(running_status) => {
+            if launch_flags_match_running(args, &running_status) {
+                let running_identity = running_status.build_identity();
+                let incoming_identity = ServerBuildIdentity::current_metadata();
+                let incoming_identity =
+                    if incoming_identity.needs_executable_sha256_comparison(&running_identity) {
+                        let exe_sha256 = compute_launcher_executable_sha256().await;
+                        incoming_identity.with_executable_sha256(exe_sha256)
+                    } else {
+                        incoming_identity
+                    };
+                if incoming_identity.compare_with_running(&running_identity)
+                    == HandoffIdentityDecision::SkipSameBuild
+                {
+                    return Ok(format_handoff_skipped_summary(&running_status));
+                }
+            }
         }
-        if incoming_identity.compare_with_running(&running_identity)
-            == HandoffIdentityDecision::SkipSameBuild
-        {
-            return Ok(format_handoff_skipped_summary(&running_status));
+        Err(err) => {
+            eprintln!(
+                "beamshift-server: warning: pre-handoff status check failed, proceeding with handoff: {}",
+                format_error_chain(&err)
+            );
         }
     }
     let binary_path = env::current_exe().map_err(HandoffRequestError::CurrentExe)?;
@@ -752,6 +792,8 @@ async fn run_handoff_child(args: Args, handoff_socket: PathBuf) -> Result<(), Se
     )
     .await?;
 
+    let executable_sha256 = resolve_executable_sha256(exe_hash_task).await;
+
     let received = match complete_handoff_transfer(
         &mut session,
         http_plan,
@@ -780,7 +822,6 @@ async fn run_handoff_child(args: Args, handoff_socket: PathBuf) -> Result<(), Se
     )
     .await?;
 
-    let executable_sha256 = resolve_executable_sha256(exe_hash_task).await;
     unseal_and_serve(UnsealInputs {
         paths,
         run_dir,
@@ -1305,6 +1346,7 @@ fn build_control_runtime(inputs: ControlRuntimeInputs<'_>) -> Arc<ControlRuntime
         web_assets_hash: assets::web_assets_hash().to_owned(),
         components: beamshift_server::build_info::component_versions(),
         executable_sha256: inputs.executable_sha256,
+        runtime_env_sha256: Some(current_runtime_env_sha256()),
         running_daemon_hash: Some(Arc::new(move || daemon_for_status.daemon_build_hash())),
         component_rollouts: Some(Arc::new(move || rollouts_for_status.reports())),
         boot_id: inputs.context.boot_id.clone(),

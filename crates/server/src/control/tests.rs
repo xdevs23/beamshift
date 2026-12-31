@@ -73,6 +73,7 @@ fn build_test_runtime(
             .with_known(ComponentKind::Daemon, "daemon-test-hash")
             .with_known(ComponentKind::Agentd, "agentd-test-hash"),
         executable_sha256: Some(String::from("exe-sha256-test-hash")),
+        runtime_env_sha256: Some(String::from("env-sha256-test-hash")),
         running_daemon_hash: Some(Arc::new(|| Some(String::from("daemon-test-hash")))),
         component_rollouts: None,
         boot_id: String::from("boot-test-1"),
@@ -251,6 +252,10 @@ async fn control_status_and_stop_round_trip() -> Result<(), Box<dyn Error>> {
     assert_eq!(
         status.executable_sha256.as_deref(),
         Some("exe-sha256-test-hash")
+    );
+    assert_eq!(
+        status.runtime_env_sha256.as_deref(),
+        Some("env-sha256-test-hash")
     );
     assert_eq!(status.boot_id, "boot-test-1");
     assert_eq!(status.started_at_ms, 1_700_000_000_000);
@@ -560,6 +565,15 @@ impl HandoffHandler for BlockingHandoffHandler {
     }
 }
 
+fn empty_handoff_request(binary_path: PathBuf, working_dir: PathBuf) -> HandoffRequest {
+    HandoffRequest {
+        binary_path,
+        args: Vec::new(),
+        working_dir,
+        env: Vec::new(),
+    }
+}
+
 #[tokio::test]
 async fn control_handoff_rejects_concurrent_and_shutting_down_requests()
 -> Result<(), Box<dyn Error>> {
@@ -583,6 +597,7 @@ async fn control_handoff_rejects_concurrent_and_shutting_down_requests()
         web_assets_hash: String::from("0123456789abcdef"),
         components: ComponentVersions::new(),
         executable_sha256: None,
+        runtime_env_sha256: None,
         running_daemon_hash: None,
         component_rollouts: None,
         boot_id: String::from("boot-conc-1"),
@@ -606,27 +621,12 @@ async fn control_handoff_rejects_concurrent_and_shutting_down_requests()
     let exe = env::current_exe()?;
 
     let client_first = client.clone();
-    let exe_first = exe.clone();
-    let cwd_first = temp.path.clone();
-    let first_task = tokio::spawn(async move {
-        client_first
-            .handoff(HandoffRequest {
-                binary_path: exe_first,
-                args: Vec::new(),
-                working_dir: cwd_first,
-                env: Vec::new(),
-            })
-            .await
-    });
+    let req_first = empty_handoff_request(exe.clone(), temp.path.clone());
+    let first_task = tokio::spawn(async move { client_first.handoff(req_first).await });
     entered.notified().await;
 
     let concurrent = client
-        .handoff(HandoffRequest {
-            binary_path: exe.clone(),
-            args: Vec::new(),
-            working_dir: temp.path.clone(),
-            env: Vec::new(),
-        })
+        .handoff(empty_handoff_request(exe.clone(), temp.path.clone()))
         .await;
     assert!(matches!(
         concurrent,
@@ -646,18 +646,8 @@ async fn control_handoff_rejects_concurrent_and_shutting_down_requests()
 
     should_succeed.store(true, Ordering::SeqCst);
     let client_second = client.clone();
-    let exe_second = exe.clone();
-    let cwd_second = temp.path.clone();
-    let second_task = tokio::spawn(async move {
-        client_second
-            .handoff(HandoffRequest {
-                binary_path: exe_second,
-                args: Vec::new(),
-                working_dir: cwd_second,
-                env: Vec::new(),
-            })
-            .await
-    });
+    let req_second = empty_handoff_request(exe, temp.path.clone());
+    let second_task = tokio::spawn(async move { client_second.handoff(req_second).await });
     entered.notified().await;
     release.notify_one();
     let new_pid = second_task.await??;
@@ -1025,8 +1015,10 @@ fn server_status_wire_compat_defaults_missing_executable_sha256_and_formats_skip
         "log_path": "/tmp/beamshift/run/server.log",
     }))?;
     assert_eq!(legacy.executable_sha256, None);
+    assert_eq!(legacy.runtime_env_sha256, None);
     let encoded_legacy = serde_json::to_value(&legacy)?;
     assert!(encoded_legacy.get("executable_sha256").is_none());
+    assert!(encoded_legacy.get("runtime_env_sha256").is_none());
 
     let summary = format_handoff_skipped_summary(&legacy);
     assert!(

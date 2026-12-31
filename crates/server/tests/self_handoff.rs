@@ -28,7 +28,7 @@ use beamshift_server::component_rollout::{
 };
 use beamshift_server::control::{
     AuthorizeRequest, ComponentRolloutState, ControlClient, ControlClientError, ControlErrorWire,
-    HandoffRequest,
+    HandoffRequest, TlsMode,
 };
 use rustix::process::{Pid, test_kill_process};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -598,7 +598,7 @@ async fn end_to_end_self_handoff_preserves_listener_env_keepalive_and_recovers_f
     let rebuilt_bin = create_rebuilt_server_copy(&server_bin, &temp.path)?;
     verify_failed_handoff_preserves_old_server(&temp.path, &client, &status_before).await?;
     verify_occupied_port_handoff_preserves_old_server(
-        &rebuilt_bin,
+        &server_bin,
         &temp.path,
         &client,
         &status_before,
@@ -672,6 +672,209 @@ async fn end_to_end_self_handoff_preserves_listener_env_keepalive_and_recovers_f
 
     client.stop().await?;
     assert!(wait_for_pid_exit(status_after.pid, Duration::from_secs(10)).await);
+    fake_daemon.stop().await;
+    Ok(())
+}
+
+async fn run_same_binary_launch(
+    server_bin: &Path,
+    data_dir: &Path,
+    flake_env: &str,
+    extra_args: &[String],
+    expected_stdout_substr: &str,
+    label: &str,
+) -> Result<(), Box<dyn Error>> {
+    let output = timeout(
+        Duration::from_secs(45),
+        Command::new(server_bin)
+            .env("BEAMSHIFT_AGENTIC_VM_FLAKE", flake_env)
+            .arg("--foreground")
+            .arg("--nix-bin")
+            .arg("/bin/false")
+            .arg("--data-dir")
+            .arg(data_dir)
+            .args(extra_args)
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await??;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "{label} failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains(expected_stdout_substr),
+        "{label} expected {expected_stdout_substr:?} in stdout, got: {stdout}"
+    );
+    Ok(())
+}
+
+async fn verify_same_binary_tls_and_bind_handoffs(
+    server_bin: &Path,
+    data_dir: &Path,
+    client: &ControlClient,
+    flake_env: &str,
+    previous_pid: u32,
+) -> Result<u32, Box<dyn Error>> {
+    let tls_args = vec![String::from("--tls")];
+    run_same_binary_launch(
+        server_bin,
+        data_dir,
+        flake_env,
+        &tls_args,
+        "handed off cleanly",
+        "enable --tls handoff",
+    )
+    .await?;
+    let after_tls = client.status().await?;
+    assert_ne!(after_tls.pid, previous_pid);
+    assert_ne!(after_tls.tls_mode, TlsMode::Disabled);
+    assert!(wait_for_pid_exit(previous_pid, Duration::from_secs(10)).await);
+
+    run_same_binary_launch(
+        server_bin,
+        data_dir,
+        flake_env,
+        &tls_args,
+        "already running the same version",
+        "matching --tls relaunch",
+    )
+    .await?;
+    assert_eq!(client.status().await?.pid, after_tls.pid);
+
+    let wildcard = SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        after_tls.bound_addr.port(),
+    );
+    let rebind_args = vec![
+        String::from("--tls"),
+        String::from("--bind"),
+        wildcard.to_string(),
+    ];
+    run_same_binary_launch(
+        server_bin,
+        data_dir,
+        flake_env,
+        &rebind_args,
+        "handed off cleanly",
+        "changed --bind handoff",
+    )
+    .await?;
+    let after_rebind = client.status().await?;
+    assert_ne!(after_rebind.pid, after_tls.pid);
+    assert_eq!(after_rebind.bound_addr, wildcard);
+    assert_ne!(after_rebind.tls_mode, TlsMode::Disabled);
+    assert!(wait_for_pid_exit(after_tls.pid, Duration::from_secs(10)).await);
+
+    run_same_binary_launch(
+        server_bin,
+        data_dir,
+        flake_env,
+        &[],
+        "handed off cleanly",
+        "disable --tls handoff",
+    )
+    .await?;
+    let after_http = client.status().await?;
+    assert_ne!(after_http.pid, after_rebind.pid);
+    assert_eq!(after_http.tls_mode, TlsMode::Disabled);
+    assert!(wait_for_pid_exit(after_rebind.pid, Duration::from_secs(10)).await);
+    Ok(after_http.pid)
+}
+
+#[tokio::test]
+async fn same_binary_hands_off_on_wrapper_env_or_launch_flag_change() -> Result<(), Box<dyn Error>>
+{
+    let temp = TempDataDir::new("env-flags")?;
+    let fake_daemon = FakeDaemon::start(&temp.path)?;
+    let server_bin = PathBuf::from(env!("CARGO_BIN_EXE_beamshift-server"));
+    let flake_v1 = "/nix/store/fake-agentic-vm-v1";
+    let flake_v2 = "/nix/store/fake-agentic-vm-v2";
+
+    let started = timeout(
+        Duration::from_secs(30),
+        Command::new(&server_bin)
+            .env("BEAMSHIFT_AGENTIC_VM_FLAKE", flake_v1)
+            .args(["--bind", "127.0.0.1:0", "--nix-bin", "/bin/false"])
+            .arg("--data-dir")
+            .arg(&temp.path)
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await??;
+    assert!(
+        started.status.success(),
+        "initial server launch failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&started.stdout),
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let client = ControlClient::for_data_dir(&temp.path);
+    let first = client.status().await?;
+    assert_eq!(first.tls_mode, TlsMode::Disabled);
+    assert!(first.runtime_env_sha256.is_some());
+
+    run_same_binary_launch(
+        &server_bin,
+        &temp.path,
+        flake_v1,
+        &[],
+        "already running the same version",
+        "matching v1 relaunch",
+    )
+    .await?;
+    let after_skip_1 = client.status().await?;
+    assert_eq!(
+        (after_skip_1.pid, after_skip_1.boot_id.as_str()),
+        (first.pid, first.boot_id.as_str())
+    );
+
+    run_same_binary_launch(
+        &server_bin,
+        &temp.path,
+        flake_v2,
+        &[],
+        "handed off cleanly",
+        "wrapper env change handoff",
+    )
+    .await?;
+    let after_env = client.status().await?;
+    assert_ne!(after_env.pid, first.pid);
+    assert_ne!(after_env.boot_id, first.boot_id);
+    assert_ne!(after_env.runtime_env_sha256, first.runtime_env_sha256);
+    assert_eq!(after_env.bound_addr, first.bound_addr);
+    let after_env_proc = read_proc_env(after_env.pid)?;
+    assert!(
+        after_env_proc
+            .iter()
+            .any(|entry| entry == &format!("BEAMSHIFT_AGENTIC_VM_FLAKE={flake_v2}")),
+        "handed-off server did not receive updated BEAMSHIFT_AGENTIC_VM_FLAKE"
+    );
+    assert!(wait_for_pid_exit(first.pid, Duration::from_secs(10)).await);
+
+    run_same_binary_launch(
+        &server_bin,
+        &temp.path,
+        flake_v2,
+        &[],
+        "already running the same version",
+        "matching v2 relaunch",
+    )
+    .await?;
+    assert_eq!(client.status().await?.pid, after_env.pid);
+
+    let final_pid = verify_same_binary_tls_and_bind_handoffs(
+        &server_bin,
+        &temp.path,
+        &client,
+        flake_v2,
+        after_env.pid,
+    )
+    .await?;
+
+    client.stop().await?;
+    assert!(wait_for_pid_exit(final_pid, Duration::from_secs(10)).await);
     fake_daemon.stop().await;
     Ok(())
 }

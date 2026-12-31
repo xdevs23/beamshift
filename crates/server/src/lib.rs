@@ -3,6 +3,8 @@
 
 pub mod access_links;
 pub mod build_info;
+#[cfg(test)]
+mod build_info_tests;
 pub mod component_rollout;
 pub mod control;
 pub mod ledger_projection;

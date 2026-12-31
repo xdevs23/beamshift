@@ -148,6 +148,15 @@ pub(crate) fn encode_open_tab_launch_spec(
                     DaemonCapability::HostCommandEnv,
                 ));
             };
+            if orig_program.contains('=')
+                || env
+                    .iter()
+                    .any(|(key, _)| key.is_empty() || key.contains('=') || key.contains('\0'))
+            {
+                return Err(DaemonClientError::UnsupportedCapability(
+                    DaemonCapability::HostCommandEnv,
+                ));
+            }
             let mut wrapped_args = Vec::with_capacity(env.len() + args.len() + 2);
             wrapped_args.push(String::from("--"));
             for (key, value) in env {

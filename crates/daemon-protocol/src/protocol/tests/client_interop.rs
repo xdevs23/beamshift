@@ -713,7 +713,9 @@ async fn client_wraps_host_command_env_when_daemon_lacks_host_command_env_capabi
     assert!(server.await?);
 
     let non_utf8_spec = LaunchSpec::HostCommand {
-        owner: TabOwner::HostLogin { harness: agy },
+        owner: TabOwner::HostLogin {
+            harness: agy.clone(),
+        },
         program: PathBuf::from(OsStr::from_bytes(b"/tmp/bad\xff")),
         args: vec![String::from("login")],
         env: vec![(
@@ -728,6 +730,27 @@ async fn client_wraps_host_command_env_when_daemon_lacks_host_command_env_capabi
         .await;
     assert!(matches!(
         err,
+        Err(DaemonClientError::UnsupportedCapability(
+            DaemonCapability::HostCommandEnv
+        ))
+    ));
+
+    let eq_program_spec = LaunchSpec::HostCommand {
+        owner: TabOwner::HostLogin { harness: agy },
+        program: PathBuf::from("/opt/agy=1.6.2/bin/agy"),
+        args: vec![String::from("login")],
+        env: vec![(
+            String::from("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"),
+            String::from("1"),
+        )],
+        workdir: String::from("/home/tester"),
+        label: String::from("Antigravity login"),
+    };
+    let eq_err = client
+        .open_tab(TabId::new("tab-agy-eq"), eq_program_spec, size, Vec::new())
+        .await;
+    assert!(matches!(
+        eq_err,
         Err(DaemonClientError::UnsupportedCapability(
             DaemonCapability::HostCommandEnv
         ))

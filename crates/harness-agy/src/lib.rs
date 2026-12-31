@@ -11,5 +11,6 @@ mod transcript_notices;
 mod transcript_search;
 mod transcript_tail;
 mod transcript_watch;
+mod yaml_leak_guard;
 
 pub use driver::{AGY_DESCRIPTOR, AgyDriver};

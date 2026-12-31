@@ -46,7 +46,7 @@ pub(super) fn build_subagent_system_prompt(input: &SubagentSystemPromptInput<'_>
     );
     if input.read_only {
         prompt.push_str(
-            " You are running in strict read-only mode: inspect files, git state (via read-only `git_status`, `git_diff`, `git_log`, `git_show` MCP tools when available), and board items read-only, and do not modify files, run mutating commands, or perform write operations.",
+            " You are running in strict read-only mode: inspect files (via read-only `fs_list_dir`, `fs_glob`, `fs_grep` MCP tools when available), git state (via read-only `git_status`, `git_diff`, `git_log`, `git_show` MCP tools when available), and board items read-only, and do not modify files, run mutating commands, or perform write operations.",
         );
     }
     if input.can_spawn_nested {
@@ -169,4 +169,34 @@ pub(super) fn build_nudge_prompt(nudge_number: u32, max_nudges: u32) -> String {
     format!(
         "Your previous turn ended without calling `subagent_submit_result` (nudge {nudge_number}/{max_nudges}). If your work is finished, call `subagent_submit_result` now with a concise `summary` and your complete `content`. Otherwise, continue your remaining work and call `subagent_submit_result` once finished."
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SubagentPromptMounts, SubagentSystemPromptInput, build_subagent_system_prompt};
+
+    #[test]
+    fn read_only_subagent_system_prompt_mentions_fs_and_git_mcp_tools() {
+        let prompt = build_subagent_system_prompt(&SubagentSystemPromptInput {
+            role: "reviewer",
+            workspace_subdir: "",
+            mounts: SubagentPromptMounts::Coding,
+            can_spawn_nested: false,
+            read_only: true,
+        });
+        for tool in [
+            "fs_list_dir",
+            "fs_glob",
+            "fs_grep",
+            "git_status",
+            "git_diff",
+            "git_log",
+            "git_show",
+        ] {
+            assert!(
+                prompt.contains(tool),
+                "expected read-only subagent prompt to mention {tool}"
+            );
+        }
+    }
 }

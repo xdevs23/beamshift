@@ -18,6 +18,16 @@ use super::super::prompt::{
     build_reviewer_prompt,
 };
 
+const EXPECTED_REVIEW_MCP_TOOLS: &[&str] = &[
+    "fs_list_dir",
+    "fs_glob",
+    "fs_grep",
+    "git_status",
+    "git_diff",
+    "git_log",
+    "git_show",
+];
+
 fn sample_prompt_fixture() -> (WorkspaceDiffSnapshot, BoardTaskContext) {
     let diff = WorkspaceDiffSnapshot {
         base_ref: Some(String::from("HEAD~1..HEAD")),
@@ -150,7 +160,7 @@ fn prompt_framing_marks_author_summary_untrusted_and_renders_single_protocol()
             .contains("1. Missing symlink check on AGENTS.md")
     );
     assert!(built.user_prompt.contains("truncated for size"));
-    for tool in ["git_status", "git_diff", "git_log", "git_show"] {
+    for tool in EXPECTED_REVIEW_MCP_TOOLS {
         assert!(
             built.user_prompt.contains(tool),
             "expected reviewer user prompt to mention {tool}"

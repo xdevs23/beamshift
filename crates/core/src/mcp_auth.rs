@@ -120,6 +120,7 @@ pub enum McpPermission {
     SubagentsManage,
     SubagentSubmitResult,
     GitRead,
+    FilesRead,
 }
 
 impl McpPermission {
@@ -148,6 +149,7 @@ impl McpPermission {
             Self::SubagentsManage => "subagents:manage",
             Self::SubagentSubmitResult => "subagents:submit_result",
             Self::GitRead => "git:read",
+            Self::FilesRead => "files:read",
         }
     }
 
@@ -161,7 +163,8 @@ impl McpPermission {
             | Self::BoardRequestsRead
             | Self::BoardDraftsRead
             | Self::SubagentSubmitResult
-            | Self::GitRead => true,
+            | Self::GitRead
+            | Self::FilesRead => true,
             Self::BoardTasksCreate
             | Self::BoardTasksEditFields
             | Self::BoardTasksMoveStatus
@@ -238,6 +241,7 @@ impl FromStr for McpPermission {
             "subagents:manage" => Ok(Self::SubagentsManage),
             "subagents:submit_result" => Ok(Self::SubagentSubmitResult),
             "git:read" => Ok(Self::GitRead),
+            "files:read" => Ok(Self::FilesRead),
             other => Err(McpPermissionParseError {
                 raw: other.to_owned(),
             }),
@@ -263,6 +267,7 @@ const MANUAL_SESSION_PERMISSIONS: &[McpPermission] = &[
     McpPermission::BoardRequestsCreate,
     McpPermission::BoardDraftsRead,
     McpPermission::GitRead,
+    McpPermission::FilesRead,
 ];
 
 const PROJECT_MANAGER_PERMISSIONS: &[McpPermission] = &[
@@ -286,6 +291,7 @@ const PROJECT_MANAGER_PERMISSIONS: &[McpPermission] = &[
     McpPermission::SchedulesManageOwn,
     McpPermission::SubagentsManage,
     McpPermission::GitRead,
+    McpPermission::FilesRead,
 ];
 
 const ORCHESTRATED_AGENT_PERMISSIONS: &[McpPermission] = &[
@@ -300,6 +306,7 @@ const ORCHESTRATED_AGENT_PERMISSIONS: &[McpPermission] = &[
     McpPermission::BoardRequestsCreate,
     McpPermission::BoardDraftsRead,
     McpPermission::GitRead,
+    McpPermission::FilesRead,
 ];
 
 const ORCHESTRATED_TRACKS: &[TaskTrack] = &[TaskTrack::Orchestrated];
@@ -1629,6 +1636,62 @@ mod tests {
         assert!(!depth2.has_permission(McpPermission::SubagentsManage));
         assert!(depth2.has_permission(McpPermission::SubagentSubmitResult));
         assert!(depth2.has_permission(McpPermission::GitRead));
+        assert!(depth2.has_permission(McpPermission::FilesRead));
+        Ok(())
+    }
+
+    #[test]
+    fn files_read_permission_round_trips_and_attenuates_fail_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::collections::BTreeSet;
+
+        use crate::subagent::SubagentAttenuation;
+
+        let parsed: McpPermission = McpPermission::FilesRead.as_str().parse()?;
+        assert_eq!(parsed, McpPermission::FilesRead);
+        assert_eq!(McpPermission::FilesRead.to_string(), "files:read");
+        assert!(McpPermission::FilesRead.is_read_only_for_subagent());
+
+        let pm = McpPrincipal::for_role(
+            String::from("jti-pm-files"),
+            McpSubject::ManagerConversation(ConversationId::new(51)),
+            ProjectId::new("proj-files"),
+            McpRole::ProjectManager,
+            String::from("PM"),
+        );
+        assert!(pm.has_permission(McpPermission::FilesRead));
+
+        let inherited = attenuate(&pm, 52, &SubagentAttenuation::default())?;
+        assert!(inherited.has_permission(McpPermission::FilesRead));
+
+        let excluded = attenuate(
+            &pm,
+            53,
+            &SubagentAttenuation {
+                allowed_permissions: Some(BTreeSet::from([McpPermission::BoardTasksRead])),
+                ..SubagentAttenuation::default()
+            },
+        )?;
+        assert!(!excluded.has_permission(McpPermission::FilesRead));
+
+        let mut without_files = pm.clone();
+        assert!(without_files.permissions.remove(&McpPermission::FilesRead));
+        let escalation = attenuate(
+            &without_files,
+            54,
+            &SubagentAttenuation {
+                allowed_permissions: Some(BTreeSet::from([McpPermission::FilesRead])),
+                ..SubagentAttenuation::default()
+            },
+        );
+        assert_eq!(
+            escalation,
+            Err(
+                crate::subagent::SubagentAttenuationError::PermissionEscalation(
+                    McpPermission::FilesRead
+                )
+            )
+        );
         Ok(())
     }
 

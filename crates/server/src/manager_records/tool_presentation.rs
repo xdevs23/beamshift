@@ -649,6 +649,7 @@ fn classify_tool(
 ) -> ManagerToolKind {
     if let Some(tool) = board_tool {
         return match tool {
+            BoardTool::FsListDir | BoardTool::FsGlob | BoardTool::FsGrep => ManagerToolKind::Search,
             BoardTool::GetOverview
             | BoardTool::GetChanges
             | BoardTool::GetTask
@@ -1041,15 +1042,28 @@ fn build_tool_label(ctx: &PresentationContext<'_>) -> String {
             || String::from("Schema"),
             |p| schema_name_from_path(p).to_owned(),
         ),
-        ManagerToolKind::Search => {
-            if let Some(query) = ctx.query {
-                first_line_owned(query)
-            } else if let Some(path) = ctx.path {
-                path_basename(path).to_owned()
-            } else {
-                String::from("Search")
+        ManagerToolKind::Search => match ctx.board_tool {
+            Some(BoardTool::FsListDir) => ctx
+                .path
+                .map_or_else(|| String::from("List ."), |p| format!("List {p}")),
+            Some(BoardTool::FsGlob) => ctx.query.map_or_else(
+                || String::from("Glob"),
+                |q| format!("Glob {}", first_line_owned(q)),
+            ),
+            Some(BoardTool::FsGrep) => ctx.query.map_or_else(
+                || String::from("Grep"),
+                |q| format!("Grep {}", first_line_owned(q)),
+            ),
+            _ => {
+                if let Some(query) = ctx.query {
+                    first_line_owned(query)
+                } else if let Some(path) = ctx.path {
+                    path_basename(path).to_owned()
+                } else {
+                    String::from("Search")
+                }
             }
-        }
+        },
         ManagerToolKind::Command => ctx
             .command
             .map_or_else(|| String::from("Command"), first_line_owned),
@@ -1213,7 +1227,10 @@ fn build_milestone_label(ctx: &PresentationContext<'_>) -> String {
                 | BoardTool::GitStatus
                 | BoardTool::GitDiff
                 | BoardTool::GitLog
-                | BoardTool::GitShow,
+                | BoardTool::GitShow
+                | BoardTool::FsListDir
+                | BoardTool::FsGlob
+                | BoardTool::FsGrep,
             )
             | None,
             _,
@@ -1229,12 +1246,18 @@ fn build_tool_summary(ctx: &PresentationContext<'_>) -> String {
         ManagerToolKind::Schema => ctx.path.map_or_else(String::new, |p| {
             schema_display_path(p, ctx.mcp_schema_prefixes).to_owned()
         }),
-        ManagerToolKind::Search => match (ctx.query, ctx.path) {
-            (Some(query), Some(path)) => format!("{} in {path}", first_line_owned(query)),
-            (Some(query), None) => first_line_owned(query),
-            (None, Some(path)) => path.to_owned(),
-            (None, None) => String::new(),
-        },
+        ManagerToolKind::Search => {
+            if ctx.board_tool == Some(BoardTool::FsListDir) {
+                ctx.path.map_or_else(|| String::from("."), str::to_owned)
+            } else {
+                match (ctx.query, ctx.path) {
+                    (Some(query), Some(path)) => format!("{} in {path}", first_line_owned(query)),
+                    (Some(query), None) => first_line_owned(query),
+                    (None, Some(path)) => path.to_owned(),
+                    (None, None) => String::new(),
+                }
+            }
+        }
         ManagerToolKind::Command => ctx.command.map(first_line_owned).unwrap_or_default(),
         ManagerToolKind::BoardRead => build_board_read_summary(ctx),
         ManagerToolKind::Web => ctx
@@ -2503,6 +2526,49 @@ mod tests {
         assert_eq!(scoped_git_status.kind, ManagerToolKind::BoardRead);
         assert_eq!(scoped_git_status.label, "Git status");
         assert_eq!(scoped_git_status.summary, "Git status");
+
+        let fs_list = build_tool_presentation(
+            "Run mcp_beamshift_fs_list_dir",
+            &json!({ "path": "crates/server" }).to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(fs_list.kind, ManagerToolKind::Search);
+        assert_eq!(fs_list.kind.category(), ManagerToolCategory::Explore);
+        assert_eq!(fs_list.label, "List crates/server");
+        assert_eq!(fs_list.summary, "crates/server");
+
+        let scoped_fs_list = build_tool_presentation(
+            "Run mcp_beamshift_scoped_0123456789abcdef_fs_list_dir",
+            "{}",
+            None,
+            &[],
+        );
+        assert_eq!(scoped_fs_list.kind, ManagerToolKind::Search);
+        assert_eq!(scoped_fs_list.label, "List .");
+        assert_eq!(scoped_fs_list.summary, ".");
+
+        let fs_glob = build_tool_presentation(
+            "mcp_beamshift_scoped_0123456789abcdef_fs_glob",
+            &json!({ "pattern": "**/*.rs", "path": "crates/server" }).to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(fs_glob.kind, ManagerToolKind::Search);
+        assert_eq!(fs_glob.kind.category(), ManagerToolCategory::Explore);
+        assert_eq!(fs_glob.label, "Glob **/*.rs");
+        assert_eq!(fs_glob.summary, "**/*.rs in crates/server");
+
+        let fs_grep = build_tool_presentation(
+            "mcp__beamshift__fs_grep",
+            &json!({ "pattern": "AgyPermissionPolicy", "path": "crates/harness-agy" }).to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(fs_grep.kind, ManagerToolKind::Search);
+        assert_eq!(fs_grep.kind.category(), ManagerToolCategory::Explore);
+        assert_eq!(fs_grep.label, "Grep AgyPermissionPolicy");
+        assert_eq!(fs_grep.summary, "AgyPermissionPolicy in crates/harness-agy");
 
         assert_eq!(
             canonical_tool_name("  run   mcp_beamshift_git_status  "),

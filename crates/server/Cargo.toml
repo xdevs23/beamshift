@@ -47,6 +47,7 @@ jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
 nix = { workspace = true, features = ["feature", "fs", "hostname", "net", "user"] }
 quinn.workspace = true
 rcgen = { workspace = true, features = ["crypto", "pem", "ring"] }
+regex.workspace = true
 rustix = { workspace = true, features = ["std", "net", "fs", "process"] }
 rustls = { workspace = true, features = ["ring", "std", "tls12", "logging"] }
 serde = { workspace = true, features = ["derive"] }

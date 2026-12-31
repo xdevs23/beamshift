@@ -8759,6 +8759,10 @@ done
             serde_json::json!({ "kind": "other", "title": "mcp_beamshift_scoped_0123456789abcdef_git_diff" }),
             serde_json::json!({ "kind": "other", "title": "call_mcp_tool", "rawInput": { "ServerName": "beamshift", "ToolName": "git_log" } }),
             serde_json::json!({ "kind": "other", "title": "call_mcp_tool", "rawInput": { "ServerName": "beamshift_scoped_0123456789abcdef", "ToolName": "git_show" } }),
+            serde_json::json!({ "kind": "other", "title": "mcp_beamshift_fs_list_dir" }),
+            serde_json::json!({ "kind": "other", "title": "mcp_beamshift_scoped_0123456789abcdef_fs_glob" }),
+            serde_json::json!({ "kind": "other", "title": "call_mcp_tool", "rawInput": { "ServerName": "beamshift", "ToolName": "fs_grep" } }),
+            serde_json::json!({ "kind": "other", "title": "call_mcp_tool", "rawInput": { "ServerName": "beamshift_scoped_0123456789abcdef", "ToolName": "fs_list_dir" } }),
             serde_json::json!({ "kind": "other", "name": "read_resource", "rawInput": { "ServerName": "beamshift", "Uri": "beamshift://board" } }),
             serde_json::json!({ "kind": "other", "name": "list_resources", "rawInput": { "ServerName": "beamshift" } }),
         ];
@@ -8801,6 +8805,8 @@ done
             serde_json::json!({ "kind": "other", "title": "mcp_beamshift_subagent_spawn" }),
             serde_json::json!({ "kind": "other", "title": "call_mcp_tool", "rawInput": { "ServerName": "beamshift", "ToolName": "board_create_task" } }),
             serde_json::json!({ "kind": "other", "title": "call_mcp_tool", "rawInput": { "ServerName": "foreign_mcp", "ToolName": "git_diff" } }),
+            serde_json::json!({ "kind": "other", "title": "call_mcp_tool", "rawInput": { "ServerName": "foreign_mcp", "ToolName": "fs_grep" } }),
+            serde_json::json!({ "kind": "other", "title": "mcp_beamshift_fs_write" }),
             serde_json::json!({ "kind": "other", "title": "call_mcp_tool", "rawInput": { "ServerName": "foreign_mcp", "ToolName": "subagent_submit_result" } }),
             serde_json::json!({ "kind": "other", "title": "unknown_custom_tool" }),
         ];
@@ -8885,6 +8891,7 @@ done
             serde_json::json!({ "options": options, "toolCall": { "title": "MCP Tool mcp_beamshift_board_get_task", "rawInput": { "ServerName": "beamshift" } } }),
             serde_json::json!({ "options": options, "toolCall": { "title": "MCP Tool mcp_beamshift_board_get_task", "rawInput": { "serverName": "beamshift" } } }),
             serde_json::json!({ "options": options, "toolCall": { "title": "Run mcp_beamshift_scoped_0123456789abcdef_git_status", "rawInput": {} } }),
+            serde_json::json!({ "options": options, "toolCall": { "title": "Run mcp_beamshift_scoped_0123456789abcdef_fs_grep", "rawInput": {} } }),
         ];
         for case in allowed {
             let outcome =

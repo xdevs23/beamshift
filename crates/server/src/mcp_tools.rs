@@ -8,6 +8,7 @@ mod code_review;
 #[cfg(test)]
 mod draft_read_tests;
 mod drafts;
+mod fs;
 mod get_attachment;
 mod git;
 mod media;
@@ -24,6 +25,7 @@ pub(crate) mod subagent;
 #[cfg(test)]
 mod tests;
 mod types;
+mod workspace_scope;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -146,6 +148,9 @@ pub(crate) enum BoardTool {
     GitDiff,
     GitLog,
     GitShow,
+    FsListDir,
+    FsGlob,
+    FsGrep,
 }
 
 struct BoardToolSpec {
@@ -393,6 +398,24 @@ impl BoardTool {
             description: "Inspect a single Git commit diff or a confined file's contents at a revision read-only.",
             reply_only_description: None,
         },
+        BoardToolSpec {
+            tool: Self::FsListDir,
+            name: "fs_list_dir",
+            description: "List directory entries inside your confined workspace read-only without following symlinks.",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
+            tool: Self::FsGlob,
+            name: "fs_glob",
+            description: "Find regular files matching a glob pattern inside your confined workspace read-only without following symlinks.",
+            reply_only_description: None,
+        },
+        BoardToolSpec {
+            tool: Self::FsGrep,
+            name: "fs_grep",
+            description: "Search UTF-8 regular files for a literal or regex pattern inside your confined workspace read-only without following symlinks.",
+            reply_only_description: None,
+        },
     ];
 
     fn spec(self) -> &'static BoardToolSpec {
@@ -436,6 +459,9 @@ impl BoardTool {
             Self::GitDiff => &Self::SPECS[36],
             Self::GitLog => &Self::SPECS[37],
             Self::GitShow => &Self::SPECS[38],
+            Self::FsListDir => &Self::SPECS[39],
+            Self::FsGlob => &Self::SPECS[40],
+            Self::FsGrep => &Self::SPECS[41],
         }
     }
 
@@ -522,6 +548,9 @@ impl BoardTool {
             Self::GitStatus | Self::GitDiff | Self::GitLog | Self::GitShow => {
                 principal.has_permission(McpPermission::GitRead)
             }
+            Self::FsListDir | Self::FsGlob | Self::FsGrep => {
+                principal.has_permission(McpPermission::FilesRead)
+            }
         }
     }
 
@@ -584,6 +613,9 @@ impl BoardTool {
             Self::GitDiff => git::schema_git_diff(),
             Self::GitLog => git::schema_git_log(),
             Self::GitShow => git::schema_git_show(),
+            Self::FsListDir => fs::schema_fs_list_dir(),
+            Self::FsGlob => fs::schema_fs_glob(),
+            Self::FsGrep => fs::schema_fs_grep(),
         };
         ToolDefinition {
             name: spec.name,
@@ -658,6 +690,7 @@ enum ToolCallError {
     Subagent(subagent::SubagentToolError),
     CodeReview(crate::code_review::CodeReviewError),
     Git(git::GitToolError),
+    Fs(fs::FsToolError),
     ReviewGit(review_git::ReviewGitError),
     NoFieldsToUpdate,
     ReplyRequiresParentComment,
@@ -826,6 +859,7 @@ impl fmt::Display for ToolCallError {
             Self::Subagent(err) => err.fmt(formatter),
             Self::CodeReview(err) => err.fmt(formatter),
             Self::Git(err) => err.fmt(formatter),
+            Self::Fs(err) => err.fmt(formatter),
             Self::ReviewGit(err) => err.fmt(formatter),
             Self::DraftRequiresManagerSession
             | Self::SkillLoadUnavailable
@@ -1029,6 +1063,7 @@ impl Error for ToolCallError {
             Self::Subagent(err) => Some(err),
             Self::CodeReview(err) => Some(err),
             Self::Git(err) => Some(err),
+            Self::Fs(err) => Some(err),
             Self::ReviewGit(err) => Some(err),
             Self::Store(err) => Some(err),
             Self::StorageJoin(err) => Some(err),
@@ -1230,7 +1265,10 @@ async fn dispatch_board_tool(
         | BoardTool::GitStatus
         | BoardTool::GitDiff
         | BoardTool::GitLog
-        | BoardTool::GitShow => dispatch_auxiliary_tool(ctx, principal, tool, arguments).await,
+        | BoardTool::GitShow
+        | BoardTool::FsListDir
+        | BoardTool::FsGlob
+        | BoardTool::FsGrep => dispatch_auxiliary_tool(ctx, principal, tool, arguments).await,
         BoardTool::AddSnippet => {
             let result = snippets::handle_add_snippet(ctx.store, principal, arguments).await;
             if result.is_ok() {
@@ -1301,6 +1339,9 @@ async fn dispatch_auxiliary_tool(
         BoardTool::GitDiff => git::handle_git_diff(ctx, principal, arguments).await,
         BoardTool::GitLog => git::handle_git_log(ctx, principal, arguments).await,
         BoardTool::GitShow => git::handle_git_show(ctx, principal, arguments).await,
+        BoardTool::FsListDir => fs::handle_fs_list_dir(ctx, principal, arguments).await,
+        BoardTool::FsGlob => fs::handle_fs_glob(ctx, principal, arguments).await,
+        BoardTool::FsGrep => fs::handle_fs_grep(ctx, principal, arguments).await,
         _ => Err(ToolCallError::ToolNotAllowed(tool)),
     }
 }

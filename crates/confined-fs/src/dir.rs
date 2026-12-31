@@ -224,6 +224,10 @@ impl ConfinedDir {
         &self.path
     }
 
+    pub(crate) const fn raw_fd(&self) -> RawFd {
+        self.fd.raw()
+    }
+
     pub fn list_entry_names(&self) -> Result<Vec<OsString>, io::Error> {
         let mut names = Vec::new();
         for entry in fs::read_dir(proc_fd_path(self.fd.raw()))? {
@@ -484,7 +488,7 @@ fn verify_fd_is_regular(fd: RawFd) -> Result<(), ConfinedFileMoveError> {
     Ok(())
 }
 
-fn is_single_normal_name(name: &OsStr) -> bool {
+pub(crate) fn is_single_normal_name(name: &OsStr) -> bool {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes.contains(&b'/') || bytes.contains(&0) {
         return false;

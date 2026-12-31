@@ -12,6 +12,9 @@ pub const READ_ONLY_BEAMSHIFT_MCP_TOOLS: &[&str] = &[
     "git_diff",
     "git_log",
     "git_show",
+    "fs_list_dir",
+    "fs_glob",
+    "fs_grep",
 ];
 
 #[must_use]
@@ -40,6 +43,9 @@ mod tests {
             "git_diff",
             "git_log",
             "git_show",
+            "fs_list_dir",
+            "fs_glob",
+            "fs_grep",
         ] {
             assert!(is_allowed_read_only_beamshift_mcp_tool(allowed));
             assert!(READ_ONLY_BEAMSHIFT_MCP_TOOLS.contains(&allowed));
@@ -52,6 +58,8 @@ mod tests {
             "code_review",
             "git_commit",
             "git_checkout",
+            "fs_write",
+            "fs_delete",
             "bash",
         ] {
             assert!(!is_allowed_read_only_beamshift_mcp_tool(denied));

@@ -282,7 +282,7 @@ fn build_injected_items(inputs: &ReviewerPromptInputs<'_>) -> Vec<InjectedContex
 
 fn build_user_prompt(inputs: &ReviewerPromptInputs<'_>) -> String {
     let mut out = format!(
-        "# Code Review Assignment: {} (`{}`)\n\nSelection reason: {}\nInspect the raw diff and underlying source files read-only. You can inspect Git state directly using the read-only Git MCP tools (`git_status`, `git_diff`, `git_log`, `git_show`) for full file diffs, truncated hunks, commit history, and file revisions without shell access. Submit your structured findings via `subagent_submit_result`.",
+        "# Code Review Assignment: {} (`{}`)\n\nSelection reason: {}\nInspect the raw diff and underlying source files read-only. You can explore the workspace using the read-only filesystem MCP tools (`fs_list_dir`, `fs_glob`, `fs_grep`) and inspect Git state directly using the read-only Git MCP tools (`git_status`, `git_diff`, `git_log`, `git_show`) for full file diffs, truncated hunks, commit history, and file revisions without shell access. Submit your structured findings via `subagent_submit_result`.",
         inputs.lens.title,
         inputs.lens.id,
         inputs.selection_reason.trim()

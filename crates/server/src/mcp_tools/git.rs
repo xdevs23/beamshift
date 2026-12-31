@@ -6,12 +6,7 @@ mod schema;
 #[cfg(test)]
 mod tests;
 
-use std::path::PathBuf;
-use std::sync::Arc;
-
-use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpSubject};
-use beamshift_core::project::ProjectStore;
-use beamshift_core::subagent::{SubagentStore, normalize_workspace_subdir};
+use beamshift_core::mcp_auth::{McpPermission, McpPrincipal};
 use serde_json::Value;
 use tokio::task;
 
@@ -20,9 +15,11 @@ use crate::code_review::git_ref::{resolve_commit_oid, resolve_commit_rev_spec};
 use crate::code_review::git_safety::{
     ResolvedConfinedGitRepo, open_confined_existing_prefix_chain, resolve_confined_git_repo,
 };
-use crate::task_claims::resolve_project_checkout_context;
 
 use super::types::CallToolResult;
+use super::workspace_scope::{
+    CallerWorkspaceScope, WorkspaceScopeError, join_rel_paths, resolve_caller_workspace_scope,
+};
 use super::{McpToolContext, ToolCallError, encode_json_result, parse_args, require_permission};
 use error::{validate_git_ref, validate_limit, validate_max_bytes, validate_optional_path};
 use exec::{GitExecutionResult, has_more_commits_after_limit, run_paged_git_op};
@@ -33,11 +30,6 @@ use schema::{
 
 pub(super) use error::GitToolError;
 pub(super) use schema::{schema_git_diff, schema_git_log, schema_git_show, schema_git_status};
-
-struct CallerGitScope {
-    workspace_root: PathBuf,
-    confined_subdir: String,
-}
 
 pub(super) async fn handle_git_status(
     ctx: &McpToolContext<'_>,
@@ -326,45 +318,25 @@ pub(super) async fn handle_git_show(
 async fn resolve_caller_git_scope(
     ctx: &McpToolContext<'_>,
     principal: &McpPrincipal,
-) -> Result<CallerGitScope, GitToolError> {
-    let store = Arc::clone(ctx.store);
-    let project_id = principal.project_id.clone();
-    let subject = principal.sub.clone();
-    let (project, raw_subdir) = task::spawn_blocking(move || {
-        let project = store
-            .get_project(&project_id)
-            .map_err(GitToolError::Store)?
-            .ok_or(GitToolError::ProjectNotFound)?;
-        let subdir = if let McpSubject::Subagent(sid) = subject {
-            let run = store
-                .get_subagent(sid)
-                .map_err(GitToolError::Store)?
-                .filter(|r| r.project_id == project_id)
-                .ok_or(GitToolError::SubagentNotFound)?;
-            run.workspace_subdir
-        } else {
-            String::new()
-        };
-        Ok((project, subdir))
-    })
-    .await
-    .map_err(GitToolError::BlockingTask)??;
-
-    let confined_subdir = normalize_workspace_subdir(&raw_subdir).map_err(|err| {
-        GitToolError::Inspect(Box::new(DiffInspectError::InvalidWorkspaceSubdir(err)))
-    })?;
-    let checkout = resolve_project_checkout_context(&ctx.claim_runtime, &principal.sub, &project)
+) -> Result<CallerWorkspaceScope, GitToolError> {
+    resolve_caller_workspace_scope(ctx, principal)
         .await
-        .map_err(|err| GitToolError::WorkspaceUnavailable(Box::new(err)))?;
-
-    Ok(CallerGitScope {
-        workspace_root: checkout.caller_host_root,
-        confined_subdir,
-    })
+        .map_err(|err| match err {
+            WorkspaceScopeError::ProjectNotFound => GitToolError::ProjectNotFound,
+            WorkspaceScopeError::SubagentNotFound => GitToolError::SubagentNotFound,
+            WorkspaceScopeError::InvalidWorkspaceSubdir(err) => {
+                GitToolError::Inspect(Box::new(DiffInspectError::InvalidWorkspaceSubdir(err)))
+            }
+            WorkspaceScopeError::WorkspaceUnavailable(err) => {
+                GitToolError::WorkspaceUnavailable(err)
+            }
+            WorkspaceScopeError::Store(err) => GitToolError::Store(err),
+            WorkspaceScopeError::BlockingTask(err) => GitToolError::BlockingTask(err),
+        })
 }
 
 async fn run_scoped_git<F>(
-    scope: CallerGitScope,
+    scope: CallerWorkspaceScope,
     extra_path: String,
     execute: F,
 ) -> Result<GitExecutionResult, GitToolError>
@@ -393,13 +365,4 @@ where
     })
     .await
     .map_err(GitToolError::BlockingTask)?
-}
-
-fn join_rel_paths(base: &str, extra: &str) -> String {
-    match (base.is_empty(), extra.is_empty()) {
-        (true, true) => String::new(),
-        (false, true) => base.to_owned(),
-        (true, false) => extra.to_owned(),
-        (false, false) => format!("{base}/{extra}"),
-    }
 }

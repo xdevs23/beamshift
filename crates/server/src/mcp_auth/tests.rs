@@ -1989,7 +1989,11 @@ fn git_read_role_attenuation_requires_project_files_read_for_target_project()
     let p1 = ProjectId::new("proj-git-rbac-1");
     let p2 = ProjectId::new("proj-git-rbac-2");
     let registry = PermissionRegistry::build_builtin()?;
-    let base = [McpPermission::BoardTasksRead, McpPermission::GitRead];
+    let base = [
+        McpPermission::BoardTasksRead,
+        McpPermission::GitRead,
+        McpPermission::FilesRead,
+    ];
 
     let without_files_read = fold_role_permissions(
         &registry,
@@ -2020,6 +2024,7 @@ fn git_read_role_attenuation_requires_project_files_read_for_target_project()
         super::attenuate_mcp_permissions_for_role(&base, &without_files_read, &p1);
     assert!(attenuated_without.contains(&McpPermission::BoardTasksRead));
     assert!(!attenuated_without.contains(&McpPermission::GitRead));
+    assert!(!attenuated_without.contains(&McpPermission::FilesRead));
 
     let with_files_read = fold_role_permissions(
         &registry,
@@ -2031,7 +2036,9 @@ fn git_read_role_attenuation_requires_project_files_read_for_target_project()
     )?;
     let attenuated_p1 = super::attenuate_mcp_permissions_for_role(&base, &with_files_read, &p1);
     assert!(attenuated_p1.contains(&McpPermission::GitRead));
+    assert!(attenuated_p1.contains(&McpPermission::FilesRead));
     let attenuated_p2 = super::attenuate_mcp_permissions_for_role(&base, &with_files_read, &p2);
     assert!(!attenuated_p2.contains(&McpPermission::GitRead));
+    assert!(!attenuated_p2.contains(&McpPermission::FilesRead));
     Ok(())
 }

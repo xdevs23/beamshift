@@ -125,9 +125,15 @@ pub async fn upload_attachment(
     request: Request,
 ) -> Result<Json<AttachmentUploadResponse>, AttachmentError> {
     let tab = find_tab(&context, &TabId::new(tab_id)).await?;
-    session
-        .require_tab_access(&tab)
-        .map_err(AttachmentError::Auth)?;
+    if let Err(err) = session.require_tab_access(&tab) {
+        if matches!(
+            &tab.owner,
+            beamshift_core::terminal::TabOwner::Project(project_id) if project_id.is_implicit_home()
+        ) {
+            return Err(AttachmentError::TabNotFound);
+        }
+        return Err(AttachmentError::Auth(err));
+    }
     let filename =
         AttachmentFileName::from_headers(request.headers()).map_err(|err| match err {
             AttachmentNameHeaderError::Missing => AttachmentError::MissingFileName,

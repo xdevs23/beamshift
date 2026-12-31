@@ -165,3 +165,48 @@ async fn legacy_tab_released_without_owner_falls_back_to_cached_snapshot()
     fixture.shutdown_context().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn implicit_home_terminal_daemon_events_emit_home_terminal_scope()
+-> Result<(), Box<dyn Error>> {
+    let (fixture, _defer_signal) = StopVmRouteFixture::new("bs-de-home").await?;
+    let handler = build_handler(&fixture);
+    let tab_id = TabId::new("tab-home-daemon");
+    let owner = TabOwner::Project(ProjectId::implicit_home());
+    let tab = TabMeta {
+        id: tab_id,
+        owner,
+        kind: TabKind::Local,
+        label: String::from("bash"),
+        entrypoint: None,
+        vm_id: None,
+        workdir: None,
+        title: None,
+        state: TabState::Running,
+        created_at: 1,
+    };
+    let initial_scopes = handler.replace_tab_snapshots(std::slice::from_ref(&tab));
+    assert_eq!(initial_scopes, vec![ChangeScope::HomeTerminal]);
+
+    let (mut rx, _) = fixture.context.bus.attach(None);
+    let mut exited = tab;
+    exited.state = TabState::Exited { code: 0 };
+    handler
+        .apply(
+            &fixture.context.daemon,
+            DaemonEvent::TabExited {
+                meta: Box::new(exited),
+            },
+        )
+        .await;
+    let signal = timeout(Duration::from_secs(2), rx.recv())
+        .await?
+        .ok_or("expected HomeTerminal Tabs change signal on exit")?;
+    assert_eq!(
+        signal.event,
+        ChangeSignal::scoped(ChangeTopic::Tabs, ChangeScope::HomeTerminal)
+    );
+
+    fixture.shutdown_context().await;
+    Ok(())
+}

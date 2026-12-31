@@ -344,6 +344,8 @@ pub fn ScratchChatStage(
 #[component]
 pub fn TerminalEmptyStage(
     has_project: Memo<bool>,
+    is_home_terminal: Memo<bool>,
+    can_open_home_terminal: Memo<bool>,
     is_managed_git_project: Memo<bool>,
     has_detached_vms: Memo<bool>,
     worktree_launcher: WorktreeLauncherCtx,
@@ -351,6 +353,13 @@ pub fn TerminalEmptyStage(
     on_toggle_new_tab: Callback<()>,
     on_backdrop_click: Callback<()>,
 ) -> impl IntoView {
+    let can_create_terminal = Memo::new(move |_| {
+        if is_home_terminal.get() {
+            can_open_home_terminal.get()
+        } else {
+            has_project.get()
+        }
+    });
     view! {
         <main
             class="fixed inset-0 z-[1] flex flex-col items-center px-6 pt-20 @max-top-islands:pt-[calc(var(--mobile-top-bar-h)+7px)] pb-24 max-md:px-4 max-md:pb-[calc(56px+env(safe-area-inset-bottom,0px))] overflow-y-auto"
@@ -364,9 +373,17 @@ pub fn TerminalEmptyStage(
                             <div class=STAGE_ICON_BOX aria-hidden="true">
                                 <IconTerminal />
                             </div>
-                            <h1 class="font-display text-[18px] font-semibold tracking-[-0.015em] text-text-strong">"No open terminals"</h1>
+                            <h1 class="font-display text-[18px] font-semibold tracking-[-0.015em] text-text-strong">
+                                {move || if is_home_terminal.get() {
+                                    "No open home terminals"
+                                } else {
+                                    "No open terminals"
+                                }}
+                            </h1>
                             <p class="text-[13.5px] text-text-muted max-w-[34ch] leading-relaxed">
-                                {move || if has_detached_vms.get() {
+                                {move || if is_home_terminal.get() {
+                                    "Open a host shell in your home folder."
+                                } else if has_detached_vms.get() {
                                     "Pick a running VM below to attach, or start a new terminal for this project."
                                 } else {
                                     "Start a local shell, launch an isolated microVM session, or switch to headless chat."
@@ -376,7 +393,7 @@ pub fn TerminalEmptyStage(
                                 <button
                                     type="button"
                                     class=BTN_PRIMARY
-                                    disabled=move || !has_project.get()
+                                    disabled=move || !can_create_terminal.get()
                                     on:click=move |event| {
                                         event.stop_propagation();
                                         on_toggle_new_tab.run(());
@@ -385,7 +402,7 @@ pub fn TerminalEmptyStage(
                                     <IconPlus class="!w-3.5 !h-3.5 [stroke-width:2]" />
                                     <span>"New terminal"</span>
                                 </button>
-                                <Show when=move || has_project.get()>
+                                <Show when=move || has_project.get() && !is_home_terminal.get()>
                                     <button
                                         type="button"
                                         class=BTN

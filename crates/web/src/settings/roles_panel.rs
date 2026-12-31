@@ -1473,7 +1473,7 @@ fn render_namespace_icon(path: &[String], class: &'static str) -> AnyView {
         ["project", "board"] => view! { <IconColumns class=class /> }.into_any(),
         ["project", "files"] => view! { <IconFileText class=class /> }.into_any(),
         ["project", "vm"] | ["host", "vms"] => view! { <IconServer class=class /> }.into_any(),
-        ["project", "shell"] | ["host", "commands"] => {
+        ["project" | "host", "shell"] | ["host", "commands"] => {
             view! { <IconTerminal class=class /> }.into_any()
         }
         ["project", "manager"] => view! { <IconMessageSquare class=class /> }.into_any(),

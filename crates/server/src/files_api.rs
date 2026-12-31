@@ -250,6 +250,9 @@ pub async fn check_tab_paths(
         }
     };
     if let Err(err) = session.require_tab_access(&tab) {
+        if matches!(&tab.owner, TabOwner::Project(project_id) if project_id.is_implicit_home()) {
+            return text_response(StatusCode::NOT_FOUND, "Terminal tab not found.");
+        }
         return err.into_response();
     }
     if matches!(tab.owner, TabOwner::HostLogin { .. }) {

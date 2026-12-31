@@ -345,7 +345,7 @@ pub fn namespace_display_label(path: &[String]) -> String {
         ["project", "board"] => String::from("Board"),
         ["project", "files"] => String::from("Files"),
         ["project", "vm"] => String::from("VM"),
-        ["project", "shell"] => String::from("Shell"),
+        ["project" | "host", "shell"] => String::from("Shell"),
         ["project", "manager"] => String::from("Manager"),
         ["project", "worktrees"] => String::from("Worktrees"),
         ["host"] => String::from("Host"),
@@ -402,6 +402,7 @@ fn host_and_access_permission_labels(
         (["host", "fs"], "mkdir") => ("Create host directories", "Host mkdir"),
         (["host", "dashboard"], "read") => ("View overview and host vitals", "Dashboard read"),
         (["host", "scratch"], "use") => ("Start scratch workspaces", "Scratch use"),
+        (["host", "shell"], "use") => ("Open host terminal in home folder", "Host shell use"),
         (["host", "harnesses"], "manage") => {
             ("Configure harnesses and consent", "Harnesses manage")
         }

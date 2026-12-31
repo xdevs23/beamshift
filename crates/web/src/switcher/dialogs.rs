@@ -39,7 +39,7 @@ impl SessionFilter {
     fn admits(self, entry: &SessionEntry) -> bool {
         match self {
             Self::All => true,
-            Self::Projects => !entry.is_scratch(),
+            Self::Projects => matches!(entry.place, crate::sessions::SessionPlace::Project(_)),
             Self::Scratch => entry.is_scratch(),
         }
     }

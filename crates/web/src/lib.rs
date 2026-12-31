@@ -1361,16 +1361,30 @@ fn ActiveWorkspaceStage(deps: WorkspaceStageDeps) -> impl IntoView {
                     fallback=move || view! {
                         <Show
                             when=move || deps.active_tab_id.get().is_some()
-                            fallback=move || view! {
-                                <TerminalEmptyStage
-                                    has_project=deps.has_project
-                                    is_managed_git_project=deps.is_managed_git_project
-                                    has_detached_vms=deps.has_detached_vms
-                                    worktree_launcher=deps.worktree_launcher
-                                    on_switch_to_chat=deps.on_switch_to_headless_chat
-                                    on_toggle_new_tab=deps.toggle_new_tab
-                                    on_backdrop_click=deps.close_popovers
-                                />
+                            fallback=move || {
+                                let access = use_context::<AccessCtx>();
+                                let is_home_terminal = Memo::new(move |_| {
+                                    matches!(
+                                        deps.url_state.get().target,
+                                        WorkspaceTarget::HomeTerminal { .. }
+                                    )
+                                });
+                                let can_open_home_terminal = Memo::new(move |_| {
+                                    access.is_some_and(AccessCtx::can_host_shell_use)
+                                });
+                                view! {
+                                    <TerminalEmptyStage
+                                        has_project=deps.has_project
+                                        is_home_terminal=is_home_terminal
+                                        can_open_home_terminal=can_open_home_terminal
+                                        is_managed_git_project=deps.is_managed_git_project
+                                        has_detached_vms=deps.has_detached_vms
+                                        worktree_launcher=deps.worktree_launcher
+                                        on_switch_to_chat=deps.on_switch_to_headless_chat
+                                        on_toggle_new_tab=deps.toggle_new_tab
+                                        on_backdrop_click=deps.close_popovers
+                                    />
+                                }
                             }
                         >
                             <TerminalStage

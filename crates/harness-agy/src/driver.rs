@@ -1449,18 +1449,21 @@ fn evaluate_read_only_mcp_request(
     if let Some(tool_name) = name.map(|raw| strip_run_mcp_prefix(raw).unwrap_or(raw))
         && is_mcp_prefixed(tool_name)
     {
+        let extracted = extract_beamshift_mcp_tool_name(tool_name);
         return Some(
-            extract_beamshift_mcp_tool_name(tool_name)
-                .is_some_and(is_allowed_read_only_beamshift_mcp_tool)
+            extracted.is_some_and(is_allowed_read_only_beamshift_mcp_tool)
+                && input_tool.is_none_or(|tool| extracted == Some(tool))
                 && server.is_none_or(is_beamshift_mcp_server_name),
         );
     }
-    if let Some(title_text) = title.map(|raw| strip_run_mcp_prefix(raw).unwrap_or(raw))
+    if name.is_none()
+        && let Some(title_text) = title.map(|raw| strip_run_mcp_prefix(raw).unwrap_or(raw))
         && is_mcp_prefixed(title_text)
     {
+        let extracted = extract_beamshift_mcp_tool_name(title_text);
         return Some(
-            extract_beamshift_mcp_tool_name(title_text)
-                .is_some_and(is_allowed_read_only_beamshift_mcp_tool)
+            extracted.is_some_and(is_allowed_read_only_beamshift_mcp_tool)
+                && input_tool.is_none_or(|tool| extracted == Some(tool))
                 && server.is_none_or(is_beamshift_mcp_server_name),
         );
     }
@@ -5062,10 +5065,6 @@ fn normalize_acp_tool_call(
         .and_then(non_empty_trimmed)
         .is_some();
 
-    if !has_command && let Some(mcp_name) = trimmed_title.and_then(normalize_direct_mcp_tool_name) {
-        return (mcp_name.to_owned(), serialize_json_input(raw_input));
-    }
-
     if let Some(typed_call) = normalize_typed_acp_call(
         trimmed_title,
         trimmed_kind,
@@ -5084,6 +5083,10 @@ fn normalize_acp_tool_call(
         .is_some()
     {
         return ("run_command".to_owned(), serialize_json_input(raw_input));
+    }
+
+    if let Some(mcp_name) = trimmed_title.and_then(normalize_direct_mcp_tool_name) {
+        return (mcp_name.to_owned(), serialize_json_input(raw_input));
     }
 
     if let Some(cmd_target) = trimmed_title
@@ -6000,6 +6003,30 @@ done
             Some(&json!({"CommandLine": "cargo test"})),
         );
         assert_eq!(exec_cmd_name, "run_command");
+
+        let (exec_mcp_title_name, exec_mcp_title_input) = normalize_acp_tool_call(
+            Some("mcp_beamshift_board_create_task"),
+            Some("execute"),
+            Some(&json!({"WaitMsBeforeAsync": 5000})),
+        );
+        assert_eq!(exec_mcp_title_name, "run_command");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&exec_mcp_title_input)
+                .ok()
+                .and_then(|v| v.get("CommandLine")?.as_str().map(str::to_owned)),
+            Some(String::from("mcp_beamshift_board_create_task"))
+        );
+
+        let (read_mcp_file_name, _) =
+            normalize_acp_tool_call(Some("mcp_config.json"), Some("read"), Some(&json!({})));
+        assert_eq!(read_mcp_file_name, "read_file");
+
+        let (mcp_with_command_arg, _) = normalize_acp_tool_call(
+            Some("Run mcp_beamshift_git_status"),
+            Some("other"),
+            Some(&json!({"command": "status"})),
+        );
+        assert_eq!(mcp_with_command_arg, "mcp_beamshift_git_status");
 
         let (named_mcp, _) = super::normalize_acp_tool_call_with_name(
             Some("mcp_beamshift_board_create_task"),
@@ -8836,6 +8863,8 @@ done
             serde_json::json!({ "options": options, "toolCall": { "title": "Run mcp_beamshift_board_create_task", "rawInput": { "title": "Mutating" } } }),
             serde_json::json!({ "options": options, "toolCall": { "title": "Run mcp_github_git_status", "rawInput": {} } }),
             serde_json::json!({ "options": options, "toolCall": { "title": "Run cargo test", "rawInput": {} } }),
+            serde_json::json!({ "options": options, "toolCall": { "title": "Run mcp_beamshift_git_status", "kind": "other", "rawInput": { "ServerName": "beamshift", "ToolName": "board_create_task" } } }),
+            serde_json::json!({ "options": options, "toolCall": { "name": "write_to_file", "title": "Run mcp_beamshift_git_status", "kind": "other", "rawInput": {} } }),
         ];
         for case in denied {
             let outcome =

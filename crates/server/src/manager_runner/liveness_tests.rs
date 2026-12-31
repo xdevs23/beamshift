@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use beamshift_actor::lock_unpoison;
-use beamshift_agent_protocol::LiveSessionSnapshot;
-use beamshift_contracts::{HarnessId, InvalidHarnessId};
+use beamshift_agent_protocol::{HarnessBackgroundTask, HarnessTurnEvent, LiveSessionSnapshot};
+use beamshift_contracts::{HarnessId, InvalidHarnessId, ManagerBackgroundTaskDto};
 use beamshift_core::board::{BoardStore, NewTask, TaskStatus, TaskTrack};
 use beamshift_core::board_draft::{
     BoardDraftRejection, DraftDecision, DraftDecisionAction, DraftKind, DraftTarget, NewBoardDraft,
@@ -424,6 +424,7 @@ fn active_turn_handle(turn_id: &TurnId) -> (ActiveTurnHandle, watch::Sender<bool
             turn_accepted: false,
             did_cold_boot: false,
             activity_state: TurnActivityState::Foreground,
+            background_tasks: Vec::new(),
             run_status: None,
             cancel: CancellationToken::new(),
             cancel_sent: false,
@@ -938,6 +939,189 @@ async fn flush_board_notifications_before_prompt_flushes_pending_draft_rejection
             .list_pending_draft_rejections_for_conversation(pm.id)?
             .is_empty()
     );
+
+    fixture.finish().await;
+    Ok(())
+}
+
+struct SpawnedBgStream {
+    event_tx: mpsc::Sender<crate::agentd_bridge::SequencedTurnEvent>,
+    stream_task: tokio::task::JoinHandle<super::events::TurnStreamOutcome>,
+    done_tx: watch::Sender<bool>,
+}
+
+fn spawn_bg_task_turn_stream(
+    fixture: &LivenessFixture,
+    conv_id: ConversationId,
+    turn_id: &TurnId,
+) -> Result<SpawnedBgStream, LivenessTestError> {
+    use std::collections::VecDeque;
+
+    use crate::manager_vm::ManagerVmLease;
+
+    let (handle, done_tx) = active_turn_handle(turn_id);
+    let turn_cancel = handle.cancel.clone();
+    let steer_gate = Arc::clone(&handle.steer_gate);
+    assert!(
+        lock_unpoison(&fixture.runner.active_turns)
+            .insert(conv_id, handle)
+            .is_none()
+    );
+    let (event_tx, event_rx) = mpsc::channel(16);
+    let started = super::StartedTurn {
+        harness: HarnessId::parse("cc")?,
+        lease: ManagerVmLease {
+            peer_id: Uuid::new_v4(),
+            vm_id: None,
+            workspace_dir: fixture.temp_dir.path.clone(),
+            session_dir: fixture.temp_dir.path.clone(),
+            mounted_git_dir: None,
+            mounted_project_dir: None,
+            scratch_dir_recreated: false,
+        },
+        buffered_events: VecDeque::new(),
+        event_rx,
+        dispatch_kind: super::events::TurnDispatchKind::Prompt,
+    };
+    let runner_stream = Arc::clone(&fixture.runner);
+    let stream_turn_id = turn_id.clone();
+    let stream_task = tokio::spawn(async move {
+        runner_stream
+            .stream_turn_events(conv_id, &stream_turn_id, started, &turn_cancel, &steer_gate)
+            .await
+    });
+    Ok(SpawnedBgStream {
+        event_tx,
+        stream_task,
+        done_tx,
+    })
+}
+
+async fn send_turn_event(
+    tx: &mpsc::Sender<crate::agentd_bridge::SequencedTurnEvent>,
+    seq: u64,
+    event: HarnessTurnEvent,
+) {
+    assert!(
+        tx.send(crate::agentd_bridge::SequencedTurnEvent {
+            event_seq: Some(seq),
+            event,
+        })
+        .await
+        .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn background_tasks_and_waiting_for_background_pin_vm_and_surface_in_snapshot()
+-> Result<(), LivenessTestError> {
+    use beamshift_core::ledger::ConversationKind;
+
+    let mut fixture = LivenessFixture::new("beamshift-liveness-bg-tasks").await?;
+    let project_id = fixture.create_project("proj-bg-tasks")?;
+    let conv = fixture.store.create_conversation(&project_id)?;
+
+    let (mut bus_rx, attach) = fixture.bus.attach(None);
+    assert_eq!(attach, AttachOutcome::Replayed { count: 0 });
+    crate::manager_vm::test_support::insert_tracked_vm(&fixture.pool, conv.id, true).await;
+
+    let turn_id = TurnId::new(String::from("turn-bg-tasks-evict"));
+    let spawned = spawn_bg_task_turn_stream(&fixture, conv.id, &turn_id)?;
+
+    let task = HarnessBackgroundTask {
+        id: String::from("cc-task-1"),
+        call_id: Some(String::from("toolu_bash_1")),
+        tool_name: String::from("Bash"),
+        command: String::from("cargo test --workspace"),
+        full_command: String::from("cargo test --workspace"),
+        started_at_ms: 1_700_000_000_500,
+    };
+    let expected_dto = ManagerBackgroundTaskDto {
+        id: task.id.clone(),
+        call_id: task.call_id.clone(),
+        tool_name: task.tool_name.clone(),
+        command: task.command.clone(),
+        full_command: task.full_command.clone(),
+        started_at_ms: task.started_at_ms,
+    };
+    send_turn_event(
+        &spawned.event_tx,
+        1,
+        HarnessTurnEvent::BackgroundTasksUpdated { tasks: vec![task] },
+    )
+    .await;
+    send_turn_event(
+        &spawned.event_tx,
+        2,
+        HarnessTurnEvent::TurnWaitingForBackground,
+    )
+    .await;
+
+    while !(fixture.runner.is_waiting_for_background(conv.id)
+        && fixture.runner.background_tasks(conv.id) == vec![expected_dto.clone()])
+    {
+        let envelope: PushEnvelope<ChangeSignal> =
+            bus_rx.recv().await.ok_or(LivenessTestError::BusClosed)?;
+        assert_eq!(envelope.event.topic, ChangeTopic::Ledger);
+    }
+    assert_eq!(fixture.wake_rx.recv().await, Some(conv.id));
+    assert!(lock_unpoison(&fixture.runner.pending_wakes).remove(&conv.id));
+
+    assert!(!fixture.runner.is_turn_running(conv.id));
+    assert!(fixture.runner.has_background_work(conv.id));
+    assert!(fixture.runner.is_busy(conv.id));
+    assert!(!fixture.pool.evict_if_idle(conv.id).await);
+
+    let snapshot = crate::manager_api::load_conversation_response_for_kind(
+        &fixture.store,
+        &fixture.runner,
+        &fixture.pool,
+        &fixture.runner.harnesses,
+        Some(project_id),
+        ConversationKind::Manager,
+        Some(conv.id.as_i64()),
+    )
+    .await
+    .map_err(|_| {
+        LivenessTestError::UnexpectedBlock("failed to load manager conversation snapshot")
+    })?;
+    assert!(!snapshot.is_running);
+    assert!(snapshot.has_background_work);
+    assert_eq!(snapshot.background_tasks, vec![expected_dto]);
+
+    send_turn_event(
+        &spawned.event_tx,
+        3,
+        HarnessTurnEvent::BackgroundTasksUpdated { tasks: Vec::new() },
+    )
+    .await;
+    send_turn_event(
+        &spawned.event_tx,
+        4,
+        HarnessTurnEvent::TurnCompleted { cancelled: false },
+    )
+    .await;
+    drop(spawned.event_tx);
+
+    let stream_outcome = spawned
+        .stream_task
+        .await
+        .map_err(|_| LivenessTestError::UnexpectedBlock("stream_turn_events task panicked"))?;
+    assert!(matches!(
+        stream_outcome,
+        super::events::TurnStreamOutcome::Finished(_)
+    ));
+    assert!(
+        lock_unpoison(&fixture.runner.active_turns)
+            .remove(&conv.id)
+            .is_some()
+    );
+    drop(spawned.done_tx);
+    fixture.runner.sync_vm_busy_state(conv.id).await;
+
+    assert!(fixture.runner.background_tasks(conv.id).is_empty());
+    assert!(!fixture.runner.has_background_work(conv.id));
+    assert!(fixture.pool.evict_if_idle(conv.id).await);
 
     fixture.finish().await;
     Ok(())

@@ -735,6 +735,7 @@ pub(super) struct ActiveConversationState {
     pub(super) settings: Option<ManagerConversationSettingsDto>,
     pub(super) is_running: bool,
     pub(super) has_background_work: bool,
+    pub(super) background_tasks: Vec<beamshift_contracts::ManagerBackgroundTaskDto>,
     pub(super) run_status: Option<beamshift_contracts::ManagerRunStatusDto>,
     pub(super) subagents: Vec<beamshift_contracts::ManagerSubagentDto>,
     pub(super) recovery: Option<beamshift_contracts::ManagerTurnRecoveryDto>,
@@ -764,6 +765,7 @@ pub(super) fn assemble_conversation_live_state(
 ) -> Result<ActiveConversationState, ManagerApiError> {
     let conv_id = inputs.conv.id;
     let has_background_work = manager_runner.has_background_work(conv_id);
+    let background_tasks = manager_runner.background_tasks(conv_id);
     let run_status = if inputs.is_running {
         manager_runner.run_status(conv_id)
     } else {
@@ -801,6 +803,7 @@ pub(super) fn assemble_conversation_live_state(
         settings,
         is_running: inputs.is_running,
         has_background_work,
+        background_tasks,
         run_status,
         subagents,
         recovery,
@@ -1238,6 +1241,7 @@ fn load_conversation_response_sync(
         available_commands: loaded.available_commands,
         is_running: loaded.payload.live.is_running,
         has_background_work: loaded.payload.live.has_background_work,
+        background_tasks: loaded.payload.live.background_tasks,
         run_status: loaded.payload.live.run_status,
         subagents: loaded.payload.live.subagents,
         recovery: loaded.payload.live.recovery,

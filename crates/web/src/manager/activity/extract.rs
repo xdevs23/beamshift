@@ -4,9 +4,9 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use beamshift_contracts::{
-    HarnessId, ManagerBlockDto, ManagerBlockPayloadDto, ManagerRole, ManagerStatusKind,
-    ManagerStreamKind, ManagerStreamingTailDto, ManagerSubagentDto, ManagerSubagentStatus,
-    ManagerToolKind, first_non_empty_line,
+    HarnessId, ManagerBackgroundTaskDto, ManagerBlockDto, ManagerBlockPayloadDto, ManagerRole,
+    ManagerStatusKind, ManagerStreamKind, ManagerStreamingTailDto, ManagerSubagentDto,
+    ManagerSubagentStatus, ManagerToolKind, first_non_empty_line,
 };
 
 use crate::manager::spine::BlockOutcomeIndex;
@@ -94,6 +94,7 @@ struct BlockExtraction<'a> {
 fn collect_block_background_tasks<'a>(
     blocks: &'a [ManagerBlockDto],
     outcomes: &BlockOutcomeIndex,
+    backend_keys: &HashSet<&str>,
     active_turn_start: usize,
     active_turn_anchor: i64,
 ) -> BlockExtraction<'a> {
@@ -129,6 +130,11 @@ fn collect_block_background_tasks<'a>(
             call_id.clone()
         };
         if is_resolved {
+            continue;
+        }
+        if (!call_id.is_empty() && backend_keys.contains(call_id.as_str()))
+            || backend_keys.contains(id.as_str())
+        {
             continue;
         }
         let (command, full_command) =
@@ -175,6 +181,7 @@ fn matches_unresolved_empty_call(
 
 fn append_stream_background_tasks(
     streaming_tails: &[ManagerStreamingTailDto],
+    backend_keys: &HashSet<&str>,
     active_turn_anchor: i64,
     stream_start_times: &HashMap<String, i64>,
     extraction: &mut BlockExtraction<'_>,
@@ -191,7 +198,10 @@ fn append_stream_background_tasks(
         if !is_background_command_tool(presentation.kind, name) {
             continue;
         }
-        if !call_id.is_empty() && extraction.seen_calls.contains(call_id.as_str()) {
+        if !call_id.is_empty()
+            && (extraction.seen_calls.contains(call_id.as_str())
+                || backend_keys.contains(call_id.as_str()))
+        {
             continue;
         }
         let (command, full_command) = resolve_command_strings(
@@ -218,6 +228,9 @@ fn append_stream_background_tasks(
         } else {
             call_id.clone()
         };
+        if backend_keys.contains(id.as_str()) {
+            continue;
+        }
         let started_at_ms = stream_start_times
             .get(&id)
             .copied()
@@ -255,29 +268,71 @@ pub fn reconcile_stream_start_times(
 pub fn extract_background_tasks(
     blocks: &[ManagerBlockDto],
     streaming_tails: &[ManagerStreamingTailDto],
+    backend_tasks: &[ManagerBackgroundTaskDto],
     is_turn_running: bool,
     stream_start_times: &HashMap<String, i64>,
 ) -> Vec<ActivityBackgroundTask> {
-    if !is_turn_running {
-        return Vec::new();
+    let mut tasks = Vec::with_capacity(backend_tasks.len());
+    let mut backend_keys = HashSet::<&str>::new();
+    for task in backend_tasks {
+        if !task.id.is_empty() {
+            backend_keys.extend(std::iter::once(task.id.as_str()));
+        }
+        if let Some(call_id) = task.call_id.as_deref()
+            && !call_id.is_empty()
+        {
+            backend_keys.extend(std::iter::once(call_id));
+        }
+        let full_command = if task.full_command.trim().is_empty() {
+            if task.command.trim().is_empty() {
+                task.id.clone()
+            } else {
+                task.command.clone()
+            }
+        } else {
+            task.full_command.clone()
+        };
+        let command = first_non_empty_line(&task.command)
+            .or_else(|| first_non_empty_line(&full_command))
+            .unwrap_or(&task.tool_name)
+            .to_owned();
+        tasks.push(ActivityBackgroundTask {
+            id: task.id.clone(),
+            block_id: None,
+            tool_name: task.tool_name.clone(),
+            command,
+            full_command,
+            started_at_ms: task.started_at_ms,
+        });
     }
-    let outcomes = BlockOutcomeIndex::from_blocks(blocks);
-    let active_turn_start = blocks
-        .iter()
-        .rposition(|block| is_background_turn_boundary(&block.payload))
-        .unwrap_or(0);
-    let active_turn_anchor = blocks
-        .get(active_turn_start)
-        .map_or(0_i64, |block| block.id);
-    let mut extraction =
-        collect_block_background_tasks(blocks, &outcomes, active_turn_start, active_turn_anchor);
-    append_stream_background_tasks(
-        streaming_tails,
-        active_turn_anchor,
-        stream_start_times,
-        &mut extraction,
-    );
-    extraction.tasks.sort_by(|left, right| {
+
+    if is_turn_running {
+        let outcomes = BlockOutcomeIndex::from_blocks(blocks);
+        let active_turn_start = blocks
+            .iter()
+            .rposition(|block| is_background_turn_boundary(&block.payload))
+            .unwrap_or(0);
+        let active_turn_anchor = blocks
+            .get(active_turn_start)
+            .map_or(0_i64, |block| block.id);
+        let mut extraction = collect_block_background_tasks(
+            blocks,
+            &outcomes,
+            &backend_keys,
+            active_turn_start,
+            active_turn_anchor,
+        );
+        append_stream_background_tasks(
+            streaming_tails,
+            &backend_keys,
+            active_turn_anchor,
+            stream_start_times,
+            &mut extraction,
+        );
+        tasks.extend(extraction.tasks);
+    }
+
+    tasks.sort_by(|left, right| {
         (
             Reverse(left.started_at_ms),
             Reverse(left.block_id.unwrap_or(0)),
@@ -289,7 +344,7 @@ pub fn extract_background_tasks(
                 &right.id,
             ))
     });
-    extraction.tasks
+    tasks
 }
 
 fn phase_label_for_depth(depth: usize) -> String {

@@ -242,6 +242,7 @@ pub(super) fn apply_materialized_conversation_to_snapshot(
             resp.settings = settings;
             resp.is_running = false;
             resp.has_background_work = false;
+            resp.background_tasks.clear();
             resp.run_status = None;
             resp.subagents.clear();
             resp.recovery = None;
@@ -262,6 +263,7 @@ pub(super) fn apply_materialized_conversation_to_snapshot(
                 available_commands: Vec::new(),
                 is_running: false,
                 has_background_work: false,
+                background_tasks: Vec::new(),
                 run_status: None,
                 subagents: Vec::new(),
                 recovery: None,
@@ -1234,6 +1236,7 @@ mod tests {
             }],
             is_running: true,
             has_background_work: true,
+            background_tasks: Vec::new(),
             run_status: None,
             subagents: Vec::new(),
             recovery: None,

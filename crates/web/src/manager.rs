@@ -38,14 +38,14 @@ use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::{
     CreateManagerConversationRequest, CreateWorktreeRequest, ForkManagerContinuationKind,
-    ForkManagerContinuationRequest, HarnessId, ManagerBlockDto, ManagerCatalogResponse,
-    ManagerConversationDto, ManagerConversationResponse, ManagerConversationSettingsDto,
-    ManagerHistoryWindowDto, ManagerModelDto, ManagerOwningVmDto, ManagerQueuedMessageDto,
-    ManagerRunStage, ManagerRunStatusDto, ManagerStreamingTailDto, ManagerSubagentDetailResponse,
-    ManagerSubagentDto, ManagerTurnRecoveryDto, MessageDeliveryMode, ProjectRecord,
-    ProjectWorktreeRecord, ReasoningEffortLevel, RecoverManagerTurnMode, RecoverManagerTurnRequest,
-    ScratchSummary, SendManagerMessageRequest, SendSlashCommandRequest, SlashCommandDescriptor,
-    UpdateManagerSettingsRequest, UpdateSessionWorktreeRequest,
+    ForkManagerContinuationRequest, HarnessId, ManagerBackgroundTaskDto, ManagerBlockDto,
+    ManagerCatalogResponse, ManagerConversationDto, ManagerConversationResponse,
+    ManagerConversationSettingsDto, ManagerHistoryWindowDto, ManagerModelDto, ManagerOwningVmDto,
+    ManagerQueuedMessageDto, ManagerRunStage, ManagerRunStatusDto, ManagerStreamingTailDto,
+    ManagerSubagentDetailResponse, ManagerSubagentDto, ManagerTurnRecoveryDto, MessageDeliveryMode,
+    ProjectRecord, ProjectWorktreeRecord, ReasoningEffortLevel, RecoverManagerTurnMode,
+    RecoverManagerTurnRequest, ScratchSummary, SendManagerMessageRequest, SendSlashCommandRequest,
+    SlashCommandDescriptor, UpdateManagerSettingsRequest, UpdateSessionWorktreeRequest,
 };
 use leptos::html::Div;
 use leptos::leptos_dom::helpers::AnimationFrameRequestHandle;
@@ -291,6 +291,7 @@ struct ThreadSignals {
     queued_messages: Memo<Vec<ManagerQueuedMessageDto>>,
     queued_parked_by_stop: Memo<bool>,
     activity: Memo<ComposerActivity>,
+    background_tasks: Memo<Vec<ManagerBackgroundTaskDto>>,
     run_status: Memo<Option<ManagerRunStatusDto>>,
     subagents: Memo<Vec<ManagerSubagentDto>>,
     recovery: Memo<Option<ManagerTurnRecoveryDto>>,
@@ -1916,6 +1917,7 @@ fn ChatSessionView(
         subagents: ctx.thread.subagents,
         blocks: ctx.thread.blocks,
         streaming_tails: ctx.thread.streaming_tails,
+        background_tasks: ctx.thread.background_tasks,
         has_active_work,
         stopping_subagent_ids: ctx.stopping_subagent_ids,
         stopping_review_group_ids: ctx.stopping_review_group_ids,
@@ -1930,7 +1932,7 @@ fn ChatSessionView(
     let on_withdraw_queued = build_queued_action_callback(
         QueuedAction::Withdraw,
         role,
-        ctx.thread,
+        &ctx.thread,
         busy_queued_blocks,
         ctx.set_local_refresh,
         ctx.show_toast,
@@ -1938,7 +1940,7 @@ fn ChatSessionView(
     let on_steer_queued = build_queued_action_callback(
         QueuedAction::Steer,
         role,
-        ctx.thread,
+        &ctx.thread,
         busy_queued_blocks,
         ctx.set_local_refresh,
         ctx.show_toast,
@@ -3910,6 +3912,8 @@ fn derive_thread_signals(
             background_work: item.has_background_work,
         })
     });
+    let background_tasks =
+        inputs.memo(|_, resp| resp.map_or_else(Vec::new, |item| item.background_tasks.clone()));
     let run_status = inputs.memo(|_, resp| {
         resp.and_then(|item| item.is_running.then(|| item.run_status.clone()).flatten())
     });
@@ -3944,6 +3948,7 @@ fn derive_thread_signals(
         queued_messages,
         queued_parked_by_stop,
         activity,
+        background_tasks,
         run_status,
         subagents,
         recovery,
@@ -5066,6 +5071,7 @@ fn clear_snapshot_active_fields(resp: &mut ManagerConversationResponse) {
     resp.settings = None;
     resp.is_running = false;
     resp.has_background_work = false;
+    resp.background_tasks.clear();
     resp.run_status = None;
     resp.subagents.clear();
     resp.recovery = None;
@@ -6871,19 +6877,21 @@ enum QueuedAction {
 fn build_queued_action_callback(
     action: QueuedAction,
     role: ChatSurfaceRole,
-    thread: ThreadSignals,
+    thread: &ThreadSignals,
     busy_blocks: RwSignal<HashSet<i64>>,
     set_local_refresh: WriteSignal<u64>,
     show_toast: Callback<(String, bool)>,
 ) -> Callback<i64> {
+    let active_conversation = thread.active_conversation;
+    let thread_scope = thread.scope;
     Callback::new(move |block_id: i64| {
         if busy_blocks.with_untracked(|set| set.contains(&block_id)) {
             return;
         }
-        let Some(conv) = thread.active_conversation.get_untracked() else {
+        let Some(conv) = active_conversation.get_untracked() else {
             return;
         };
-        let Some(scope) = thread.scope.get_untracked() else {
+        let Some(scope) = thread_scope.get_untracked() else {
             return;
         };
         busy_blocks.maybe_update(|set| set.insert(block_id));
@@ -6911,7 +6919,7 @@ fn build_queued_action_callback(
             if !busy_blocks.is_disposed() {
                 busy_blocks.maybe_update(|set| set.remove(&block_id));
             }
-            if thread.scope.try_get_untracked().flatten().as_ref() != Some(&scope) {
+            if thread_scope.try_get_untracked().flatten().as_ref() != Some(&scope) {
                 return;
             }
             match outcome {
@@ -7859,6 +7867,7 @@ mod tests {
             available_commands: Vec::new(),
             is_running: false,
             has_background_work: false,
+            background_tasks: Vec::new(),
             run_status: None,
             subagents: Vec::new(),
             recovery: None,
@@ -7977,6 +7986,7 @@ mod tests {
             available_commands: Vec::new(),
             is_running: false,
             has_background_work: false,
+            background_tasks: Vec::new(),
             run_status: None,
             subagents: Vec::new(),
             recovery: Some(expected),

@@ -824,6 +824,7 @@ fn load_conversation_tail_sync(
         latest_project_settings,
         is_running: live.is_running,
         has_background_work: live.has_background_work,
+        background_tasks: live.background_tasks,
         run_status: live.run_status,
         subagents: live.subagents,
         recovery: live.recovery,

@@ -405,6 +405,7 @@ mod tests {
             latest_project_settings: None,
             is_running: false,
             has_background_work: false,
+            background_tasks: Vec::new(),
             run_status: None,
             subagents: Vec::new(),
             recovery: None,

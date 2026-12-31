@@ -314,6 +314,17 @@ pub enum CompactionReason {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessBackgroundTask {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    pub tool_name: String,
+    pub command: String,
+    pub full_command: String,
+    pub started_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HarnessTurnEvent {
     TextStart {
@@ -374,6 +385,9 @@ pub enum HarnessTurnEvent {
     },
     TurnWaitingForBackground,
     TurnResumedFromBackground,
+    BackgroundTasksUpdated {
+        tasks: Vec<HarnessBackgroundTask>,
+    },
     TurnCompleted {
         cancelled: bool,
     },
@@ -668,9 +682,9 @@ mod tests {
 
     use super::{
         AgentCapability, AgentErrorCode, AgentdToHost, DiscoveredHarness, DiscoveredModelAlias,
-        HarnessTurnEvent, HostToAgentd, InvalidSessionKey, LiveSessionSnapshot, LiveTurnSnapshot,
-        ProtocolToolPolicy, SessionKey, StartSessionSpec, TurnAttachment, TurnOrigin,
-        UnknownAgentCapability, extract_request_id,
+        HarnessBackgroundTask, HarnessTurnEvent, HostToAgentd, InvalidSessionKey,
+        LiveSessionSnapshot, LiveTurnSnapshot, ProtocolToolPolicy, SessionKey, StartSessionSpec,
+        TurnAttachment, TurnOrigin, UnknownAgentCapability, extract_request_id,
     };
 
     #[derive(Debug)]
@@ -1336,6 +1350,43 @@ mod tests {
         let decoded_wrapped: AgentdToHost =
             serde_json::from_str(&serde_json::to_string(&wrapped)?)?;
         assert_eq!(decoded_wrapped, wrapped);
+
+        let bg_updated = HarnessTurnEvent::BackgroundTasksUpdated {
+            tasks: vec![
+                HarnessBackgroundTask {
+                    id: String::from("bg-1"),
+                    call_id: Some(String::from("toolu-1")),
+                    tool_name: String::from("Bash"),
+                    command: String::from("cargo test"),
+                    full_command: String::from("cargo test --workspace"),
+                    started_at_ms: 1_700_000_000_123,
+                },
+                HarnessBackgroundTask {
+                    id: String::from("bg-2"),
+                    call_id: None,
+                    tool_name: String::from("Agent"),
+                    command: String::from("Inspect logs"),
+                    full_command: String::from("Inspect logs"),
+                    started_at_ms: 1_700_000_001_456,
+                },
+            ],
+        };
+        let bg_json = serde_json::to_string(&bg_updated)?;
+        assert!(bg_json.contains(r#""type":"background_tasks_updated""#));
+        assert!(bg_json.contains(r#""call_id":"toolu-1""#));
+        assert!(!bg_json.contains(r#""id":"bg-2","call_id""#));
+        let decoded_bg: HarnessTurnEvent = serde_json::from_str(&bg_json)?;
+        assert_eq!(decoded_bg, bg_updated);
+
+        let wrapped_bg = AgentdToHost::TurnEvent {
+            session_key: SessionKey::primary(),
+            turn_id: String::from("turn-bg-1"),
+            event_seq: Some(5),
+            event: bg_updated,
+        };
+        let decoded_wrapped_bg: AgentdToHost =
+            serde_json::from_str(&serde_json::to_string(&wrapped_bg)?)?;
+        assert_eq!(decoded_wrapped_bg, wrapped_bg);
         Ok(())
     }
 

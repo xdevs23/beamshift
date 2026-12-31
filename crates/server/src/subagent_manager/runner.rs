@@ -2132,6 +2132,7 @@ async fn apply_subagent_turn_event(
         | HarnessTurnEvent::CommandOutput { .. }
         | HarnessTurnEvent::TurnWaitingForBackground
         | HarnessTurnEvent::TurnResumedFromBackground
+        | HarnessTurnEvent::BackgroundTasksUpdated { .. }
         | HarnessTurnEvent::TurnCompleted { .. }
         | HarnessTurnEvent::TurnFailed { .. } => false,
     }
@@ -2258,6 +2259,7 @@ async fn apply_subagent_tool_event(
         | HarnessTurnEvent::SessionUpdated { .. }
         | HarnessTurnEvent::TurnWaitingForBackground
         | HarnessTurnEvent::TurnResumedFromBackground
+        | HarnessTurnEvent::BackgroundTasksUpdated { .. }
         | HarnessTurnEvent::TurnCompleted { .. }
         | HarnessTurnEvent::TurnFailed { .. } => false,
     }

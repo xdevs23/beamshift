@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use beamshift_agent_protocol::HarnessTurnEvent;
-use beamshift_contracts::{ReasoningEffortLevel, SlashCommandDescriptor};
+use beamshift_agent_protocol::{HarnessBackgroundTask, HarnessTurnEvent};
+use beamshift_contracts::{ReasoningEffortLevel, SlashCommandDescriptor, first_non_empty_line};
 #[cfg(feature = "terminal-session-import")]
 use beamshift_harness::TerminalSessionStore;
 use beamshift_harness::{
@@ -600,11 +601,122 @@ enum AcpSessionState {
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AcpBackgroundItem {
+    id: String,
+    tool_name: Option<String>,
+    command: Option<String>,
+    started_at_ms: Option<i64>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawAcpBackgroundItem {
+    #[serde(
+        default,
+        alias = "taskId",
+        alias = "task_id",
+        deserialize_with = "deserialize_lossy_opt"
+    )]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    description: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    command: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    title: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    label: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    name: Option<String>,
+    #[serde(
+        default,
+        alias = "toolName",
+        deserialize_with = "deserialize_lossy_opt"
+    )]
+    tool_name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    kind: Option<String>,
+    #[serde(default, rename = "type", deserialize_with = "deserialize_lossy_opt")]
+    item_type: Option<String>,
+    #[serde(
+        default,
+        alias = "startedAt",
+        alias = "createdAt",
+        alias = "created_at",
+        deserialize_with = "deserialize_lossy_opt"
+    )]
+    started_at: Option<i64>,
+}
+
+const fn normalize_timestamp_millis(raw: i64) -> i64 {
+    if raw > 0 && raw < 10_000_000_000 {
+        raw.saturating_mul(1_000)
+    } else {
+        raw
+    }
+}
+
+fn current_unix_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|dur| i64::try_from(dur.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn parse_acp_background_entry(index: usize, entry: Value) -> AcpBackgroundItem {
+    if let Value::String(raw) = entry {
+        let id = non_empty_trimmed(&raw).map_or_else(|| format!("bg-{index}"), str::to_owned);
+        return AcpBackgroundItem {
+            id,
+            tool_name: None,
+            command: None,
+            started_at_ms: None,
+        };
+    }
+    if let Ok(raw) = serde_json::from_value::<RawAcpBackgroundItem>(entry) {
+        let id = raw
+            .id
+            .as_deref()
+            .and_then(non_empty_trimmed)
+            .map_or_else(|| format!("bg-{index}"), str::to_owned);
+        let tool_name = raw
+            .tool_name
+            .as_deref()
+            .or(raw.kind.as_deref())
+            .or(raw.item_type.as_deref())
+            .and_then(non_empty_trimmed)
+            .map(str::to_owned);
+        let command = raw
+            .command
+            .as_deref()
+            .or(raw.description.as_deref())
+            .or(raw.title.as_deref())
+            .or(raw.label.as_deref())
+            .or(raw.name.as_deref())
+            .and_then(non_empty_trimmed)
+            .map(str::to_owned);
+        let started_at_ms = raw.started_at.map(normalize_timestamp_millis);
+        return AcpBackgroundItem {
+            id,
+            tool_name,
+            command,
+            started_at_ms,
+        };
+    }
+    AcpBackgroundItem {
+        id: format!("bg-{index}"),
+        tool_name: None,
+        command: None,
+        started_at_ms: None,
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum AcpBackgroundItems {
     #[default]
     Absent,
-    Present(usize),
+    Present(Vec<AcpBackgroundItem>),
     Malformed,
 }
 
@@ -616,11 +728,18 @@ where
     if value.is_null() {
         return Ok(AcpBackgroundItems::Absent);
     }
-    match serde_json::from_value::<Vec<serde::de::IgnoredAny>>(value) {
-        Ok(items) => Ok(AcpBackgroundItems::Present(items.len())),
-        Err(err) => {
+    match value {
+        Value::Array(entries) => {
+            let items = entries
+                .into_iter()
+                .enumerate()
+                .map(|(idx, entry)| parse_acp_background_entry(idx, entry))
+                .collect();
+            Ok(AcpBackgroundItems::Present(items))
+        }
+        other => {
             debug!(
-                error = %err,
+                kind = ?other,
                 "ignoring malformed agy state_update background payload"
             );
             Ok(AcpBackgroundItems::Malformed)
@@ -2568,6 +2687,42 @@ enum TranscriptRecoveryMode {
     Enabled,
 }
 
+const AGY_BACKGROUND_HANDOFF_PREFIX: &str = "Tool is running as a background task with task id: ";
+
+fn parse_agy_background_handoff(content: &str) -> Option<(String, Option<String>)> {
+    let mut task_id = None;
+    let mut description = None;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if task_id.is_none()
+            && let Some((_, rest)) = trimmed.split_once(AGY_BACKGROUND_HANDOFF_PREFIX)
+        {
+            let candidate = rest.trim();
+            if !candidate.is_empty() {
+                task_id = Some(candidate.to_owned());
+            }
+        } else if description.is_none()
+            && let Some(rest) = trimmed.strip_prefix("Task Description:")
+        {
+            let candidate = rest.trim();
+            if !candidate.is_empty() {
+                description = Some(candidate.to_owned());
+            }
+        }
+    }
+    task_id.map(|id| (id, description))
+}
+
+fn extract_command_from_serialized_input(raw_input: &str) -> Option<String> {
+    let parsed: AcpRawInput = serde_json::from_str(raw_input).ok()?;
+    parsed
+        .command_line
+        .as_deref()
+        .or(parsed.command.as_deref())
+        .and_then(non_empty_trimmed)
+        .map(str::to_owned)
+}
+
 struct ActiveAgyTurn {
     turn_id: String,
     in_flight_prompt_rpc_ids: BTreeSet<u64>,
@@ -2584,6 +2739,8 @@ struct ActiveAgyTurn {
     closed_tool_calls: HashSet<String>,
     last_step_produced_text: bool,
     background_wait: BackgroundWaitState,
+    tracked_background_tasks: BTreeMap<String, HarnessBackgroundTask>,
+    recent_command_calls: HashMap<String, (String, String)>,
 }
 
 impl ActiveAgyTurn {
@@ -2604,6 +2761,8 @@ impl ActiveAgyTurn {
             closed_tool_calls: HashSet::new(),
             last_step_produced_text: false,
             background_wait: BackgroundWaitState::Foreground,
+            tracked_background_tasks: BTreeMap::new(),
+            recent_command_calls: HashMap::new(),
         }
     }
 
@@ -2624,6 +2783,119 @@ impl ActiveAgyTurn {
             closed_tool_calls: HashSet::new(),
             last_step_produced_text: false,
             background_wait: BackgroundWaitState::Foreground,
+            tracked_background_tasks: BTreeMap::new(),
+            recent_command_calls: HashMap::new(),
+        }
+    }
+
+    fn emit_background_tasks_updated(&self, events: &dyn TurnEventSink) {
+        let tasks = self.tracked_background_tasks.values().cloned().collect();
+        emit_turn_event(
+            events,
+            &self.turn_id,
+            HarnessTurnEvent::BackgroundTasksUpdated { tasks },
+        );
+    }
+
+    fn record_background_handoff(
+        &mut self,
+        call_id: &str,
+        content: &str,
+        events: &dyn TurnEventSink,
+    ) {
+        let Some((task_id, description)) = parse_agy_background_handoff(content) else {
+            return;
+        };
+        let recorded = self.recent_command_calls.get(call_id);
+        let input_cmd =
+            recorded.and_then(|(_, raw_input)| extract_command_from_serialized_input(raw_input));
+        let tool_name = recorded
+            .and_then(|(name, _)| non_empty_trimmed(name))
+            .unwrap_or("run_command")
+            .to_owned();
+        let full_command = input_cmd
+            .as_deref()
+            .or(description.as_deref())
+            .unwrap_or(task_id.as_str())
+            .to_owned();
+        let command = first_non_empty_line(&full_command)
+            .unwrap_or(&full_command)
+            .to_owned();
+        let started_at_ms = self
+            .tracked_background_tasks
+            .get(&task_id)
+            .map_or_else(current_unix_millis, |existing| existing.started_at_ms);
+        let task = HarnessBackgroundTask {
+            id: task_id.clone(),
+            call_id: (!call_id.is_empty()).then(|| call_id.to_owned()),
+            tool_name,
+            command,
+            full_command,
+            started_at_ms,
+        };
+        let changed = self.tracked_background_tasks.get(&task_id) != Some(&task);
+        drop(self.tracked_background_tasks.insert(task_id, task));
+        if changed {
+            self.emit_background_tasks_updated(events);
+        }
+    }
+
+    fn reconcile_state_update_background(
+        &mut self,
+        items: &[AcpBackgroundItem],
+        events: &dyn TurnEventSink,
+    ) {
+        let mut next = BTreeMap::new();
+        for item in items {
+            let task = if let Some(existing) = self.tracked_background_tasks.get(&item.id) {
+                let mut merged = existing.clone();
+                let command_is_fallback = merged.full_command.is_empty()
+                    || merged.full_command == item.id
+                    || merged.command.is_empty()
+                    || merged.command == item.id;
+                if command_is_fallback && let Some(cmd) = item.command.as_deref() {
+                    cmd.clone_into(&mut merged.full_command);
+                    first_non_empty_line(cmd)
+                        .unwrap_or(cmd)
+                        .clone_into(&mut merged.command);
+                }
+                if merged.tool_name == "background"
+                    && let Some(tool) = item.tool_name.as_deref()
+                {
+                    tool.clone_into(&mut merged.tool_name);
+                }
+                merged
+            } else {
+                let recorded = self.recent_command_calls.get(&item.id);
+                let input_cmd = recorded
+                    .and_then(|(_, raw_input)| extract_command_from_serialized_input(raw_input));
+                let tool_name = recorded
+                    .and_then(|(name, _)| non_empty_trimmed(name))
+                    .or(item.tool_name.as_deref())
+                    .unwrap_or("background")
+                    .to_owned();
+                let full_command = input_cmd
+                    .as_deref()
+                    .or(item.command.as_deref())
+                    .unwrap_or(item.id.as_str())
+                    .to_owned();
+                let command = first_non_empty_line(&full_command)
+                    .unwrap_or(&full_command)
+                    .to_owned();
+                HarnessBackgroundTask {
+                    id: item.id.clone(),
+                    call_id: recorded.map(|_| item.id.clone()),
+                    tool_name,
+                    command,
+                    full_command,
+                    started_at_ms: item.started_at_ms.unwrap_or_else(current_unix_millis),
+                }
+            };
+            drop(next.insert(item.id.clone(), task));
+        }
+        if next != self.tracked_background_tasks {
+            self.tracked_background_tasks = next;
+            self.emit_background_tasks_updated(events);
         }
     }
 
@@ -2756,7 +3028,14 @@ impl ActiveAgyTurn {
                 .push(PendingTranscriptSearchResult { call_id, query });
             return true;
         }
+        let handoff_content = match &event {
+            HarnessTurnEvent::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        };
         emit_turn_event(events, &self.turn_id, event);
+        if let Some(content) = handoff_content {
+            self.record_background_handoff(&call_id, &content, events);
+        }
         false
     }
 
@@ -2809,6 +3088,10 @@ impl ActiveAgyTurn {
                 },
             );
         }
+        drop(
+            self.recent_command_calls
+                .insert(call_id.clone(), (name.clone(), input.clone())),
+        );
         emit_turn_event(
             events,
             &self.turn_id,
@@ -2826,13 +3109,18 @@ impl ActiveAgyTurn {
         update: &SessionUpdateBody,
         events: &dyn TurnEventSink,
     ) -> SessionUpdateOutcome {
+        if let AcpBackgroundItems::Present(items) = &update.background {
+            self.reconcile_state_update_background(items, events);
+        }
         match update.state {
             Some(AcpSessionState::Idle) => {
                 self.flush_stream(events);
                 self.last_step_produced_text = false;
-                let has_background_work =
-                    matches!(update.background, AcpBackgroundItems::Present(1..))
-                        || !self.open_tool_calls.is_empty();
+                let has_background_work = matches!(
+                    &update.background,
+                    AcpBackgroundItems::Present(items) if !items.is_empty()
+                ) || !self.open_tool_calls.is_empty()
+                    || !self.tracked_background_tasks.is_empty();
                 if has_background_work {
                     if !self.is_waiting_for_background() && !self.cancel_requested {
                         self.resumed_from_waiting_pending_output = false;
@@ -7612,7 +7900,13 @@ done
         while let Ok(ev) = rx.try_recv() {
             events.push(ev.event);
         }
-        assert_eq!(events, vec![HarnessTurnEvent::TurnWaitingForBackground]);
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            &events[0],
+            HarnessTurnEvent::BackgroundTasksUpdated { tasks }
+                if tasks.len() == 1 && tasks[0].id == "bg-1"
+        ));
+        assert_eq!(events[1], HarnessTurnEvent::TurnWaitingForBackground);
 
         let malformed_bg: super::SessionUpdateBody = serde_json::from_value(json!({
             "sessionUpdate": "state_update",
@@ -7871,6 +8165,7 @@ done
                     is_error: true,
                 },
                 HarnessTurnEvent::TurnWaitingForBackground,
+                HarnessTurnEvent::BackgroundTasksUpdated { tasks: Vec::new() },
                 HarnessTurnEvent::TurnCompleted { cancelled: false },
             ]
         );
@@ -9286,6 +9581,124 @@ done
             .ok_or("expected system_prompt append when tools disabled")?;
         assert!(disabled_append.contains("Do not call any tools"));
         assert!(!disabled_append.contains("ask_question"));
+        Ok(())
+    }
+
+    fn drain_agy_events(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<beamshift_harness::DriverTurnEvent>,
+    ) -> Vec<beamshift_agent_protocol::HarnessTurnEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            out.push(ev.event);
+        }
+        out
+    }
+
+    #[test]
+    fn tool_result_background_handoff_and_state_update_reconcile_background_tasks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use beamshift_agent_protocol::HarnessTurnEvent;
+        use tokio::sync::mpsc;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sink = RecordingSink(tx);
+        let mut turn = super::ActiveAgyTurn::new(String::from("agy-bg-handoff"), 11);
+
+        let tool_call: super::SessionUpdateBody = serde_json::from_value(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "cmd-call-1",
+            "title": "Command cargo test",
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": {"CommandLine": "cargo test --workspace\n--nocapture"}
+        }))?;
+        assert_eq!(
+            turn.apply_session_update(tool_call, &sink),
+            super::SessionUpdateOutcome::Continue
+        );
+        let tool_handoff: super::SessionUpdateBody = serde_json::from_value(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "cmd-call-1",
+            "status": "completed",
+            "rawOutput": "Tool is running as a background task with task id: task-42\nTask Description: Run full test suite"
+        }))?;
+        assert_eq!(
+            turn.apply_session_update(tool_handoff, &sink),
+            super::SessionUpdateOutcome::Continue
+        );
+
+        let handoff_events = drain_agy_events(&mut rx);
+        let handoff_tasks = handoff_events
+            .iter()
+            .find_map(|ev| match ev {
+                HarnessTurnEvent::BackgroundTasksUpdated { tasks } => Some(tasks),
+                _ => None,
+            })
+            .ok_or("missing BackgroundTasksUpdated on ToolResult handoff")?;
+        assert_eq!(handoff_tasks.len(), 1);
+        assert_eq!(handoff_tasks[0].id, "task-42");
+        assert_eq!(handoff_tasks[0].call_id.as_deref(), Some("cmd-call-1"));
+        assert_eq!(handoff_tasks[0].tool_name, "run_command");
+        assert_eq!(handoff_tasks[0].command, "cargo test --workspace");
+        assert_eq!(
+            handoff_tasks[0].full_command,
+            "cargo test --workspace\n--nocapture"
+        );
+        let original_started_at = handoff_tasks[0].started_at_ms;
+        assert!(original_started_at > 0);
+
+        let reconcile_update: super::SessionUpdateBody = serde_json::from_value(json!({
+            "sessionUpdate": "state_update",
+            "state": "idle",
+            "background": [
+                {"taskId": "task-42"},
+                {
+                    "task_id": "task-99",
+                    "description": "Watch build logs",
+                    "toolName": "run_command",
+                    "startedAt": 1_700_000_123_000_i64
+                }
+            ]
+        }))?;
+        assert_eq!(
+            turn.apply_session_update(reconcile_update, &sink),
+            super::SessionUpdateOutcome::EnteredWaitingViaStateUpdate
+        );
+        let reconciled_events = drain_agy_events(&mut rx);
+        assert_eq!(reconciled_events.len(), 2);
+        let HarnessTurnEvent::BackgroundTasksUpdated {
+            tasks: reconciled_tasks,
+        } = &reconciled_events[0]
+        else {
+            return Err("expected BackgroundTasksUpdated first".into());
+        };
+        assert_eq!(reconciled_tasks.len(), 2);
+        assert_eq!(reconciled_tasks[0].id, "task-42");
+        assert_eq!(reconciled_tasks[0].call_id.as_deref(), Some("cmd-call-1"));
+        assert_eq!(reconciled_tasks[0].command, "cargo test --workspace");
+        assert_eq!(reconciled_tasks[0].started_at_ms, original_started_at);
+        assert_eq!(reconciled_tasks[1].id, "task-99");
+        assert_eq!(reconciled_tasks[1].tool_name, "run_command");
+        assert_eq!(reconciled_tasks[1].command, "Watch build logs");
+        assert_eq!(reconciled_tasks[1].started_at_ms, 1_700_000_123_000);
+        assert_eq!(
+            reconciled_events[1],
+            HarnessTurnEvent::TurnWaitingForBackground
+        );
+
+        let clear_update: super::SessionUpdateBody = serde_json::from_value(json!({
+            "sessionUpdate": "state_update",
+            "state": "idle",
+            "background": []
+        }))?;
+        assert_eq!(
+            turn.apply_session_update(clear_update, &sink),
+            super::SessionUpdateOutcome::Continue
+        );
+        assert_eq!(
+            drain_agy_events(&mut rx),
+            vec![HarnessTurnEvent::BackgroundTasksUpdated { tasks: Vec::new() }]
+        );
         Ok(())
     }
 }

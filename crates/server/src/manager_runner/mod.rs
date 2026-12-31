@@ -32,8 +32,8 @@ use beamshift_agent_protocol::{
     AgentErrorCode, LiveSessionSnapshot, LiveTurnSnapshot, SessionKey, TurnOrigin,
 };
 use beamshift_contracts::{
-    HarnessId, ManagerNixProgressDto, ManagerRunStage, ManagerRunStatusDto, RecoverManagerTurnMode,
-    ScratchSummary, SlashCommandDescriptor,
+    HarnessId, ManagerBackgroundTaskDto, ManagerNixProgressDto, ManagerRunStage,
+    ManagerRunStatusDto, RecoverManagerTurnMode, ScratchSummary, SlashCommandDescriptor,
 };
 use beamshift_core::attachment::StoredAttachment;
 use beamshift_core::change::{ChangeScope, ChangeSignal, ChangeTopic};
@@ -133,6 +133,7 @@ struct ActiveTurnHandle {
     turn_accepted: bool,
     did_cold_boot: bool,
     activity_state: TurnActivityState,
+    background_tasks: Vec<ManagerBackgroundTaskDto>,
     run_status: Option<ManagerRunStatusDto>,
     cancel: CancellationToken,
     cancel_sent: bool,
@@ -968,8 +969,36 @@ impl ManagerRunner {
     }
 
     #[must_use]
+    pub fn background_tasks(&self, conv_id: ConversationId) -> Vec<ManagerBackgroundTaskDto> {
+        lock_unpoison(&self.active_turns)
+            .get(&conv_id)
+            .map_or_else(Vec::new, |handle| handle.background_tasks.clone())
+    }
+
+    pub(super) fn set_background_tasks(
+        &self,
+        conv_id: ConversationId,
+        turn_id: &TurnId,
+        tasks: Vec<ManagerBackgroundTaskDto>,
+    ) -> bool {
+        let mut turns = lock_unpoison(&self.active_turns);
+        let Some(handle) = turns
+            .get_mut(&conv_id)
+            .filter(|handle| handle.turn_id == *turn_id)
+        else {
+            return false;
+        };
+        if handle.background_tasks == tasks {
+            return false;
+        }
+        handle.background_tasks = tasks;
+        true
+    }
+
+    #[must_use]
     pub fn has_background_work(&self, conv_id: ConversationId) -> bool {
         self.is_waiting_for_background(conv_id)
+            || !self.background_tasks(conv_id).is_empty()
             || self
                 .background_work_controllers()
                 .iter()
@@ -1887,6 +1916,7 @@ impl ManagerRunner {
                         turn_accepted: false,
                         did_cold_boot: false,
                         activity_state: TurnActivityState::Foreground,
+                        background_tasks: Vec::new(),
                         run_status: Some(preparing_session_status()),
                         cancel: turn_cancel.clone(),
                         cancel_sent: false,
@@ -1950,6 +1980,7 @@ impl ManagerRunner {
                         turn_accepted: true,
                         did_cold_boot: false,
                         activity_state: TurnActivityState::Foreground,
+                        background_tasks: Vec::new(),
                         run_status: None,
                         cancel: turn_cancel.clone(),
                         cancel_sent: false,
@@ -5479,6 +5510,7 @@ mod tests {
                 turn_accepted: false,
                 did_cold_boot: false,
                 activity_state: TurnActivityState::Foreground,
+                background_tasks: Vec::new(),
                 run_status: Some(preparing_session_status()),
                 cancel: CancellationToken::new(),
                 cancel_sent: false,
@@ -6611,6 +6643,7 @@ mod tests {
                     turn_accepted: true,
                     did_cold_boot: false,
                     activity_state: TurnActivityState::Foreground,
+                    background_tasks: Vec::new(),
                     run_status: None,
                     cancel: cancel.clone(),
                     cancel_sent: false,
@@ -6954,6 +6987,7 @@ mod tests {
                     turn_accepted: true,
                     did_cold_boot: false,
                     activity_state: TurnActivityState::Foreground,
+                    background_tasks: Vec::new(),
                     run_status: None,
                     cancel,
                     cancel_sent: false,
@@ -7161,6 +7195,7 @@ mod tests {
                     turn_accepted: true,
                     did_cold_boot: false,
                     activity_state: TurnActivityState::WaitingForBackground,
+                    background_tasks: Vec::new(),
                     run_status: None,
                     cancel: CancellationToken::new(),
                     cancel_sent: false,

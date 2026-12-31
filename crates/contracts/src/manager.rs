@@ -980,6 +980,17 @@ pub struct ManagerHistoryWindowDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagerBackgroundTaskDto {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    pub tool_name: String,
+    pub command: String,
+    pub full_command: String,
+    pub started_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagerConversationResponse {
     pub conversations: Vec<ManagerConversationDto>,
     pub active_conversation: Option<ManagerConversationDto>,
@@ -995,6 +1006,8 @@ pub struct ManagerConversationResponse {
     pub is_running: bool,
     #[serde(default)]
     pub has_background_work: bool,
+    #[serde(default)]
+    pub background_tasks: Vec<ManagerBackgroundTaskDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_status: Option<ManagerRunStatusDto>,
     #[serde(default)]
@@ -1047,6 +1060,8 @@ pub struct ManagerBlocksTailResponse {
     pub is_running: bool,
     #[serde(default)]
     pub has_background_work: bool,
+    #[serde(default)]
+    pub background_tasks: Vec<ManagerBackgroundTaskDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_status: Option<ManagerRunStatusDto>,
     #[serde(default)]
@@ -1356,12 +1371,12 @@ impl ManagerCatalogResponse {
 mod tests {
     use super::{
         CUSTOM_MODEL_DEFAULT_EFFORT, CUSTOM_MODEL_FALLBACK_EFFORTS, MAX_CONVERSATION_TITLE_CHARS,
-        MAX_CUSTOM_MODEL_SLUG_LEN, ManagerBlockPayloadDto, ManagerConversationDto,
-        ManagerConversationResponse, ManagerInjectedContextItemDto, ManagerInjectedItemKind,
-        ManagerOwningVmDto, ManagerOwningVmState, ManagerRecoveryTargetKind,
-        ManagerSkillInjectionPhase, ManagerTurnRecoveryDto, MessageDeliveryMode,
-        ReasoningEffortLevel, RecoverManagerTurnMode, RecoverManagerTurnRequest,
-        RecoverManagerTurnResponse, RegenerateManagerTitleResponse,
+        MAX_CUSTOM_MODEL_SLUG_LEN, ManagerBackgroundTaskDto, ManagerBlockPayloadDto,
+        ManagerConversationDto, ManagerConversationResponse, ManagerInjectedContextItemDto,
+        ManagerInjectedItemKind, ManagerOwningVmDto, ManagerOwningVmState,
+        ManagerRecoveryTargetKind, ManagerSkillInjectionPhase, ManagerTurnRecoveryDto,
+        MessageDeliveryMode, ReasoningEffortLevel, RecoverManagerTurnMode,
+        RecoverManagerTurnRequest, RecoverManagerTurnResponse, RegenerateManagerTitleResponse,
         RenameManagerConversationRequest, RenameManagerConversationResponse,
         SendManagerMessageRequest, SendSlashCommandRequest, SendSlashCommandResponse,
         SlashCommandDescriptor, TitleRejection, is_valid_custom_model_slug,
@@ -1435,6 +1450,7 @@ mod tests {
         let parsed: ManagerConversationResponse = serde_json::from_str(json)?;
         assert!(!parsed.is_running);
         assert!(!parsed.has_background_work);
+        assert!(parsed.background_tasks.is_empty());
         assert!(parsed.latest_project_settings.is_none());
         assert!(parsed.subagents.is_empty());
         assert_eq!(parsed.recovery, None);
@@ -1442,6 +1458,14 @@ mod tests {
 
         let mut active = parsed;
         active.has_background_work = true;
+        active.background_tasks = vec![ManagerBackgroundTaskDto {
+            id: String::from("bg-task-1"),
+            call_id: Some(String::from("call-1")),
+            tool_name: String::from("Bash"),
+            command: String::from("cargo test"),
+            full_command: String::from("cargo test --workspace"),
+            started_at_ms: 1_700_000_000_000,
+        }];
         active.recovery = Some(ManagerTurnRecoveryDto {
             target_block_id: 14,
             kind: ManagerRecoveryTargetKind::TurnError,
@@ -1455,6 +1479,7 @@ mod tests {
         let round_tripped: ManagerConversationResponse = serde_json::from_str(&serialized)?;
         assert!(!round_tripped.is_running);
         assert!(round_tripped.has_background_work);
+        assert_eq!(round_tripped.background_tasks, active.background_tasks);
         assert!(round_tripped.latest_project_settings.is_none());
         assert!(round_tripped.subagents.is_empty());
         assert_eq!(round_tripped.recovery, active.recovery);

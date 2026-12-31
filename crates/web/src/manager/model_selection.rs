@@ -421,6 +421,7 @@ mod tests {
             available_commands: Vec::new(),
             is_running: false,
             has_background_work: false,
+            background_tasks: Vec::new(),
             run_status: None,
             subagents: Vec::new(),
             recovery: None,

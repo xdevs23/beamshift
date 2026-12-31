@@ -5,8 +5,10 @@ use std::error::Error;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use beamshift_actor::lock_unpoison;
-use beamshift_agent_protocol::{CompactionReason, HarnessTurnEvent, SessionKey};
-use beamshift_contracts::HarnessId;
+use beamshift_agent_protocol::{
+    CompactionReason, HarnessBackgroundTask, HarnessTurnEvent, SessionKey,
+};
+use beamshift_contracts::{HarnessId, ManagerBackgroundTaskDto};
 use beamshift_core::ledger::{
     Block, BlockId, BlockPayload, BlockRef, CompactionCause, ConversationId, NewBlock,
     RenderVersion, Role, StatusKind, StreamId, StreamableBlockKind, StreamingDelta, StreamingKind,
@@ -79,6 +81,17 @@ pub(super) struct TurnStreamState {
     stop_reason: TurnStopReason,
     last_event_seq: u64,
     terminal_event_seq: Option<u64>,
+}
+
+fn harness_background_task_to_dto(task: HarnessBackgroundTask) -> ManagerBackgroundTaskDto {
+    ManagerBackgroundTaskDto {
+        id: task.id,
+        call_id: task.call_id,
+        tool_name: task.tool_name,
+        command: task.command,
+        full_command: task.full_command,
+        started_at_ms: task.started_at_ms,
+    }
 }
 
 fn is_user_input_block(payload: &BlockPayload) -> bool {
@@ -815,8 +828,26 @@ impl ManagerRunner {
                     }
                 }
             }
+            HarnessTurnEvent::TurnWaitingForBackground
+            | HarnessTurnEvent::TurnResumedFromBackground
+            | HarnessTurnEvent::BackgroundTasksUpdated { .. } => {
+                self.apply_background_turn_event(conv_id, target.turn_id, event)
+                    .await;
+                false
+            }
+            HarnessTurnEvent::TurnCompleted { .. } | HarnessTurnEvent::TurnFailed { .. } => false,
+        }
+    }
+
+    async fn apply_background_turn_event(
+        &self,
+        conv_id: ConversationId,
+        turn_id: &TurnId,
+        event: HarnessTurnEvent,
+    ) {
+        match event {
             HarnessTurnEvent::TurnWaitingForBackground => {
-                if self.set_waiting_for_background(conv_id, target.turn_id, true) {
+                if self.set_waiting_for_background(conv_id, turn_id, true) {
                     self.sync_vm_busy_state(conv_id).await;
                     push_conversation_ledger(&self.store, &self.bus, conv_id).await;
                     self.wake(conv_id);
@@ -824,16 +855,24 @@ impl ManagerRunner {
                     self.board_notify.notify_one();
                     self.notify_conversation_idle(conv_id);
                 }
-                false
             }
             HarnessTurnEvent::TurnResumedFromBackground => {
-                if self.set_waiting_for_background(conv_id, target.turn_id, false) {
+                if self.set_waiting_for_background(conv_id, turn_id, false) {
                     self.sync_vm_busy_state(conv_id).await;
                     push_conversation_ledger(&self.store, &self.bus, conv_id).await;
                 }
-                false
             }
-            HarnessTurnEvent::TurnCompleted { .. } | HarnessTurnEvent::TurnFailed { .. } => false,
+            HarnessTurnEvent::BackgroundTasksUpdated { tasks } => {
+                let dtos: Vec<ManagerBackgroundTaskDto> = tasks
+                    .into_iter()
+                    .map(harness_background_task_to_dto)
+                    .collect();
+                if self.set_background_tasks(conv_id, turn_id, dtos) {
+                    self.sync_vm_busy_state(conv_id).await;
+                    push_conversation_ledger(&self.store, &self.bus, conv_id).await;
+                }
+            }
+            _ => {}
         }
     }
 

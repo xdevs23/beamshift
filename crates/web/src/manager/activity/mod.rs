@@ -16,7 +16,8 @@ mod workflow_panel;
 use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::{
-    ManagerBlockDto, ManagerStreamKind, ManagerStreamingTailDto, ManagerSubagentDto,
+    ManagerBackgroundTaskDto, ManagerBlockDto, ManagerStreamKind, ManagerStreamingTailDto,
+    ManagerSubagentDto,
 };
 use leptos::prelude::*;
 
@@ -42,6 +43,7 @@ pub struct ActivityViewerCtx {
     pub subagents: Memo<Vec<ManagerSubagentDto>>,
     pub blocks: Memo<Vec<ManagerBlockDto>>,
     pub streaming_tails: Memo<Vec<ManagerStreamingTailDto>>,
+    pub background_tasks: Memo<Vec<ManagerBackgroundTaskDto>>,
     pub has_active_work: Memo<bool>,
     pub stopping_subagent_ids: RwSignal<HashSet<i64>>,
     pub stopping_review_group_ids: RwSignal<HashSet<i64>>,
@@ -162,14 +164,16 @@ fn derive_activity_state(
         let active = ctx.has_active_work.get();
         ctx.blocks.with(|blocks| {
             command_streaming_tails.with(|tails| {
-                stream_starts.with(|snapshot| {
-                    let empty = HashMap::new();
-                    let starts = if snapshot.context == current_context {
-                        &snapshot.starts
-                    } else {
-                        &empty
-                    };
-                    extract_background_tasks(blocks, tails, active, starts)
+                ctx.background_tasks.with(|backend_tasks| {
+                    stream_starts.with(|snapshot| {
+                        let empty = HashMap::new();
+                        let starts = if snapshot.context == current_context {
+                            &snapshot.starts
+                        } else {
+                            &empty
+                        };
+                        extract_background_tasks(blocks, tails, backend_tasks, active, starts)
+                    })
                 })
             })
         })

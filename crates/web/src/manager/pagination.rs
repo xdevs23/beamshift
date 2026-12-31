@@ -117,6 +117,7 @@ pub(super) fn merge_incremental_tail_into_snapshot(
     existing.latest_project_settings = tail.latest_project_settings;
     existing.is_running = tail.is_running;
     existing.has_background_work = tail.has_background_work;
+    existing.background_tasks = tail.background_tasks;
     existing.run_status = tail.run_status;
     existing.subagents = tail.subagents;
     existing.recovery = tail.recovery;
@@ -241,6 +242,7 @@ mod tests {
             latest_project_settings: None,
             is_running: false,
             has_background_work: false,
+            background_tasks: Vec::new(),
             run_status: None,
             subagents: Vec::new(),
             recovery: None,
@@ -263,6 +265,7 @@ mod tests {
             latest_project_settings: None,
             is_running: false,
             has_background_work: false,
+            background_tasks: Vec::new(),
             run_status: None,
             subagents: Vec::new(),
             recovery: None,

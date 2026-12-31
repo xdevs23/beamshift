@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use beamshift_contracts::{
-    HarnessId, InvalidHarnessId, ManagerBlockDto, ManagerBlockPayloadDto, ManagerRole,
-    ManagerStatusKind, ManagerStreamKind, ManagerStreamingTailDto, ManagerSubagentDto,
+    HarnessId, InvalidHarnessId, ManagerBackgroundTaskDto, ManagerBlockDto, ManagerBlockPayloadDto,
+    ManagerRole, ManagerStatusKind, ManagerStreamKind, ManagerStreamingTailDto, ManagerSubagentDto,
     ManagerSubagentStatus, ManagerToolKind, ManagerToolPresentationDto, ReasoningEffortLevel,
 };
 
@@ -722,7 +722,8 @@ fn extracts_only_running_background_tasks_respecting_turn_boundaries_and_turn_ru
     ];
 
     let stream_starts = HashMap::new();
-    let running_tasks = extract_background_tasks(&blocks, &streaming_tails, true, &stream_starts);
+    let running_tasks =
+        extract_background_tasks(&blocks, &streaming_tails, &[], true, &stream_starts);
     assert_eq!(
         running_tasks
             .iter()
@@ -742,7 +743,8 @@ fn extracts_only_running_background_tasks_respecting_turn_boundaries_and_turn_ru
     let search_finished = filter_background_tasks(&running_tasks, "clippy");
     assert!(search_finished.is_empty());
 
-    let idle_tasks = extract_background_tasks(&blocks, &streaming_tails, false, &stream_starts);
+    let idle_tasks =
+        extract_background_tasks(&blocks, &streaming_tails, &[], false, &stream_starts);
     assert!(idle_tasks.is_empty());
     assert!(reconcile_stream_start_times(&stream_starts, &idle_tasks).is_empty());
     assert!(active_concerns(0, 0, 0, idle_tasks.len()).is_empty());
@@ -776,6 +778,7 @@ fn empty_call_id_ordinal_stays_stable_when_earlier_command_finishes() {
             second_call.clone(),
         ],
         &[],
+        &[],
         true,
         &starts,
     );
@@ -790,6 +793,7 @@ fn empty_call_id_ordinal_stays_stable_when_earlier_command_finishes() {
             second_call,
             tool_result_block(4, 1_500, "", 2, "Finished"),
         ],
+        &[],
         &[],
         true,
         &starts,
@@ -880,7 +884,7 @@ fn excludes_shell_control_tools_from_background_tasks() {
     ];
 
     let starts = HashMap::new();
-    let tasks = extract_background_tasks(&blocks, &streaming_tails, true, &starts);
+    let tasks = extract_background_tasks(&blocks, &streaming_tails, &[], true, &starts);
     assert_eq!(
         tasks
             .iter()
@@ -950,7 +954,7 @@ fn mid_turn_notifications_and_wakes_preserve_unresolved_running_commands() {
                 r#"{"command":"cargo test"}"#,
             ),
         ];
-        let before = extract_background_tasks(&initial_blocks, &[], true, &starts);
+        let before = extract_background_tasks(&initial_blocks, &[], &[], true, &starts);
         assert_eq!(before.len(), 2);
         let empty_call_id_before = before[0].id.clone();
 
@@ -966,7 +970,7 @@ fn mid_turn_notifications_and_wakes_preserve_unresolved_running_commands() {
             r#"{"command":"cargo clippy"}"#,
         ));
 
-        let after = extract_background_tasks(&after_blocks, &[], true, &starts);
+        let after = extract_background_tasks(&after_blocks, &[], &[], true, &starts);
         assert_eq!(
             after
                 .iter()
@@ -1020,7 +1024,7 @@ fn mid_turn_notifications_and_wakes_preserve_unresolved_running_commands() {
                 r#"{"command":"cargo test"}"#,
             ),
         ];
-        let tasks = extract_background_tasks(&blocks, &[], true, &starts);
+        let tasks = extract_background_tasks(&blocks, &[], &[], true, &starts);
         assert_eq!(
             tasks
                 .iter()
@@ -1184,8 +1188,13 @@ fn preserves_monotonic_streaming_start_time_and_stable_empty_call_id() {
         r#"{"command":"cargo"}"#,
         5_000,
     )];
-    let tasks_chunk_1 =
-        extract_background_tasks(&[turn_start.clone()], &first_chunk, true, &stream_starts);
+    let tasks_chunk_1 = extract_background_tasks(
+        &[turn_start.clone()],
+        &first_chunk,
+        &[],
+        true,
+        &stream_starts,
+    );
     stream_starts = reconcile_stream_start_times(&stream_starts, &tasks_chunk_1);
     assert_eq!(tasks_chunk_1.len(), 1);
     let streaming_id = tasks_chunk_1[0].id.clone();
@@ -1200,8 +1209,13 @@ fn preserves_monotonic_streaming_start_time_and_stable_empty_call_id() {
         r#"{"command":"cargo test -p beamshift-web"}"#,
         8_500,
     )];
-    let tasks_chunk_2 =
-        extract_background_tasks(&[turn_start.clone()], &second_chunk, true, &stream_starts);
+    let tasks_chunk_2 = extract_background_tasks(
+        &[turn_start.clone()],
+        &second_chunk,
+        &[],
+        true,
+        &stream_starts,
+    );
     stream_starts = reconcile_stream_start_times(&stream_starts, &tasks_chunk_2);
     assert_eq!(tasks_chunk_2.len(), 1);
     assert_eq!(tasks_chunk_2[0].id, streaming_id);
@@ -1219,6 +1233,7 @@ fn preserves_monotonic_streaming_start_time_and_stable_empty_call_id() {
     let tasks_overlap = extract_background_tasks(
         &[turn_start.clone(), committed_block.clone()],
         &second_chunk,
+        &[],
         true,
         &stream_starts,
     );
@@ -1227,8 +1242,13 @@ fn preserves_monotonic_streaming_start_time_and_stable_empty_call_id() {
     assert_eq!(tasks_overlap[0].id, streaming_id);
     assert!(stream_starts.is_empty());
 
-    let tasks_committed =
-        extract_background_tasks(&[turn_start, committed_block], &[], true, &stream_starts);
+    let tasks_committed = extract_background_tasks(
+        &[turn_start, committed_block],
+        &[],
+        &[],
+        true,
+        &stream_starts,
+    );
     stream_starts = reconcile_stream_start_times(&stream_starts, &tasks_committed);
     assert_eq!(tasks_committed.len(), 1);
     assert_eq!(tasks_committed[0].id, streaming_id);
@@ -1259,7 +1279,7 @@ fn preserves_multiline_command_line_in_full_command_while_keeping_single_line_su
         ),
     ];
     let starts = HashMap::new();
-    let tasks = extract_background_tasks(&blocks, &[], true, &starts);
+    let tasks = extract_background_tasks(&blocks, &[], &[], true, &starts);
     assert_eq!(tasks.len(), 1);
     assert_eq!(
         tasks[0].command,
@@ -1369,4 +1389,121 @@ fn partitions_review_group_subagents_into_single_activity_entry_and_drops_when_d
     assert!(finished_part.standalone.is_empty());
     assert!(finished_part.workflows.is_empty());
     Ok(())
+}
+
+#[test]
+fn backend_background_tasks_survive_resolved_results_followups_and_idle_waiting_and_deduplicate() {
+    let blocks = vec![
+        user_block(1, 1_000, "Start long build"),
+        tool_call_block(
+            2,
+            1_100,
+            "call-bg-1",
+            "Bash",
+            ManagerToolKind::Command,
+            "cargo test --workspace",
+            r#"{"command":"cargo test --workspace"}"#,
+        ),
+        tool_result_block(
+            3,
+            1_200,
+            "call-bg-1",
+            2,
+            "Tool is running as a background task with task id: bg-1",
+        ),
+        user_block(4, 2_000, "Quick status question while waiting"),
+        tool_call_block(
+            5,
+            2_100,
+            "call-bg-live",
+            "Bash",
+            ManagerToolKind::Command,
+            "nix build",
+            r#"{"command":"nix build"}"#,
+        ),
+        tool_call_block(
+            6,
+            2_200,
+            "call-sync-cmd",
+            "Bash",
+            ManagerToolKind::Command,
+            "git status",
+            r#"{"command":"git status"}"#,
+        ),
+    ];
+    let streaming_tails = vec![
+        command_stream_tail(
+            "s-dup-bg",
+            "bg-by-id",
+            "run_command",
+            "watch logs",
+            r#"{"command":"watch logs"}"#,
+            2_300,
+        ),
+        command_stream_tail(
+            "s-distinct",
+            "call-stream-sync",
+            "run_command",
+            "cargo clippy",
+            r#"{"command":"cargo clippy"}"#,
+            2_400,
+        ),
+    ];
+    let backend_tasks = vec![
+        ManagerBackgroundTaskDto {
+            id: String::from("bg-1"),
+            call_id: Some(String::from("call-bg-1")),
+            tool_name: String::from("Bash"),
+            command: String::from("cargo test --workspace"),
+            full_command: String::from("cargo test --workspace"),
+            started_at_ms: 1_150,
+        },
+        ManagerBackgroundTaskDto {
+            id: String::from("bg-2"),
+            call_id: Some(String::from("call-bg-live")),
+            tool_name: String::from("Bash"),
+            command: String::from("nix build"),
+            full_command: String::from("nix build"),
+            started_at_ms: 2_150,
+        },
+        ManagerBackgroundTaskDto {
+            id: String::from("bg-by-id"),
+            call_id: None,
+            tool_name: String::from("run_command"),
+            command: String::from("watch logs"),
+            full_command: String::from("watch logs"),
+            started_at_ms: 2_350,
+        },
+    ];
+    let starts = HashMap::new();
+
+    let waiting_idle =
+        extract_background_tasks(&blocks, &streaming_tails, &backend_tasks, false, &starts);
+    assert_eq!(
+        waiting_idle
+            .iter()
+            .map(|task| task.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["bg-by-id", "bg-2", "bg-1"]
+    );
+    assert_eq!(
+        active_concerns(0, 0, waiting_idle.len()),
+        vec![ActivityConcern::Background]
+    );
+
+    let running_merged =
+        extract_background_tasks(&blocks, &streaming_tails, &backend_tasks, true, &starts);
+    assert_eq!(
+        running_merged
+            .iter()
+            .map(|task| task.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "call-stream-sync",
+            "bg-by-id",
+            "call-sync-cmd",
+            "bg-2",
+            "bg-1"
+        ]
+    );
 }

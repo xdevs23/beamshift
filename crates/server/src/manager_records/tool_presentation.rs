@@ -226,6 +226,18 @@ impl ExtractedResultFields {
 }
 
 #[derive(Debug, Default, Deserialize)]
+struct NestedTaskResultFields {
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    id: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    key: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    title: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    status: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct ToolResultFields {
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     task_id: Option<i64>,
@@ -233,6 +245,8 @@ struct ToolResultFields {
     id: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     key: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_lossy_opt")]
+    task: Option<NestedTaskResultFields>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
     from_task_id: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_lossy_opt")]
@@ -380,7 +394,23 @@ fn parse_board_tool(name: &str) -> Option<BoardTool> {
     })
 }
 
+fn strip_run_mcp_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(prefix) = trimmed.get(..3)
+        && prefix.eq_ignore_ascii_case("run")
+        && let Some(rest) = trimmed.get(3..)
+        && rest.chars().next().is_some_and(char::is_whitespace)
+    {
+        let candidate = rest.trim_start();
+        if candidate.starts_with("mcp_") && !candidate.chars().any(char::is_whitespace) {
+            return candidate;
+        }
+    }
+    trimmed
+}
+
 fn strip_beamshift_mcp_prefix(name: &str) -> Option<BoardTool> {
+    let name = strip_run_mcp_prefix(name);
     if let Some(rest) = name.strip_prefix("mcp__") {
         let (server, tool) = rest.split_once("__")?;
         if is_beamshift_mcp_server_name(server.trim()) {
@@ -886,12 +916,17 @@ pub(super) fn extract_result_fields(
         board_tool,
         Some(BoardTool::CreateTaskRelation | BoardTool::DeleteTaskRelation)
     );
+    let is_claim_tool = matches!(
+        board_tool,
+        Some(BoardTool::ClaimTask | BoardTool::ReleaseClaim | BoardTool::ForceUnclaimTask)
+    );
+    let nested_task = is_claim_tool.then_some(fields.task.as_ref()).flatten();
     let task_id = fields.task_id.or(if is_relation_tool {
         fields.from_task_id
     } else if board_tool.is_some_and(is_primary_task_tool) {
         fields.id
     } else {
-        None
+        nested_task.and_then(|task| task.id)
     });
     let task_key = if board_tool.is_some_and(is_primary_task_tool) {
         fields
@@ -900,7 +935,10 @@ pub(super) fn extract_result_fields(
             .and_then(non_empty_trimmed)
             .map(str::to_owned)
     } else {
-        None
+        nested_task
+            .and_then(|task| task.key.as_deref())
+            .and_then(non_empty_trimmed)
+            .map(str::to_owned)
     };
     let relation = if is_relation_tool {
         extract_result_relation_fields(&fields)
@@ -910,6 +948,7 @@ pub(super) fn extract_result_fields(
     let title = first_non_empty([
         fields.title.as_deref(),
         fields.label.as_deref(),
+        nested_task.and_then(|task| task.title.as_deref()),
         (board_tool == Some(BoardTool::GetAttachment))
             .then_some(fields.filename.as_deref())
             .flatten(),
@@ -931,11 +970,11 @@ pub(super) fn extract_result_fields(
     ])
     .map(clean_display_path)
     .filter(|path| !path.is_empty());
-    let status_label = fields
-        .status
-        .as_deref()
-        .and_then(non_empty_trimmed)
-        .map(format_status_label);
+    let status_label = first_non_empty([
+        fields.status.as_deref(),
+        nested_task.and_then(|task| task.status.as_deref()),
+    ])
+    .map(format_status_label);
     let description = first_non_empty([
         fields.description.as_deref(),
         fields.body.as_deref(),
@@ -2386,5 +2425,134 @@ mod tests {
             assert_ne!(empty.label, "Board overview");
             assert_ne!(empty.summary, "Board overview");
         }
+    }
+
+    #[test]
+    fn recognizes_run_prefixed_beamshift_mcp_tool_names_and_preserves_non_mcp_run_titles() {
+        let create_result = json!({
+            "id": 378,
+            "key": "#378",
+            "title": "Recognize AGY MCP names",
+            "status": "ready"
+        })
+        .to_string();
+        let create_canonical = resolve_effective_tool_name(
+            "Run mcp_beamshift_board_create_task",
+            &json!({ "title": "Recognize AGY MCP names", "status": "ready" }).to_string(),
+        );
+        assert_eq!(create_canonical, "board_create_task");
+        let create_extracted = extract_result_fields(Some(&create_canonical), &create_result);
+        assert_eq!(create_extracted.task_id, Some(378));
+        assert_eq!(create_extracted.task_key.as_deref(), Some("#378"));
+
+        let create_pres = build_tool_presentation(
+            "Run mcp_beamshift_board_create_task",
+            &json!({ "title": "Recognize AGY MCP names", "status": "ready" }).to_string(),
+            create_extracted.to_enrichment().as_ref(),
+            &[],
+        );
+        assert_eq!(create_pres.kind, ManagerToolKind::BoardWrite);
+        assert_eq!(create_pres.kind.category(), ManagerToolCategory::Milestone);
+        assert_eq!(create_pres.label, "Created #378");
+        assert_eq!(create_pres.summary, "Recognize AGY MCP names");
+        assert_eq!(create_pres.task_id, Some(378));
+        assert_eq!(create_pres.status_label.as_deref(), Some("Ready"));
+
+        let double_underscore_create = build_tool_presentation(
+            "Run mcp__beamshift__board_create_task",
+            &json!({ "title": "Subtask" }).to_string(),
+            Some(&ToolResultEnrichment {
+                task_id: Some(401),
+                task_key: Some(String::from("#378.1")),
+                ..ToolResultEnrichment::default()
+            }),
+            &[],
+        );
+        assert_eq!(double_underscore_create.kind, ManagerToolKind::BoardWrite);
+        assert_eq!(double_underscore_create.label, "Created #378.1");
+        assert_eq!(double_underscore_create.task_id, Some(401));
+
+        let overview = build_tool_presentation(
+            "Run mcp_beamshift_board_get_overview",
+            &json!({ "status": "ready" }).to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(overview.kind, ManagerToolKind::BoardRead);
+        assert_eq!(overview.kind.category(), ManagerToolCategory::Explore);
+        assert_eq!(overview.label, "Board overview");
+        assert_eq!(overview.summary, "Board overview · Ready");
+
+        let git_status = build_tool_presentation(
+            "Run mcp_beamshift_git_status",
+            &json!({ "path": "crates/server" }).to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(git_status.kind, ManagerToolKind::BoardRead);
+        assert_eq!(git_status.kind.category(), ManagerToolCategory::Explore);
+        assert_eq!(git_status.label, "Git status");
+        assert_eq!(git_status.summary, "Git status · crates/server");
+
+        let scoped_git_status = build_tool_presentation(
+            "Run mcp_beamshift_scoped_0123456789abcdef_git_status",
+            "{}",
+            None,
+            &[],
+        );
+        assert_eq!(scoped_git_status.kind, ManagerToolKind::BoardRead);
+        assert_eq!(scoped_git_status.label, "Git status");
+        assert_eq!(scoped_git_status.summary, "Git status");
+
+        assert_eq!(
+            canonical_tool_name("  run   mcp_beamshift_git_status  "),
+            "git_status"
+        );
+
+        let non_mcp_run = build_tool_presentation("Run cargo test", "{}", None, &[]);
+        assert_eq!(canonical_tool_name("Run cargo test"), "Run cargo test");
+        assert_eq!(non_mcp_run.kind, ManagerToolKind::Other);
+        assert_eq!(non_mcp_run.label, "Run cargo test");
+
+        let foreign_mcp_run = build_tool_presentation(
+            "Run mcp_github_board_create_task",
+            &json!({ "title": "Spoofed" }).to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(
+            canonical_tool_name("Run mcp_github_board_create_task"),
+            "Run mcp_github_board_create_task"
+        );
+        assert_eq!(foreign_mcp_run.kind, ManagerToolKind::Other);
+    }
+
+    #[test]
+    fn extracts_nested_task_id_and_key_from_claim_tool_results() {
+        let claim_result = json!({
+            "claim": { "task_id": 127, "isolation_mode": "worktree" },
+            "task": {
+                "id": 127,
+                "key": "#125.1",
+                "title": "Claimed subtask",
+                "status": "in_progress"
+            }
+        })
+        .to_string();
+        let claim_extracted = extract_result_fields(Some("board_claim_task"), &claim_result);
+        assert_eq!(claim_extracted.task_id, Some(127));
+        assert_eq!(claim_extracted.task_key.as_deref(), Some("#125.1"));
+        assert_eq!(claim_extracted.title.as_deref(), Some("Claimed subtask"));
+        assert_eq!(claim_extracted.status_label.as_deref(), Some("In progress"));
+        let claim_pres = build_tool_presentation(
+            "Run mcp_beamshift_board_claim_task",
+            &json!({ "task_id": 127 }).to_string(),
+            claim_extracted.to_enrichment().as_ref(),
+            &[],
+        );
+        assert_eq!(claim_pres.kind, ManagerToolKind::BoardWrite);
+        assert_eq!(claim_pres.label, "Claimed #125.1");
+        assert_eq!(claim_pres.summary, "Claimed subtask");
+        assert_eq!(claim_pres.task_id, Some(127));
     }
 }

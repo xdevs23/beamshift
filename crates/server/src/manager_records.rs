@@ -1178,4 +1178,79 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn blocks_to_dtos_enriches_historical_run_prefixed_agy_beamshift_mcp_calls()
+    -> Result<(), &'static str> {
+        let create_blocks = make_tool_pair(
+            30,
+            "c-run-create",
+            "Run mcp_beamshift_board_create_task",
+            json!({
+                "title": "Recognize AGY MCP names",
+                "status": "ready"
+            })
+            .to_string(),
+            json!({
+                "id": 378,
+                "key": "#378",
+                "title": "Recognize AGY MCP names",
+                "status": "ready"
+            })
+            .to_string(),
+        );
+        let scoped_git_block = make_block(
+            32,
+            BlockPayload::ToolCall {
+                call_id: String::from("c-run-git"),
+                name: String::from("Run mcp_beamshift_scoped_0123456789abcdef_git_status"),
+                input: json!({ "path": "crates/server" }).to_string(),
+                interactive: false,
+            },
+        );
+        let dtos = blocks_to_dtos(
+            create_blocks
+                .into_iter()
+                .chain(std::iter::once(scoped_git_block))
+                .collect(),
+            &[],
+            &[],
+            false,
+        );
+        assert_eq!(dtos.len(), 3);
+
+        let ManagerBlockPayloadDto::ToolCall {
+            name: create_name,
+            presentation: create_pres,
+            ..
+        } = &dtos[0].payload
+        else {
+            return Err("expected create ToolCall DTO");
+        };
+        assert_eq!(create_name, "board_create_task");
+        assert_eq!(create_pres.kind, ManagerToolKind::BoardWrite);
+        assert_eq!(create_pres.kind.category(), ManagerToolCategory::Milestone);
+        assert_eq!(create_pres.label, "Created #378");
+        assert_eq!(create_pres.summary, "Recognize AGY MCP names");
+        assert_eq!(create_pres.task_id, Some(378));
+
+        let ManagerBlockPayloadDto::ToolResult { task_id, .. } = &dtos[1].payload else {
+            return Err("expected create ToolResult DTO");
+        };
+        assert_eq!(*task_id, Some(378));
+
+        let ManagerBlockPayloadDto::ToolCall {
+            name: git_name,
+            presentation: git_pres,
+            ..
+        } = &dtos[2].payload
+        else {
+            return Err("expected git ToolCall DTO");
+        };
+        assert_eq!(git_name, "git_status");
+        assert_eq!(git_pres.kind, ManagerToolKind::BoardRead);
+        assert_eq!(git_pres.label, "Git status");
+        assert_eq!(git_pres.summary, "Git status · crates/server");
+        Ok(())
+    }
 }

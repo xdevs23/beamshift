@@ -15,6 +15,33 @@ use crate::manager::tool_view::{
     rotating_chevron_class, spine_item_class, toggle_expand,
 };
 
+#[must_use]
+pub(super) fn is_error_group_expanded(
+    expanded: &HashSet<ExpandKey>,
+    anchor_id: &ToolStableId,
+    member_ids: &[ToolStableId],
+) -> bool {
+    expanded.contains(&ExpandKey::ErrorGroup(anchor_id.clone()))
+        || member_ids
+            .iter()
+            .any(|member_id| expanded.contains(&ExpandKey::ErrorGroup(member_id.clone())))
+}
+
+pub(super) fn toggle_error_group_expand_set(
+    set: &mut HashSet<ExpandKey>,
+    anchor_id: &ToolStableId,
+    member_ids: &[ToolStableId],
+) {
+    if is_error_group_expanded(set, anchor_id, member_ids) {
+        set.retain(|item| match item {
+            ExpandKey::ErrorGroup(key_id) => key_id != anchor_id && !member_ids.contains(key_id),
+            _ => true,
+        });
+    } else {
+        set.extend(std::iter::once(ExpandKey::ErrorGroup(anchor_id.clone())));
+    }
+}
+
 #[component]
 pub(super) fn ErrorGroupRow(
     id: ToolStableId,
@@ -22,12 +49,24 @@ pub(super) fn ErrorGroupRow(
     has_next: Signal<bool>,
     expanded: RwSignal<HashSet<ExpandKey>>,
 ) -> impl IntoView {
-    let group_key = StoredValue::new(ExpandKey::ErrorGroup(id));
+    let anchor_id = StoredValue::new(id);
+    let member_ids = StoredValue::new(
+        tools
+            .iter()
+            .map(ToolExecution::stable_id)
+            .collect::<Vec<_>>(),
+    );
     let header = build_error_group_header(&tools);
     let title_tooltip = header.title.clone();
     let has_chips = !header.chips.is_empty();
     let stored_tools = StoredValue::new(tools);
-    let is_group_expanded = Memo::new(move |_| group_key.with_value(|k| is_expanded(expanded, k)));
+    let is_group_expanded = Memo::new(move |_| {
+        expanded.with(|set| {
+            anchor_id.with_value(|anchor| {
+                member_ids.with_value(|members| is_error_group_expanded(set, anchor, members))
+            })
+        })
+    });
 
     view! {
         <div class=move || spine_item_class(has_next.get())>
@@ -44,7 +83,15 @@ pub(super) fn ErrorGroupRow(
                         type="button"
                         aria-expanded=move || aria_expanded_str(is_group_expanded.get())
                         class="w-full min-h-[34px] [@media(pointer:coarse)]:min-h-11 px-[11px] py-1.5 flex items-start gap-2 min-w-0 bg-danger-bg hover:opacity-95 cursor-pointer transition-colors text-left focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-[-2px]"
-                        on:click=move |_| group_key.with_value(|k| toggle_expand(expanded, k))
+                        on:click=move |_| {
+                            expanded.update(|set| {
+                                anchor_id.with_value(|anchor| {
+                                    member_ids.with_value(|members| {
+                                        toggle_error_group_expand_set(set, anchor, members);
+                                    });
+                                });
+                            });
+                        }
                     >
                         <span class="flex-1 min-w-0 flex flex-wrap items-center gap-x-2 gap-y-1 leading-[20px]">
                             <span
@@ -89,10 +136,10 @@ fn render_error_preview_chips(chips: Vec<String>, overflow: usize) -> impl IntoV
                     let chip_tooltip = chip.clone();
                     view! {
                         <span
-                            class="h-5 px-1.5 rounded-[5px] bg-surface/85 shadow-[inset_0_0_0_1px_var(--danger-ring)] font-mono text-[11.5px] text-danger-text inline-flex items-center max-w-[168px] max-sm:max-w-[112px] truncate flex-[0_1_auto]"
+                            class="h-5 px-1.5 rounded-[5px] bg-surface/85 shadow-[inset_0_0_0_1px_var(--danger-ring)] font-mono text-[11.5px] text-danger-text inline-flex items-center max-w-[168px] max-sm:max-w-[112px] overflow-hidden flex-[0_1_auto]"
                             title=chip_tooltip
                         >
-                            {chip}
+                            <span class="block truncate min-w-0">{chip}</span>
                         </span>
                     }
                 })
@@ -121,6 +168,12 @@ fn ErrorGroupItemRow(tool: ToolExecution, expanded: RwSignal<HashSet<ExpandKey>>
     let stored_tool = StoredValue::new(tool);
     let is_item_expanded = Memo::new(move |_| item_key.with_value(|k| is_expanded(expanded, k)));
 
+    let label_class = if has_summary {
+        "text-[12.5px] font-semibold text-danger-text truncate sm:max-w-[55%] sm:flex-[0_1_auto]"
+    } else {
+        "text-[12.5px] font-semibold text-danger-text truncate"
+    };
+
     view! {
         <div class="min-w-0">
             <button
@@ -132,19 +185,19 @@ fn ErrorGroupItemRow(tool: ToolExecution, expanded: RwSignal<HashSet<ExpandKey>>
                 <span class="text-danger-text flex-none" aria-hidden="true">
                     <IconAlertCircle class="!w-3.5 !h-3.5" />
                 </span>
-                <span class="flex items-baseline gap-1.5 min-w-0 flex-1 overflow-hidden">
+                <span class="flex flex-col sm:flex-row sm:items-baseline gap-0.5 sm:gap-1.5 min-w-0 flex-1 overflow-hidden">
                     <span
-                        class="text-[12.5px] font-semibold text-danger-text flex-[0_1_auto] truncate"
+                        class=label_class
                         title=label_tooltip
                     >
                         {label}
                     </span>
                     {has_summary.then(|| view! {
-                        <span class="text-text-muted flex-none select-none" aria-hidden="true">
+                        <span class="hidden sm:inline text-text-muted flex-none select-none" aria-hidden="true">
                             "\u{00b7}"
                         </span>
                         <span
-                            class="text-[12.5px] text-text truncate min-w-0 flex-1"
+                            class="text-[12.5px] text-text truncate min-w-0 sm:flex-1"
                             title=summary_tooltip
                         >
                             {summary}

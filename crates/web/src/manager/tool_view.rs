@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use beamshift_contracts::{
     DraftKindWire, ManagerRunStatusDto, ManagerToolKind, first_non_empty_line,
-    progressive_tool_label,
+    progressive_tool_label_for_kind,
 };
 use leptos::prelude::*;
 use serde::Deserialize;
@@ -144,29 +144,74 @@ impl ToolExecution {
             self.label.trim()
         };
         match self.status {
-            ToolRunStatus::Running => progressive_tool_label(base),
+            ToolRunStatus::Running => progressive_tool_label_for_kind(self.kind, base),
             ToolRunStatus::Done => base.to_owned(),
-            ToolRunStatus::Error => format!("{base} failed"),
+            ToolRunStatus::Error => self.format_error_label(base),
         }
+    }
+
+    fn format_error_label(&self, base: &str) -> String {
+        if let Some(target_status) = self.moved_to_target_status()
+            && let Some(moved_target) = base
+                .strip_prefix("Moved ")
+                .or_else(|| base.strip_prefix("Move "))
+                .map(str::trim)
+                .filter(|target| !target.is_empty())
+        {
+            return format!("Move {moved_target} to {target_status} failed");
+        }
+        if self.kind == ManagerToolKind::Web {
+            let lower_name = self.name.trim().to_ascii_lowercase();
+            let lower_base = base.to_ascii_lowercase();
+            let is_fetch = matches!(
+                lower_name.as_str(),
+                "web_fetch" | "webfetch" | "fetch" | "read_url_content" | "view_content_chunk"
+            ) || base.starts_with("http://")
+                || base.starts_with("https://");
+            if is_fetch {
+                if !lower_base.starts_with("web fetch") && !lower_base.starts_with("fetch") {
+                    return format!("Web fetch {base} failed");
+                }
+            } else if !lower_base.starts_with("web search") && !lower_base.starts_with("search") {
+                return format!("Web search {base} failed");
+            }
+        }
+        format!("{base} failed")
+    }
+
+    fn moved_to_target_status(&self) -> Option<&str> {
+        first_non_empty_line(&self.summary)
+            .and_then(|line| line.strip_prefix("Moved to "))
+            .map(str::trim)
+            .filter(|status| !status.is_empty())
     }
 
     pub fn error_target_context(&self) -> Option<String> {
         let base_label = self.label.trim();
         let raw_summary = first_non_empty_line(&self.summary)?;
-        let candidate = if !base_label.is_empty()
-            && let Some(rest) = raw_summary.strip_prefix(base_label)
-            && let Some(after_sep) = rest.trim_start().strip_prefix('\u{00b7}')
+        if let Some(target_status) = raw_summary
+            .strip_prefix("Moved to ")
+            .map(str::trim)
+            .filter(|status| !status.is_empty())
         {
-            after_sep.trim()
-        } else {
-            raw_summary
-        };
+            if base_label
+                .strip_prefix("Moved ")
+                .or_else(|| base_label.strip_prefix("Move "))
+                .map(str::trim)
+                .is_some_and(|target| !target.is_empty())
+            {
+                return None;
+            }
+            return Some(format!("target {target_status}"));
+        }
+        let candidate = strip_label_prefix_from_summary(base_label, raw_summary);
+        let candidate = candidate
+            .strip_prefix("Removing ")
+            .map_or(candidate, str::trim);
         if candidate.is_empty() {
             return None;
         }
-        if !base_label.is_empty()
-            && (base_label.contains(candidate) || base_label.eq_ignore_ascii_case(candidate))
-        {
+        if ends_with_ignore_ascii_case(base_label, candidate) {
             return None;
         }
         Some(candidate.to_owned())
@@ -209,6 +254,67 @@ impl ToolExecution {
             ToolRunStatus::Error => String::from("Interrupted"),
         }
     }
+}
+
+fn strip_leading_action_verb(label: &str) -> &str {
+    for prefix in [
+        "Read ",
+        "Check ",
+        "List ",
+        "Load ",
+        "Remove ",
+        "Removed ",
+        "Unlink ",
+        "Unlinked ",
+        "Glob ",
+        "Grep ",
+        "Find ",
+        "Search ",
+    ] {
+        if let Some(rest) = label.strip_prefix(prefix) {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+    }
+    label
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix.is_empty() || text.len() < prefix.len() || !text.is_char_boundary(prefix.len()) {
+        return None;
+    }
+    let (head, tail) = text.split_at(prefix.len());
+    head.eq_ignore_ascii_case(prefix).then_some(tail)
+}
+
+fn strip_label_prefix_from_summary<'a>(base_label: &str, raw_summary: &'a str) -> &'a str {
+    if base_label.is_empty() {
+        return raw_summary;
+    }
+    let verb_stripped = strip_leading_action_verb(base_label);
+    for prefix in [base_label, verb_stripped] {
+        if let Some(rest) = strip_prefix_ignore_ascii_case(raw_summary, prefix)
+            && let Some(after_sep) = rest.trim_start().strip_prefix('\u{00b7}')
+        {
+            return after_sep.trim();
+        }
+    }
+    raw_summary
+}
+
+fn ends_with_ignore_ascii_case(text: &str, suffix: &str) -> bool {
+    if text.is_empty() || suffix.is_empty() || text.len() < suffix.len() {
+        return false;
+    }
+    let split_at = text.len() - suffix.len();
+    if !text.is_char_boundary(split_at) {
+        return false;
+    }
+    let (head, tail) = text.split_at(split_at);
+    tail.eq_ignore_ascii_case(suffix)
+        && (head.is_empty() || head.chars().next_back().is_some_and(char::is_whitespace))
 }
 
 fn deserialize_lossy_opt_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -443,6 +549,7 @@ pub fn MilestoneToolRow(
     let quote_count = if is_error { 0 } else { tool.quotes.len() };
     let body_data = StoredValue::new(MilestoneBodyData::from_tool(tool));
     let expand_key = StoredValue::new(ExpandKey::Tool(stable_id.clone()));
+    let error_group_key = StoredValue::new(ExpandKey::ErrorGroup(stable_id.clone()));
     let raw_key = StoredValue::new(ExpandKey::MilestoneRaw(stable_id));
 
     let classes = milestone_classes(status);
@@ -470,7 +577,17 @@ pub fn MilestoneToolRow(
                             )
                         }
                         class=classes.head
-                        on:click=move |_| expand_key.with_value(|key| toggle_expand(expanded, key))
+                        on:click=move |_| {
+                            if is_error {
+                                expand_key.with_value(|item_key| {
+                                    error_group_key.with_value(|group_key| {
+                                        toggle_standalone_expand(expanded, item_key, group_key);
+                                    });
+                                });
+                            } else {
+                                expand_key.with_value(|key| toggle_expand(expanded, key));
+                            }
+                        }
                     >
                         <ShimmerLine
                             segments=shimmer_segments
@@ -1666,6 +1783,131 @@ pub(super) mod tests {
         assert_eq!(
             interrupted_err.display_summary(),
             "Fix login flow · Interrupted"
+        );
+    }
+
+    #[test]
+    fn failed_status_moves_and_snippet_deletes_never_claim_succeeded_outcomes() {
+        let mut move_err = sample_tool(
+            20,
+            ManagerToolKind::BoardWrite,
+            "Moved #383",
+            "Moved to Done",
+            ToolRunStatus::Error,
+            Some("Open subtasks remain"),
+        );
+        move_err.name = String::from("board_move_task_status");
+        assert_eq!(move_err.display_label(), "Move #383 to Done failed");
+        assert_eq!(move_err.display_summary(), "Open subtasks remain");
+        assert!(!move_err.display_summary().contains("Moved to Done"));
+
+        let mut delete_snippet_new = sample_tool(
+            21,
+            ManagerToolKind::BoardWrite,
+            "Remove quote #5",
+            "",
+            ToolRunStatus::Error,
+            Some("Quote not found"),
+        );
+        delete_snippet_new.name = String::from("board_delete_snippet");
+        assert_eq!(delete_snippet_new.display_label(), "Remove quote #5 failed");
+        assert_eq!(delete_snippet_new.display_summary(), "Quote not found");
+        assert!(
+            !delete_snippet_new
+                .display_summary()
+                .contains("Removing quote")
+        );
+
+        let mut delete_snippet_legacy = sample_tool(
+            22,
+            ManagerToolKind::BoardWrite,
+            "Remove quote",
+            "Removing quote 5",
+            ToolRunStatus::Error,
+            Some("Quote not found"),
+        );
+        delete_snippet_legacy.name = String::from("board_delete_snippet");
+        assert_eq!(delete_snippet_legacy.display_label(), "Remove quote failed");
+        assert_eq!(
+            delete_snippet_legacy.display_summary(),
+            "quote 5 · Quote not found"
+        );
+        assert!(
+            !delete_snippet_legacy
+                .display_summary()
+                .contains("Removing quote 5")
+        );
+    }
+
+    #[test]
+    fn board_read_and_web_error_and_running_labels_state_clear_actions() {
+        let mut running_web = sample_tool(
+            30,
+            ManagerToolKind::Web,
+            "Git worktree prune docs",
+            "Git worktree prune docs",
+            ToolRunStatus::Running,
+            None,
+        );
+        running_web.name = String::from("web_search");
+        assert_eq!(running_web.display_label(), "Git worktree prune docs");
+
+        let mut web_search_err = sample_tool(
+            31,
+            ManagerToolKind::Web,
+            "rust async runtimes",
+            "rust async runtimes",
+            ToolRunStatus::Error,
+            Some("Rate limited"),
+        );
+        web_search_err.name = String::from("web_search");
+        assert_eq!(
+            web_search_err.display_label(),
+            "Web search rust async runtimes failed"
+        );
+        assert_eq!(web_search_err.display_summary(), "Rate limited");
+
+        let mut web_fetch_err = sample_tool(
+            32,
+            ManagerToolKind::Web,
+            "https://example.com/docs",
+            "https://example.com/docs",
+            ToolRunStatus::Error,
+            Some("HTTP 404"),
+        );
+        web_fetch_err.name = String::from("web_fetch");
+        assert_eq!(
+            web_fetch_err.display_label(),
+            "Web fetch https://example.com/docs failed"
+        );
+        assert_eq!(web_fetch_err.display_summary(), "HTTP 404");
+
+        let board_task_err = sample_tool(
+            33,
+            ManagerToolKind::BoardRead,
+            "Read task #12",
+            "Task #12",
+            ToolRunStatus::Error,
+            Some("Task not found"),
+        );
+        assert_eq!(board_task_err.display_label(), "Read task #12 failed");
+        assert_eq!(board_task_err.display_summary(), "Task not found");
+
+        let board_overview_err = sample_tool(
+            34,
+            ManagerToolKind::BoardRead,
+            "Check board overview",
+            "Board overview · Ready",
+            ToolRunStatus::Error,
+            Some("Access denied"),
+        );
+        assert_eq!(
+            board_overview_err.display_label(),
+            "Check board overview failed"
+        );
+        assert_eq!(
+            board_overview_err.display_summary(),
+            "Ready · Access denied"
         );
     }
 }

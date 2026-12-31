@@ -106,6 +106,7 @@ pub use manager::{
     first_non_empty_line, is_placeholder_model_id, is_valid_custom_model_slug,
     normalize_auto_conversation_title, normalize_custom_model_slug,
     normalize_manual_conversation_title, normalize_slash_command_name, progressive_tool_label,
+    progressive_tool_label_for_kind,
 };
 pub use model_roles::{
     ModelRoleDefaultDto, ModelRoleWire, RoleModelEntryWire, UpdateModelRoleDefaultRequest,

@@ -324,3 +324,67 @@ fn summarizes_mixed_error_groups_with_middle_dot_separator() {
     assert_eq!(header.chips, vec!["a.rs", "b.rs", "c.rs"]);
     assert_eq!(header.overflow_count, 2);
 }
+
+#[test]
+fn preserves_expansion_across_single_error_promotion_and_late_earlier_reanchoring() {
+    use std::collections::HashSet;
+
+    use crate::manager::tool_view::{ExpandKey, ToolStableId, toggle_standalone_expand_set};
+
+    use super::{is_error_group_expanded, toggle_error_group_expand_set};
+
+    let call_a = ToolStableId::Call(String::from("call-a"));
+    let call_b = ToolStableId::Call(String::from("call-b"));
+    let call_c = ToolStableId::Call(String::from("call-c"));
+
+    let mut expanded = HashSet::new();
+    toggle_standalone_expand_set(
+        &mut expanded,
+        &ExpandKey::Tool(call_a.clone()),
+        &ExpandKey::ErrorGroup(call_a.clone()),
+    );
+    assert!(expanded.contains(&ExpandKey::Tool(call_a.clone())));
+    assert!(is_error_group_expanded(
+        &expanded,
+        &call_a,
+        &[call_a.clone(), call_b.clone()]
+    ));
+
+    toggle_error_group_expand_set(&mut expanded, &call_a, &[call_a.clone(), call_b.clone()]);
+    assert!(!is_error_group_expanded(
+        &expanded,
+        &call_a,
+        &[call_a.clone(), call_b.clone()]
+    ));
+
+    let mut reanchored = HashSet::new();
+    toggle_error_group_expand_set(&mut reanchored, &call_b, &[call_b.clone(), call_c.clone()]);
+    assert!(is_error_group_expanded(
+        &reanchored,
+        &call_b,
+        &[call_b.clone(), call_c.clone()]
+    ));
+
+    let members_after_a_fails = [call_a.clone(), call_b.clone(), call_c.clone()];
+    assert!(is_error_group_expanded(
+        &reanchored,
+        &call_a,
+        &members_after_a_fails
+    ));
+
+    toggle_error_group_expand_set(&mut reanchored, &call_a, &members_after_a_fails);
+    assert!(!is_error_group_expanded(
+        &reanchored,
+        &call_a,
+        &members_after_a_fails
+    ));
+    assert!(!reanchored.contains(&ExpandKey::ErrorGroup(call_b.clone())));
+
+    toggle_error_group_expand_set(&mut reanchored, &call_a, &members_after_a_fails);
+    assert!(is_error_group_expanded(
+        &reanchored,
+        &call_a,
+        &members_after_a_fails
+    ));
+    assert!(reanchored.contains(&ExpandKey::ErrorGroup(call_a)));
+}

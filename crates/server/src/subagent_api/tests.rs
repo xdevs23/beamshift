@@ -1941,3 +1941,76 @@ async fn subagent_detail_returns_invocation_metadata_live_fallback_and_legacy_fa
 
     server.finish().await
 }
+
+#[tokio::test]
+async fn running_web_search_activity_preserves_query_text_without_verb_mangling()
+-> Result<(), SubagentApiTestError> {
+    let server = TestSubagentApiServer::start("beamshift-subagent-web-activity", false).await?;
+
+    let streaming_run = server.create_subagent_row(
+        &server.project_a,
+        server.primary_chat,
+        "researcher",
+        "Look up git worktree prune docs",
+    )?;
+    let tail = server.store.upsert_streaming_tail(
+        streaming_run.ledger_conversation_id,
+        &StreamingDelta {
+            stream_id: StreamId::new("web-stream-1"),
+            kind: StreamingKind::ToolCall {
+                call_id: String::from("call-web-1"),
+                name: String::from("web_search"),
+            },
+            delta: json!({"query": "Git worktree prune docs"}).to_string(),
+        },
+    )?;
+    assert_eq!(tail.stream_id.as_str(), "web-stream-1");
+
+    let block_run = server.create_subagent_row(
+        &server.project_a,
+        server.primary_chat,
+        "analyst",
+        "Compare Rust async runtimes",
+    )?;
+    let appended = server.store.append_blocks(
+        block_run.ledger_conversation_id,
+        &[NewBlock::visible(BlockPayload::ToolCall {
+            call_id: String::from("call-web-2"),
+            name: String::from("web_search"),
+            input: json!({"query": "List of Rust async runtimes"}).to_string(),
+            interactive: false,
+        })],
+    )?;
+    assert_eq!(appended.len(), 1);
+
+    let path = format!(
+        "/api/projects/{}/manager/conversations/{}/subagents",
+        server.project_a.as_str(),
+        server.primary_chat.as_i64()
+    );
+    let (status, listed): (StatusCode, ManagerSubagentListResponse) =
+        server.get_json(&path, None).await?;
+    assert_eq!(status, StatusCode::OK);
+
+    let streaming_dto = listed
+        .subagents
+        .iter()
+        .find(|item| item.id == streaming_run.id.as_i64())
+        .ok_or(SubagentApiTestError::Http("missing streaming subagent"))?;
+    assert_eq!(
+        streaming_dto.latest_activity.as_deref(),
+        Some("Git worktree prune docs")
+    );
+
+    let block_dto = listed
+        .subagents
+        .iter()
+        .find(|item| item.id == block_run.id.as_i64())
+        .ok_or(SubagentApiTestError::Http("missing block subagent"))?;
+    assert_eq!(
+        block_dto.latest_activity.as_deref(),
+        Some("List of Rust async runtimes")
+    );
+
+    server.finish().await
+}

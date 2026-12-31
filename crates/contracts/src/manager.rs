@@ -251,6 +251,7 @@ const PROGRESSIVE_TOOL_PREFIXES: &[(&str, &str)] = &[
     ("Started ", "Starting "),
     ("Load ", "Loading "),
     ("Read ", "Reading "),
+    ("Check ", "Checking "),
     ("Glob ", "Globbing "),
     ("Grep ", "Searching "),
     ("List ", "Listing "),
@@ -267,6 +268,13 @@ const PROGRESSIVE_TOOL_EXACT: &[(&str, &str)] = &[
     ("List", "Listing"),
 ];
 
+const PROGRESSIVE_WEB_TOOL_PREFIXES: &[(&str, &str)] = &[
+    ("Web search ", "Searching web "),
+    ("Search web ", "Searching web "),
+    ("Web fetch ", "Fetching "),
+    ("Fetch ", "Fetching "),
+];
+
 #[must_use]
 pub fn progressive_tool_label(label: &str) -> String {
     let trimmed = label.trim();
@@ -281,6 +289,31 @@ pub fn progressive_tool_label(label: &str) -> String {
         }
     }
     trimmed.to_owned()
+}
+
+#[must_use]
+pub fn progressive_tool_label_for_kind(kind: ManagerToolKind, label: &str) -> String {
+    let trimmed = label.trim();
+    match kind {
+        ManagerToolKind::Command => trimmed.to_owned(),
+        ManagerToolKind::Web => {
+            for &(prefix, progressive) in PROGRESSIVE_WEB_TOOL_PREFIXES {
+                if let Some(rest) = trimmed.strip_prefix(prefix) {
+                    return format!("{progressive}{rest}");
+                }
+            }
+            trimmed.to_owned()
+        }
+        ManagerToolKind::FileRead
+        | ManagerToolKind::Search
+        | ManagerToolKind::BoardRead
+        | ManagerToolKind::BoardWrite
+        | ManagerToolKind::Edit
+        | ManagerToolKind::Schema
+        | ManagerToolKind::Think
+        | ManagerToolKind::Other
+        | ManagerToolKind::Unknown => progressive_tool_label(trimmed),
+    }
 }
 
 pub const MANAGER_PROJECT_MOUNT_PATH: &str = "/project";
@@ -1836,6 +1869,61 @@ mod tests {
         );
         assert_eq!(super::progressive_tool_label("Search"), "Searching");
         assert_eq!(super::progressive_tool_label("cargo test"), "cargo test");
+        assert_eq!(
+            super::progressive_tool_label("Check board overview"),
+            "Checking board overview"
+        );
+    }
+
+    #[test]
+    fn progressive_tool_label_for_kind_preserves_web_queries_and_commands() {
+        use super::ManagerToolKind;
+
+        assert_eq!(
+            super::progressive_tool_label_for_kind(ManagerToolKind::Web, "Git worktree prune docs"),
+            "Git worktree prune docs"
+        );
+        assert_eq!(
+            super::progressive_tool_label_for_kind(
+                ManagerToolKind::Web,
+                "List of Rust async runtimes"
+            ),
+            "List of Rust async runtimes"
+        );
+        assert_eq!(
+            super::progressive_tool_label_for_kind(ManagerToolKind::Web, "Read the Rust book"),
+            "Read the Rust book"
+        );
+        assert_eq!(
+            super::progressive_tool_label_for_kind(ManagerToolKind::Web, "Web search rust 2024"),
+            "Searching web rust 2024"
+        );
+        assert_eq!(
+            super::progressive_tool_label_for_kind(
+                ManagerToolKind::Web,
+                "Fetch https://example.com"
+            ),
+            "Fetching https://example.com"
+        );
+        assert_eq!(
+            super::progressive_tool_label_for_kind(ManagerToolKind::Command, "Git worktree prune"),
+            "Git worktree prune"
+        );
+        assert_eq!(
+            super::progressive_tool_label_for_kind(ManagerToolKind::Command, "List /tmp"),
+            "List /tmp"
+        );
+        assert_eq!(
+            super::progressive_tool_label_for_kind(
+                ManagerToolKind::BoardRead,
+                "Check board overview"
+            ),
+            "Checking board overview"
+        );
+        assert_eq!(
+            super::progressive_tool_label_for_kind(ManagerToolKind::BoardRead, "Read task #12"),
+            "Reading task #12"
+        );
     }
 
     #[test]

@@ -20,7 +20,7 @@ use beamshift_contracts::{
     ManagerSubagentReviewDto, ParameterOriginWire, ParameterProvenanceWire,
     StopCodeReviewGroupResponse, StopManagerSubagentResponse, SubagentEffortSourceWire,
     SubagentInvocationSourceWire, SubagentModelSourceWire, first_non_empty_line,
-    progressive_tool_label,
+    progressive_tool_label_for_kind,
 };
 use beamshift_core::access::Permission;
 use beamshift_core::code_review::{
@@ -825,7 +825,7 @@ fn latest_activity_from_dtos(
                 first_non_empty_line(&presentation.label)
                     .map(|label| {
                         if is_running {
-                            progressive_tool_label(label)
+                            progressive_tool_label_for_kind(presentation.kind, label)
                         } else {
                             label.to_owned()
                         }
@@ -857,7 +857,7 @@ fn activity_from_streaming_tail(tail: &ManagerStreamingTailDto) -> Option<String
         ManagerStreamKind::ToolCall {
             name, presentation, ..
         } => first_non_empty_line(&presentation.label)
-            .map(progressive_tool_label)
+            .map(|label| progressive_tool_label_for_kind(presentation.kind, label))
             .or_else(|| first_non_empty_line(&presentation.summary).map(str::to_owned))
             .or_else(|| first_non_empty_line(name).map(str::to_owned)),
         ManagerStreamKind::Thinking => Some(

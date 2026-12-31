@@ -164,7 +164,7 @@ fn error_tool_chip_text(
                 .or_else(|| non_empty_trimmed(&tool.name))
                 .map(str::to_owned)
         }
-        ErrorActionBucket::Search => summary
+        ErrorActionBucket::Search | ErrorActionBucket::BoardRead => summary
             .or(label)
             .or_else(|| non_empty_trimmed(&tool.name))
             .map(str::to_owned),
@@ -181,7 +181,6 @@ fn error_tool_chip_text(
         }
         ErrorActionBucket::Command
         | ErrorActionBucket::WebLookup
-        | ErrorActionBucket::BoardRead
         | ErrorActionBucket::Schema
         | ErrorActionBucket::Other => label
             .or(summary)

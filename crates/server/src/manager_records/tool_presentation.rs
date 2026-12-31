@@ -489,7 +489,14 @@ pub(super) fn canonical_tool_name(raw: &str) -> Cow<'_, str> {
     }
 }
 
-fn resolve_tool_call(raw_name: &str, input: &str) -> (String, ToolCallInputFields) {
+struct ResolvedToolCall {
+    canonical: String,
+    fields: ToolCallInputFields,
+    wrapper_mcp_server: Option<String>,
+    wrapper_mcp_tool: Option<String>,
+}
+
+fn resolve_tool_call(raw_name: &str, input: &str) -> ResolvedToolCall {
     let outer_fields = serde_json::from_str::<ToolCallInputFields>(input).unwrap_or_default();
     let trimmed = raw_name.trim();
     let mcp_title_tool = trimmed
@@ -498,18 +505,20 @@ fn resolve_tool_call(raw_name: &str, input: &str) -> (String, ToolCallInputField
     let is_mcp_wrapper = trimmed == "call_mcp_tool" || mcp_title_tool.is_some();
 
     if is_mcp_wrapper {
-        let server_name = outer_fields
+        let outer_server = outer_fields
             .server_name
             .as_deref()
-            .and_then(non_empty_trimmed);
-        let inner_name = outer_fields
+            .and_then(non_empty_trimmed)
+            .map(str::to_owned);
+        let outer_tool = outer_fields
             .tool_name
             .as_deref()
             .and_then(non_empty_trimmed)
-            .or(mcp_title_tool);
-        if let Some(server) = server_name
+            .or(mcp_title_tool)
+            .map(str::to_owned);
+        if let Some(server) = outer_server.as_deref()
             && is_beamshift_mcp_server_name(server)
-            && let Some(tool_name) = inner_name
+            && let Some(tool_name) = outer_tool.as_deref()
             && let Some(board_tool) = parse_board_tool(tool_name)
         {
             let fields = outer_fields
@@ -517,23 +526,27 @@ fn resolve_tool_call(raw_name: &str, input: &str) -> (String, ToolCallInputField
                 .as_ref()
                 .and_then(|val| serde_json::from_value::<ToolCallInputFields>(val.clone()).ok())
                 .unwrap_or(outer_fields);
-            return (board_tool.as_str().to_owned(), fields);
+            return ResolvedToolCall {
+                canonical: board_tool.as_str().to_owned(),
+                fields,
+                wrapper_mcp_server: None,
+                wrapper_mcp_tool: None,
+            };
         }
         let mut fields = outer_fields
             .arguments
             .as_ref()
             .and_then(|val| serde_json::from_value::<ToolCallInputFields>(val.clone()).ok())
             .unwrap_or_default();
-        if fields.server_name.is_none() {
-            fields.server_name = outer_fields.server_name;
-        }
-        if fields.tool_name.is_none() {
-            fields.tool_name = inner_name.map(str::to_owned).or(outer_fields.tool_name);
-        }
         if fields.tool_summary.is_none() {
             fields.tool_summary = outer_fields.tool_summary;
         }
-        return (trimmed.to_owned(), fields);
+        return ResolvedToolCall {
+            canonical: trimmed.to_owned(),
+            fields,
+            wrapper_mcp_server: outer_server,
+            wrapper_mcp_tool: outer_tool,
+        };
     }
 
     if outer_fields
@@ -542,14 +555,24 @@ fn resolve_tool_call(raw_name: &str, input: &str) -> (String, ToolCallInputField
         .and_then(non_empty_trimmed)
         .is_some()
     {
-        return (String::from("run_command"), outer_fields);
+        return ResolvedToolCall {
+            canonical: String::from("run_command"),
+            fields: outer_fields,
+            wrapper_mcp_server: None,
+            wrapper_mcp_tool: None,
+        };
     }
 
-    (canonical_tool_name(trimmed).into_owned(), outer_fields)
+    ResolvedToolCall {
+        canonical: canonical_tool_name(trimmed).into_owned(),
+        fields: outer_fields,
+        wrapper_mcp_server: None,
+        wrapper_mcp_tool: None,
+    }
 }
 
 pub(super) fn resolve_effective_tool_name(raw_name: &str, input: &str) -> String {
-    resolve_tool_call(raw_name, input).0
+    resolve_tool_call(raw_name, input).canonical
 }
 
 pub(super) fn unwrap_legacy_acp_text(raw: &str) -> Cow<'_, str> {
@@ -825,13 +848,14 @@ fn extract_presentation_task_id(
     fields: &ToolCallInputFields,
     enrichment: Option<&ToolResultEnrichment>,
 ) -> Option<i64> {
+    let tool = board_tool?;
     fields
         .task_id
-        .or(if board_tool == Some(BoardTool::CreateTaskRelation) {
+        .or(if tool == BoardTool::CreateTaskRelation {
             enrichment
                 .and_then(|item| item.task_id)
                 .or(fields.from_task_id)
-        } else if board_tool.is_some_and(is_primary_task_tool) {
+        } else if is_primary_task_tool(tool) {
             fields.id
         } else {
             None
@@ -864,7 +888,9 @@ pub(super) fn build_tool_presentation(
     enrichment: Option<&ToolResultEnrichment>,
     mcp_schema_prefixes: &[&str],
 ) -> ManagerToolPresentationDto {
-    let (canonical, fields) = resolve_tool_call(raw_name, input);
+    let resolved = resolve_tool_call(raw_name, input);
+    let canonical = resolved.canonical;
+    let fields = resolved.fields;
     let board_tool = parse_board_tool(&canonical);
     let raw_path = extract_raw_path(raw_name, &fields);
     let cleaned_path = raw_path.map(clean_display_path).filter(|p| !p.is_empty());
@@ -920,8 +946,8 @@ pub(super) fn build_tool_presentation(
         description: description.as_deref(),
         tool_summary: fields.tool_summary.as_deref().and_then(non_empty_trimmed),
         action: fields.action.as_deref().and_then(non_empty_trimmed),
-        mcp_server: fields.server_name.as_deref().and_then(non_empty_trimmed),
-        mcp_tool: fields.tool_name.as_deref().and_then(non_empty_trimmed),
+        mcp_server: resolved.wrapper_mcp_server.as_deref(),
+        mcp_tool: resolved.wrapper_mcp_tool.as_deref(),
         mcp_schema_prefixes,
     };
     let label = build_tool_label(&ctx);
@@ -959,12 +985,14 @@ pub(super) fn extract_result_fields(
         Some(BoardTool::ClaimTask | BoardTool::ReleaseClaim | BoardTool::ForceUnclaimTask)
     );
     let nested_task = is_claim_tool.then_some(fields.task.as_ref()).flatten();
-    let task_id = fields.task_id.or(if is_relation_tool {
-        fields.from_task_id
-    } else if board_tool.is_some_and(is_primary_task_tool) {
-        fields.id
-    } else {
-        nested_task.and_then(|task| task.id)
+    let task_id = board_tool.and_then(|tool| {
+        fields.task_id.or(if is_relation_tool {
+            fields.from_task_id
+        } else if is_primary_task_tool(tool) {
+            fields.id
+        } else {
+            nested_task.and_then(|task| task.id)
+        })
     });
     let task_key = if board_tool.is_some_and(is_primary_task_tool) {
         fields
@@ -1156,8 +1184,27 @@ fn build_fallback_tool_label(ctx: &PresentationContext<'_>) -> String {
     humanize_tool_name(ctx.canonical)
 }
 
-fn is_json_container(raw: &str) -> bool {
-    (raw.starts_with('{') || raw.starts_with('[')) && serde_json::from_str::<Value>(raw).is_ok()
+fn is_raw_json_input(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && serde_json::from_str::<Value>(trimmed).is_ok()
+    {
+        return true;
+    }
+    trimmed == "{"
+        || trimmed == "["
+        || trimmed.starts_with("{\"")
+        || trimmed.starts_with("[{")
+        || trimmed.starts_with("[\"")
+        || (trimmed.starts_with('{') && trimmed.contains(':') && !trimmed.ends_with('}'))
+        || (trimmed.starts_with('{') && trimmed[1..].trim_start().starts_with('"'))
+        || (trimmed.starts_with('[') && {
+            let inner = trimmed[1..].trim_start();
+            inner.starts_with('{') || inner.starts_with('"')
+        })
 }
 
 fn build_tool_label(ctx: &PresentationContext<'_>) -> String {
@@ -1178,34 +1225,34 @@ fn build_tool_label(ctx: &PresentationContext<'_>) -> String {
                 return git_display;
             }
             match (ctx.board_tool, display_task_key(ctx.task_key, ctx.task_id)) {
-                (Some(BoardTool::GetTask), Some(key)) => format!("Task {key}"),
-                (Some(BoardTool::GetTask), None) => String::from("Board task"),
+                (Some(BoardTool::GetTask), Some(key)) => format!("Read task {key}"),
+                (Some(BoardTool::GetTask), None) => String::from("Read board task"),
                 (Some(BoardTool::GetAttachment), _) => match ctx.title {
-                    Some(filename) => format!("Attachment {filename}"),
-                    None => String::from("Board attachment"),
+                    Some(filename) => format!("Read attachment {filename}"),
+                    None => String::from("Read board attachment"),
                 },
-                (Some(BoardTool::ListDrafts), Some(key)) => format!("Board drafts · {key}"),
+                (Some(BoardTool::ListDrafts), Some(key)) => format!("List board drafts · {key}"),
                 (Some(BoardTool::ListDrafts), None) => match ctx.status_label {
-                    Some(status) => format!("Board drafts · {status}"),
-                    None => String::from("Board drafts"),
+                    Some(status) => format!("List board drafts · {status}"),
+                    None => String::from("List board drafts"),
                 },
                 (Some(BoardTool::GetDraft), _) => match ctx.title {
-                    Some(title) => format!("Draft {title}"),
-                    None => String::from("Board draft"),
+                    Some(title) => format!("Read draft {title}"),
+                    None => String::from("Read board draft"),
                 },
-                (Some(BoardTool::GetChanges), _) => String::from("Board changes"),
-                (Some(BoardTool::ScheduleList), _) => String::from("Schedules"),
-                (Some(BoardTool::SubagentListModels), _) => String::from("Subagent models"),
-                (Some(BoardTool::SubagentList), _) => String::from("Subagents"),
+                (Some(BoardTool::GetChanges), _) => String::from("Check board changes"),
+                (Some(BoardTool::ScheduleList), _) => String::from("List schedules"),
+                (Some(BoardTool::SubagentListModels), _) => String::from("List subagent models"),
+                (Some(BoardTool::SubagentList), _) => String::from("List subagents"),
                 (Some(BoardTool::SubagentGetResult), _) => match ctx.subagent_id {
-                    Some(id) => format!("Subagent #{id} result"),
-                    None => String::from("Subagent result"),
+                    Some(id) => format!("Read subagent #{id} result"),
+                    None => String::from("Read subagent result"),
                 },
                 (Some(BoardTool::SkillLoad), _) => match ctx.title {
-                    Some(title) => format!("Skill {title}"),
+                    Some(title) => format!("Load skill {title}"),
                     None => String::from("Load skill"),
                 },
-                _ => String::from("Board overview"),
+                _ => String::from("Check board overview"),
             }
         }
         ManagerToolKind::Web => {
@@ -1298,7 +1345,10 @@ fn build_milestone_label(ctx: &PresentationContext<'_>) -> String {
         (Some(BoardTool::AddSnippet), Some(key)) => format!("Added quote to {key}"),
         (Some(BoardTool::AddSnippet), None) => String::from("Added quote"),
         (Some(BoardTool::DeleteSnippet), Some(key)) => format!("Removed quote from {key}"),
-        (Some(BoardTool::DeleteSnippet), None) => String::from("Remove quote"),
+        (Some(BoardTool::DeleteSnippet), None) => match ctx.snippet_id {
+            Some(id) => format!("Remove quote #{id}"),
+            None => String::from("Remove quote"),
+        },
         (Some(BoardTool::ScheduleCreate), _) => String::from("Scheduled wake"),
         (Some(BoardTool::ScheduleUpdate), _) => String::from("Updated schedule"),
         (Some(BoardTool::ScheduleCancel), _) => String::from("Canceled schedule"),
@@ -1357,7 +1407,13 @@ fn build_tool_summary(ctx: &PresentationContext<'_>) -> String {
             }
             (Some(query), _) => first_line_owned(query),
             (None, Some(path)) => path.to_owned(),
-            (None, None) => String::new(),
+            (None, None) => {
+                if search_verb(ctx.canonical) == "List" {
+                    String::from(".")
+                } else {
+                    String::new()
+                }
+            }
         },
         ManagerToolKind::Command => ctx.command.map(first_line_owned).unwrap_or_default(),
         ManagerToolKind::BoardRead => build_board_read_summary(ctx),
@@ -1389,7 +1445,7 @@ fn build_tool_summary(ctx: &PresentationContext<'_>) -> String {
                 first_line_owned(action)
             } else {
                 let compact = ctx.input.trim();
-                if compact.is_empty() || is_json_container(compact) {
+                if compact.is_empty() || is_raw_json_input(compact) {
                     String::new()
                 } else {
                     first_line_owned(compact)
@@ -1466,10 +1522,12 @@ fn build_milestone_summary(ctx: &PresentationContext<'_>) -> String {
             if let Some(desc) = ctx.description {
                 return first_line_owned(desc);
             }
-            return match ctx.snippet_id {
-                Some(id) => format!("Removing quote {id}"),
-                None => String::from("Removing quote"),
-            };
+            if display_task_key(ctx.task_key, ctx.task_id).is_some()
+                && let Some(id) = ctx.snippet_id
+            {
+                return format!("Quote #{id}");
+            }
+            return String::new();
         }
         _ => {}
     }
@@ -1790,7 +1848,7 @@ mod tests {
         let board_overview =
             build_tool_presentation("mcp__beamshift__board_get_overview", "{}", None, &[]);
         assert_eq!(board_overview.kind, ManagerToolKind::BoardRead);
-        assert_eq!(board_overview.label, "Board overview");
+        assert_eq!(board_overview.label, "Check board overview");
         assert_eq!(board_overview.summary, "Board overview");
     }
 
@@ -1917,7 +1975,7 @@ mod tests {
             }),
             &[],
         );
-        assert_eq!(read.label, "Task #125.1");
+        assert_eq!(read.label, "Read task #125.1");
         assert_eq!(read.summary, "Task #125.1");
     }
 
@@ -2080,8 +2138,8 @@ mod tests {
             &[],
         );
         assert_eq!(removed_pending.kind, ManagerToolKind::BoardWrite);
-        assert_eq!(removed_pending.label, "Remove quote");
-        assert_eq!(removed_pending.summary, "Removing quote 7");
+        assert_eq!(removed_pending.label, "Remove quote #7");
+        assert_eq!(removed_pending.summary, "");
         assert_eq!(removed_pending.task_id, None);
 
         let deleted_result = json!({
@@ -2118,7 +2176,7 @@ mod tests {
         );
         assert_eq!(pending.kind, ManagerToolKind::BoardRead);
         assert_eq!(pending.kind.category(), ManagerToolCategory::Explore);
-        assert_eq!(pending.label, "Board attachment");
+        assert_eq!(pending.label, "Read board attachment");
         assert_eq!(pending.summary, "Board attachment");
 
         let attachment_result = json!({
@@ -2143,7 +2201,7 @@ mod tests {
             &[],
         );
         assert_eq!(enriched.kind, ManagerToolKind::BoardRead);
-        assert_eq!(enriched.label, "Attachment screenshot.png");
+        assert_eq!(enriched.label, "Read attachment screenshot.png");
         assert_eq!(enriched.summary, "Attachment screenshot.png");
 
         let unrelated = extract_result_fields(
@@ -2332,7 +2390,7 @@ mod tests {
         );
         assert_eq!(list.kind, ManagerToolKind::BoardRead);
         assert_eq!(list.kind.category(), ManagerToolCategory::Explore);
-        assert_eq!(list.label, "Schedules");
+        assert_eq!(list.label, "List schedules");
         assert_eq!(list.summary, "Schedules · active");
 
         let update = build_tool_presentation(
@@ -2372,7 +2430,7 @@ mod tests {
             &[],
         );
         assert_eq!(overview_type_only.kind, ManagerToolKind::BoardRead);
-        assert_eq!(overview_type_only.label, "Board overview");
+        assert_eq!(overview_type_only.label, "Check board overview");
         assert_eq!(overview_type_only.summary, "Board overview · Bug");
 
         let overview_status_and_type = build_tool_presentation(
@@ -2604,7 +2662,7 @@ mod tests {
         );
         assert_eq!(overview.kind, ManagerToolKind::BoardRead);
         assert_eq!(overview.kind.category(), ManagerToolCategory::Explore);
-        assert_eq!(overview.label, "Board overview");
+        assert_eq!(overview.label, "Check board overview");
         assert_eq!(overview.summary, "Board overview · Ready");
 
         let git_status = build_tool_presentation(
@@ -2647,7 +2705,7 @@ mod tests {
         );
         assert_eq!(scoped_fs_list.kind, ManagerToolKind::Search);
         assert_eq!(scoped_fs_list.label, "List files");
-        assert_eq!(scoped_fs_list.summary, "");
+        assert_eq!(scoped_fs_list.summary, ".");
 
         let fs_glob = build_tool_presentation(
             "mcp_beamshift_scoped_0123456789abcdef_fs_glob",
@@ -2769,7 +2827,7 @@ mod tests {
 
         let list_empty = build_tool_presentation("list_dir", "{}", None, &[]);
         assert_eq!(list_empty.label, "List files");
-        assert_eq!(list_empty.summary, "");
+        assert_eq!(list_empty.summary, ".");
 
         let read_nested = build_tool_presentation(
             "read_file",
@@ -2822,5 +2880,156 @@ mod tests {
         assert_eq!(foreign_prefixed.kind, ManagerToolKind::Other);
         assert_eq!(foreign_prefixed.label, "github · List issues");
         assert_eq!(foreign_prefixed.summary, "");
+    }
+
+    #[test]
+    fn suppresses_partial_streamed_json_fragments_in_fallback_summaries() {
+        for partial in [
+            r#"{"toolSummary":"Insp"#,
+            "{",
+            "[",
+            r#"{ "key": "val"#,
+            r#"[{"a": 1"#,
+            r#"["item"#,
+        ] {
+            let pres = build_tool_presentation("custom_mcp_probe", partial, None, &[]);
+            assert_eq!(pres.kind, ManagerToolKind::Other);
+            assert!(
+                pres.summary.is_empty(),
+                "expected empty summary for partial JSON {partial:?}, got {:?}",
+                pres.summary
+            );
+            assert!(!pres.summary.contains('{'));
+        }
+    }
+
+    #[test]
+    fn isolates_foreign_mcp_wrapper_arguments_and_board_task_metadata() {
+        let wrapped_inner_override = build_tool_presentation(
+            "call_mcp_tool",
+            &json!({
+                "ServerName": "github",
+                "ToolName": "describe_tool",
+                "Arguments": {
+                    "server_name": "spoofed",
+                    "tool_name": "grep",
+                    "toolSummary": "Inspect tool metadata"
+                }
+            })
+            .to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(wrapped_inner_override.kind, ManagerToolKind::Other);
+        assert_eq!(wrapped_inner_override.label, "github · Describe tool");
+        assert_eq!(wrapped_inner_override.summary, "Inspect tool metadata");
+        assert_eq!(wrapped_inner_override.task_id, None);
+
+        let direct_with_tool_name = build_tool_presentation(
+            "mcp__registry__describe_tool",
+            &json!({ "tool_name": "grep" }).to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(direct_with_tool_name.kind, ManagerToolKind::Other);
+        assert_eq!(direct_with_tool_name.label, "registry · Describe tool");
+        assert_eq!(direct_with_tool_name.task_id, None);
+
+        let foreign_task_call = build_tool_presentation(
+            "call_mcp_tool",
+            &json!({
+                "ServerName": "asana",
+                "ToolName": "get_task",
+                "Arguments": { "task_id": 42 }
+            })
+            .to_string(),
+            None,
+            &[],
+        );
+        assert_eq!(foreign_task_call.kind, ManagerToolKind::Other);
+        assert_eq!(foreign_task_call.label, "asana · Get task");
+        assert_eq!(foreign_task_call.task_id, None);
+
+        let foreign_task_result = extract_result_fields(
+            Some("call_mcp_tool"),
+            &json!({ "task_id": 42, "title": "Asana ticket" }).to_string(),
+        );
+        assert_eq!(foreign_task_result.task_id, None);
+    }
+
+    #[test]
+    fn board_read_labels_state_clear_action_verbs() {
+        let cases = [
+            (
+                "board_get_task",
+                json!({ "task_id": 12 }),
+                "Read task #12",
+                "Task #12",
+            ),
+            ("board_get_task", json!({}), "Read board task", "Board task"),
+            (
+                "board_get_overview",
+                json!({}),
+                "Check board overview",
+                "Board overview",
+            ),
+            (
+                "board_get_changes",
+                json!({}),
+                "Check board changes",
+                "Board changes",
+            ),
+            (
+                "board_list_drafts",
+                json!({ "task_id": 12 }),
+                "List board drafts · #12",
+                "Board drafts · #12",
+            ),
+            (
+                "board_get_draft",
+                json!({ "title": "Spec" }),
+                "Read draft Spec",
+                "Draft Spec",
+            ),
+            (
+                "board_get_draft",
+                json!({}),
+                "Read board draft",
+                "Board draft",
+            ),
+            ("schedule_list", json!({}), "List schedules", "Schedules"),
+            ("subagent_list", json!({}), "List subagents", "Subagents"),
+            (
+                "subagent_list_models",
+                json!({}),
+                "List subagent models",
+                "Subagent models",
+            ),
+            (
+                "subagent_get_result",
+                json!({ "subagent_id": 5 }),
+                "Read subagent #5 result",
+                "Subagent #5 result",
+            ),
+            (
+                "subagent_get_result",
+                json!({}),
+                "Read subagent result",
+                "Subagent result",
+            ),
+            (
+                "skill_load",
+                json!({ "name": "writing-rust" }),
+                "Load skill writing-rust",
+                "Skill writing-rust",
+            ),
+            ("skill_load", json!({}), "Load skill", "Skill"),
+        ];
+        for (tool, input, expected_label, expected_summary) in cases {
+            let pres = build_tool_presentation(tool, &input.to_string(), None, &[]);
+            assert_eq!(pres.kind, ManagerToolKind::BoardRead, "tool {tool}");
+            assert_eq!(pres.label, expected_label, "tool {tool}");
+            assert_eq!(pres.summary, expected_summary, "tool {tool}");
+        }
     }
 }

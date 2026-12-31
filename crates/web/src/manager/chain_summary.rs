@@ -292,6 +292,39 @@ fn tool_file_path(tool: &CollapsibleTool) -> Option<String> {
     (!normalized.is_empty()).then_some(normalized)
 }
 
+fn search_target_from_label(raw_label: &str) -> Option<&str> {
+    let trimmed = raw_label.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if matches!(trimmed, "List files" | "Glob" | "Grep" | "Find" | "Search") {
+        return Some("workspace");
+    }
+    for prefix in ["Glob ", "Grep ", "List ", "Find ", "Search "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let rest = rest.trim();
+            return Some(if rest.is_empty() { "workspace" } else { rest });
+        }
+    }
+    Some(trimmed)
+}
+
+fn strip_board_read_label_verb(raw_label: &str) -> Option<&str> {
+    let trimmed = raw_label.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for prefix in ["Read ", "Check ", "List ", "Load "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                return Some(rest);
+            }
+        }
+    }
+    Some(trimmed)
+}
+
 fn tool_display_target(tool: &CollapsibleTool) -> Option<String> {
     match tool.kind {
         CollapsibleToolKind::FileRead | CollapsibleToolKind::Edit => {
@@ -302,16 +335,16 @@ fn tool_display_target(tool: &CollapsibleTool) -> Option<String> {
             if !summary.is_empty() {
                 return Some(summary.to_owned());
             }
-            let label = tool.tool.label.trim();
-            if !label.is_empty() {
-                return Some(label.to_owned());
-            }
-            None
+            search_target_from_label(&tool.tool.label).map(str::to_owned)
         }
-        CollapsibleToolKind::Command
-        | CollapsibleToolKind::BoardRead
-        | CollapsibleToolKind::Web
-        | CollapsibleToolKind::Schema => {
+        CollapsibleToolKind::BoardRead => {
+            let summary = tool.tool.summary.trim();
+            if !summary.is_empty() {
+                return Some(summary.to_owned());
+            }
+            strip_board_read_label_verb(&tool.tool.label).map(str::to_owned)
+        }
+        CollapsibleToolKind::Command | CollapsibleToolKind::Web | CollapsibleToolKind::Schema => {
             let label = tool.tool.label.trim();
             if !label.is_empty() {
                 return Some(label.to_owned());
@@ -348,6 +381,10 @@ pub(super) fn step_target_text(tool: &CollapsibleTool) -> String {
         match tool.kind {
             CollapsibleToolKind::FileRead => raw_label.strip_prefix("Read ").unwrap_or(raw_label),
             CollapsibleToolKind::Edit => raw_label.strip_prefix("Edited ").unwrap_or(raw_label),
+            CollapsibleToolKind::Search => search_target_from_label(raw_label).unwrap_or(raw_label),
+            CollapsibleToolKind::BoardRead => {
+                strip_board_read_label_verb(raw_label).unwrap_or(raw_label)
+            }
             _ => raw_label,
         }
     } else {
@@ -761,7 +798,7 @@ const fn running_header_title(kind: CollapsibleToolKind) -> &'static str {
 }
 
 fn has_explicit_search_verb(label: &str) -> bool {
-    label == "List files"
+    matches!(label, "List files" | "Glob" | "Grep" | "Find" | "Search")
         || label.starts_with("Glob ")
         || label.starts_with("Grep ")
         || label.starts_with("Find ")
@@ -800,10 +837,21 @@ fn single_tool_title(tool: &CollapsibleTool) -> String {
                 format!("Checked task #{id}")
             } else if tool.tool.name == "board_get_task" {
                 String::from("Checked board task")
-            } else if let Some(label) = target.filter(|item| item != "Board overview") {
-                label
             } else {
-                String::from("Checked board overview")
+                let raw_label = tool.tool.label.trim();
+                if let Some(rest) = raw_label.strip_prefix("Check ") {
+                    format!("Checked {rest}")
+                } else if let Some(rest) = raw_label.strip_prefix("List ") {
+                    format!("Listed {rest}")
+                } else if let Some(rest) = raw_label.strip_prefix("Load ") {
+                    format!("Loaded {rest}")
+                } else if raw_label.starts_with("Read ") || raw_label.starts_with("Git ") {
+                    raw_label.to_owned()
+                } else if let Some(label) = target.filter(|item| item != "Board overview") {
+                    label
+                } else {
+                    String::from("Checked board overview")
+                }
             }
         }
         CollapsibleToolKind::Web => match target {
@@ -2102,6 +2150,107 @@ mod tests {
         assert_eq!(
             build_standalone_tool_header(&git_status).title,
             "Git status (sub-repo)"
+        );
+
+        let list_files_empty = collapsible(
+            306,
+            CollapsibleToolKind::Search,
+            "List files",
+            "",
+            ToolRunStatus::Done,
+        );
+        assert_eq!(
+            build_standalone_tool_header(&list_files_empty).title,
+            "List files"
+        );
+        assert_eq!(super::step_target_text(&list_files_empty), "workspace");
+
+        let list_files_dot = collapsible(
+            307,
+            CollapsibleToolKind::Search,
+            "List files",
+            ".",
+            ToolRunStatus::Done,
+        );
+        assert_eq!(
+            build_standalone_tool_header(&list_files_dot).title,
+            "List files"
+        );
+        assert_eq!(super::step_target_text(&list_files_dot), ".");
+
+        let bare_glob = collapsible(
+            308,
+            CollapsibleToolKind::Search,
+            "Glob",
+            "",
+            ToolRunStatus::Done,
+        );
+        assert_eq!(build_standalone_tool_header(&bare_glob).title, "Glob");
+        assert_eq!(super::step_target_text(&bare_glob), "workspace");
+
+        let bare_search = collapsible(
+            309,
+            CollapsibleToolKind::Search,
+            "Search",
+            "",
+            ToolRunStatus::Done,
+        );
+        assert_eq!(build_standalone_tool_header(&bare_search).title, "Search");
+        assert_eq!(super::step_target_text(&bare_search), "workspace");
+
+        let prefixed_glob_no_summary = collapsible(
+            310,
+            CollapsibleToolKind::Search,
+            "Glob *.rs in src",
+            "",
+            ToolRunStatus::Done,
+        );
+        assert_eq!(
+            super::step_target_text(&prefixed_glob_no_summary),
+            "*.rs in src"
+        );
+
+        let multi_search_chain = build_tool_chain_presentation(vec![list_files_empty, bare_glob]);
+        assert_eq!(multi_search_chain.header.title, "Ran 2 searches");
+        assert_eq!(multi_search_chain.header.chips, vec!["workspace"]);
+
+        let board_overview = collapsible(
+            311,
+            CollapsibleToolKind::BoardRead,
+            "Check board overview",
+            "Board overview",
+            ToolRunStatus::Done,
+        );
+        assert_eq!(
+            build_standalone_tool_header(&board_overview).title,
+            "Checked board overview"
+        );
+        assert_eq!(super::step_target_text(&board_overview), "Board overview");
+
+        let running_overview = collapsible(
+            312,
+            CollapsibleToolKind::BoardRead,
+            "Check board overview",
+            "Board overview",
+            ToolRunStatus::Running,
+        );
+        let running_overview_hdr = build_standalone_tool_header(&running_overview);
+        assert_eq!(running_overview_hdr.title, "Checking…");
+        assert_eq!(
+            running_overview_hdr.live_target.as_deref(),
+            Some("Board overview")
+        );
+
+        let board_overview_no_summary = collapsible(
+            313,
+            CollapsibleToolKind::BoardRead,
+            "Check board overview",
+            "",
+            ToolRunStatus::Done,
+        );
+        assert_eq!(
+            super::step_target_text(&board_overview_no_summary),
+            "board overview"
         );
     }
 }

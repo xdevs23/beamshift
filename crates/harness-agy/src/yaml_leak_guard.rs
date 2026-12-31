@@ -2,8 +2,6 @@
 
 use std::borrow::Cow;
 
-const MIN_SIMILAR_TEXT_CHARS: usize = 16;
-
 #[must_use]
 pub(crate) fn strip_duplicated_yaml_content_leak(text: &str) -> Cow<'_, str> {
     let trimmed_end = text.trim_end();
@@ -24,62 +22,62 @@ pub(crate) fn strip_duplicated_yaml_content_leak(text: &str) -> Cow<'_, str> {
         return Cow::Borrowed(text);
     };
 
-    if !is_confirmed_duplicate_text(prefix, &yaml_text) {
+    if !is_exact_duplicate_text(prefix, &yaml_text) {
         return Cow::Borrowed(text);
     }
 
     Cow::Owned(prefix.to_owned())
 }
 
-#[must_use]
-pub(crate) fn is_leaked_yaml_delta_chunk(existing: &str, delta: &str) -> bool {
-    let existing_trimmed = existing.trim_end();
-    if existing_trimmed.is_empty() || has_unclosed_code_fence(existing_trimmed) {
-        return false;
-    }
-    let delta_trimmed = delta.trim();
-    if !delta_trimmed.starts_with("parts:") {
-        return false;
-    }
-    let Some(yaml_text) = parse_leaked_yaml_parts_text(delta_trimmed) else {
-        return false;
-    };
-    is_confirmed_duplicate_text(existing_trimmed, &yaml_text)
-}
-
 fn find_trailing_yaml_parts_block(text: &str) -> Option<(usize, &str)> {
-    let mut candidate_offset = None;
-    let mut offset = 0usize;
-    for segment in text.split_inclusive('\n') {
-        let line = segment.trim_end_matches(['\r', '\n']);
-        if line == "parts:" {
-            candidate_offset = Some(offset);
+    let lf = text.rfind("parts:\n");
+    let crlf = text.rfind("parts:\r\n");
+    let start = match (lf, crlf) {
+        (Some(a), Some(b)) => a.max(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    if start > 0 {
+        let prev = text[..start].chars().next_back()?;
+        if prev.is_ascii_alphanumeric() || matches!(prev, '_' | '-') {
+            return None;
         }
-        offset += segment.len();
     }
-    let start = candidate_offset?;
     Some((start, &text[start..]))
 }
 
 fn has_unclosed_code_fence(text: &str) -> bool {
     let mut open_fence: Option<(u8, usize)> = None;
     for raw_line in text.lines() {
-        let trimmed = raw_line.trim_start();
-        let first = trimmed.as_bytes().first().copied();
-        if !matches!(first, Some(b'`' | b'~')) {
+        let leading_spaces = raw_line.bytes().take_while(|&b| b == b' ').count();
+        if leading_spaces > 3 {
             continue;
         }
-        let Some(marker) = first else {
+        let Some(trimmed) = raw_line.get(leading_spaces..) else {
             continue;
         };
+        let Some(&marker) = trimmed.as_bytes().first() else {
+            continue;
+        };
+        if !matches!(marker, b'`' | b'~') {
+            continue;
+        }
         let count = trimmed.bytes().take_while(|&b| b == marker).count();
         if count < 3 {
             continue;
         }
+        let Some(rest) = trimmed.get(count..) else {
+            continue;
+        };
         match open_fence {
-            None => open_fence = Some((marker, count)),
+            None => {
+                if marker == b'`' && rest.contains('`') {
+                    continue;
+                }
+                open_fence = Some((marker, count));
+            }
             Some((open_marker, open_count)) if open_marker == marker && count >= open_count => {
-                let rest = &trimmed[count..];
                 if rest.trim().is_empty() {
                     open_fence = None;
                 }
@@ -90,89 +88,132 @@ fn has_unclosed_code_fence(text: &str) -> bool {
     open_fence.is_some()
 }
 
+fn is_yaml_block_scalar_header(header: &str) -> bool {
+    let bytes = header.as_bytes();
+    let Some(&style) = bytes.first() else {
+        return false;
+    };
+    if !matches!(style, b'>' | b'|') {
+        return false;
+    }
+    let rest = &bytes[1..];
+    match rest {
+        [] | [b'-' | b'+'] => true,
+        [d] | [b'-' | b'+', d] | [d, b'-' | b'+'] if (b'1'..=b'9').contains(d) => true,
+        _ => false,
+    }
+}
+
+fn ascii_space_indent(line: &str) -> usize {
+    line.bytes().take_while(|&b| b == b' ').count()
+}
+
 fn parse_leaked_yaml_parts_text(block: &str) -> Option<String> {
-    let mut lines = block.lines();
+    let mut lines = block.lines().peekable();
     if lines.next()?.trim_end() != "parts:" {
         return None;
     }
 
     let first_item = lines.next()?;
-    let item_trimmed = first_item.trim_start();
+    let item_indent = ascii_space_indent(first_item);
+    let item_trimmed = first_item.get(item_indent..)?;
     let after_dash = item_trimmed.strip_prefix("- ")?;
     let after_text_key = after_dash.strip_prefix("text:")?;
     let scalar_head = after_text_key.trim();
 
-    let mut extracted_parts: Vec<String> = Vec::new();
-    let mut saw_signature = false;
-
-    if matches!(scalar_head, ">-" | ">" | "|-" | "|") {
+    let text_content = if is_yaml_block_scalar_header(scalar_head) {
         let mut scalar_lines: Vec<&str> = Vec::new();
         let mut scalar_indent: Option<usize> = None;
 
-        for raw_line in lines {
-            let trimmed = raw_line.trim();
-            if trimmed.is_empty() {
-                if !saw_signature {
-                    scalar_lines.push("");
-                }
+        while let Some(&raw_line) = lines.peek() {
+            if raw_line.trim().is_empty() {
+                scalar_lines.push("");
+                let _consumed = lines.next();
                 continue;
             }
-            if saw_signature {
-                return None;
+            let indent = ascii_space_indent(raw_line);
+            if let Some(after_indent) = raw_line.get(indent..)
+                && after_indent.starts_with("thoughtSignature:")
+                && scalar_indent.is_none_or(|base| indent < base)
+            {
+                break;
             }
-            if let Some(sig) = parse_thought_signature_line(raw_line) {
-                if !is_valid_thought_signature(sig) {
-                    return None;
-                }
-                saw_signature = true;
-                continue;
-            }
-            let indent = raw_line.len() - raw_line.trim_start().len();
             let base_indent = *scalar_indent.get_or_insert(indent);
             if indent < base_indent {
-                return None;
+                break;
             }
-            scalar_lines.push(raw_line[base_indent..].trim_end());
+            let slice = raw_line.get(base_indent..)?;
+            scalar_lines.push(slice.trim_end());
+            let _consumed = lines.next();
         }
-        extracted_parts.push(scalar_lines.join("\n"));
+        scalar_lines.join("\n")
     } else if !scalar_head.is_empty() {
-        extracted_parts.push(unquote_yaml_inline_scalar(scalar_head));
-        for raw_line in lines {
-            let trimmed = raw_line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if saw_signature {
-                return None;
-            }
-            let sig = parse_thought_signature_line(raw_line)?;
-            if !is_valid_thought_signature(sig) {
-                return None;
-            }
-            saw_signature = true;
-        }
+        unquote_yaml_inline_scalar(scalar_head)
     } else {
+        return None;
+    };
+
+    if !consume_valid_thought_signature(&mut lines) {
         return None;
     }
 
-    if !saw_signature {
-        return None;
-    }
-    let joined = extracted_parts.join("\n");
-    let trimmed = joined.trim();
+    let trimmed = text_content.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-fn parse_thought_signature_line(raw_line: &str) -> Option<&str> {
-    let trimmed = raw_line.trim();
-    let rest = trimmed.strip_prefix("thoughtSignature:")?;
+fn consume_valid_thought_signature(lines: &mut std::iter::Peekable<std::str::Lines<'_>>) -> bool {
+    while let Some(&line) = lines.peek() {
+        if line.trim().is_empty() {
+            let _consumed = lines.next();
+        } else {
+            break;
+        }
+    }
+    let Some(sig_line) = lines.next() else {
+        return false;
+    };
+    let sig_indent = ascii_space_indent(sig_line);
+    let Some(after_indent) = sig_line.get(sig_indent..) else {
+        return false;
+    };
+    let Some(rest) = after_indent.strip_prefix("thoughtSignature:") else {
+        return false;
+    };
     let value = rest.trim();
-    let unquoted = value
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-        .unwrap_or(value);
-    Some(unquoted)
+
+    let signature = if is_yaml_block_scalar_header(value) {
+        let mut parts = String::new();
+        let mut block_indent: Option<usize> = None;
+        for raw_line in lines.by_ref() {
+            if raw_line.trim().is_empty() {
+                continue;
+            }
+            let indent = ascii_space_indent(raw_line);
+            let base = *block_indent.get_or_insert(indent);
+            if indent < base {
+                return false;
+            }
+            let Some(slice) = raw_line.get(base..) else {
+                return false;
+            };
+            parts.push_str(slice.trim());
+        }
+        parts
+    } else {
+        let unquoted = value
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(value);
+        for trailing in lines.by_ref() {
+            if !trailing.trim().is_empty() {
+                return false;
+            }
+        }
+        unquoted.to_owned()
+    };
+
+    is_valid_thought_signature(&signature)
 }
 
 fn is_valid_thought_signature(sig: &str) -> bool {
@@ -200,31 +241,15 @@ fn collapse_whitespace(input: &str) -> String {
     input.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn is_confirmed_duplicate_text(prefix: &str, yaml_text: &str) -> bool {
+fn is_exact_duplicate_text(prefix: &str, yaml_text: &str) -> bool {
     let norm_prefix = collapse_whitespace(prefix);
     let norm_yaml = collapse_whitespace(yaml_text);
-    if norm_yaml.is_empty() || norm_prefix.is_empty() {
-        return false;
-    }
-    if norm_prefix == norm_yaml {
-        return true;
-    }
-    let yaml_chars = norm_yaml.chars().count();
-    let prefix_chars = norm_prefix.chars().count();
-    if yaml_chars < MIN_SIMILAR_TEXT_CHARS || prefix_chars < MIN_SIMILAR_TEXT_CHARS {
-        return false;
-    }
-    if norm_prefix.ends_with(&norm_yaml) || norm_yaml.ends_with(&norm_prefix) {
-        let shorter = yaml_chars.min(prefix_chars);
-        let longer = yaml_chars.max(prefix_chars);
-        return shorter * 100 >= longer * 85;
-    }
-    false
+    !norm_prefix.is_empty() && norm_prefix == norm_yaml
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{is_leaked_yaml_delta_chunk, strip_duplicated_yaml_content_leak};
+    use super::strip_duplicated_yaml_content_leak;
 
     #[test]
     fn strips_trailing_duplicated_folded_yaml_parts_thought_signature_leak() {
@@ -243,7 +268,20 @@ mod tests {
     }
 
     #[test]
-    fn strips_literal_block_and_quoted_inline_duplicated_leaks() {
+    fn strips_glued_leak_block_scalar_modifiers_multiline_signature_and_inline_backticks() {
+        let glued = concat!(
+            "```cargo test``` passes. Ready to proceed?parts:\n",
+            "- text: >+2\n",
+            "    ```cargo test``` passes. Ready to proceed?\n",
+            "  thoughtSignature: >-\n",
+            "    ClMBjz1rX+dRq9/abcDEF\n",
+            "    0123456789+/==\n"
+        );
+        assert_eq!(
+            strip_duplicated_yaml_content_leak(glued),
+            "```cargo test``` passes. Ready to proceed?"
+        );
+
         let literal = concat!(
             "Line one of the answer.\nLine two of the answer.\n",
             "parts:\n",
@@ -270,7 +308,24 @@ mod tests {
     }
 
     #[test]
-    fn preserves_legitimate_yaml_examples_and_fenced_code_blocks() {
+    fn handles_unicode_whitespace_safely_without_panicking() {
+        let unicode_indented = concat!(
+            "Intro\n",
+            "parts:\n",
+            "- text: |\n",
+            "    abc\n",
+            "  \u{3000}def\n",
+            "   \u{00A0}ghi\n",
+            "  thoughtSignature: 550e8400-e29b-41d4-a716-446655440000"
+        );
+        assert_eq!(
+            strip_duplicated_yaml_content_leak(unicode_indented),
+            unicode_indented
+        );
+    }
+
+    #[test]
+    fn preserves_legitimate_yaml_examples_partial_matches_and_fenced_code_blocks() {
         let doc_example = concat!(
             "Here is the Gemini wire format:\n\n",
             "parts:\n",
@@ -279,6 +334,15 @@ mod tests {
             "  thoughtSignature: 550e8400-e29b-41d4-a716-446655440000"
         );
         assert_eq!(strip_duplicated_yaml_content_leak(doc_example), doc_example);
+
+        let near_match = concat!(
+            "The server returned 404 Not Found for the endpoint.\n",
+            "parts:\n",
+            "- text: >-\n",
+            "    server returned 404 Not Found for the endpoint.\n",
+            "  thoughtSignature: 550e8400-e29b-41d4-a716-446655440000"
+        );
+        assert_eq!(strip_duplicated_yaml_content_leak(near_match), near_match);
 
         let fenced = concat!(
             "```yaml\n",
@@ -301,21 +365,5 @@ mod tests {
             strip_duplicated_yaml_content_leak(unclosed_fence),
             unclosed_fence
         );
-    }
-
-    #[test]
-    fn detects_single_chunk_leaked_yaml_delta() {
-        let existing = "Done implementing the feature and running all tests.";
-        let leaked_delta = concat!(
-            "\nparts:\n",
-            "- text: >-\n",
-            "    Done implementing the feature and running all tests.\n",
-            "  thoughtSignature: 550e8400-e29b-41d4-a716-446655440000\n"
-        );
-        assert!(is_leaked_yaml_delta_chunk(existing, leaked_delta));
-        assert!(!is_leaked_yaml_delta_chunk(
-            existing,
-            "parts:\n- text: >-\n    Something unrelated.\n  thoughtSignature: 550e8400-e29b-41d4-a716-446655440000"
-        ));
     }
 }

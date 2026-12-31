@@ -47,7 +47,7 @@ use crate::transcript_tail::{
     transcript_path_for_session,
 };
 use crate::transcript_watch::TranscriptWatcher;
-use crate::yaml_leak_guard::{is_leaked_yaml_delta_chunk, strip_duplicated_yaml_content_leak};
+use crate::yaml_leak_guard::strip_duplicated_yaml_content_leak;
 
 const AGY_ENTRYPOINTS: &[HarnessEntrypoint] = &[HarnessEntrypoint {
     id: "agy",
@@ -3435,16 +3435,6 @@ impl ActiveAgyTurn {
             });
         }
         if let Some(stream) = &mut self.open_stream {
-            if matches!(stream.kind, OpenStreamKind::Text)
-                && is_leaked_yaml_delta_chunk(&stream.content, &delta)
-            {
-                debug!(
-                    turn_id = %self.turn_id,
-                    stream_id = %stream.stream_id,
-                    "suppressed duplicated YAML parts/thoughtSignature chunk from agy stream"
-                );
-                return;
-            }
             stream.content.push_str(&delta);
             let delta_event = match stream.kind {
                 OpenStreamKind::Text => HarnessTurnEvent::TextDelta {
@@ -4573,12 +4563,13 @@ impl AgySessionActor {
                         message: format!("agy compact ended with stop reason {reason}"),
                     });
                 }
-                if summary.trim().is_empty() {
+                let cleaned_summary = strip_duplicated_yaml_content_leak(&summary).into_owned();
+                if cleaned_summary.trim().is_empty() {
                     return Err(DriverError::Protocol {
                         message: "agy compact returned an empty summary".to_owned(),
                     });
                 }
-                return Ok(summary);
+                return Ok(cleaned_summary);
             }
         }
     }

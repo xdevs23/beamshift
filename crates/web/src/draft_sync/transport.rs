@@ -2,9 +2,9 @@
 
 use std::cell::RefCell;
 
-use beamshift_contracts::PutServerDraftRequest;
+use beamshift_contracts::{GetServerDraftResponse, PutServerDraftRequest};
 
-use super::DraftSyncTarget;
+use super::model::DraftSyncTarget;
 use crate::api::{self, ClientApiError, PutServerDraftOutcome};
 use crate::socket::{DraftSnapshotFn, DraftSubGuard, SocketHandle};
 
@@ -39,7 +39,18 @@ pub(super) fn subscribe(
     })
 }
 
-pub(super) async fn save_or_fail_fast(
+pub(super) async fn fetch_http(
+    target: &DraftSyncTarget,
+) -> Result<GetServerDraftResponse, ClientApiError> {
+    api::fetch_server_draft(
+        target.project_id.as_deref(),
+        target.scope_kind,
+        &target.target_id,
+    )
+    .await
+}
+
+pub(super) async fn save_live(
     project_id: Option<&str>,
     request: &PutServerDraftRequest,
 ) -> Result<PutServerDraftOutcome, ClientApiError> {
@@ -53,23 +64,14 @@ pub(super) async fn save_or_fail_fast(
     }
 }
 
-pub(super) async fn save_or_retry_over_http(
+pub(super) async fn save_http(
     project_id: Option<&str>,
     request: &PutServerDraftRequest,
 ) -> Result<PutServerDraftOutcome, ClientApiError> {
-    let Some(socket) = realtime_draft_socket() else {
-        return api::put_server_draft(project_id, request).await;
-    };
-    match socket
-        .save_draft(project_id.map(str::to_owned), request.clone())
-        .await
-    {
-        Err(ClientApiError::Network) => api::put_server_draft(project_id, request).await,
-        settled => settled,
-    }
+    api::put_server_draft(project_id, request).await
 }
 
-pub(super) async fn delete_or_retry_over_http(
+pub(super) async fn delete_live(
     target: &DraftSyncTarget,
     expected_revision: Option<i64>,
 ) -> Result<(), ClientApiError> {
@@ -86,6 +88,13 @@ pub(super) async fn delete_or_retry_over_http(
             return deleted;
         }
     }
+    delete_http(target, expected_revision).await
+}
+
+pub(super) async fn delete_http(
+    target: &DraftSyncTarget,
+    expected_revision: Option<i64>,
+) -> Result<(), ClientApiError> {
     api::delete_server_draft(
         target.project_id.as_deref(),
         target.scope_kind,

@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 
-use super::{DraftSnapshot, DraftSyncTarget, saved_revision};
+use super::machine::DraftSyncMachine;
+use super::model::{DraftSnapshot, DraftSyncTarget, saved_revision};
 use crate::api::PutServerDraftOutcome;
 
 #[must_use]
@@ -78,15 +79,15 @@ impl SendClearEntry {
             self.last_sent = None;
             return RemoteDraftReview::Accept;
         };
+        if self.was_cleared(revision) {
+            return RemoteDraftReview::Reject;
+        }
         if self.last_sent.as_ref() == Some(remote)
             && let Some(revision) = revision
         {
             self.raise_cleared_through(Some(revision));
             self.last_sent = None;
             return RemoteDraftReview::DiscardSent { revision };
-        }
-        if self.was_cleared(revision) {
-            return RemoteDraftReview::Reject;
         }
         self.last_sent = None;
         RemoteDraftReview::Accept
@@ -265,5 +266,72 @@ impl SendClearLedger {
             RemoteDraftReview::DiscardSent { revision } => Some(revision),
             RemoteDraftReview::Accept | RemoteDraftReview::Reject => None,
         }
+    }
+}
+
+impl DraftSyncMachine {
+    pub fn begin_send_clear(&mut self) -> Option<SendClearToken> {
+        let sent = self.local.clone();
+        self.mark_cleared();
+        self.send_clears.begin_send(sent)
+    }
+
+    pub fn track_pending_clear(&mut self) -> Option<SendClearToken> {
+        self.send_clears.track_pending()
+    }
+
+    pub fn finish_send_clear(
+        &mut self,
+        token: SendClearToken,
+        outcome: SendClearOutcome,
+    ) -> SendClearFollowUp {
+        self.send_clears.finish_send(token, outcome)
+    }
+
+    pub fn finish_detached_put(
+        &mut self,
+        token: SendClearToken,
+        cleared_revision: Option<i64>,
+    ) -> SendClearFollowUp {
+        self.send_clears
+            .finish_detached_put(token, cleared_revision)
+    }
+
+    #[must_use]
+    pub fn detached_put_revision_to_discard(
+        &self,
+        token: &SendClearToken,
+        payload: &DraftSnapshot,
+        outcome: &PutServerDraftOutcome,
+    ) -> Option<i64> {
+        self.send_clears
+            .revision_to_discard(token, payload, outcome)
+    }
+
+    pub fn reconcile_parked_send(
+        &mut self,
+        target: &DraftSyncTarget,
+        remote: Option<&DraftSnapshot>,
+        revision: Option<i64>,
+    ) -> Option<i64> {
+        self.send_clears.reconcile_parked(target, remote, revision)
+    }
+
+    #[must_use]
+    pub fn needs_remote_refetch(&self) -> bool {
+        self.send_clears.active_needs_refetch()
+    }
+
+    pub fn mark_cleared(&mut self) {
+        self.op_gen = self.op_gen.wrapping_add(1);
+        self.send_clears.record_cleared(self.server_revision);
+        self.local = DraftSnapshot::default();
+        self.synced = DraftSnapshot::default();
+        self.in_flight = None;
+        self.dirty_since_ms = None;
+        self.last_edit_ms = None;
+        self.deferred_remote = None;
+        self.deferred_dictation = None;
+        self.initialized = true;
     }
 }

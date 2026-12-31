@@ -1413,7 +1413,8 @@ mod tests {
         MountResumeDecision, ReconnectDecision, ServerErrorOutcome, SocketCloseOutcome,
         WS_CLOSE_SERVICE_RESTART, build_dictate_ws_path,
     };
-    use crate::draft_sync::{DraftSyncMachine, DraftSyncTarget};
+    use crate::draft_sync::DraftSyncTarget;
+    use crate::draft_sync::machine::DraftSyncMachine;
 
     fn sample_target() -> DraftSyncTarget {
         DraftSyncTarget::new("proj-1", DraftScopeKindWire::ManagerChat, "42")

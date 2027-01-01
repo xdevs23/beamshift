@@ -1598,3 +1598,143 @@ fn migration_v60_persists_invocations_joins_live_fallback_and_preserves_legacy_r
     assert_eq!(store.get_subagent_invocation(review_run.id)?, None);
     Ok(())
 }
+
+fn seed_v62_invocations_database(db_path: &std::path::Path) -> Result<(), SubagentTestError> {
+    let mut connection = Connection::open(db_path)?;
+    crate::configure_connection(&connection)?;
+    let pre_v63: Vec<_> = crate::migrations::MIGRATIONS
+        .iter()
+        .copied()
+        .filter(|migration| migration.version < SchemaVersion::new(63))
+        .collect();
+    crate::apply_migrations(
+        &mut connection,
+        &pre_v63,
+        &crate::build_permission_registry()?,
+    )?;
+    connection.execute_batch(
+        "INSERT INTO projects (id, name, root_path, created_at, updated_at)
+         VALUES ('proj-v62', 'Proj v62', '/tmp/proj-v62', 100, 100);
+         INSERT INTO conversations
+             (id, project_id, parent_id, inherited_block_count, last_processed_block_id,
+              created_at, board_notifications_enabled, board_notifications_cursor,
+              conversation_kind, owner_conversation_id, worktree_id)
+         VALUES
+             (91, 'proj-v62', NULL, 0, 0, 100, 0, 0, 'manager', NULL, NULL),
+             (92, 'proj-v62', NULL, 0, 0, 100, 0, 0, 'subagent', 91, NULL),
+             (93, 'proj-v62', NULL, 0, 0, 100, 0, 0, 'subagent', 91, NULL);
+         INSERT INTO code_review_groups (
+             id, parent_conversation_id, project_id, base_ref, workspace_subdir,
+             board_task_key, touched_file_count, is_rereview, created_at
+         ) VALUES (
+             7, 91, 'proj-v62', 'main', 'crates/store', '#373', 2, 0, 100
+         );
+         INSERT INTO subagents
+             (id, parent_conversation_id, parent_subagent_id, project_id,
+              ledger_conversation_id, role, task_prompt, workspace_subdir, harness,
+              model, reasoning_effort, status, depth, nudge_count,
+              result_summary, result_content, result_submitted_at, error_message,
+              created_at, updated_at, finished_at, parent_notification_pending,
+              review_group_id, review_lens_id, review_lens_title)
+         VALUES
+             (101, 91, NULL, 'proj-v62', 92, 'designer', 'Polish draft', '', 'cc',
+              'claude-opus-4-6', 'high', 'completed', 1, 0,
+              'done', 'body', 100, NULL, 100, 100, 100, 0, NULL, NULL, NULL),
+             (102, 91, NULL, 'proj-v62', 93, 'code-review-correctness', 'Review', 'crates/store', 'cc',
+              'claude-opus-4-6', 'high', 'completed', 1, 0,
+              'done', 'body', 100, NULL, 100, 100, 100, 0, 7, 'correctness',
+              'Correctness, Completeness & Performance');
+         INSERT INTO subagent_invocations (
+             subagent_id, source_tool, raw_arguments_json, requested_model,
+             initial_resolved_model, model_source, model_role, reasoning_effort_source,
+             requested_reasoning_effort, skill_role, skill_role_explicit, actions_json,
+             explicit_actions_json, workspace_subdir_explicit, read_only,
+             allow_nested_subagents, allow_nested_subagents_provenance,
+             scoped_task_id, scoped_task_id_explicit, allowed_permissions_json,
+             allowed_permissions_provenance, allowed_tracks_json,
+             allowed_target_statuses_json, allowed_subtask_target_statuses_json,
+             code_review_task_id, code_review_task_source,
+             code_review_requested_lenses_json, code_review_author_model,
+             code_review_author_model_explicit, code_review_focus,
+             code_review_has_author_summary, code_review_has_previous_findings
+         ) VALUES (
+             101, 'subagent_spawn',
+             '{\"role\":\"designer\",\"skill_role\":\"designer\",\"model\":\"claude-opus-4-6\",\"reasoning_effort\":\"high\",\"actions\":[\"design_ui\",\"design_drafts\"],\"scoped_task_id\":373,\"allowed_permissions\":[\"board:tasks:read\",\"board:drafts:read\"],\"allow_nested_subagents\":false,\"prompt\":\"Polish draft\"}',
+             'claude-opus-4-6', 'claude-opus-4-6', 'explicit_override', NULL,
+             'explicit_override', 'high', 'designer', 1,
+             '[\"design_drafts\",\"design_ui\"]', '[\"design_drafts\",\"design_ui\"]',
+             0, 0, 0, 'explicit', 373, 1,
+             '[\"board:tasks:read\",\"board:drafts:read\"]', 'explicit',
+             '[\"manual\"]', '[\"in_review\"]', '[\"done\"]',
+             NULL, NULL, NULL, NULL, 0, NULL, 0, 0
+         ), (
+             102, 'code_review',
+             '{\"base_ref\":\"main\",\"task_id\":373,\"focus\":\"Verify persistence\",\"workspace_subdir\":\"crates/store\"}',
+             NULL, 'claude-opus-4-6', 'role_default', 'code_reviewer',
+             'role_default', NULL, 'reviewer', 0,
+             '[\"writing_rust\"]', '[]',
+             1, 1, 0, 'enforced_read_only', NULL, 0,
+             '[\"git:read\",\"subagents:submit_result\"]', 'enforced_read_only',
+             NULL, NULL, NULL,
+             373, 'explicit', '[\"correctness\"]', 'gemini-4-neon', 0,
+             'Verify persistence', 1, 0
+         );",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn migration_v63_preserves_subagent_invocations_and_accepts_low_level_engineering()
+-> Result<(), SubagentTestError> {
+    use beamshift_core::model_roles::ModelRole;
+    use beamshift_core::subagent_invocation::SubagentModelSource;
+
+    let dir = TempDirGuard::new("beamshift-subagent-v63-upgrade")?;
+    seed_v62_invocations_database(&dir.path.join("state.db"))?;
+
+    let store = SqliteStore::open(&dir.path)?;
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(63));
+
+    let expected_spawn = sample_spawn_invocation()?;
+    assert_eq!(
+        store.get_subagent_invocation(SubagentId::new(101))?,
+        Some(expected_spawn.clone())
+    );
+
+    let mut expected_review = sample_review_invocation()?;
+    if let Some(review) = &mut expected_review.code_review {
+        review.has_author_summary = true;
+        review.has_previous_findings = false;
+    }
+    assert_eq!(
+        store.get_subagent_invocation(SubagentId::new(102))?,
+        Some(expected_review)
+    );
+
+    let mut low_level_invocation = expected_spawn;
+    low_level_invocation.requested_model = None;
+    low_level_invocation.model_source =
+        SubagentModelSource::RoleDefault(ModelRole::LowLevelEngineering);
+    low_level_invocation.skill_role = String::from("low_level_engineering");
+    let mut low_level_input = sample_new_subagent(
+        ConversationId::new(91),
+        &ProjectId::new("proj-v62"),
+        "low-level-ffi",
+    )?;
+    low_level_input.harness = HarnessId::parse("cc")?;
+    low_level_input.model = String::from("claude-opus-4-6");
+    low_level_input.reasoning_effort = ReasoningEffort::High;
+    low_level_input.workspace_subdir = String::new();
+    low_level_input.invocation = Some(low_level_invocation.clone());
+    let low_level_run = store.create_subagent(&low_level_input)?;
+    assert_eq!(
+        store.get_subagent_invocation(low_level_run.id)?,
+        Some(low_level_invocation)
+    );
+
+    assert!(store.delete_conversation(&ProjectId::new("proj-v62"), ConversationId::new(91))?);
+    assert_eq!(store.get_subagent_invocation(SubagentId::new(101))?, None);
+    assert_eq!(store.get_subagent_invocation(SubagentId::new(102))?, None);
+    assert_eq!(store.get_subagent_invocation(low_level_run.id)?, None);
+    Ok(())
+}

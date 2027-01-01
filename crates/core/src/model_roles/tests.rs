@@ -19,6 +19,8 @@ fn model_role_parses_all_nine_built_in_roles_and_rejects_unknown()
         assert_eq!(ModelRole::from_str(role.as_str())?, role);
         assert!(!role.display_name().is_empty());
         assert!(!role.description().is_empty());
+        assert!(!role.description().contains('—'));
+        assert!(!role.description().contains(';'));
         if role == ModelRole::SessionOrchestrator {
             assert!(!role.allows_same_as_conversation());
         } else {
@@ -48,7 +50,7 @@ fn model_role_parses_all_nine_built_in_roles_and_rejects_unknown()
     );
     assert_eq!(
         ModelRole::LowLevelEngineering.description(),
-        "Low-level implementation details only, never architecture, output reshaped by caller"
+        "Low-level details, no architecture, orchestrator reshapes"
     );
     assert!(ModelRole::LowLevelEngineering.allows_same_as_conversation());
     assert!(!ModelRole::LowLevelEngineering.prefers_lowest_effort());

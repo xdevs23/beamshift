@@ -90,6 +90,11 @@ fn low_level_engineering_role_classification_separates_review_research_and_imple
             "wire-format-low-level-engineering",
             SkillRole::LowLevelEngineering,
         ),
+        (
+            "wire-format-low-level-engineer",
+            SkillRole::LowLevelEngineering,
+        ),
+        ("ffi-lowlevel-engineer", SkillRole::LowLevelEngineering),
         ("lowlevel-parser", SkillRole::LowLevelEngineering),
         ("low-level-reviewer", SkillRole::Reviewer),
         ("reviewer-low-level", SkillRole::Reviewer),

@@ -74,7 +74,7 @@ impl ModelRole {
             Self::SessionOrchestrator => "Main conversation, architecture and delegation",
             Self::Implementer => "Scoped coding tasks in isolated worktrees",
             Self::LowLevelEngineering => {
-                "Low-level implementation details only, never architecture, output reshaped by caller"
+                "Low-level details, no architecture, orchestrator reshapes"
             }
             Self::CodeReviewer => "Parallel read-only code_review lenses",
             Self::Security => "Security audits, auth, crypto and safeguard-sensitive work",

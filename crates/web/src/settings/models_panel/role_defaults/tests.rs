@@ -171,17 +171,13 @@ fn security_role_defaults_support_ordered_fallbacks_same_as_conversation_and_non
 }
 
 #[test]
-fn low_level_engineering_role_defaults_support_ordered_fallbacks_same_as_conversation_and_clean_copy()
+fn low_level_engineering_role_defaults_support_ordered_fallbacks_and_same_as_conversation()
 -> Result<(), Box<dyn Error>> {
     let fx = security_role_fixture()?;
-    let description =
-        "Low-level implementation details only, never architecture, output reshaped by caller";
-    assert!(!description.contains('—'));
-    assert!(!description.contains(';'));
     let initial = ModelRoleDefaultDto {
         role: ModelRoleWire::LowLevelEngineering,
         label: String::from(ModelRoleWire::LowLevelEngineering.display_name()),
-        description: String::from(description),
+        description: String::from("Low-level details, no architecture, orchestrator reshapes"),
         allow_same_as_conversation: true,
         prefers_lowest_effort: false,
         entries: vec![RoleModelEntryWire::SameAsConversation],

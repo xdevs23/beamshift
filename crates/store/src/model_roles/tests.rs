@@ -317,7 +317,7 @@ fn migration_v58_preserves_existing_roles_and_supports_security_role_constraints
 }
 
 #[test]
-fn migration_v63_upgrades_from_v62_and_supports_low_level_engineering_role_and_invocations()
+fn migration_v63_upgrades_from_v62_and_supports_low_level_engineering_role()
 -> Result<(), Box<dyn Error>> {
     let dir = TempDirGuard::new("beamshift-migration-v63")?;
     let db_path = dir.path.join("state.db");

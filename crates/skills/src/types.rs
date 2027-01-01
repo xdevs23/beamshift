@@ -171,10 +171,10 @@ fn is_low_level_engineering(segments: &[&str]) -> bool {
         segments,
         ["low", "level", ..]
             | [.., "low", "level"]
-            | [.., "low", "level", "engineering"]
+            | [.., "low", "level", "engineer" | "engineering"]
             | ["lowlevel", ..]
             | [.., "lowlevel"]
-            | [.., "lowlevel", "engineering"]
+            | [.., "lowlevel", "engineer" | "engineering"]
     )
 }
 

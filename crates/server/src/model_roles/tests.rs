@@ -210,7 +210,7 @@ fn wire_to_entry_and_dtos_validate_and_project_defaults() -> Result<(), Box<dyn 
     assert_eq!(low_level.label, "Advanced/Low-Level Engineering");
     assert_eq!(
         low_level.description,
-        "Low-level implementation details only, never architecture, output reshaped by caller"
+        "Low-level details, no architecture, orchestrator reshapes"
     );
     assert!(low_level.allow_same_as_conversation);
     assert!(!low_level.prefers_lowest_effort);

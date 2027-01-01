@@ -21,6 +21,7 @@ use ureq::http::{Response, Uri};
 use ureq::{Agent, Body, SendBody};
 
 mod board_notify;
+pub mod cli;
 mod mcp_client;
 mod vm_file_read;
 mod vm_file_receive;

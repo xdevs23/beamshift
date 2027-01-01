@@ -25,9 +25,23 @@ use serde::{Deserialize, Serialize};
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
-const BOARD_NOTIFY_BIN: &str = env!("CARGO_BIN_EXE_beamshift-board-notify");
+const GUEST_BIN: &str = env!("CARGO_BIN_EXE_beamshift-guest");
 const DEAD_LOOPBACK_ADDR: &str = "127.0.0.1:1";
 const DEAD_LOOPBACK_PORT: u16 = 1;
+
+struct BoardNotifyBin {
+    _dir: TempDir,
+    path: PathBuf,
+}
+
+impl BoardNotifyBin {
+    fn create() -> Result<Self, IntegrationError> {
+        let dir = TempDir::new("beamshift-board-notify-bin")?;
+        let path = dir.path.join("beamshift-board-notify");
+        std::os::unix::fs::symlink(GUEST_BIN, &path)?;
+        Ok(Self { _dir: dir, path })
+    }
+}
 
 #[derive(Debug)]
 enum IntegrationError {
@@ -432,7 +446,8 @@ fn register_via_cli(
     ls_address: &str,
     csrf_token: &str,
 ) -> Result<(), IntegrationError> {
-    let output = Command::new(BOARD_NOTIFY_BIN)
+    let bin = BoardNotifyBin::create()?;
+    let output = Command::new(&bin.path)
         .args(["agy-register", "--events-dir"])
         .arg(events_dir)
         .env("ANTIGRAVITY_CONVERSATION_ID", conversation_id)
@@ -630,13 +645,14 @@ fn daemon_delivers_to_idle_agy_session_without_double_delivery() -> Result<(), I
         r#"{{"hookEventName":"PreInvocation","conversationId":"conv-idle","artifactDirectoryPath":"{}"}}"#,
         idle_artifact_dir.display()
     );
-    let output = Command::new(BOARD_NOTIFY_BIN)
+    let bin = BoardNotifyBin::create()?;
+    let output = Command::new(&bin.path)
         .args(["daemon", "--out-dir"])
         .arg(&events_dir.path)
         .env("PATH", path_with_agy_stub())
         .env("BEAMSHIFT_MCP_CONFIG", &mcp_config_path)
         .env("TEST_AGY_STUB_LOG", &stub_log)
-        .env("TEST_AGY_STUB_HOOK_BIN", BOARD_NOTIFY_BIN)
+        .env("TEST_AGY_STUB_HOOK_BIN", &bin.path)
         .env("TEST_AGY_STUB_HOOK_OUT", &hook_out)
         .env("TEST_AGY_STUB_HOOK_PAYLOAD", &hook_payload)
         .env("TEST_AGY_STUB_EVENTS_DIR", &events_dir.path)
@@ -737,8 +753,8 @@ fn daemon_skips_stopped_busy_and_subagent_agy_sessions() -> Result<(), Integrati
     let batch = sample_batch(11, "Skipped for non-eligible sessions");
     let board_handle = spawn_mock_board_server(mcp_config_path.clone(), &[batch])?;
 
-    let output = Command::new(BOARD_NOTIFY_BIN)
-        .args(["daemon", "--out-dir"])
+    let output = Command::new(GUEST_BIN)
+        .args(["beamshift-board-notify", "daemon", "--out-dir"])
         .arg(&events_dir.path)
         .env("PATH", path_with_agy_stub())
         .env("BEAMSHIFT_MCP_CONFIG", &mcp_config_path)
@@ -825,8 +841,8 @@ fn daemon_prunes_dead_and_unauthorized_agy_sessions() -> Result<(), IntegrationE
     let batch = sample_batch(11, "Triggers stale session pruning");
     let board_handle = spawn_mock_board_server(mcp_config_path.clone(), &[batch])?;
 
-    let output = Command::new(BOARD_NOTIFY_BIN)
-        .args(["daemon", "--out-dir"])
+    let output = Command::new(GUEST_BIN)
+        .args(["beamshift-board-notify", "daemon", "--out-dir"])
         .arg(&events_dir.path)
         .env("PATH", path_with_agy_stub())
         .env("BEAMSHIFT_MCP_CONFIG", &mcp_config_path)
@@ -868,8 +884,8 @@ fn daemon_rolls_back_cursor_when_agy_send_message_fails() -> Result<(), Integrat
     let batch = sample_batch(21, "Should roll back on failure");
     let board_handle = spawn_mock_board_server(mcp_config_path.clone(), &[batch])?;
 
-    let output = Command::new(BOARD_NOTIFY_BIN)
-        .args(["daemon", "--out-dir"])
+    let output = Command::new(GUEST_BIN)
+        .args(["beamshift-board-notify", "daemon", "--out-dir"])
         .arg(&events_dir.path)
         .env("PATH", path_with_agy_stub())
         .env("BEAMSHIFT_MCP_CONFIG", &mcp_config_path)
@@ -934,8 +950,8 @@ fn daemon_delivers_pending_events_and_prunes_dead_sessions_on_startup()
     fs::write(events_dir.path.join("head.json"), "{\"cursor\":31}\n")?;
     let board_handle = spawn_mock_board_server(mcp_config_path.clone(), &[])?;
 
-    let output = Command::new(BOARD_NOTIFY_BIN)
-        .args(["daemon", "--out-dir"])
+    let output = Command::new(GUEST_BIN)
+        .args(["beamshift-board-notify", "daemon", "--out-dir"])
         .arg(&events_dir.path)
         .env("PATH", path_with_agy_stub())
         .env("BEAMSHIFT_MCP_CONFIG", &mcp_config_path)
@@ -989,8 +1005,8 @@ fn daemon_does_not_deliver_on_startup_when_notify_disabled() -> Result<(), Integ
     fs::write(events_dir.path.join("head.json"), "{\"cursor\":31}\n")?;
     write_mcp_config(&mcp_config_path, DEAD_LOOPBACK_ADDR, false)?;
 
-    let output = Command::new(BOARD_NOTIFY_BIN)
-        .args(["daemon", "--out-dir"])
+    let output = Command::new(GUEST_BIN)
+        .args(["beamshift-board-notify", "daemon", "--out-dir"])
         .arg(&events_dir.path)
         .env("PATH", path_with_agy_stub())
         .env("BEAMSHIFT_MCP_CONFIG", &mcp_config_path)
@@ -1043,8 +1059,8 @@ fn daemon_keeps_session_and_retries_on_http_500_and_probe_timeout() -> Result<()
     let batch = sample_batch(41, "Transient probe error update");
     let board_handle = spawn_mock_board_server(mcp_config_path.clone(), &[batch])?;
 
-    let output = Command::new(BOARD_NOTIFY_BIN)
-        .args(["daemon", "--out-dir"])
+    let output = Command::new(GUEST_BIN)
+        .args(["beamshift-board-notify", "daemon", "--out-dir"])
         .arg(&events_dir.path)
         .env("PATH", path_with_agy_stub())
         .env("BEAMSHIFT_MCP_CONFIG", &mcp_config_path)
@@ -1104,8 +1120,8 @@ fn daemon_retries_busy_session_and_delivers_once_idle() -> Result<(), Integratio
     ];
     let board_handle = spawn_mock_board_server(mcp_config_path.clone(), &batches)?;
 
-    let output = Command::new(BOARD_NOTIFY_BIN)
-        .args(["daemon", "--out-dir"])
+    let output = Command::new(GUEST_BIN)
+        .args(["beamshift-board-notify", "daemon", "--out-dir"])
         .arg(&events_dir.path)
         .env("PATH", path_with_agy_stub())
         .env("BEAMSHIFT_MCP_CONFIG", &mcp_config_path)
@@ -1219,8 +1235,9 @@ fn bash_env_script_registers_once_hides_token_in_xtrace_and_preserves_bash_remat
     let events_dir = TempDir::new("beamshift-bashenv-reg-events")?;
     let app_data_dir = TempDir::new("beamshift-bashenv-reg-appdata")?;
     let script_dir = TempDir::new("beamshift-bashenv-reg-script")?;
+    let bin = BoardNotifyBin::create()?;
     let script_path = script_dir.path.join("agy-board-bash-env.sh");
-    render_tracked_bash_env_script(&script_path, BOARD_NOTIFY_BIN)?;
+    render_tracked_bash_env_script(&script_path, &bin.path.display().to_string())?;
 
     let secret_token = "csrf-secret-must-never-appear-in-xtrace";
     let first_agy = Command::new("bash")

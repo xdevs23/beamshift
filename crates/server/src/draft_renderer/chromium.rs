@@ -36,6 +36,9 @@ pub fn resolve_chromium_binary(override_bin: Option<&Path>) -> Option<PathBuf> {
             return Some(PathBuf::from(value));
         }
     }
+    if let Some(baked) = beamshift_server::baked_paths::baked_chromium_bin() {
+        return Some(baked.to_path_buf());
+    }
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
         for name in ["chromium", "chromium-browser", "google-chrome"] {

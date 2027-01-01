@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-#![forbid(unsafe_code)]
 
-use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use beamshift_clipboard_shim::{
-    STREAM_CHUNK_BYTES, load_config, percent_encode, stream_get, write_stderr_line,
-};
 use beamshift_guest_wire::{CLIPBOARD_PASTE_SUBPATH, CLIPBOARD_TYPES_SUBPATH};
+
+use crate::{STREAM_CHUNK_BYTES, load_config, percent_encode, stream_get, write_stderr_line};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PasteAction {
@@ -24,8 +21,9 @@ struct PasteArgs {
     no_newline: bool,
 }
 
-fn main() -> ExitCode {
-    let args = match parse_args() {
+#[must_use]
+pub fn run_wl_paste(args: impl Iterator<Item = String>) -> ExitCode {
+    let args = match parse_args(args) {
         Ok(parsed) => parsed,
         Err(msg) => {
             write_stderr_line(format_args!("wl-paste: {msg}"));
@@ -105,13 +103,12 @@ fn main() -> ExitCode {
     }
 }
 
-fn parse_args() -> Result<PasteArgs, String> {
+fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<PasteArgs, String> {
     let mut parsed = PasteArgs {
         action: PasteAction::Read,
         mime_type: None,
         no_newline: false,
     };
-    let mut iter = env::args().skip(1);
     while let Some(arg) = iter.next() {
         if let Some(val) = arg.strip_prefix("--type=") {
             parsed.mime_type = Some(val.to_owned());

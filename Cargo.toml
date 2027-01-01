@@ -41,9 +41,11 @@ license = "AGPL-3.0-only"
 [workspace.dependencies]
 beamshift-actor = { path = "crates/actor" }
 beamshift-agent-protocol = { path = "crates/agent-protocol" }
+beamshift-clipboard-shim = { path = "crates/clipboard-shim" }
 beamshift-confined-fs = { path = "crates/confined-fs" }
 beamshift-core = { path = "crates/core" }
 beamshift-contracts = { path = "crates/contracts" }
+beamshift-daemon = { path = "crates/daemon" }
 beamshift-daemon-protocol = { path = "crates/daemon-protocol" }
 beamshift-guest-wire = { path = "crates/guest-wire" }
 beamshift-harness = { path = "crates/harness" }

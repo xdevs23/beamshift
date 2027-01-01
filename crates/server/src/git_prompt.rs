@@ -35,7 +35,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::auth::AuthenticatedSession;
 
-pub(crate) use askpass_cli::{is_askpass_invocation, run_askpass_cli};
+pub(crate) use askpass_cli::{is_askpass_arg0, run_askpass_cli};
 pub(crate) use ssh_cmd::build_interactive_ssh_command;
 
 use askpass_cli::{ENV_SOCKET_PATH, ENV_TOKEN_FILE};

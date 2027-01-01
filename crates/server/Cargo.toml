@@ -6,12 +6,8 @@ edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "beamshift-server"
+name = "beamshift"
 path = "src/main.rs"
-
-[[bin]]
-name = "beamshift-ctl"
-path = "src/bin/beamshift_ctl.rs"
 
 [dependencies]
 axum = { workspace = true, features = ["http2", "ws"] }
@@ -23,6 +19,7 @@ beamshift-agent-protocol.workspace = true
 beamshift-confined-fs.workspace = true
 beamshift-contracts.workspace = true
 beamshift-core.workspace = true
+beamshift-daemon.workspace = true
 beamshift-daemon-protocol.workspace = true
 beamshift-guest-wire.workspace = true
 beamshift-harness = { workspace = true, features = ["terminal-session-import"] }

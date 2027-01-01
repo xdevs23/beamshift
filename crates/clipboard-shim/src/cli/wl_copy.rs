@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-#![forbid(unsafe_code)]
 
-use std::env;
 use std::io::{self, Cursor, Write};
 use std::process::ExitCode;
 
-use beamshift_clipboard_shim::{load_config, post_empty, stream_post, write_stderr_line};
 use beamshift_guest_wire::{CLIPBOARD_CLEAR_SUBPATH, CLIPBOARD_COPY_SUBPATH};
+
+use crate::{load_config, post_empty, stream_post, write_stderr_line};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CopyAction {
@@ -23,8 +22,9 @@ struct CopyArgs {
     positional: Vec<String>,
 }
 
-fn main() -> ExitCode {
-    let args = match parse_args() {
+#[must_use]
+pub fn run_wl_copy(args: impl Iterator<Item = String>) -> ExitCode {
+    let args = match parse_args(args) {
         Ok(parsed) => parsed,
         Err(msg) => {
             write_stderr_line(format_args!("wl-copy: {msg}"));
@@ -96,14 +96,13 @@ fn main() -> ExitCode {
     }
 }
 
-fn parse_args() -> Result<CopyArgs, String> {
+fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CopyArgs, String> {
     let mut parsed = CopyArgs {
         action: CopyAction::Copy,
         mime_type: String::from("text/plain; charset=utf-8"),
         trim_newline: false,
         positional: Vec::new(),
     };
-    let mut iter = env::args().skip(1);
     let mut positional_only = false;
     while let Some(arg) = iter.next() {
         if positional_only {

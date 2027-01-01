@@ -591,7 +591,7 @@ async fn end_to_end_self_handoff_preserves_listener_env_keepalive_and_recovers_f
 -> Result<(), Box<dyn Error>> {
     let temp = TempDataDir::new("e2e")?;
     let fake_daemon = FakeDaemon::start(&temp.path)?;
-    let server_bin = PathBuf::from(env!("CARGO_BIN_EXE_beamshift-server"));
+    let server_bin = PathBuf::from(env!("CARGO_BIN_EXE_beamshift"));
     let (client, status_before) = start_initial_server(&server_bin, &temp.path).await?;
     let bound_addr = status_before.bound_addr;
 
@@ -793,7 +793,7 @@ async fn same_binary_hands_off_on_wrapper_env_or_launch_flag_change() -> Result<
 {
     let temp = TempDataDir::new("env-flags")?;
     let fake_daemon = FakeDaemon::start(&temp.path)?;
-    let server_bin = PathBuf::from(env!("CARGO_BIN_EXE_beamshift-server"));
+    let server_bin = PathBuf::from(env!("CARGO_BIN_EXE_beamshift"));
     let flake_v1 = "/nix/store/fake-agentic-vm-v1";
     let flake_v2 = "/nix/store/fake-agentic-vm-v2";
 
@@ -935,7 +935,7 @@ async fn tls_self_handoff_keeps_http3_across_failure_transfer_and_rebind()
 -> Result<(), Box<dyn Error>> {
     let temp = TempDataDir::new("tls")?;
     let fake_daemon = FakeDaemon::start(&temp.path)?;
-    let server_bin = PathBuf::from(env!("CARGO_BIN_EXE_beamshift-server"));
+    let server_bin = PathBuf::from(env!("CARGO_BIN_EXE_beamshift"));
     let started = timeout(
         Duration::from_secs(30),
         Command::new(&server_bin)
@@ -1508,5 +1508,91 @@ async fn vm_launch_against_idle_legacy_daemon_replaces_on_demand_and_opens_vm()
         beamshift_daemon_protocol::client::DaemonStopOutcome::Stopped
     );
     assert!(wait_for_pid_exit(new_pid, Duration::from_secs(5)).await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unified_host_binary_spawns_internal_daemon_and_serves_ctl_subcommands()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDataDir::new("unified-host")?;
+    let host_bin = PathBuf::from(env!("CARGO_BIN_EXE_beamshift"));
+
+    let started = timeout(
+        Duration::from_secs(30),
+        Command::new(&host_bin)
+            .args(["--bind", "127.0.0.1:0", "--nix-bin", "/bin/false"])
+            .arg("--data-dir")
+            .arg(&temp.path)
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await??;
+    assert!(
+        started.status.success(),
+        "unified beamshift launch failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&started.stdout),
+        String::from_utf8_lossy(&started.stderr)
+    );
+
+    let status_out = timeout(
+        Duration::from_secs(15),
+        Command::new(&host_bin)
+            .args(["ctl", "--data-dir"])
+            .arg(&temp.path)
+            .args(["status", "--json"])
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await??;
+    assert!(
+        status_out.status.success(),
+        "beamshift ctl status failed: stderr={}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status: beamshift_server::control::ServerStatus =
+        serde_json::from_slice(&status_out.stdout)?;
+    assert!(status.running_daemon_hash.is_some());
+
+    let ctl_symlink = temp.path.join("beamshift-ctl");
+    std::os::unix::fs::symlink(&host_bin, &ctl_symlink)?;
+    let stop_out = timeout(
+        Duration::from_secs(15),
+        Command::new(&ctl_symlink)
+            .arg("--data-dir")
+            .arg(&temp.path)
+            .arg("stop")
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await??;
+    assert!(
+        stop_out.status.success(),
+        "beamshift-ctl symlink stop failed: stderr={}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    assert!(wait_for_pid_exit(status.pid, Duration::from_secs(10)).await);
+
+    let daemon_client = DaemonClient::connect_or_spawn(
+        temp.path.clone(),
+        PathBuf::from("/nonexistent-daemon"),
+        VmToolchainWire {
+            agentic_vm_flake: None,
+            vm_flake_attr: None,
+            launcher_bin: None,
+            attach_bin: None,
+            manager_bin: None,
+            nix_bin: PathBuf::from("nix"),
+        },
+    )
+    .await?;
+    let daemon_pid = daemon_client.daemon_pid();
+    let stop_daemon = daemon_client.stop_if_idle().await?;
+    assert_eq!(
+        stop_daemon,
+        beamshift_daemon_protocol::client::DaemonStopOutcome::Stopped
+    );
+    if let Some(pid) = daemon_pid {
+        assert!(wait_for_pid_exit(pid, Duration::from_secs(10)).await);
+    }
     Ok(())
 }

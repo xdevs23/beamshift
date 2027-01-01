@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-#![forbid(unsafe_code)]
 
-use std::env;
 use std::error::Error;
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use beamshift_clipboard_shim::{
+use crate::{
     default_board_events_dir, run_agy_hook_io, run_agy_register, run_board_notify_daemon,
     write_stderr_line,
 };
@@ -50,11 +48,10 @@ impl fmt::Display for CliArgError {
 impl Error for CliArgError {}
 
 fn parse_dir_flag(
-    args: impl Iterator<Item = String>,
+    mut args: impl Iterator<Item = String>,
     subcommand: &'static str,
     expected_flag: &'static str,
 ) -> Result<PathBuf, CliArgError> {
-    let mut args = args;
     let mut dir = default_board_events_dir();
     while let Some(flag) = args.next() {
         if flag == expected_flag {
@@ -69,8 +66,7 @@ fn parse_dir_flag(
     Ok(dir)
 }
 
-fn parse_args() -> Result<Command, CliArgError> {
-    let mut args = env::args().skip(1);
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command, CliArgError> {
     let Some(subcommand) = args.next() else {
         return Err(CliArgError::MissingSubcommand);
     };
@@ -88,8 +84,9 @@ fn parse_args() -> Result<Command, CliArgError> {
     }
 }
 
-fn main() -> ExitCode {
-    match parse_args() {
+#[must_use]
+pub fn run_board_notify(args: impl Iterator<Item = String>) -> ExitCode {
+    match parse_args(args) {
         Ok(Command::Daemon { out_dir }) => match run_board_notify_daemon(&out_dir) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {

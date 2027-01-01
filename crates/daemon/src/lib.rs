@@ -12,6 +12,7 @@ mod socket;
 mod tab_stream;
 
 use std::error::Error;
+use std::ffi::OsString;
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -21,7 +22,7 @@ use clap::Parser;
 use tracing::error;
 use tracing_subscriber::EnvFilter;
 
-pub(crate) const DAEMON_BUILD_HASH: &str = env!("BEAMSHIFT_DAEMON_BUILD_HASH");
+pub const DAEMON_BUILD_HASH: &str = env!("BEAMSHIFT_DAEMON_BUILD_HASH");
 
 #[derive(Debug, Parser)]
 #[command(name = "beamshift-daemon", version)]
@@ -30,21 +31,37 @@ struct Args {
     data_dir: Option<PathBuf>,
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    init_tracing();
-    let args = Args::parse();
-    let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
-    match server::run(&data_dir).await {
-        Ok(()) => ExitCode::SUCCESS,
+#[must_use]
+pub fn run_from_args<I, T>(args: I) -> ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let args = Args::parse_from(args);
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
         Err(err) => {
-            error!(
-                error = &err as &dyn Error,
-                "beamshift-daemon exited with error"
-            );
-            ExitCode::FAILURE
+            eprintln!("beamshift-daemon: failed to initialize async runtime: {err}");
+            return ExitCode::FAILURE;
         }
-    }
+    };
+    init_tracing();
+    let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    runtime.block_on(async move {
+        match server::run(&data_dir).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                error!(
+                    error = &err as &dyn Error,
+                    "beamshift-daemon exited with error"
+                );
+                ExitCode::FAILURE
+            }
+        }
+    })
 }
 
 fn init_tracing() {

@@ -31,7 +31,8 @@ pub(super) async fn start_daemon(client: &DaemonClient) -> Result<(), DaemonClie
             path: run_dir.log_path(),
             source,
         })?;
-    let mut child = Command::new(&client.daemon_bin)
+    let mut child = Command::new(&client.daemon_cmd.program)
+        .args(&client.daemon_cmd.args)
         .arg("--data-dir")
         .arg(&client.data_dir)
         .stdin(Stdio::null())
@@ -40,7 +41,7 @@ pub(super) async fn start_daemon(client: &DaemonClient) -> Result<(), DaemonClie
         .process_group(0)
         .spawn()
         .map_err(|source| DaemonClientError::Spawn {
-            program: client.daemon_bin.clone(),
+            program: client.daemon_cmd.program.clone(),
             source,
         })?;
     let announced = match child.stdout.take() {

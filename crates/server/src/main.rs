@@ -32,6 +32,7 @@ mod clock;
 mod code_review;
 mod daemon_events;
 mod dashboard;
+mod dispatch;
 mod draft_renderer;
 mod draft_storage;
 mod drafts_api;
@@ -127,13 +128,14 @@ use beamshift_core::change::{ChangeBus, ChangeSignal, ChangeTopic};
 use beamshift_core::manager_catalog::ManagerCatalogStore;
 use beamshift_core::store::{Database, StoreStatus};
 use beamshift_core::terminal::TabId;
-use beamshift_daemon_protocol::client::{DaemonClient, resolve_daemon_bin};
+use beamshift_daemon_protocol::client::{DaemonClient, DaemonCommand, resolve_daemon_command};
 use beamshift_daemon_protocol::protocol::VmToolchainWire;
 use beamshift_daemon_protocol::run_dir::default_data_dir;
 use beamshift_guest_wire::{CLIPBOARD_API_PREFIX, MCP_API_PATH};
 use beamshift_harness::HarnessManifest;
 use beamshift_isolated_vm::VmToolchain;
 use beamshift_ledger::reactivity::DeferSignal;
+use beamshift_server::baked_paths;
 use beamshift_server::build_info::{
     HandoffIdentityDecision, ServerBuildIdentity, current_executable_sha256,
     current_runtime_env_sha256,
@@ -261,8 +263,16 @@ impl Args {
 }
 
 fn main() -> ExitCode {
-    if git_prompt::is_askpass_invocation() {
-        return git_prompt::run_askpass_cli();
+    let raw_args: Vec<OsString> = env::args_os().collect();
+    match dispatch::classify_invocation(&raw_args) {
+        dispatch::HostDispatch::GitAskpass => return git_prompt::run_askpass_cli(),
+        dispatch::HostDispatch::Ctl(ctl_args) => {
+            return beamshift_server::ctl::run_from_args(ctl_args);
+        }
+        dispatch::HostDispatch::Daemon(daemon_args) => {
+            return beamshift_daemon::run_from_args(daemon_args);
+        }
+        dispatch::HostDispatch::Server => {}
     }
     match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -514,8 +524,12 @@ async fn prepare_sealed_resources(
     tls_enabled: bool,
     bind_ip: IpAddr,
 ) -> Result<SealedResources, ServerError> {
-    let harness_manifest =
-        HarnessManifest::load_from_env().map_err(ServerError::HarnessManifest)?;
+    let harness_manifest = match baked_paths::resolve_harness_manifest_path() {
+        Some(path) => {
+            HarnessManifest::load_from_path(&path).map_err(ServerError::HarnessManifest)?
+        }
+        None => HarnessManifest::default(),
+    };
     let harness_layer = Arc::new(
         beamshift_harnesses::load_harness_layer(harness_manifest)
             .map_err(ServerError::HarnessLayer)?,
@@ -550,7 +564,7 @@ async fn prepare_sealed_resources(
     };
     let daemon = match DaemonClient::connect_or_spawn(
         paths.data_dir.clone(),
-        paths.daemon_bin.clone(),
+        paths.daemon_cmd.clone(),
         vm_toolchain_wire(paths.toolchain.clone()),
     )
     .await
@@ -661,7 +675,7 @@ fn needs_default_vm_bridge() -> bool {
 
 struct RuntimePaths {
     toolchain: VmToolchain,
-    daemon_bin: PathBuf,
+    daemon_cmd: DaemonCommand,
     data_dir: PathBuf,
     fonts_dir: Option<PathBuf>,
 }
@@ -669,13 +683,9 @@ struct RuntimePaths {
 fn resolve_runtime_paths(args: &Args) -> RuntimePaths {
     RuntimePaths {
         toolchain: resolve_toolchain(args),
-        daemon_bin: resolve_daemon_bin(
-            args.daemon_bin
-                .clone()
-                .or_else(|| env_path("BEAMSHIFT_DAEMON_BIN")),
-        ),
+        daemon_cmd: resolve_daemon_command(args.daemon_bin.clone()),
         data_dir: args.data_dir.clone().unwrap_or_else(default_data_dir),
-        fonts_dir: args.fonts_dir.clone().or_else(default_fonts_dir),
+        fonts_dir: baked_paths::resolve_fonts_dir(args.fonts_dir.clone()),
     }
 }
 
@@ -2638,26 +2648,14 @@ fn resolve_vm_bridge_urls(
 
 fn resolve_toolchain(args: &Args) -> VmToolchain {
     let mut toolchain = VmToolchain::with_default_nix();
-    toolchain.agentic_vm_flake = args
-        .agentic_vm_flake
-        .clone()
-        .or_else(|| env_non_empty("BEAMSHIFT_AGENTIC_VM_FLAKE"));
-    toolchain.vm_flake_attr = args
-        .vm_flake_attr
-        .clone()
-        .or_else(|| env_non_empty("BEAMSHIFT_VM_FLAKE_ATTR"));
+    toolchain.agentic_vm_flake = baked_paths::resolve_vm_flake(args.agentic_vm_flake.clone());
+    toolchain.vm_flake_attr = baked_paths::resolve_vm_flake_attr(args.vm_flake_attr.clone());
     toolchain.launcher_bin = args
         .vm_launcher
         .clone()
         .or_else(|| env_path("BEAMSHIFT_VM_LAUNCHER"));
-    toolchain.attach_bin = args
-        .vm_attach
-        .clone()
-        .or_else(|| env_path("BEAMSHIFT_VM_ATTACH"));
-    toolchain.manager_bin = args
-        .vm_manager
-        .clone()
-        .or_else(|| env_path("BEAMSHIFT_VM_MANAGER"));
+    toolchain.attach_bin = baked_paths::resolve_vm_attach(args.vm_attach.clone());
+    toolchain.manager_bin = baked_paths::resolve_vm_manager(args.vm_manager.clone());
     if let Some(nix) = args
         .nix_bin
         .clone()
@@ -2736,10 +2734,6 @@ fn vm_toolchain_wire(toolchain: VmToolchain) -> VmToolchainWire {
         manager_bin: toolchain.manager_bin,
         nix_bin: toolchain.nix_bin,
     }
-}
-
-fn default_fonts_dir() -> Option<PathBuf> {
-    env_path("BEAMSHIFT_FONTS_DIR").filter(|path| path.is_dir())
 }
 
 fn env_non_empty(name: &str) -> Option<String> {

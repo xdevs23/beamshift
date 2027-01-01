@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-#![forbid(unsafe_code)]
 
 use std::io;
 use std::process::ExitCode;
 
-use beamshift_clipboard_shim::{run_mcp_stdio, write_stderr_line};
+use crate::{run_mcp_stdio, write_stderr_line};
 
-fn main() -> ExitCode {
+#[must_use]
+pub fn run_mcp_stdio_cli() -> ExitCode {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = stdin.lock();

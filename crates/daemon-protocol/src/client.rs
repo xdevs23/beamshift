@@ -7,6 +7,7 @@ mod tab_stream;
 
 use std::borrow::Borrow;
 use std::env;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -34,9 +35,32 @@ use crate::protocol::{
 };
 use crate::run_dir::RunDirectory;
 
+pub const INTERNAL_DAEMON_ARG: &str = "--internal-daemon";
 const DAEMON_BINARY_NAME: &str = "beamshift-daemon";
 const QUICK_EXCHANGE_LIMIT: Duration = Duration::from_secs(5);
 const EXTERNAL_TOOL_REPLY_LIMIT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonCommand {
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+}
+
+impl DaemonCommand {
+    #[must_use]
+    pub const fn with_args(program: PathBuf, args: Vec<OsString>) -> Self {
+        Self { program, args }
+    }
+}
+
+impl From<PathBuf> for DaemonCommand {
+    fn from(program: PathBuf) -> Self {
+        Self {
+            program,
+            args: Vec::new(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaemonStopOutcome {
@@ -54,7 +78,7 @@ pub struct ConnectedDaemonPeer {
 pub struct DaemonClient {
     data_dir: PathBuf,
     run_dir: RunDirectory,
-    daemon_bin: PathBuf,
+    daemon_cmd: DaemonCommand,
     toolchain: VmToolchainWire,
     capabilities: Mutex<DaemonCapabilities>,
     daemon_build_hash: Mutex<Option<String>>,
@@ -64,13 +88,13 @@ pub struct DaemonClient {
 impl DaemonClient {
     pub async fn connect_or_spawn(
         data_dir: PathBuf,
-        daemon_bin: PathBuf,
+        daemon_cmd: impl Into<DaemonCommand>,
         toolchain: VmToolchainWire,
     ) -> Result<Self, DaemonClientError> {
         let client = Self {
             run_dir: RunDirectory::new(&data_dir),
             data_dir,
-            daemon_bin,
+            daemon_cmd: daemon_cmd.into(),
             toolchain,
             capabilities: Mutex::new(DaemonCapabilities::legacy_baseline()),
             daemon_build_hash: Mutex::new(None),
@@ -470,16 +494,14 @@ impl DaemonClient {
 }
 
 #[must_use]
-pub fn resolve_daemon_bin(explicit: Option<PathBuf>) -> PathBuf {
-    explicit
-        .or_else(sibling_daemon_bin)
-        .unwrap_or_else(|| PathBuf::from(DAEMON_BINARY_NAME))
-}
-
-fn sibling_daemon_bin() -> Option<PathBuf> {
-    let current_exe = env::current_exe().ok()?;
-    let sibling = current_exe.parent()?.join(DAEMON_BINARY_NAME);
-    sibling.is_file().then_some(sibling)
+pub fn resolve_daemon_command(explicit: Option<PathBuf>) -> DaemonCommand {
+    if let Some(program) = explicit {
+        return DaemonCommand::from(program);
+    }
+    match env::current_exe() {
+        Ok(program) => DaemonCommand::with_args(program, vec![OsString::from(INTERNAL_DAEMON_ARG)]),
+        Err(_) => DaemonCommand::from(PathBuf::from(DAEMON_BINARY_NAME)),
+    }
 }
 
 fn reply_limit(request: &RpcRequest) -> Duration {
@@ -636,6 +658,23 @@ mod tests {
         );
 
         server_task.await?;
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_daemon_command_defaults_to_current_exe_internal_daemon() -> Result<(), Box<dyn Error>>
+    {
+        let default_cmd = super::resolve_daemon_command(None);
+        assert_eq!(default_cmd.program, std::env::current_exe()?);
+        assert_eq!(
+            default_cmd.args,
+            vec![std::ffi::OsString::from(super::INTERNAL_DAEMON_ARG)]
+        );
+
+        let explicit = PathBuf::from("/custom/beamshift-daemon");
+        let explicit_cmd = super::resolve_daemon_command(Some(explicit.clone()));
+        assert_eq!(explicit_cmd.program, explicit);
+        assert!(explicit_cmd.args.is_empty());
         Ok(())
     }
 }

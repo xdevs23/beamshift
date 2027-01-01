@@ -217,9 +217,11 @@
 
       cleanWorkspaceArtifacts = ''
         for pkg in \
+          beamshift \
           beamshift_actor beamshift-actor \
           beamshift_agent_protocol beamshift-agent-protocol \
           beamshift_agentd beamshift-agentd \
+          beamshift_guest beamshift-guest \
           beamshift_confined_fs beamshift-confined-fs \
           beamshift_core beamshift-core \
           beamshift_contracts beamshift-contracts \
@@ -263,23 +265,15 @@
         ${if name == "server" then ''
           : > "$out/crates/${name}/src/lib.rs"
           printf 'fn main() {}\n' > "$out/crates/${name}/src/main.rs"
-          mkdir -p "$out/crates/${name}/src/bin"
-          printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/beamshift_ctl.rs"
           printf 'fn main() {}\n' > "$out/crates/${name}/build.rs"
         '' else if name == "clipboard-shim" then ''
           : > "$out/crates/${name}/src/lib.rs"
-          mkdir -p "$out/crates/${name}/src/bin"
-          printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/wl_paste.rs"
-          printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/wl_copy.rs"
-          printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/beamshift_vm_filesd.rs"
-          printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/beamshift_mcp_stdio.rs"
-          printf 'fn main() {}\n' > "$out/crates/${name}/src/bin/beamshift_board_notify.rs"
         '' else if name == "agentd" then ''
           printf 'fn main() {}\n' > "$out/crates/${name}/src/main.rs"
         '' else if name == "icon-tools" then ''
           printf 'fn main() {}\n' > "$out/crates/${name}/src/main.rs"
         '' else if name == "daemon" then ''
-          printf 'fn main() {}\n' > "$out/crates/${name}/src/main.rs"
+          : > "$out/crates/${name}/src/lib.rs"
           printf 'fn main() {}\n' > "$out/crates/${name}/build.rs"
         '' else ''
           : > "$out/crates/${name}/src/lib.rs"
@@ -321,8 +315,8 @@
       daemonBuildHashFor = pkgs:
         shortNixHash "${daemonSrcFor pkgs}:${pkgs.rustc.drvPath}:${(cargoVendorFor pkgs).drvPath}";
 
-      agentdBuildHashFor = pkgs:
-        shortNixHash "${(agentdSrcFor pkgs).drvPath}:${(beamshiftAgentdDepsFor pkgs).drvPath}";
+      guestBuildHashFor = pkgs:
+        shortNixHash "${(guestSrcFor pkgs).drvPath}:${(beamshiftGuestDepsFor pkgs).drvPath}";
 
       cargoConfigFor = pkgs: (pkgs.formats.toml { }).generate "beamshift-cargo-config.toml" {
         source.crates-io.replace-with = "vendored-sources";
@@ -425,11 +419,24 @@
           cp -r ${./crates/icon-tools} "$out/crates/icon-tools"
         '' + pkgs.lib.concatMapStrings writeStubCrate stubMembers);
 
-      clipboardShimSrcFor = pkgs:
+      guestSrcFor = pkgs:
         let
           fs = pkgs.lib.fileset;
-          realCrates = [ "confined-fs" "http-range" "guest-wire" "clipboard-shim" ];
-          realShimCrates = fs.toSource {
+          realCrates = [
+            "actor"
+            "confined-fs"
+            "contracts"
+            "guest-wire"
+            "http-range"
+            "clipboard-shim"
+            "agent-protocol"
+            "registry"
+            "registry-build"
+            "harness"
+            "harnesses"
+            "agentd"
+          ] ++ harnessCrates;
+          realGuestCrates = fs.toSource {
             root = ./.;
             fileset = fs.unions ([
               ./Cargo.toml
@@ -438,34 +445,12 @@
           };
           stubMembers = builtins.filter (c: !(builtins.elem c realCrates)) workspaceCrates;
         in
-        pkgs.runCommand "beamshift-clipboard-shim-src" { } (''
+        pkgs.runCommand "beamshift-guest-src" { } (''
           mkdir -p "$out/crates"
-          cp ${realShimCrates}/Cargo.toml "$out/Cargo.toml"
-          cp ${realShimCrates}/Cargo.lock "$out/Cargo.lock"
+          cp ${realGuestCrates}/Cargo.toml "$out/Cargo.toml"
+          cp ${realGuestCrates}/Cargo.lock "$out/Cargo.lock"
           for c in ${pkgs.lib.escapeShellArgs realCrates}; do
-            cp -r "${realShimCrates}/crates/$c" "$out/crates/$c"
-          done
-        '' + pkgs.lib.concatMapStrings writeStubCrate stubMembers);
-
-      agentdSrcFor = pkgs:
-        let
-          fs = pkgs.lib.fileset;
-          realCrates = [ "actor" "confined-fs" "contracts" "guest-wire" "agent-protocol" "registry" "registry-build" "harness" "harnesses" "agentd" ] ++ harnessCrates;
-          realAgentdCrates = fs.toSource {
-            root = ./.;
-            fileset = fs.unions ([
-              ./Cargo.toml
-              ./Cargo.lock
-            ] ++ map (c: ./crates + "/${c}") realCrates);
-          };
-          stubMembers = builtins.filter (c: !(builtins.elem c realCrates)) workspaceCrates;
-        in
-        pkgs.runCommand "beamshift-agentd-src" { } (''
-          mkdir -p "$out/crates"
-          cp ${realAgentdCrates}/Cargo.toml "$out/Cargo.toml"
-          cp ${realAgentdCrates}/Cargo.lock "$out/Cargo.lock"
-          for c in ${pkgs.lib.escapeShellArgs realCrates}; do
-            cp -r "${realAgentdCrates}/crates/$c" "$out/crates/$c"
+            cp -r "${realGuestCrates}/crates/$c" "$out/crates/$c"
           done
         '' + pkgs.lib.concatMapStrings writeStubCrate stubMembers);
 
@@ -609,72 +594,6 @@ font.save(sys.argv[2])
           convert_font "${pkgs.nerd-fonts.iosevka-term}/share/fonts/truetype/NerdFonts/IosevkaTerm/IosevkaTermNerdFontMono-Bold.ttf" "IosevkaTermNerdFontMono-Bold"
         '';
 
-      beamshiftClipboardShimDepsFor = pkgs:
-        let
-          depsSrc = depsSrcFor pkgs;
-        in
-        pkgs.stdenv.mkDerivation {
-          pname = "beamshift-clipboard-shim-deps";
-          version = "0.1.0";
-          dontUnpack = true;
-          CARGO_HOME = "/build/cargo-home";
-          CARGO_TARGET_DIR = "/build/target";
-          nativeBuildInputs = [
-            pkgs.cargo
-            pkgs.rustc
-            pkgs.zstd
-          ];
-          configurePhase = setupCargoEnv pkgs depsSrc;
-          buildPhase = ''
-            runHook preBuild
-            cargo build --offline --frozen --release -p beamshift-clipboard-shim
-            runHook postBuild
-          '';
-          installPhase = ''
-            runHook preInstall
-            ${cleanWorkspaceArtifacts}
-            ${packTargetCache}
-            runHook postInstall
-          '';
-        };
-
-      beamshiftClipboardShimFor = pkgs:
-        let
-          shimDeps = beamshiftClipboardShimDepsFor pkgs;
-          shimSrc = clipboardShimSrcFor pkgs;
-        in
-        pkgs.stdenv.mkDerivation {
-          pname = "beamshift-clipboard-shim";
-          version = "0.1.0";
-          dontUnpack = true;
-          CARGO_HOME = "/build/cargo-home";
-          CARGO_TARGET_DIR = "/build/target";
-          nativeBuildInputs = [
-            pkgs.cargo
-            pkgs.rustc
-            pkgs.zstd
-          ];
-          configurePhase = ''
-            ${setupCargoEnv pkgs shimSrc}
-            ${unpackTargetCache shimDeps}
-          '';
-          buildPhase = ''
-            runHook preBuild
-            cargo build --offline --frozen --release -p beamshift-clipboard-shim
-            runHook postBuild
-          '';
-          installPhase = ''
-            runHook preInstall
-            mkdir -p "$out/bin"
-            install -m 755 /build/target/release/wl-paste "$out/bin/wl-paste"
-            install -m 755 /build/target/release/wl-copy "$out/bin/wl-copy"
-            install -m 755 /build/target/release/beamshift-vm-filesd "$out/bin/beamshift-vm-filesd"
-            install -m 755 /build/target/release/beamshift-mcp-stdio "$out/bin/beamshift-mcp-stdio"
-            install -m 755 /build/target/release/beamshift-board-notify "$out/bin/beamshift-board-notify"
-            runHook postInstall
-          '';
-        };
-
       beamshiftWebDepsFor = pkgs:
         let
           depsSrc = depsSrcFor pkgs;
@@ -814,12 +733,12 @@ font.save(sys.argv[2])
           ln -s "${pkgs.onnxruntime}/lib/"libonnxruntime* "$out/lib/"
         '';
 
-      beamshiftAgentdDepsFor = pkgs:
+      beamshiftGuestDepsFor = pkgs:
         let
           depsSrc = depsSrcFor pkgs;
         in
         pkgs.stdenv.mkDerivation {
-          pname = "beamshift-agentd-deps";
+          pname = "beamshift-guest-deps";
           version = "0.1.0";
           dontUnpack = true;
           CARGO_HOME = "/build/cargo-home";
@@ -843,27 +762,27 @@ font.save(sys.argv[2])
           '';
         };
 
-      beamshiftAgentdFor = pkgs:
+      beamshiftGuestFor = pkgs:
         let
-          agentdDeps = beamshiftAgentdDepsFor pkgs;
-          agentdSrc = agentdSrcFor pkgs;
-          agentdBuildHash = shortNixHash "${agentdSrc.drvPath}:${agentdDeps.drvPath}";
+          guestDeps = beamshiftGuestDepsFor pkgs;
+          guestSrc = guestSrcFor pkgs;
+          guestBuildHash = shortNixHash "${guestSrc.drvPath}:${guestDeps.drvPath}";
         in
         pkgs.stdenv.mkDerivation {
-          pname = "beamshift-agentd";
+          pname = "beamshift-guest";
           version = "0.1.0";
           dontUnpack = true;
           CARGO_HOME = "/build/cargo-home";
           CARGO_TARGET_DIR = "/build/target";
-          BEAMSHIFT_AGENTD_BUILD_HASH = agentdBuildHash;
+          BEAMSHIFT_AGENTD_BUILD_HASH = guestBuildHash;
           nativeBuildInputs = [
             pkgs.cargo
             pkgs.rustc
             pkgs.zstd
           ];
           configurePhase = ''
-            ${setupCargoEnv pkgs agentdSrc}
-            ${unpackTargetCache agentdDeps}
+            ${setupCargoEnv pkgs guestSrc}
+            ${unpackTargetCache guestDeps}
           '';
           buildPhase = ''
             runHook preBuild
@@ -872,10 +791,20 @@ font.save(sys.argv[2])
           '';
           installPhase = ''
             runHook preInstall
-            install -Dm 755 /build/target/release/beamshift-agentd "$out/bin/beamshift-agentd"
+            mkdir -p "$out/bin"
+            install -m 755 /build/target/release/beamshift-guest "$out/bin/beamshift-guest"
+            for tool in \
+              beamshift-agentd \
+              beamshift-vm-filesd \
+              beamshift-mcp-stdio \
+              beamshift-board-notify \
+              wl-copy \
+              wl-paste; do
+              ln -s beamshift-guest "$out/bin/$tool"
+            done
             runHook postInstall
           '';
-          meta.mainProgram = "beamshift-agentd";
+          meta.mainProgram = "beamshift-guest";
         };
 
       beamshiftServerDepsFor = pkgs:
@@ -899,7 +828,7 @@ font.save(sys.argv[2])
           configurePhase = setupCargoEnv pkgs depsSrc;
           buildPhase = ''
             runHook preBuild
-            cargo build --offline --frozen --release -p beamshift-server -p beamshift-daemon
+            cargo build --offline --frozen --release -p beamshift-server
             runHook postBuild
           '';
           installPhase = ''
@@ -917,15 +846,31 @@ font.save(sys.argv[2])
           beamshiftWeb = beamshiftWebFor pkgs;
           beamshiftFonts = beamshiftFontsFor pkgs;
           sherpaLibDir = sherpaOnnxLibDirFor pkgs;
-          serverBuildHash = shortNixHash "${nativeSrc.drvPath}:${beamshiftWeb.drvPath}:${sherpaLibDir.drvPath}:${serverDeps.drvPath}";
           daemonBuildHash = daemonBuildHashFor pkgs;
-          agentdBuildHash = agentdBuildHashFor pkgs;
+          agentdBuildHash = guestBuildHashFor pkgs;
           hasVmLib = builtins.hasAttr system agentic-vm.lib.perSystem;
           hasVmPkgs = builtins.hasAttr system agentic-vm.packages;
           hostHarnessManifest = hostHarnessManifestFor system pkgs;
+          bakedEnv = {
+            BEAMSHIFT_BAKED_VM_FLAKE = if hasVmLib then "${self}" else "${agentic-vm}";
+            BEAMSHIFT_BAKED_GIT_BIN = "${pkgs.git}/bin/git";
+            BEAMSHIFT_BAKED_FONTS_DIR = "${beamshiftFonts}";
+          }
+          // pkgs.lib.optionalAttrs hasVmLib {
+            BEAMSHIFT_BAKED_VM_FLAKE_ATTR = "beamshift-vm";
+            BEAMSHIFT_BAKED_HARNESS_MANIFEST = "${hostHarnessManifest}";
+          }
+          // pkgs.lib.optionalAttrs hasVmPkgs {
+            BEAMSHIFT_BAKED_VM_ATTACH = "${agentic-vm.packages.${system}.isolated-vm-attach}/bin/isolated-vm-attach";
+            BEAMSHIFT_BAKED_VM_MANAGER = "${agentic-vm.packages.${system}.isolated-vm-manager}/bin/isolated-vm-manager";
+          }
+          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            BEAMSHIFT_BAKED_CHROMIUM_BIN = "${pkgs.chromium}/bin/chromium";
+          };
+          serverBuildHash = shortNixHash "${nativeSrc.drvPath}:${beamshiftWeb.drvPath}:${sherpaLibDir.drvPath}:${serverDeps.drvPath}:${builtins.toJSON bakedEnv}";
         in
-        pkgs.stdenv.mkDerivation {
-          pname = "beamshift-server";
+        pkgs.stdenv.mkDerivation ({
+          pname = "beamshift";
           version = "0.1.0";
           dontUnpack = true;
           CARGO_HOME = "/build/cargo-home";
@@ -938,7 +883,6 @@ font.save(sys.argv[2])
           nativeBuildInputs = [
             pkgs.cargo
             pkgs.rustc
-            pkgs.makeWrapper
             pkgs.zstd
           ];
           buildInputs = [ sherpaLibDir ];
@@ -948,43 +892,25 @@ font.save(sys.argv[2])
           '';
           buildPhase = ''
             runHook preBuild
-            cargo build --offline --frozen --release -p beamshift-server -p beamshift-daemon
+            cargo build --offline --frozen --release -p beamshift-server
             runHook postBuild
           '';
           installPhase = ''
             runHook preInstall
             mkdir -p "$out/bin"
-            install -m 755 /build/target/release/beamshift-server "$out/bin/beamshift-server"
-            install -m 755 /build/target/release/beamshift-ctl "$out/bin/beamshift-ctl"
-            install -m 755 /build/target/release/beamshift-daemon "$out/bin/beamshift-daemon"
+            install -m 755 /build/target/release/beamshift "$out/bin/beamshift"
+            ln -s beamshift "$out/bin/beamshift-server"
+            ln -s beamshift "$out/bin/beamshift-ctl"
+            ln -s beamshift "$out/bin/beamshift-daemon"
             install -Dm 644 ${lucide-src}/LICENSE "$out/share/licenses/lucide/LICENSE"
-            wrapProgram "$out/bin/beamshift-server" \
-              --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.git ]}" \
-              --set-default BEAMSHIFT_FONTS_DIR "${beamshiftFonts}" \
-              --set-default BEAMSHIFT_DAEMON_BIN "$out/bin/beamshift-daemon" \
-              ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
-              --set-default BEAMSHIFT_CHROMIUM_BIN "${pkgs.chromium}/bin/chromium" \
-              ''} \
-              ${if hasVmLib then ''
-              --set-default BEAMSHIFT_AGENTIC_VM_FLAKE "${self}" \
-              --set-default BEAMSHIFT_VM_FLAKE_ATTR "beamshift-vm" \
-              --set-default BEAMSHIFT_HARNESS_MANIFEST "${hostHarnessManifest}" \
-              '' else ''
-              --set-default BEAMSHIFT_AGENTIC_VM_FLAKE "${agentic-vm}" \
-              ''} \
-              ${pkgs.lib.optionalString hasVmPkgs ''
-              --set-default BEAMSHIFT_VM_ATTACH "${agentic-vm.packages.${system}.isolated-vm-attach}/bin/isolated-vm-attach" \
-              --set-default BEAMSHIFT_VM_MANAGER "${agentic-vm.packages.${system}.isolated-vm-manager}/bin/isolated-vm-manager" \
-              ''}
             runHook postInstall
           '';
-          meta.mainProgram = "beamshift-server";
-        };
+          meta.mainProgram = "beamshift";
+        } // bakedEnv);
 
       beamshiftVmFor = system: pkgs:
         let
-          shim = beamshiftClipboardShimFor pkgs;
-          agentd = beamshiftAgentdFor pkgs;
+          guest = beamshiftGuestFor pkgs;
           vmLib = agentic-vm.lib.perSystem.${system};
           jsonFormat = pkgs.formats.json { };
           clipboardConfigFile = "beamshift-clipboard.json";
@@ -1276,7 +1202,7 @@ font.save(sys.argv[2])
               clipboardConfigPath = "${runtimeDir}/${clipboardConfigFile}";
             in
             {
-              environment.systemPackages = [ shim ];
+              environment.systemPackages = [ guest ];
               environment.variables = {
                 WAYLAND_DISPLAY = lib.mkForce "beamshift";
                 CLAUDE_CODE_NO_FLICKER = "1";
@@ -1293,7 +1219,7 @@ font.save(sys.argv[2])
                   BEAMSHIFT_CLIPBOARD_CONFIG = clipboardConfigPath;
                 };
                 serviceConfig = {
-                  ExecStart = "${shim}/bin/beamshift-vm-filesd";
+                  ExecStart = "${guest}/bin/beamshift-vm-filesd";
                   Restart = "always";
                   RestartSec = "2s";
                 };
@@ -1313,7 +1239,7 @@ font.save(sys.argv[2])
               };
             in
             {
-              environment.systemPackages = [ agentd ];
+              environment.systemPackages = [ guest ];
               systemd.services.beamshift-agentd = {
                 description = "Beamshift VM agent harness daemon";
                 wantedBy = [ "multi-user.target" ];
@@ -1348,7 +1274,7 @@ font.save(sys.argv[2])
                 };
                 serviceConfig = {
                   EnvironmentFile = config.isolatedVm.envFile;
-                  ExecStart = "${agentd}/bin/beamshift-agentd serve";
+                  ExecStart = "${guest}/bin/beamshift-agentd serve";
                   Restart = "always";
                   RestartSec = "2s";
                 };
@@ -1388,7 +1314,7 @@ font.save(sys.argv[2])
               hasCc = builtins.hasAttr "cc" vmLib.harnesses;
               hasAgy = builtins.hasAttr "agy" vmLib.harnesses;
               agyBashEnvScript = pkgs.replaceVars ./guest/agy-board-bash-env.sh {
-                notifyBin = "${shim}/bin/beamshift-board-notify";
+                notifyBin = "${guest}/bin/beamshift-board-notify";
               };
               ccCfg = config.agenticVm.cc;
               ccVmHostPlugin = pkgs.runCommand "beamshift-cc-vm-host-plugin" { } ''
@@ -1436,7 +1362,7 @@ font.save(sys.argv[2])
                   AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
                 };
                 serviceConfig = {
-                  ExecStart = "${shim}/bin/beamshift-board-notify daemon --out-dir /run/beamshift-board-events";
+                  ExecStart = "${guest}/bin/beamshift-board-notify daemon --out-dir /run/beamshift-board-events";
                   RuntimeDirectory = "beamshift-board-events";
                   RuntimeDirectoryMode = "0755";
                   Restart = "on-failure";
@@ -1972,9 +1898,11 @@ font.save(sys.argv[2])
         let
           pkgs = nixpkgs.legacyPackages.${system};
           server = beamshiftServerFor system pkgs;
+          guest = beamshiftGuestFor pkgs;
         in
         {
           default = server;
+          beamshift = server;
           beamshift-server = server;
           beamshift-ctl = pkgs.runCommand "beamshift-ctl"
             {
@@ -1991,8 +1919,8 @@ font.save(sys.argv[2])
             ln -s "${server}/bin/beamshift-daemon" "$out/bin/beamshift-daemon"
           '';
           beamshift-web = beamshiftWebFor pkgs;
-          beamshift-agentd = beamshiftAgentdFor pkgs;
-          beamshift-clipboard-shim = beamshiftClipboardShimFor pkgs;
+          beamshift-guest = guest;
+          beamshift-agentd = guest;
         } // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           visual-harness = visualHarnessFor system pkgs;
         } // nixpkgs.lib.optionalAttrs (builtins.hasAttr system agentic-vm.lib.perSystem) (
@@ -2016,7 +1944,7 @@ font.save(sys.argv[2])
         {
           default = {
             type = "app";
-            program = "${server}/bin/beamshift-server";
+            program = "${server}/bin/beamshift";
             meta.description = "Beamshift";
           };
           beamshift-ctl = {

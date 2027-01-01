@@ -2,11 +2,13 @@
 #![forbid(unsafe_code)]
 
 pub mod access_links;
+pub mod baked_paths;
 pub mod build_info;
 #[cfg(test)]
 mod build_info_tests;
 pub mod component_rollout;
 pub mod control;
+pub mod ctl;
 pub mod ledger_projection;
 pub mod private_files;
 pub mod server_urls;

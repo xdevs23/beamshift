@@ -68,13 +68,6 @@ impl Error for AskpassClientError {
 }
 
 #[must_use]
-pub(crate) fn is_askpass_invocation() -> bool {
-    env::args_os()
-        .next()
-        .is_some_and(|arg0| is_askpass_arg0(arg0.as_os_str()))
-}
-
-#[must_use]
 pub(crate) fn is_askpass_arg0(arg0: &OsStr) -> bool {
     Path::new(arg0).file_name() == Some(OsStr::new(ASKPASS_BIN_NAME))
 }

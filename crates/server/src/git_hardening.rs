@@ -210,7 +210,7 @@ fn run_hardened_git_command_inner(
     }
     overrides.extend(dynamic_overrides);
 
-    let mut cmd = Command::new("git");
+    let mut cmd = Command::new(beamshift_server::baked_paths::git_bin());
     let prepared = cmd
         .env("LC_ALL", "C")
         .env("LANGUAGE", "C")
@@ -265,7 +265,7 @@ fn inspect_neutralization_overrides(
     }
     validate_config_files(target)?;
 
-    let mut cmd = Command::new("git");
+    let mut cmd = Command::new(beamshift_server::baked_paths::git_bin());
     let prepared = cmd
         .env("LC_ALL", "C")
         .env("LANGUAGE", "C")

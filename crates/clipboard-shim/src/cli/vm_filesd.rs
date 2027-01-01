@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-#![forbid(unsafe_code)]
 
+use std::process::ExitCode;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use beamshift_clipboard_shim::{
+use crate::{
     ClipboardConfig, TelemetryProbeGuard, VmFileCommand, load_config, poll_vm_file_command,
     receive_file_from_bridge, remove_leftover_partial_uploads, stat_paths_for_bridge,
     stream_file_to_bridge, write_stderr_line,
@@ -12,7 +12,8 @@ use beamshift_clipboard_shim::{
 
 const RETRY_BACKOFF: Duration = Duration::from_secs(2);
 
-fn main() {
+#[must_use]
+pub fn run_vm_filesd() -> ExitCode {
     if let Err(err) = remove_leftover_partial_uploads() {
         write_stderr_line(format_args!(
             "beamshift-vm-filesd: failed to remove leftover partial uploads: {err}"

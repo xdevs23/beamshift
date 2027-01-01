@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 const GENERATED_MODULE_NAME: &str = "embedded_web_assets.rs";
+const GENERATED_BAKED_PATHS_NAME: &str = "baked_paths_gen.rs";
 const VERSIONED_INDEX_NAME: &str = "index.versioned.html";
 const INDEX_FILE_NAME: &str = "index.html";
 const STYLE_FILE_NAME: &str = "style.css";
@@ -28,6 +29,17 @@ const DIST_ASSETS: &[(&str, &str)] = &[
     ("WASM_BG", WASM_FILE_NAME),
     ("LUCIDE_SPRITE", LUCIDE_SPRITE_FILE_NAME),
     ("LUCIDE_LICENSE", LUCIDE_LICENSE_FILE_NAME),
+];
+
+const BAKED_PATH_VARS: &[(&str, &str)] = &[
+    ("VM_FLAKE", "BEAMSHIFT_BAKED_VM_FLAKE"),
+    ("VM_FLAKE_ATTR", "BEAMSHIFT_BAKED_VM_FLAKE_ATTR"),
+    ("VM_ATTACH", "BEAMSHIFT_BAKED_VM_ATTACH"),
+    ("VM_MANAGER", "BEAMSHIFT_BAKED_VM_MANAGER"),
+    ("GIT_BIN", "BEAMSHIFT_BAKED_GIT_BIN"),
+    ("FONTS_DIR", "BEAMSHIFT_BAKED_FONTS_DIR"),
+    ("HARNESS_MANIFEST", "BEAMSHIFT_BAKED_HARNESS_MANIFEST"),
+    ("CHROMIUM_BIN", "BEAMSHIFT_BAKED_CHROMIUM_BIN"),
 ];
 
 #[derive(Debug)]
@@ -347,6 +359,24 @@ fn resolve_component_hash(env_var: &str, fallback: &str) -> String {
     fallback.to_owned()
 }
 
+fn write_baked_paths_module(out_dir: &Path) -> Result<(), WebAssetsBuildError> {
+    let mut generated = String::new();
+    for &(const_name, env_var) in BAKED_PATH_VARS {
+        println!("cargo:rerun-if-env-changed={env_var}");
+        let value = env::var(env_var)
+            .ok()
+            .map(|raw| raw.trim().to_owned())
+            .filter(|trimmed| !trimmed.is_empty());
+        writeln!(
+            &mut generated,
+            "pub const {const_name}: Option<&str> = {value:?};"
+        )
+        .map_err(WebAssetsBuildError::FormatModule)?;
+    }
+    let path = out_dir.join(GENERATED_BAKED_PATHS_NAME);
+    fs::write(&path, generated).map_err(|source| WebAssetsBuildError::WriteOutput { path, source })
+}
+
 fn main() -> Result<(), WebAssetsBuildError> {
     println!("cargo:rerun-if-env-changed=BEAMSHIFT_WEB_DIST");
     println!("cargo:rerun-if-env-changed=BEAMSHIFT_SERVER_BUILD_HASH");
@@ -447,5 +477,6 @@ fn main() -> Result<(), WebAssetsBuildError> {
     fs::write(&generated_path, generated).map_err(|source| WebAssetsBuildError::WriteOutput {
         path: generated_path,
         source,
-    })
+    })?;
+    write_baked_paths_module(&out_dir)
 }

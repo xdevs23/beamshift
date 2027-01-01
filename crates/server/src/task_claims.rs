@@ -35,8 +35,10 @@ use crate::session_git::{
     MAX_SMALL_OUTPUT_BYTES, MAX_STATUS_BYTES, SessionGitOperation, extract_concise_git_error,
     run_git_readonly_raw,
 };
-use crate::workspace_vcs::repo_worktrees::read_repo_worktree_metadata;
-use crate::workspace_vcs::scan::{DirtyScanOptions, scan_dirty_repos_sync};
+use crate::workspace_vcs::repo_worktrees::{
+    has_repo_worktree_metadata_file, read_repo_worktree_metadata,
+};
+use crate::workspace_vcs::scan::{DirtyScanOptions, ScanCapReason, scan_dirty_repos_sync};
 use crate::workspace_vcs::{WorkspaceVcsTopology, inspect_workspace_topology_sync};
 
 const SHORT_ID_LEN: usize = 8;
@@ -993,9 +995,25 @@ fn resolve_worktree_root(
         .is_some_and(|root| canonical.starts_with(root));
 
     if within_registered || within_caller_root {
-        let normalized = match git_toplevel(canonical)? {
-            GitRepoLookup::Value(toplevel) => toplevel,
-            GitRepoLookup::NotAGitRepo => canonical.to_path_buf(),
+        let matched_repo_wt = canonical_registered
+            .iter()
+            .find(|wt| canonical.starts_with(wt) && has_repo_worktree_metadata_file(wt))
+            .cloned()
+            .or_else(|| {
+                caller_root_canon
+                    .as_deref()
+                    .filter(|root| {
+                        canonical.starts_with(root) && has_repo_worktree_metadata_file(root)
+                    })
+                    .map(Path::to_path_buf)
+            });
+        let normalized = if let Some(repo_wt) = matched_repo_wt {
+            repo_wt
+        } else {
+            match git_toplevel(canonical)? {
+                GitRepoLookup::Value(toplevel) => toplevel,
+                GitRepoLookup::NotAGitRepo => canonical.to_path_buf(),
+            }
         };
         if normalized == primary.checkout_canon || normalized == primary.root {
             return Err(ClaimPathError::WorktreeEqualsPrimaryCheckout {
@@ -1014,13 +1032,6 @@ fn resolve_worktree_root(
             });
         }
         return Ok(normalized);
-    }
-
-    if let Some(meta) = read_repo_worktree_metadata(canonical)
-        && let Ok(meta_primary) = fs::canonicalize(&meta.primary_root)
-        && meta_primary == primary.checkout_canon
-    {
-        return Ok(canonical.to_path_buf());
     }
 
     match verify_linked_worktree_of_primary(canonical, primary) {
@@ -1242,18 +1253,52 @@ fn git_inside_work_tree(dir: &Path) -> Result<GitRepoLookup<bool>, ClaimPathErro
 }
 
 fn verify_git_clean(dir: &Path) -> Result<(), ClaimPathError> {
+    if fs::symlink_metadata(dir.join(".git")).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(ClaimPathError::GitCommandFailed {
+            path: dir.display().to_string(),
+            message: String::from("Root .git symlink failed safety confinement."),
+        });
+    }
     let topology = inspect_workspace_topology_sync(dir);
     match topology.as_ref() {
         WorkspaceVcsTopology::SingleGit => verify_single_git_clean(dir),
         WorkspaceVcsTopology::PlainDirectory => Ok(()),
-        WorkspaceVcsTopology::RepoManifest { repos, .. } => {
-            let scoped_paths: Vec<String> = match read_repo_worktree_metadata(dir) {
-                Some(meta) => meta.materialized_repos,
-                None => repos.iter().map(|entry| entry.rel_path.clone()).collect(),
+        WorkspaceVcsTopology::RepoManifest {
+            parse_error: Some(err),
+            ..
+        } => Err(ClaimPathError::GitCommandFailed {
+            path: dir.display().to_string(),
+            message: format!("Failed to parse .repo manifest: {err}"),
+        }),
+        WorkspaceVcsTopology::RepoManifest {
+            repos,
+            parse_error: None,
+            ..
+        } => {
+            let scoped_paths: Vec<String> = if has_repo_worktree_metadata_file(dir) {
+                let Some(meta) = read_repo_worktree_metadata(dir) else {
+                    return Err(ClaimPathError::GitCommandFailed {
+                        path: dir.display().to_string(),
+                        message: String::from(
+                            "Invalid or unreadable .repo worktree metadata; cannot verify cleanliness.",
+                        ),
+                    });
+                };
+                meta.materialized_repos
+            } else {
+                repos.iter().map(|entry| entry.rel_path.clone()).collect()
             };
             verify_multi_repo_clean(dir, &scoped_paths)
         }
-        WorkspaceVcsTopology::MultiGit { repos, .. } => {
+        WorkspaceVcsTopology::MultiGit { repos, truncated } => {
+            if *truncated {
+                return Err(ClaimPathError::GitCommandFailed {
+                    path: dir.display().to_string(),
+                    message: String::from(
+                        "Nested Git repository discovery was truncated; cannot verify full workspace cleanliness.",
+                    ),
+                });
+            }
             let scoped_paths: Vec<String> =
                 repos.iter().map(|entry| entry.rel_path.clone()).collect();
             verify_multi_repo_clean(dir, &scoped_paths)
@@ -1273,31 +1318,62 @@ fn verify_multi_repo_clean(dir: &Path, repo_paths: &[String]) -> Result<(), Clai
             ..DirtyScanOptions::default()
         },
     );
-    if scan.dirty_repos.is_empty() {
-        return Ok(());
+    if !scan.dirty_repos.is_empty() {
+        let preview: Vec<String> = scan
+            .dirty_repos
+            .iter()
+            .take(3)
+            .map(|dirty| {
+                let first = dirty.status_lines.first().map_or("dirty", String::as_str);
+                format!("{}: {first}", dirty.rel_path)
+            })
+            .collect();
+        let summary = if scan.dirty_repos.len() > 3 {
+            format!(
+                "{} (+{} more repos)",
+                preview.join(", "),
+                scan.dirty_repos.len() - 3
+            )
+        } else {
+            preview.join(", ")
+        };
+        return Err(ClaimPathError::DirtyWorkingTree {
+            path: dir.display().to_string(),
+            summary,
+        });
     }
-    let preview: Vec<String> = scan
-        .dirty_repos
-        .iter()
-        .take(3)
-        .map(|dirty| {
-            let first = dirty.status_lines.first().map_or("dirty", String::as_str);
-            format!("{}: {first}", dirty.rel_path)
-        })
-        .collect();
-    let summary = if scan.dirty_repos.len() > 3 {
-        format!(
-            "{} (+{} more repos)",
-            preview.join(", "),
-            scan.dirty_repos.len() - 3
-        )
-    } else {
-        preview.join(", ")
-    };
-    Err(ClaimPathError::DirtyWorkingTree {
-        path: dir.display().to_string(),
-        summary,
-    })
+    if !scan.failed_repos.is_empty() {
+        let preview: Vec<String> = scan
+            .failed_repos
+            .iter()
+            .take(3)
+            .map(|failed| format!("{} ({})", failed.rel_path, failed.reason))
+            .collect();
+        let suffix = if scan.failed_repos.len() > 3 {
+            format!(" (+{} more)", scan.failed_repos.len() - 3)
+        } else {
+            String::new()
+        };
+        return Err(ClaimPathError::GitCommandFailed {
+            path: dir.display().to_string(),
+            message: format!(
+                "Failed to verify Git status in {} repositories: {}{suffix}",
+                scan.failed_repos.len(),
+                preview.join(", ")
+            ),
+        });
+    }
+    if scan.capped {
+        let reason = scan.cap_reason.map_or("scan-limit", ScanCapReason::as_str);
+        return Err(ClaimPathError::GitCommandFailed {
+            path: dir.display().to_string(),
+            message: format!(
+                "Only verified {}/{} repositories before hitting {reason}; cannot confirm full workspace cleanliness.",
+                scan.scanned_repos, scan.total_repos
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn verify_single_git_clean(dir: &Path) -> Result<(), ClaimPathError> {
@@ -1990,6 +2066,76 @@ mod tests {
 
         assert_live_probe_and_jump_targets(&runtime, &project_id, manager_conv.id, coding_conv.id)
             .await;
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_forged_repo_worktree_json_root_git_symlink_and_broken_manifest()
+    -> Result<(), Box<dyn Error>> {
+        let tmp = TempDir::new("beamshift-claim-repo-sec")?;
+        let primary = tmp.path.join("primary");
+        fs::create_dir_all(primary.join(".repo/manifests"))?;
+        fs::write(
+            primary.join(".repo/manifests/default.xml"),
+            r#"<manifest><project name="p/app" path="apps/app" /></manifest>"#,
+        )?;
+        std::os::unix::fs::symlink("manifests/default.xml", primary.join(".repo/manifest.xml"))?;
+        init_clean_repo(&primary.join("apps/app"))?;
+
+        let forged_outside = tmp.path.join("forged-external");
+        fs::create_dir_all(forged_outside.join(".repo"))?;
+        let canonical_primary = fs::canonicalize(&primary)?;
+        fs::write(
+            forged_outside.join(".repo/beamshift-worktree.json"),
+            format!(
+                r#"{{"primary_root":"{}","branch":"feat","materialized_repos":[]}}"#,
+                canonical_primary.display()
+            ),
+        )?;
+
+        let checkout = ProjectCheckoutContext {
+            primary_checkout: primary.clone(),
+            caller_host_root: primary.clone(),
+            registered_worktrees: Vec::new(),
+        };
+        assert_eq!(
+            resolve_and_verify_claim_path(
+                ClaimIsolationMode::Worktree,
+                Some(&forged_outside.to_string_lossy()),
+                &checkout,
+                None,
+            ),
+            Err(ClaimPathError::PathNotAccessible)
+        );
+
+        fs::write(
+            primary.join(".repo/manifests/default.xml"),
+            "<manifest><broken",
+        )?;
+        assert!(matches!(
+            resolve_and_verify_claim_path(ClaimIsolationMode::InTree, None, &checkout, None),
+            Err(ClaimPathError::GitCommandFailed { .. })
+        ));
+
+        let symlink_root = tmp.path.join("symlink-root");
+        let outside_repo = tmp.path.join("outside-repo");
+        init_clean_repo(&outside_repo)?;
+        fs::create_dir_all(&symlink_root)?;
+        std::os::unix::fs::symlink(outside_repo.join(".git"), symlink_root.join(".git"))?;
+        let symlink_checkout = ProjectCheckoutContext {
+            primary_checkout: symlink_root.clone(),
+            caller_host_root: symlink_root,
+            registered_worktrees: Vec::new(),
+        };
+        assert!(matches!(
+            resolve_and_verify_claim_path(
+                ClaimIsolationMode::InTree,
+                None,
+                &symlink_checkout,
+                None,
+            ),
+            Err(ClaimPathError::GitCommandFailed { .. })
+        ));
         Ok(())
     }
 }

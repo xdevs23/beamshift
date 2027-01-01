@@ -390,7 +390,17 @@ fn read_topology_aware_status(
                 target.is_primary_worktree,
             ))
         }
-        WorkspaceVcsTopology::RepoManifest { .. } | WorkspaceVcsTopology::MultiGit { .. } => {
+        WorkspaceVcsTopology::RepoManifest {
+            parse_error: Some(err),
+            ..
+        } => Err(ApiError::conflict(
+            "repo_manifest_invalid",
+            format!("Failed to parse .repo manifest: {err}"),
+        )),
+        WorkspaceVcsTopology::RepoManifest {
+            parse_error: None, ..
+        }
+        | WorkspaceVcsTopology::MultiGit { .. } => {
             let repos = repos_to_dtos(topology);
             let wire_topology = topology_to_wire(topology.kind());
             let selected = select_multi_repo_dir(&target.repo_dir, topology, trimmed_repo, true)?;
@@ -434,7 +444,17 @@ fn resolve_repo_operation_dir(
             "not_a_git_repo",
             "This directory is not a Git repository.",
         )),
-        WorkspaceVcsTopology::RepoManifest { .. } | WorkspaceVcsTopology::MultiGit { .. } => {
+        WorkspaceVcsTopology::RepoManifest {
+            parse_error: Some(err),
+            ..
+        } => Err(ApiError::conflict(
+            "repo_manifest_invalid",
+            format!("Failed to parse .repo manifest: {err}"),
+        )),
+        WorkspaceVcsTopology::RepoManifest {
+            parse_error: None, ..
+        }
+        | WorkspaceVcsTopology::MultiGit { .. } => {
             let Some((_, repo_dir)) =
                 select_multi_repo_dir(workspace_dir, topology, trimmed_repo, false)?
             else {

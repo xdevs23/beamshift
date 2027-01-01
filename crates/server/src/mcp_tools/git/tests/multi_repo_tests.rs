@@ -100,3 +100,64 @@ async fn mcp_git_tools_support_repo_manifest_multi_git_and_plain_directory()
     plain_fx.finish().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn subagent_confined_subdir_never_widens_to_sibling_repos_and_reports_manifest_error()
+-> Result<(), Box<dyn Error>> {
+    let fx = GitMcpFixture::new("beamshift-git-mcp-scope-narrow").await?;
+    let repo_meta = fx.workspace.join(".repo");
+    fs::create_dir_all(repo_meta.join("manifests"))?;
+    fs::create_dir_all(fx.workspace.join("docs"))?;
+    fs::write(
+        repo_meta.join("manifests/default.xml"),
+        r#"<manifest>
+  <project name="p/secret" path="services/secret" />
+</manifest>"#,
+    )?;
+    symlink("manifests/default.xml", repo_meta.join("manifest.xml"))?;
+
+    let secret_dir = fx.workspace.join("services/secret");
+    fs::create_dir_all(&secret_dir)?;
+    run_isolated_git(&secret_dir, &["init", "-b", "main"])?;
+    fs::write(secret_dir.join("key.txt"), "initial\n")?;
+    run_isolated_git(&secret_dir, &["add", "key.txt"])?;
+    run_isolated_git(&secret_dir, &["commit", "--no-gpg-sign", "-m", "init"])?;
+    fs::write(secret_dir.join("key.txt"), "dirty-secret\n")?;
+
+    let docs_subagent = fx.make_subagent_principal("docs", None)?;
+    let status: Value = fx
+        .call_ok(&docs_subagent, BoardTool::GitStatus, json!({}))
+        .await?;
+    assert_eq!(status["total_repos"], 0);
+    assert!(
+        status["output"]
+            .as_str()
+            .is_some_and(|text| !text.contains("services/secret") && !text.contains("key.txt"))
+    );
+    assert!(status.get("dirty_repos").is_none());
+    assert!(status.get("sample_repos").is_none());
+
+    let diff: Value = fx
+        .call_ok(&docs_subagent, BoardTool::GitDiff, json!({}))
+        .await?;
+    assert_eq!(diff["total_repos"], 0);
+    assert!(
+        diff["output"]
+            .as_str()
+            .is_some_and(|text| !text.contains("services/secret") && !text.contains("dirty-secret"))
+    );
+
+    fs::write(repo_meta.join("manifests/default.xml"), "<manifest><broken")?;
+    let root_reviewer = fx.make_subagent_principal("", None)?;
+    let broken_status: Value = fx
+        .call_ok(&root_reviewer, BoardTool::GitStatus, json!({}))
+        .await?;
+    assert!(broken_status.get("manifest_error").is_some());
+    assert!(broken_status["output"].as_str().is_some_and(|text| {
+        text.contains("failed to parse .repo manifest")
+            && !text.contains("All scanned repositories are clean.")
+    }));
+
+    fx.finish().await;
+    Ok(())
+}

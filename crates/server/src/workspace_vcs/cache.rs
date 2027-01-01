@@ -15,7 +15,8 @@ use tracing::warn;
 use super::WorkspaceVcsTopology;
 use super::discovery::discover_multi_git;
 use super::repo_manifest::{
-    RepoManifestFingerprint, compute_repo_manifest_fingerprint, parse_repo_manifest,
+    RepoManifestFingerprint, compute_repo_manifest_fingerprint,
+    parse_repo_manifest_with_tracked_files,
 };
 
 const MULTI_GIT_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -265,7 +266,8 @@ fn is_cache_entry_fresh(root_dir: &ConfinedDir, validation: &CacheValidation) ->
             let Ok(repo_dir) = root_dir.open_subdir_nofollow(OsStr::new(".repo")) else {
                 return false;
             };
-            &compute_repo_manifest_fingerprint(&repo_dir) == expected_fp
+            let tracked = expected_fp.tracked_paths();
+            &compute_repo_manifest_fingerprint(&repo_dir, &tracked) == expected_fp
         }
         CacheValidation::Walked {
             root_mtime,
@@ -289,8 +291,9 @@ fn detect_topology_uncached(root_dir: &ConfinedDir) -> (WorkspaceVcsTopology, Ca
     }
 
     if let Ok(repo_dir) = root_dir.open_subdir_nofollow(OsStr::new(".repo")) {
-        let fingerprint = compute_repo_manifest_fingerprint(&repo_dir);
-        match parse_repo_manifest(&repo_dir) {
+        let (parsed_outcome, tracked_files) = parse_repo_manifest_with_tracked_files(&repo_dir);
+        let fingerprint = compute_repo_manifest_fingerprint(&repo_dir, &tracked_files);
+        match parsed_outcome {
             Ok(parsed) => {
                 return (
                     WorkspaceVcsTopology::RepoManifest {
@@ -299,6 +302,7 @@ fn detect_topology_uncached(root_dir: &ConfinedDir) -> (WorkspaceVcsTopology, Ca
                         default_remote: parsed.default_remote,
                         default_revision: parsed.default_revision,
                         repos: parsed.repos,
+                        parse_error: None,
                     },
                     CacheValidation::RepoManifest(fingerprint),
                 );
@@ -307,7 +311,7 @@ fn detect_topology_uncached(root_dir: &ConfinedDir) -> (WorkspaceVcsTopology, Ca
                 warn!(
                     path = %repo_dir.as_path().display(),
                     %err,
-                    "failed to parse .repo manifest; returning empty RepoManifest topology"
+                    "failed to parse .repo manifest; recording manifest parse error"
                 );
                 return (
                     WorkspaceVcsTopology::RepoManifest {
@@ -316,6 +320,7 @@ fn detect_topology_uncached(root_dir: &ConfinedDir) -> (WorkspaceVcsTopology, Ca
                         default_remote: None,
                         default_revision: None,
                         repos: Vec::new(),
+                        parse_error: Some(err.to_string()),
                     },
                     CacheValidation::RepoManifest(fingerprint),
                 );

@@ -42,6 +42,15 @@ pub(super) struct MultiRepoDiffRequest {
     pub(super) max_bytes: usize,
 }
 
+#[derive(Default)]
+pub(super) struct CollectedMultiRepoDiffs {
+    pub(super) diffs: Vec<(String, String)>,
+    pub(super) omitted_repos: usize,
+    pub(super) failed_repos: Vec<String>,
+    pub(super) any_repo_diff_truncated: bool,
+    pub(super) hit_time_budget: bool,
+}
+
 pub(super) async fn handle_non_single_git_status(
     scope: &CallerWorkspaceScope,
     extra_path: &str,
@@ -62,7 +71,13 @@ pub(super) async fn handle_non_single_git_status(
             max_bytes,
         ),
         WorkspaceVcsTopology::RepoManifest { .. } | WorkspaceVcsTopology::MultiGit { .. } => {
-            let matching_repos = select_matching_repos(&topology, &target_rel);
+            let kind_str = topology.kind().as_str();
+            let manifest_error = topology.manifest_parse_error().map(str::to_owned);
+            let matching_repos = if manifest_error.is_some() {
+                Vec::new()
+            } else {
+                select_matching_repos(&topology, &target_rel)
+            };
             let total_repos = matching_repos.len();
             let sample_repos: Vec<String> = matching_repos
                 .iter()
@@ -79,9 +94,19 @@ pub(super) async fn handle_non_single_git_status(
             )
             .await;
 
-            let kind_str = topology.kind().as_str();
-            let summary =
-                format_multi_repo_status_summary(kind_str, total_repos, &scan, &sample_repos);
+            let summary = format_multi_repo_status_summary(
+                kind_str,
+                &target_rel,
+                total_repos,
+                &scan,
+                &sample_repos,
+                manifest_error.as_deref(),
+            );
+            let failed_repos: Vec<String> = scan
+                .failed_repos
+                .iter()
+                .map(|failed| failed.rel_path.clone())
+                .collect();
             let dirty_repos: Vec<MultiRepoDirtySummary> = scan
                 .dirty_repos
                 .into_iter()
@@ -107,6 +132,8 @@ pub(super) async fn handle_non_single_git_status(
                 total_repos: Some(total_repos),
                 scanned_repos: Some(scan.scanned_repos),
                 scan_capped: Some(scan.capped),
+                manifest_error,
+                failed_repos,
                 sample_repos,
                 dirty_repos,
             })
@@ -128,17 +155,23 @@ pub(super) async fn handle_non_single_git_diff(
             build_plain_dir_diff(scope, &target_rel, topology.kind().as_str(), &req)
         }
         WorkspaceVcsTopology::RepoManifest { .. } | WorkspaceVcsTopology::MultiGit { .. } => {
-            let matching_repos = select_matching_repos(&topology, &target_rel);
+            let kind_str = topology.kind().as_str();
+            let manifest_error = topology.manifest_parse_error().map(str::to_owned);
+            let matching_repos = if manifest_error.is_some() {
+                Vec::new()
+            } else {
+                select_matching_repos(&topology, &target_rel)
+            };
             let total_repos = matching_repos.len();
             let sample_repos: Vec<String> = matching_repos
                 .iter()
                 .take(SAMPLE_REPOS_LIMIT)
                 .cloned()
                 .collect();
-            if req.base_ref.is_some() {
+            if req.base_ref.is_some() && manifest_error.is_none() {
                 return Err(GitToolError::MultiRepoRequiresPath {
                     tool: "git_diff",
-                    topology: topology.kind().as_str(),
+                    topology: kind_str,
                     total_repos,
                     sample_repos,
                 });
@@ -154,13 +187,15 @@ pub(super) async fn handle_non_single_git_diff(
             )
             .await;
 
+            let total_dirty = scan.dirty_repos.len();
             let dirty_paths: Vec<String> = scan
                 .dirty_repos
                 .iter()
                 .take(MAX_MULTI_DIFF_REPOS)
                 .map(|item| item.rel_path.clone())
                 .collect();
-            let diffs = collect_multi_repo_diffs(
+            let capped_before_collect = total_dirty.saturating_sub(dirty_paths.len());
+            let mut collected = collect_multi_repo_diffs(
                 scope.workspace_root.clone(),
                 dirty_paths,
                 req.staged,
@@ -168,11 +203,28 @@ pub(super) async fn handle_non_single_git_diff(
                 req.context_lines,
             )
             .await;
+            collected.omitted_repos = collected
+                .omitted_repos
+                .saturating_add(capped_before_collect);
 
-            let kind_str = topology.kind().as_str();
-            let combined = format_multi_repo_diff_output(kind_str, &scan, &sample_repos, &diffs);
-            let (output, truncated, next_offset_bytes) =
+            let combined = format_multi_repo_diff_output(
+                kind_str,
+                &target_rel,
+                &scan,
+                &sample_repos,
+                &collected,
+                manifest_error.as_deref(),
+            );
+            let (output, page_truncated, next_offset_bytes) =
                 slice_utf8_page(&combined, req.offset_bytes, req.max_bytes)?;
+            let total_omitted = collected.omitted_repos;
+            let any_truncated = page_truncated
+                || scan.capped
+                || !scan.failed_repos.is_empty()
+                || total_omitted > 0
+                || collected.any_repo_diff_truncated
+                || collected.hit_time_budget
+                || !collected.failed_repos.is_empty();
             Ok(GitDiffOutput {
                 workspace_subdir: scope.confined_subdir.clone(),
                 git_root: String::new(),
@@ -182,12 +234,14 @@ pub(super) async fn handle_non_single_git_diff(
                 stat_only: req.stat_only,
                 output,
                 offset_bytes: req.offset_bytes,
-                truncated: truncated || scan.capped,
+                truncated: any_truncated,
                 next_offset_bytes,
                 workspace_topology: Some(kind_str),
                 total_repos: Some(total_repos),
                 scanned_repos: Some(scan.scanned_repos),
                 scan_capped: Some(scan.capped),
+                omitted_repos: (total_omitted > 0).then_some(total_omitted),
+                manifest_error,
                 sample_repos,
             })
         }
@@ -291,56 +345,86 @@ pub(super) async fn handle_non_single_git_show(
     })
 }
 
+enum SingleRepoDiffOutcome {
+    Empty,
+    Diff { text: String, truncated: bool },
+    Failed,
+}
+
 async fn collect_multi_repo_diffs(
     workspace_root: PathBuf,
     repo_paths: Vec<String>,
     staged: bool,
     stat_only: bool,
     context_lines: Option<u32>,
-) -> Vec<(String, String)> {
+) -> CollectedMultiRepoDiffs {
+    let total_requested = repo_paths.len();
     let root = Arc::new(workspace_root);
     let semaphore = multi_repo_git_semaphore();
     let deadline = Instant::now() + TOTAL_DIFF_BUDGET;
     let mut join_set = JoinSet::new();
+    let mut scheduled = 0_usize;
+    let mut hit_time_budget = false;
 
     for rel_path in repo_paths {
         if Instant::now() >= deadline {
+            hit_time_budget = true;
             break;
         }
-        let Ok(permit) = semaphore.acquire().await else {
+        let Ok(permit) = Arc::clone(semaphore).acquire_owned().await else {
             break;
         };
+        if Instant::now() >= deadline {
+            drop(permit);
+            hit_time_budget = true;
+            break;
+        }
+        scheduled = scheduled.saturating_add(1);
         let root_clone = Arc::clone(&root);
         drop(join_set.spawn(async move {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let timeout = PER_REPO_DIFF_TIMEOUT.min(remaining.max(Duration::from_millis(50)));
             let rel_for_task = rel_path.clone();
-            let diff_text = task::spawn_blocking(move || {
-                run_single_repo_diff(
+            let outcome = task::spawn_blocking(move || {
+                let res = run_single_repo_diff(
                     &root_clone,
                     &rel_for_task,
                     staged,
                     stat_only,
                     context_lines,
                     timeout,
-                )
+                );
+                drop(permit);
+                res
             })
             .await
-            .ok()
-            .flatten();
-            drop(permit);
-            diff_text.map(|text| (rel_path, text))
+            .unwrap_or(SingleRepoDiffOutcome::Failed);
+            (rel_path, outcome)
         }));
     }
 
-    let mut collected = Vec::new();
+    let mut out = CollectedMultiRepoDiffs {
+        omitted_repos: total_requested.saturating_sub(scheduled),
+        hit_time_budget,
+        ..CollectedMultiRepoDiffs::default()
+    };
     while let Some(joined) = join_set.join_next().await {
-        if let Ok(Some(item)) = joined {
-            collected.push(item);
+        if let Ok((rel_path, outcome)) = joined {
+            match outcome {
+                SingleRepoDiffOutcome::Empty => {}
+                SingleRepoDiffOutcome::Diff { text, truncated } => {
+                    out.any_repo_diff_truncated |= truncated;
+                    out.diffs.push((rel_path, text));
+                }
+                SingleRepoDiffOutcome::Failed => {
+                    out.failed_repos.push(rel_path);
+                }
+            }
         }
     }
-    collected.sort_by(|left, right| left.0.cmp(&right.0));
-    collected
+    out.diffs.sort_by(|left, right| left.0.cmp(&right.0));
+    out.failed_repos.sort();
+    out
 }
 
 fn run_single_repo_diff(
@@ -350,9 +434,13 @@ fn run_single_repo_diff(
     stat_only: bool,
     context_lines: Option<u32>,
     timeout: Duration,
-) -> Option<String> {
-    let chain = open_confined_workspace_chain(workspace_root, rel_path).ok()?;
-    let resolved = resolve_confined_git_repo(chain, rel_path).ok()??;
+) -> SingleRepoDiffOutcome {
+    let Ok(chain) = open_confined_workspace_chain(workspace_root, rel_path) else {
+        return SingleRepoDiffOutcome::Failed;
+    };
+    let Ok(Some(resolved)) = resolve_confined_git_repo(chain, rel_path) else {
+        return SingleRepoDiffOutcome::Failed;
+    };
     let repo_dir = resolved.git_root_dir.as_path();
     let context_flag = context_lines.map(|n| format!("-U{n}"));
     let mut args = vec![
@@ -370,7 +458,7 @@ fn run_single_repo_diff(
     if staged {
         args.push("--cached");
     }
-    let output = run_hardened_git_command(
+    let Ok(output) = run_hardened_git_command(
         ConfigInspectTarget::WorkTreeDir(repo_dir),
         HardeningProfile::Offline,
         &[("core.quotePath", "false"), ("color.ui", "false")],
@@ -381,11 +469,23 @@ fn run_single_repo_diff(
             timeout,
         },
         |cmd| cmd.arg("-C").arg(repo_dir).args(&args),
-    )
-    .ok()?;
+    ) else {
+        return SingleRepoDiffOutcome::Failed;
+    };
     if !output.stdout_truncated && !output.status.success() {
-        return None;
+        return SingleRepoDiffOutcome::Failed;
     }
-    let text = String::from_utf8_lossy(&output.stdout).into_owned();
-    (!text.trim().is_empty()).then_some(text)
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    if text.trim().is_empty() && !output.stdout_truncated {
+        return SingleRepoDiffOutcome::Empty;
+    }
+    if output.stdout_truncated {
+        text.push_str(
+            "\n[truncated at per-repo byte limit; pass `path` for this repository to paginate full diff]",
+        );
+    }
+    SingleRepoDiffOutcome::Diff {
+        text,
+        truncated: output.stdout_truncated,
+    }
 }

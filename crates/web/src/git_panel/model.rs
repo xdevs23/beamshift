@@ -6,6 +6,7 @@ use beamshift_contracts::{
     WorkspaceVcsTopologyWire,
 };
 
+use crate::api::ClientApiError;
 use crate::styles::RimTone;
 
 pub const FILE_FILTER_MIN_COUNT: usize = 4;
@@ -114,10 +115,79 @@ pub fn filter_repos<'a>(
 pub fn format_repo_count_label(count: usize, truncated: bool) -> String {
     let suffix = if truncated { "+" } else { "" };
     if count == 1 && !truncated {
-        String::from("1 repo")
+        String::from("1 repository")
     } else {
-        format!("{count}{suffix} repos")
+        format!("{count}{suffix} repositories")
     }
+}
+
+#[must_use]
+pub fn is_multi_repo_partial_clean(status: &GitStatusResponse) -> bool {
+    status.is_multi_repo() && (status.repos.len() > 1 || status.repos_truncated)
+}
+
+#[must_use]
+pub fn trigger_branch_label(status: &GitStatusResponse, mobile: bool) -> String {
+    if status.is_multi_repo() {
+        if let Some(repo) = status.as_repo() {
+            if let Some(selected) = status.selected_repo.as_deref() {
+                if mobile {
+                    let leaf = selected.rsplit('/').next().unwrap_or(selected);
+                    return leaf.to_owned();
+                }
+                return format!("{selected} · {}", branch_display_label(repo, false));
+            }
+            return branch_display_label(repo, mobile);
+        }
+        return format_repo_count_label(status.repos.len(), status.repos_truncated);
+    }
+    status.as_repo().map_or_else(
+        || String::from("Git"),
+        |repo| branch_display_label(repo, mobile),
+    )
+}
+
+#[must_use]
+pub fn trigger_summary_label(status: &GitStatusResponse) -> String {
+    match status.as_repo() {
+        Some(repo) => {
+            if !repo.conflicts.is_empty() || repo.total_changed_files() > 0 {
+                dirty_summary_label(repo)
+            } else if is_multi_repo_partial_clean(status) {
+                format_repo_count_label(status.repos.len(), status.repos_truncated)
+            } else {
+                dirty_summary_label(repo)
+            }
+        }
+        None if status.is_multi_repo() => String::from("Select repository"),
+        None => String::from("Error"),
+    }
+}
+
+#[must_use]
+pub fn trigger_status_tone(
+    status: &GitStatusResponse,
+    sync_in_flight: Option<GitSyncAction>,
+) -> GitTriggerTone {
+    match status.as_repo() {
+        Some(repo) => {
+            let base = trigger_tone(repo, sync_in_flight);
+            if base == GitTriggerTone::Done && is_multi_repo_partial_clean(status) {
+                GitTriggerTone::Info
+            } else {
+                base
+            }
+        }
+        None if status.is_multi_repo() => GitTriggerTone::Info,
+        None => GitTriggerTone::Failed,
+    }
+}
+
+#[must_use]
+pub fn is_invalid_git_repo_error(err: &ClientApiError, has_selected_repo: bool) -> bool {
+    has_selected_repo
+        && (err.is_server_code(400, "invalid_git_repo")
+            || err.is_server_code(404, "git_repo_missing_on_disk"))
 }
 
 #[must_use]
@@ -523,7 +593,12 @@ pub fn compute_sync_controls(
         return SyncControlsState::all_disabled(reason);
     };
     let Some(repo) = status.as_repo() else {
-        return SyncControlsState::all_disabled("Directory is not a Git repository");
+        let reason = if status.is_multi_repo() {
+            "Select a repository first"
+        } else {
+            "Directory is not a Git repository"
+        };
+        return SyncControlsState::all_disabled(reason);
     };
     if !repo.has_remote {
         return SyncControlsState::all_disabled("No Git remote is configured");

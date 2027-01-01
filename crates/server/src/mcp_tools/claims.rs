@@ -54,21 +54,48 @@ async fn require_task_in_scope(
 async fn resolve_claim_isolation_mode(
     requested: Option<ClaimIsolationMode>,
     project: &Project,
+    raw_path: Option<&str>,
+    checkout_ctx: &crate::task_claims::ProjectCheckoutContext,
 ) -> Result<ClaimIsolationMode, ToolCallError> {
     if let Some(mode) = requested {
         return Ok(mode);
     }
     let project_for_git = project.clone();
-    let git_backed = task::spawn_blocking(move || {
-        crate::git_repos::resolve_project_worktree_backend(&project_for_git).is_some()
+    let backend = task::spawn_blocking(move || {
+        crate::git_repos::resolve_project_worktree_backend(&project_for_git)
     })
     .await
     .map_err(ToolCallError::StorageJoin)?;
-    Ok(if git_backed {
-        ClaimIsolationMode::Worktree
-    } else {
-        ClaimIsolationMode::InTree
-    })
+    match backend {
+        Some(crate::git_repos::ProjectWorktreeBackend::SingleGit(_)) => {
+            Ok(ClaimIsolationMode::Worktree)
+        }
+        Some(crate::git_repos::ProjectWorktreeBackend::RepoManifest(_)) => {
+            let has_explicit_path = raw_path.is_some_and(|value| !value.trim().is_empty());
+            if has_explicit_path {
+                return Ok(ClaimIsolationMode::Worktree);
+            }
+            let primary = checkout_ctx.primary_checkout.clone();
+            let caller = checkout_ctx.caller_host_root.clone();
+            let in_isolated_worktree = task::spawn_blocking(move || {
+                match (
+                    std::fs::canonicalize(&primary),
+                    std::fs::canonicalize(&caller),
+                ) {
+                    (Ok(p), Ok(c)) => c.is_dir() && c != p,
+                    _ => false,
+                }
+            })
+            .await
+            .map_err(ToolCallError::StorageJoin)?;
+            Ok(if in_isolated_worktree {
+                ClaimIsolationMode::Worktree
+            } else {
+                ClaimIsolationMode::InTree
+            })
+        }
+        None => Ok(ClaimIsolationMode::InTree),
+    }
 }
 
 pub(super) async fn handle_claim_task(
@@ -101,8 +128,6 @@ pub(super) async fn handle_claim_task(
         Ok((project, existing))
     })
     .await?;
-
-    let isolation_mode = resolve_claim_isolation_mode(requested_isolation_mode, &project).await?;
 
     let same_project_existing =
         existing_claim.filter(|claim| claim.project_id == principal.project_id);
@@ -144,6 +169,13 @@ pub(super) async fn handle_claim_task(
             .await
             .map_err(|err| ToolCallError::ClaimPath(Box::new(err)))?;
     let raw_path = args.path.clone();
+    let isolation_mode = resolve_claim_isolation_mode(
+        requested_isolation_mode,
+        &project,
+        raw_path.as_deref(),
+        &checkout_ctx,
+    )
+    .await?;
     let canonical_path = task::spawn_blocking(move || {
         resolve_and_verify_claim_path(
             isolation_mode,

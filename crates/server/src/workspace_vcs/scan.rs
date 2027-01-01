@@ -8,11 +8,11 @@ use tokio::task::{self, JoinSet};
 
 use crate::code_review::git_safety::{open_confined_workspace_chain, resolve_confined_git_repo};
 use crate::git_hardening::{
-    ConfigInspectTarget, GitExecLimits, HardeningProfile, MAX_STDERR_BYTES,
+    ConfigInspectTarget, GitExecLimits, HardenedGitExecError, HardeningProfile, MAX_STDERR_BYTES,
     run_hardened_git_command,
 };
 
-use super::multi_repo_git_semaphore;
+use super::{multi_repo_git_semaphore, multi_repo_sync_limiter};
 
 pub(crate) const DEFAULT_MAX_SCAN_REPOS: usize = 64;
 pub(crate) const PER_REPO_SCAN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -66,8 +66,21 @@ pub(crate) struct DirtyRepoStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FailedRepoScan {
+    pub(crate) rel_path: String,
+    pub(crate) reason: String,
+}
+
+enum SingleRepoProbe {
+    Clean,
+    Dirty(DirtyRepoStatus),
+    Failed { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MultiRepoDirtyScan {
     pub(crate) dirty_repos: Vec<DirtyRepoStatus>,
+    pub(crate) failed_repos: Vec<FailedRepoScan>,
     pub(crate) scanned_repos: usize,
     pub(crate) total_repos: usize,
     pub(crate) capped: bool,
@@ -94,7 +107,7 @@ pub(crate) async fn scan_dirty_repos_async(
             hit_time_budget = true;
             break;
         }
-        let Ok(permit) = semaphore.acquire().await else {
+        let Ok(permit) = Arc::clone(semaphore).acquire_owned().await else {
             break;
         };
         if Instant::now() >= deadline {
@@ -109,38 +122,51 @@ pub(crate) async fn scan_dirty_repos_async(
                 .per_repo_timeout
                 .min(remaining.max(Duration::from_millis(50)));
             let rel_for_task = rel_path.clone();
-            let res = task::spawn_blocking(move || {
-                probe_single_repo_status(
+            let outcome = match task::spawn_blocking(move || {
+                let probe = probe_single_repo_status(
                     &root_clone,
                     &rel_for_task,
                     options.include_untracked,
                     timeout,
-                )
+                );
+                drop(permit);
+                probe
             })
             .await
-            .ok()
-            .flatten();
-            drop(permit);
-            (rel_path, res)
+            {
+                Ok(probe) => probe,
+                Err(err) => SingleRepoProbe::Failed {
+                    reason: format!("repository status task failed: {err}"),
+                },
+            };
+            (rel_path, outcome)
         }));
     }
 
     let mut dirty_repos = Vec::new();
+    let mut failed_repos = Vec::new();
     let mut scanned_repos = 0_usize;
     while let Some(joined) = join_set.join_next().await {
-        if let Ok((_, outcome)) = joined {
+        if let Ok((rel_path, outcome)) = joined {
             scanned_repos = scanned_repos.saturating_add(1);
-            if let Some(dirty) = outcome {
-                dirty_repos.push(dirty);
-                if options.stop_on_first_dirty {
-                    join_set.abort_all();
-                    break;
+            match outcome {
+                SingleRepoProbe::Clean => {}
+                SingleRepoProbe::Dirty(dirty) => {
+                    dirty_repos.push(dirty);
+                    if options.stop_on_first_dirty {
+                        join_set.abort_all();
+                        break;
+                    }
+                }
+                SingleRepoProbe::Failed { reason } => {
+                    failed_repos.push(FailedRepoScan { rel_path, reason });
                 }
             }
         }
     }
 
     dirty_repos.sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
+    failed_repos.sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
     let (capped, cap_reason) = if hit_time_budget {
         (true, Some(ScanCapReason::TimeBudget))
     } else if repo_capped {
@@ -151,6 +177,7 @@ pub(crate) async fn scan_dirty_repos_async(
 
     MultiRepoDirtyScan {
         dirty_repos,
+        failed_repos,
         scanned_repos,
         total_repos,
         capped,
@@ -167,7 +194,9 @@ pub(crate) fn scan_dirty_repos_sync(
     let total_repos = repo_rel_paths.len();
     let repo_capped = total_repos > options.max_repos;
     let deadline = Instant::now() + options.total_budget;
+    let limiter = multi_repo_sync_limiter();
     let mut dirty_repos = Vec::new();
+    let mut failed_repos = Vec::new();
     let mut scanned_repos = 0_usize;
     let mut hit_time_budget = false;
 
@@ -176,22 +205,37 @@ pub(crate) fn scan_dirty_repos_sync(
             hit_time_budget = true;
             break;
         }
+        let Some(permit) = limiter.acquire_before(deadline) else {
+            hit_time_budget = true;
+            break;
+        };
         let remaining = deadline.saturating_duration_since(Instant::now());
         let timeout = options
             .per_repo_timeout
             .min(remaining.max(Duration::from_millis(50)));
+        let outcome =
+            probe_single_repo_status(workspace_root, rel_path, options.include_untracked, timeout);
+        drop(permit);
         scanned_repos = scanned_repos.saturating_add(1);
-        if let Some(dirty) =
-            probe_single_repo_status(workspace_root, rel_path, options.include_untracked, timeout)
-        {
-            dirty_repos.push(dirty);
-            if options.stop_on_first_dirty {
-                break;
+        match outcome {
+            SingleRepoProbe::Clean => {}
+            SingleRepoProbe::Dirty(dirty) => {
+                dirty_repos.push(dirty);
+                if options.stop_on_first_dirty {
+                    break;
+                }
+            }
+            SingleRepoProbe::Failed { reason } => {
+                failed_repos.push(FailedRepoScan {
+                    rel_path: rel_path.clone(),
+                    reason,
+                });
             }
         }
     }
 
     dirty_repos.sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
+    failed_repos.sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
     let (capped, cap_reason) = if hit_time_budget {
         (true, Some(ScanCapReason::TimeBudget))
     } else if repo_capped {
@@ -202,6 +246,7 @@ pub(crate) fn scan_dirty_repos_sync(
 
     MultiRepoDirtyScan {
         dirty_repos,
+        failed_repos,
         scanned_repos,
         total_repos,
         capped,
@@ -214,9 +259,28 @@ fn probe_single_repo_status(
     rel_path: &str,
     include_untracked: bool,
     timeout: Duration,
-) -> Option<DirtyRepoStatus> {
-    let chain = open_confined_workspace_chain(workspace_root, rel_path).ok()?;
-    let resolved = resolve_confined_git_repo(chain, rel_path).ok()??;
+) -> SingleRepoProbe {
+    let chain = match open_confined_workspace_chain(workspace_root, rel_path) {
+        Ok(chain) => chain,
+        Err(err) => {
+            return SingleRepoProbe::Failed {
+                reason: err.to_string(),
+            };
+        }
+    };
+    let resolved = match resolve_confined_git_repo(chain, rel_path) {
+        Ok(Some(resolved)) => resolved,
+        Ok(None) => {
+            return SingleRepoProbe::Failed {
+                reason: String::from("directory is not a valid Git repository"),
+            };
+        }
+        Err(err) => {
+            return SingleRepoProbe::Failed {
+                reason: err.to_string(),
+            };
+        }
+    };
     let repo_dir = resolved.git_root_dir.as_path();
 
     let untracked_flag = if include_untracked {
@@ -224,7 +288,7 @@ fn probe_single_repo_status(
     } else {
         "--untracked-files=no"
     };
-    let output = run_hardened_git_command(
+    let output = match run_hardened_git_command(
         ConfigInspectTarget::WorkTreeDir(repo_dir),
         HardeningProfile::Offline,
         &[("core.quotePath", "false"), ("color.ui", "false")],
@@ -255,13 +319,33 @@ fn probe_single_repo_status(
                 "--ignore-submodules=all",
             ])
         },
-    )
-    .ok()?;
+    ) {
+        Ok(output) => output,
+        Err(err) => {
+            return SingleRepoProbe::Failed {
+                reason: describe_hardened_git_error(&err),
+            };
+        }
+    };
     if !output.stdout_truncated && !output.status.success() {
-        return None;
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let reason = if stderr.is_empty() {
+            format!("git status exited with {:?}", output.status.code())
+        } else {
+            stderr
+        };
+        return SingleRepoProbe::Failed { reason };
     }
 
-    let text = String::from_utf8_lossy(&output.stdout);
+    parse_porcelain_probe_output(rel_path, &output.stdout, output.stdout_truncated)
+}
+
+fn parse_porcelain_probe_output(
+    rel_path: &str,
+    stdout: &[u8],
+    stdout_truncated: bool,
+) -> SingleRepoProbe {
+    let text = String::from_utf8_lossy(stdout);
     let mut branch_header = None;
     let mut status_lines = Vec::new();
     let mut total_dirty_entries = 0_usize;
@@ -281,14 +365,35 @@ fn probe_single_repo_status(
         }
     }
 
-    if total_dirty_entries == 0 {
-        return None;
+    if total_dirty_entries == 0 && !stdout_truncated {
+        return SingleRepoProbe::Clean;
     }
 
-    Some(DirtyRepoStatus {
+    SingleRepoProbe::Dirty(DirtyRepoStatus {
         rel_path: rel_path.to_owned(),
         branch_header,
         status_lines,
-        total_dirty_entries,
+        total_dirty_entries: total_dirty_entries.max(usize::from(stdout_truncated)),
     })
+}
+
+fn describe_hardened_git_error(err: &HardenedGitExecError) -> String {
+    match err {
+        HardenedGitExecError::UnsafeConfigFile { path } => {
+            format!("unsafe Git config file {}", path.display())
+        }
+        HardenedGitExecError::ConfigInspectFailed { stderr, .. } => {
+            format!("Git config inspection failed: {}", stderr.trim())
+        }
+        HardenedGitExecError::DubiousOwnership => {
+            String::from("Git repository has dubious ownership")
+        }
+        HardenedGitExecError::OutputTooLarge => String::from("Git status output exceeded limit"),
+        HardenedGitExecError::TimedOut { timeout } => {
+            format!("Git status timed out after {}ms", timeout.as_millis())
+        }
+        HardenedGitExecError::Cancelled => String::from("Git status was cancelled"),
+        HardenedGitExecError::Spawn(source) => format!("failed to spawn git: {source}"),
+        HardenedGitExecError::ReadOutput(source) => format!("failed to read git output: {source}"),
+    }
 }

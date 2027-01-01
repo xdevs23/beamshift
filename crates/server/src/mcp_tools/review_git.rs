@@ -24,8 +24,10 @@ use crate::session_git::{
     run_git_readonly_raw,
 };
 use crate::task_claims::{ClaimPathError, ClaimRuntime, resolve_project_checkout_context};
-use crate::workspace_vcs::repo_worktrees::read_repo_worktree_metadata;
-use crate::workspace_vcs::scan::{DirtyScanOptions, scan_dirty_repos_sync};
+use crate::workspace_vcs::repo_worktrees::{
+    has_repo_worktree_metadata_file, read_repo_worktree_metadata,
+};
+use crate::workspace_vcs::scan::{DirtyScanOptions, ScanCapReason, scan_dirty_repos_sync};
 use crate::workspace_vcs::{WorkspaceVcsTopology, inspect_workspace_topology_sync};
 
 use super::scope::is_task_authorized_in_store;
@@ -64,6 +66,10 @@ pub(super) enum ReviewGitError {
     GitInspect {
         task_id: TaskId,
         source: SessionGitError,
+    },
+    MultiRepoVerificationFailed {
+        task_id: TaskId,
+        reason: String,
     },
 }
 
@@ -129,6 +135,10 @@ impl fmt::Display for ReviewGitError {
                 formatter,
                 "Cannot move task #{task_id} to 'in_review': failed to verify Git checkout cleanliness ({source})."
             ),
+            Self::MultiRepoVerificationFailed { task_id, reason } => write!(
+                formatter,
+                "Cannot move task #{task_id} to 'in_review': could not verify all repositories are clean ({reason}). Resolve repository errors or narrow scope before moving to 'in_review'."
+            ),
         }
     }
 }
@@ -143,7 +153,8 @@ impl Error for ReviewGitError {
             Self::DirtyCheckout { .. }
             | Self::MissingCheckoutDir { .. }
             | Self::SubagentNotFound { .. }
-            | Self::BareGitRepository { .. } => None,
+            | Self::BareGitRepository { .. }
+            | Self::MultiRepoVerificationFailed { .. } => None,
         }
     }
 }
@@ -415,59 +426,120 @@ fn verify_non_single_git_checkout_clean(
     workspace_subdir: &str,
     include_paths: bool,
 ) -> Result<(), ReviewGitError> {
-    let topology = inspect_workspace_topology_sync(checkout_root);
-    let repo_paths: Vec<String> = match topology.as_ref() {
-        WorkspaceVcsTopology::SingleGit | WorkspaceVcsTopology::PlainDirectory => return Ok(()),
-        WorkspaceVcsTopology::RepoManifest { .. } => {
-            match read_repo_worktree_metadata(checkout_root) {
-                Some(meta) => meta
-                    .materialized_repos
-                    .into_iter()
-                    .filter(|rel| repo_matches_subdir(rel, workspace_subdir))
-                    .collect(),
-                None => topology
-                    .repos_under_prefix(workspace_subdir)
-                    .into_iter()
-                    .map(|entry| entry.rel_path.clone())
-                    .collect(),
-            }
-        }
-        WorkspaceVcsTopology::MultiGit { .. } => topology
-            .repos_under_prefix(workspace_subdir)
-            .into_iter()
-            .map(|entry| entry.rel_path.clone())
-            .collect(),
-    };
-
+    let repo_paths = collect_non_single_git_repo_paths(task_id, checkout_root, workspace_subdir)?;
     if repo_paths.is_empty() {
         return Ok(());
     }
 
     let scan = scan_dirty_repos_sync(checkout_root, &repo_paths, DirtyScanOptions::default());
-    if scan.dirty_repos.is_empty() {
-        return Ok(());
-    }
-
-    let mut dirty_count = 0_usize;
-    let mut sample_paths = Vec::new();
-    for dirty in &scan.dirty_repos {
-        dirty_count = dirty_count.saturating_add(dirty.total_dirty_entries);
-        if include_paths {
-            for entry in &dirty.status_lines {
-                if sample_paths.len() >= SAMPLE_DIRTY_PATHS_LIMIT {
-                    break;
+    if !scan.dirty_repos.is_empty() {
+        let mut dirty_count = 0_usize;
+        let mut sample_paths = Vec::new();
+        for dirty in &scan.dirty_repos {
+            dirty_count = dirty_count.saturating_add(dirty.total_dirty_entries);
+            if include_paths {
+                for entry in &dirty.status_lines {
+                    if sample_paths.len() >= SAMPLE_DIRTY_PATHS_LIMIT {
+                        break;
+                    }
+                    let file_part = entry.get(3..).map_or_else(|| entry.trim(), str::trim);
+                    sample_paths.push(format!("{}/{file_part}", dirty.rel_path));
                 }
-                let file_part = entry.get(3..).map_or_else(|| entry.trim(), str::trim);
-                sample_paths.push(format!("{}/{file_part}", dirty.rel_path));
             }
         }
+        return Err(ReviewGitError::DirtyCheckout {
+            task_id,
+            dirty_count,
+            sample_paths,
+        });
     }
+    if !scan.failed_repos.is_empty() {
+        let preview: Vec<String> = scan
+            .failed_repos
+            .iter()
+            .take(3)
+            .map(|failed| {
+                if include_paths {
+                    format!("{} ({})", failed.rel_path, failed.reason)
+                } else {
+                    failed.reason.clone()
+                }
+            })
+            .collect();
+        return Err(ReviewGitError::MultiRepoVerificationFailed {
+            task_id,
+            reason: format!(
+                "{} repositories failed status verification ({})",
+                scan.failed_repos.len(),
+                preview.join(", ")
+            ),
+        });
+    }
+    if scan.capped {
+        let reason = scan.cap_reason.map_or("scan-limit", ScanCapReason::as_str);
+        return Err(ReviewGitError::MultiRepoVerificationFailed {
+            task_id,
+            reason: format!(
+                "only scanned {}/{} repositories before hitting {reason}",
+                scan.scanned_repos, scan.total_repos
+            ),
+        });
+    }
+    Ok(())
+}
 
-    Err(ReviewGitError::DirtyCheckout {
-        task_id,
-        dirty_count,
-        sample_paths,
-    })
+fn collect_non_single_git_repo_paths(
+    task_id: TaskId,
+    checkout_root: &Path,
+    workspace_subdir: &str,
+) -> Result<Vec<String>, ReviewGitError> {
+    let topology = inspect_workspace_topology_sync(checkout_root);
+    match topology.as_ref() {
+        WorkspaceVcsTopology::SingleGit | WorkspaceVcsTopology::PlainDirectory => Ok(Vec::new()),
+        WorkspaceVcsTopology::RepoManifest {
+            parse_error: Some(err),
+            ..
+        } => Err(ReviewGitError::MultiRepoVerificationFailed {
+            task_id,
+            reason: format!("failed to parse .repo manifest: {err}"),
+        }),
+        WorkspaceVcsTopology::RepoManifest {
+            parse_error: None, ..
+        } => {
+            if has_repo_worktree_metadata_file(checkout_root) {
+                let Some(meta) = read_repo_worktree_metadata(checkout_root) else {
+                    return Err(ReviewGitError::MultiRepoVerificationFailed {
+                        task_id,
+                        reason: String::from("invalid or unreadable .repo worktree metadata"),
+                    });
+                };
+                Ok(meta
+                    .materialized_repos
+                    .into_iter()
+                    .filter(|rel| repo_matches_subdir(rel, workspace_subdir))
+                    .collect())
+            } else {
+                Ok(topology
+                    .repos_under_prefix(workspace_subdir)
+                    .into_iter()
+                    .map(|entry| entry.rel_path.clone())
+                    .collect())
+            }
+        }
+        WorkspaceVcsTopology::MultiGit { truncated, .. } => {
+            if *truncated {
+                return Err(ReviewGitError::MultiRepoVerificationFailed {
+                    task_id,
+                    reason: String::from("nested Git repository discovery was truncated"),
+                });
+            }
+            Ok(topology
+                .repos_under_prefix(workspace_subdir)
+                .into_iter()
+                .map(|entry| entry.rel_path.clone())
+                .collect())
+        }
+    }
 }
 
 fn repo_matches_subdir(rel_path: &str, workspace_subdir: &str) -> bool {

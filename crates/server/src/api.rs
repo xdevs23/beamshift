@@ -765,15 +765,19 @@ fn verify_project_deletable_and_list_conversations(
             ));
         }
         if !force && !worktrees.is_empty() {
-            let Some(git_repo) = git_repos::resolve_project_git_repo(project) else {
+            let Some(backend) = git_repos::resolve_project_worktree_backend(project) else {
                 return Err(ApiError::conflict(
                     "project_has_dirty_worktrees",
-                    "Cannot verify whether project worktrees have uncommitted changes because the Git repository is unavailable. Force-delete to remove the project anyway.",
+                    "Cannot verify whether project worktrees have uncommitted changes because the repository backend is unavailable. Force-delete to remove the project anyway.",
                 ));
             };
             if worktrees.iter().any(|worktree| {
-                git_repos::inspect_worktree(&git_repo, &worktree.id, FsPath::new(&worktree.path))
-                    .dirty
+                git_repos::inspect_backend_worktree(
+                    &backend,
+                    &worktree.id,
+                    FsPath::new(&worktree.path),
+                )
+                .dirty
             }) {
                 return Err(ApiError::conflict(
                     "project_has_dirty_worktrees",
@@ -809,14 +813,26 @@ async fn remove_deleted_project_dirs(data_dir: PathBuf, project: Project) {
                     FsPath::new(&project.root_path),
                 );
             }
-            ProjectSourceKind::Local => {
-                let git_repo = git_repos::resolve_project_git_repo(&project);
-                git_repos::remove_local_project_worktrees(
-                    &data_dir,
-                    &project.id,
-                    git_repo.as_deref(),
-                );
-            }
+            ProjectSourceKind::Local => match git_repos::resolve_project_worktree_backend(&project)
+            {
+                Some(git_repos::ProjectWorktreeBackend::RepoManifest(repo_root)) => {
+                    crate::workspace_vcs::repo_worktrees::remove_local_repo_project_worktrees(
+                        &data_dir,
+                        &project.id,
+                        &repo_root,
+                    );
+                }
+                Some(git_repos::ProjectWorktreeBackend::SingleGit(git_repo)) => {
+                    git_repos::remove_local_project_worktrees(
+                        &data_dir,
+                        &project.id,
+                        Some(&git_repo),
+                    );
+                }
+                None => {
+                    git_repos::remove_local_project_worktrees(&data_dir, &project.id, None);
+                }
+            },
         }
     })
     .await
@@ -1259,14 +1275,14 @@ async fn resolve_local_session_workdir(
         });
     }
     let project_for_git = project.clone();
-    let git_repo =
-        task::spawn_blocking(move || git_repos::resolve_project_git_repo(&project_for_git))
+    let backend =
+        task::spawn_blocking(move || git_repos::resolve_project_worktree_backend(&project_for_git))
             .await
             .map_err(|_| ApiError::internal("git repository lookup task failed"))?
             .ok_or_else(|| {
                 ApiError::bad_request(
                     "worktrees_not_supported",
-                    "Worktrees require a Git-backed project.",
+                    "Worktrees require a Git-backed or .repo manifest project.",
                 )
             })?;
     if !is_local_shell {
@@ -1283,7 +1299,7 @@ async fn resolve_local_session_workdir(
     .await?;
     Ok(ResolvedSessionWorkdir {
         workdir: session_wt.worktree.path,
-        git_repo_dir: Some(git_repo),
+        git_repo_dir: backend.vm_git_mount_dir(),
         worktree_rollback: session_wt.rollback,
     })
 }
@@ -1937,7 +1953,7 @@ fn validate_project_name(raw: &str) -> Result<String, ApiError> {
 }
 
 fn project_to_record(project: Project) -> ProjectRecord {
-    let git_backed = git_repos::resolve_project_git_repo(&project).is_some();
+    let git_backed = git_repos::resolve_project_worktree_backend(&project).is_some();
     let source_kind = match project.source_kind {
         ProjectSourceKind::Local => ProjectSourceKindWire::Local,
         ProjectSourceKind::ManagedGit => ProjectSourceKindWire::ManagedGit,

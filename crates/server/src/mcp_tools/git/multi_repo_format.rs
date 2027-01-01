@@ -5,7 +5,7 @@ use crate::workspace_vcs::WorkspaceVcsTopology;
 use crate::workspace_vcs::scan::{MultiRepoDirtyScan, ScanCapReason};
 
 use super::error::GitToolError;
-use super::multi_repo::MultiRepoDiffRequest;
+use super::multi_repo::{CollectedMultiRepoDiffs, MultiRepoDiffRequest};
 use super::schema::{GitDiffOutput, GitStatusOutput};
 
 pub(super) fn build_plain_dir_status(
@@ -30,6 +30,8 @@ pub(super) fn build_plain_dir_status(
         total_repos: Some(0),
         scanned_repos: Some(0),
         scan_capped: Some(false),
+        manifest_error: None,
+        failed_repos: Vec::new(),
         sample_repos: Vec::new(),
         dirty_repos: Vec::new(),
     })
@@ -63,16 +65,25 @@ pub(super) fn build_plain_dir_diff(
         total_repos: Some(0),
         scanned_repos: Some(0),
         scan_capped: Some(false),
+        omitted_repos: None,
+        manifest_error: None,
         sample_repos: Vec::new(),
     })
 }
 
 pub(super) fn format_multi_repo_status_summary(
     kind_str: &str,
+    target_rel: &str,
     total_repos: usize,
     scan: &MultiRepoDirtyScan,
     sample_repos: &[String],
+    manifest_error: Option<&str>,
 ) -> String {
+    if let Some(err) = manifest_error {
+        return format!(
+            "Multi-repository workspace ({kind_str}): failed to parse .repo manifest ({err}). Repository cleanliness could not be verified."
+        );
+    }
     let mut lines = Vec::new();
     let cap_detail = match scan.cap_reason.map(ScanCapReason::as_str) {
         Some(reason) => format!(", capped by {reason}"),
@@ -83,8 +94,16 @@ pub(super) fn format_multi_repo_status_summary(
         "Multi-repository workspace ({kind_str}): {total_repos} repositories (scanned {}/{}{cap_detail}).",
         scan.scanned_repos, scan.total_repos
     ));
-    if scan.dirty_repos.is_empty() {
+    if total_repos == 0 && !target_rel.is_empty() {
+        lines.push(format!(
+            "No Git repositories found under scoped path '{target_rel}'."
+        ));
+    } else if scan.dirty_repos.is_empty() && scan.failed_repos.is_empty() && !scan.capped {
         lines.push(String::from("All scanned repositories are clean."));
+    } else if scan.dirty_repos.is_empty() {
+        lines.push(String::from(
+            "No dirty repositories reported among verified repositories, but full cleanliness was not confirmed.",
+        ));
     } else {
         lines.push(format!("Dirty repositories ({}):", scan.dirty_repos.len()));
         for dirty in &scan.dirty_repos {
@@ -104,6 +123,15 @@ pub(super) fn format_multi_repo_status_summary(
             }
         }
     }
+    if !scan.failed_repos.is_empty() {
+        lines.push(format!(
+            "\nFailed repository inspections ({}):",
+            scan.failed_repos.len()
+        ));
+        for failed in &scan.failed_repos {
+            lines.push(format!("  - {}: {}", failed.rel_path, failed.reason));
+        }
+    }
     if let Some(first_repo) = sample_repos.first() {
         lines.push(format!(
             "\nPass `path` (for example `{first_repo}`) to inspect a specific repository directly."
@@ -114,25 +142,79 @@ pub(super) fn format_multi_repo_status_summary(
 
 pub(super) fn format_multi_repo_diff_output(
     kind_str: &str,
+    target_rel: &str,
     scan: &MultiRepoDirtyScan,
     sample_repos: &[String],
-    diffs: &[(String, String)],
+    collected: &CollectedMultiRepoDiffs,
+    manifest_error: Option<&str>,
 ) -> String {
+    if let Some(err) = manifest_error {
+        return format!(
+            "Multi-repository workspace ({kind_str}): failed to parse .repo manifest ({err})."
+        );
+    }
     let mut parts = Vec::new();
-    if diffs.is_empty() {
-        parts.push(format!(
-            "Multi-repository workspace ({kind_str}): no matching diffs across {} scanned of {} repositories.",
-            scan.scanned_repos, scan.total_repos
-        ));
+    if collected.diffs.is_empty() {
+        if scan.total_repos == 0 && !target_rel.is_empty() {
+            parts.push(format!(
+                "Multi-repository workspace ({kind_str}): no Git repositories found under scoped path '{target_rel}'."
+            ));
+        } else {
+            parts.push(format!(
+                "Multi-repository workspace ({kind_str}): no matching diffs across {} scanned of {} repositories.",
+                scan.scanned_repos, scan.total_repos
+            ));
+        }
         if let Some(first) = sample_repos.first() {
             parts.push(format!(
                 "Pass `path` (for example `{first}`) to inspect a specific repository."
             ));
         }
     } else {
-        for (repo_rel, patch) in diffs {
+        for (repo_rel, patch) in &collected.diffs {
             parts.push(format!("=== repo: {repo_rel} ===\n{}", patch.trim_end()));
         }
+    }
+    let mut notices = Vec::new();
+    if scan.capped {
+        let reason = scan.cap_reason.map_or("scan-limit", ScanCapReason::as_str);
+        notices.push(format!(
+            "status scan capped by {reason} (scanned {}/{} repositories)",
+            scan.scanned_repos, scan.total_repos
+        ));
+    }
+    if !scan.failed_repos.is_empty() {
+        notices.push(format!(
+            "{} repositories failed status inspection",
+            scan.failed_repos.len()
+        ));
+    }
+    if collected.omitted_repos > 0 {
+        notices.push(format!(
+            "{} dirty repositories omitted due to multi-repo diff limits",
+            collected.omitted_repos
+        ));
+    }
+    if !collected.failed_repos.is_empty() {
+        notices.push(format!(
+            "{} repositories failed diff inspection ({})",
+            collected.failed_repos.len(),
+            collected.failed_repos.join(", ")
+        ));
+    }
+    if collected.hit_time_budget {
+        notices.push(String::from("multi-repo diff time budget exceeded"));
+    }
+    if collected.any_repo_diff_truncated {
+        notices.push(String::from(
+            "one or more repository diffs were truncated at the per-repo byte limit",
+        ));
+    }
+    if !notices.is_empty() {
+        parts.push(format!(
+            "\n[truncated: {}. Pass a specific repo-relative `path` to inspect full output.]",
+            notices.join("; ")
+        ));
     }
     parts.join("\n")
 }
@@ -163,13 +245,9 @@ pub(super) fn select_matching_repos(
     topology: &WorkspaceVcsTopology,
     target_rel: &str,
 ) -> Vec<String> {
-    let scoped = topology.repos_under_prefix(target_rel);
-    if !scoped.is_empty() || target_rel.is_empty() {
-        return scoped.into_iter().map(|r| r.rel_path.clone()).collect();
-    }
     topology
-        .repos()
-        .iter()
+        .repos_under_prefix(target_rel)
+        .into_iter()
         .map(|r| r.rel_path.clone())
         .collect()
 }

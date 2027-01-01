@@ -1424,7 +1424,7 @@ async fn resolve_session_create_worktree(
             }
             let project_for_git = project.clone();
             let git_backed = task::spawn_blocking(move || {
-                git_repos::resolve_project_git_repo(&project_for_git).is_some()
+                git_repos::resolve_project_worktree_backend(&project_for_git).is_some()
             })
             .await
             .map_err(|_| ManagerApiError::Storage)?;
@@ -1432,7 +1432,7 @@ async fn resolve_session_create_worktree(
                 if has_wt_opt {
                     return Err(ManagerApiError::Worktree(ApiError::bad_request(
                         "worktrees_not_supported",
-                        "Worktrees require a Git-backed project.",
+                        "Worktrees require a Git-backed or .repo manifest project.",
                     )));
                 }
                 session_mutex::enforce_session_mutex(context, project, SessionLaunchKind::Manual)
@@ -3520,14 +3520,14 @@ pub async fn update_session_worktree(
 async fn ensure_project_git_backed(project: &Project) -> Result<(), ManagerApiError> {
     let project_for_git = project.clone();
     let git_backed = task::spawn_blocking(move || {
-        git_repos::resolve_project_git_repo(&project_for_git).is_some()
+        git_repos::resolve_project_worktree_backend(&project_for_git).is_some()
     })
     .await
     .map_err(|_| ManagerApiError::Storage)?;
     if !git_backed {
         return Err(ManagerApiError::Worktree(ApiError::bad_request(
             "worktrees_not_supported",
-            "Worktrees require a Git-backed project.",
+            "Worktrees require a Git-backed or .repo manifest project.",
         )));
     }
     Ok(())

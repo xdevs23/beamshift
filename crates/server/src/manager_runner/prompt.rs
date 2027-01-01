@@ -280,7 +280,8 @@ fn resolve_project_git_dir(project: &Project) -> Option<PathBuf> {
     {
         return Some(managed.to_path_buf());
     }
-    crate::git_repos::resolve_project_git_repo(project)
+    crate::git_repos::resolve_project_worktree_backend(project)
+        .and_then(|backend| backend.vm_git_mount_dir())
 }
 
 fn resolve_project_dir(
@@ -382,15 +383,15 @@ fn resolve_vm_launch_mode_inner(
 
 fn cleanup_created_local_git_worktree(
     data_dir: &Path,
-    git_repo: &Path,
+    backend: &crate::git_repos::ProjectWorktreeBackend,
     project_id: &beamshift_core::project::ProjectId,
     worktree_id: &WorktreeId,
     wt_path: &Path,
     created_branch: Option<&str>,
 ) {
-    if let Err(err) = crate::git_repos::remove_worktree(
+    if let Err(err) = crate::git_repos::remove_backend_worktree(
         data_dir,
-        git_repo,
+        backend,
         project_id,
         worktree_id,
         wt_path,
@@ -404,7 +405,8 @@ fn cleanup_created_local_git_worktree(
         );
         return;
     }
-    if let Some(branch) = created_branch
+    if let crate::git_repos::ProjectWorktreeBackend::SingleGit(git_repo) = backend
+        && let Some(branch) = created_branch
         && let Err(err) = crate::git_repos::delete_branch(git_repo, branch)
     {
         warn!(
@@ -419,14 +421,14 @@ fn cleanup_created_local_git_worktree(
 fn rollback_persisted_local_git_worktree(
     store: &SqliteStore,
     data_dir: &Path,
-    git_repo: &Path,
+    backend: &crate::git_repos::ProjectWorktreeBackend,
     project_id: &beamshift_core::project::ProjectId,
     worktree: &ProjectWorktree,
     created_branch: Option<&str>,
 ) {
     cleanup_created_local_git_worktree(
         data_dir,
-        git_repo,
+        backend,
         project_id,
         &worktree.id,
         Path::new(&worktree.path),
@@ -446,7 +448,7 @@ fn rollback_persisted_local_git_worktree(
 fn select_reusable_local_git_worktree(
     store: &SqliteStore,
     project_id: &beamshift_core::project::ProjectId,
-    git_repo: &Path,
+    backend: &crate::git_repos::ProjectWorktreeBackend,
 ) -> Result<Option<ProjectWorktree>, ManagerRunnerError> {
     let mut excluded_wt_ids: std::collections::HashSet<WorktreeId> = store
         .list_project_task_checkouts(project_id)
@@ -465,8 +467,11 @@ fn select_reusable_local_git_worktree(
         .filter(|wt| !excluded_wt_ids.contains(&wt.id))
         .filter(|wt| {
             !wt.path.trim().is_empty() && {
-                let state =
-                    crate::git_repos::inspect_worktree(git_repo, &wt.id, Path::new(&wt.path));
+                let state = crate::git_repos::inspect_backend_worktree(
+                    backend,
+                    &wt.id,
+                    Path::new(&wt.path),
+                );
                 state.exists && !state.dirty
             }
         })
@@ -486,17 +491,32 @@ fn create_local_git_worktree_on_disk(
     data_dir: &Path,
     project: &Project,
     conv_id: ConversationId,
-    git_repo: &Path,
+    backend: &crate::git_repos::ProjectWorktreeBackend,
 ) -> Result<CreatedLocalGitWorktree, ManagerRunnerError> {
     let branch = crate::git_repos::generate_session_branch();
     let worktree_id = WorktreeId::new(uuid::Uuid::new_v4().to_string());
-    let created_git = match crate::git_repos::create_worktree(
-        data_dir,
-        git_repo,
-        &project.id,
-        &worktree_id,
-        &branch,
-    ) {
+    let created_res = match backend {
+        crate::git_repos::ProjectWorktreeBackend::SingleGit(git_repo) => {
+            crate::git_repos::create_worktree(
+                data_dir,
+                git_repo,
+                &project.id,
+                &worktree_id,
+                &branch,
+            )
+        }
+        crate::git_repos::ProjectWorktreeBackend::RepoManifest(repo_root) => {
+            crate::workspace_vcs::repo_worktrees::create_repo_worktree(
+                data_dir,
+                repo_root,
+                &project.id,
+                &worktree_id,
+                &branch,
+                &[],
+            )
+        }
+    };
+    let created_git = match created_res {
         Ok(created) => created,
         Err(source) => {
             let redacted = crate::session_git::summarize_git_error_text(&source.to_string());
@@ -504,7 +524,7 @@ fn create_local_git_worktree_on_disk(
                 project_id = %project.id,
                 conversation_id = conv_id.as_i64(),
                 error = %redacted,
-                "failed to create isolated local git session worktree"
+                "failed to create isolated local session worktree"
             );
             return Err(ManagerRunnerError::CreateWorktree { source });
         }
@@ -515,7 +535,7 @@ fn create_local_git_worktree_on_disk(
         Err(source) => {
             cleanup_created_local_git_worktree(
                 data_dir,
-                git_repo,
+                backend,
                 &project.id,
                 &worktree_id,
                 &created_git.path,
@@ -543,10 +563,10 @@ fn resolve_or_create_local_git_default_worktree(
     data_dir: Option<&Path>,
     project: &Project,
     conv_id: ConversationId,
-    git_repo: &Path,
+    backend: &crate::git_repos::ProjectWorktreeBackend,
     has_conversation: bool,
 ) -> Result<ProjectWorktree, ManagerRunnerError> {
-    if let Some(selected) = select_reusable_local_git_worktree(store, &project.id, git_repo)? {
+    if let Some(selected) = select_reusable_local_git_worktree(store, &project.id, backend)? {
         let updated = store
             .set_conversation_worktree(&project.id, conv_id, &selected.id)
             .map_err(|source| ManagerRunnerError::PersistWorktree { source })?;
@@ -563,7 +583,7 @@ fn resolve_or_create_local_git_default_worktree(
         return Err(ManagerRunnerError::ConversationNotFound);
     }
 
-    let created_disk = create_local_git_worktree_on_disk(data_dir, project, conv_id, git_repo)?;
+    let created_disk = create_local_git_worktree_on_disk(data_dir, project, conv_id, backend)?;
     let created_branch = created_disk
         .branch_created
         .then_some(created_disk.branch.as_str());
@@ -580,7 +600,7 @@ fn resolve_or_create_local_git_default_worktree(
         Err(source) => {
             cleanup_created_local_git_worktree(
                 data_dir,
-                git_repo,
+                backend,
                 &project.id,
                 &created_disk.worktree_id,
                 &created_disk.path,
@@ -595,7 +615,7 @@ fn resolve_or_create_local_git_default_worktree(
             rollback_persisted_local_git_worktree(
                 store,
                 data_dir,
-                git_repo,
+                backend,
                 &project.id,
                 &created,
                 created_branch,
@@ -606,7 +626,7 @@ fn resolve_or_create_local_git_default_worktree(
             rollback_persisted_local_git_worktree(
                 store,
                 data_dir,
-                git_repo,
+                backend,
                 &project.id,
                 &created,
                 created_branch,
@@ -641,8 +661,10 @@ fn resolve_local_coding_vm_launch_mode(
         allow_mutate,
     } = params;
     if let Some(wt_id) = worktree_id {
-        let git_repo = crate::git_repos::resolve_project_git_repo(project)
-            .filter(|path| path.is_dir())
+        let backend = crate::git_repos::resolve_project_worktree_backend(project)
+            .ok_or(ManagerRunnerError::CodingWorktreeMissing)?;
+        let git_mount = backend
+            .vm_git_mount_dir()
             .ok_or(ManagerRunnerError::CodingWorktreeMissing)?;
         let target = store
             .get_worktree(wt_id)
@@ -658,12 +680,12 @@ fn resolve_local_coding_vm_launch_mode(
                 worktree_id: target.id,
                 path: PathBuf::from(target.path),
             },
-            git_dir: Some(git_repo),
+            git_dir: Some(git_mount),
         });
     }
     if !explicit_in_tree
-        && let Some(git_repo) =
-            crate::git_repos::resolve_project_git_repo(project).filter(|path| path.is_dir())
+        && let Some(backend) = crate::git_repos::resolve_project_worktree_backend(project)
+        && let Some(git_mount) = backend.vm_git_mount_dir()
     {
         if !allow_mutate {
             return Err(ManagerRunnerError::CodingWorktreeMissing);
@@ -673,7 +695,7 @@ fn resolve_local_coding_vm_launch_mode(
             data_dir,
             project,
             conv_id,
-            &git_repo,
+            &backend,
             has_conversation,
         )?;
         return Ok(VmLaunchMode::Coding {
@@ -681,7 +703,7 @@ fn resolve_local_coding_vm_launch_mode(
                 worktree_id: target.id,
                 path: PathBuf::from(target.path),
             },
-            git_dir: Some(git_repo),
+            git_dir: Some(git_mount),
         });
     }
     let path = PathBuf::from(project.root_path.trim());

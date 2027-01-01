@@ -67,6 +67,7 @@ fn is_mobile_viewport() -> bool {
 pub fn GitDrawer(ctx: GitPanelCtx) -> impl IntoView {
     let dialog_ref = NodeRef::<html::Aside>::new();
     let close_btn_ref = NodeRef::<html::Button>::new();
+    let repo_picker_open = RwSignal::new(false);
     let is_open = Memo::new(move |_| {
         ctx.drawer_open.get()
             && ctx.status.with(|status| {
@@ -77,7 +78,10 @@ pub fn GitDrawer(ctx: GitPanelCtx) -> impl IntoView {
     });
 
     let on_escape = Callback::new(move |()| {
-        if ctx.mobile_showing_diff.get_untracked() && is_mobile_viewport() {
+        if repo_picker_open.get_untracked() {
+            repo_picker_open.set(false);
+            true
+        } else if ctx.mobile_showing_diff.get_untracked() && is_mobile_viewport() {
             ctx.mobile_showing_diff.set(false);
             true
         } else {
@@ -123,7 +127,7 @@ pub fn GitDrawer(ctx: GitPanelCtx) -> impl IntoView {
                     on:click=move |event| event.stop_propagation()
                 >
                     <GitDrawerHeader ctx=ctx close_btn_ref=close_btn_ref is_compact=is_compact />
-                    <GitRepoSelectorBar ctx=ctx />
+                    <GitRepoSelectorBar ctx=ctx picker_open=repo_picker_open />
                     <GitSyncProgressRail ctx=ctx />
                     <GitDrawerBanners ctx=ctx />
                     <GitDrawerBody ctx=ctx is_compact=is_compact />
@@ -461,9 +465,18 @@ fn GitDrawerBanners(ctx: GitPanelCtx) -> impl IntoView {
             }}
             {move || {
                 ctx.status_error.get().map(|msg| {
-                    let retry_disabled = Signal::derive(move || {
+                    let invalid_repo = ctx.status_error_is_invalid_repo.get();
+                    let action_disabled = Signal::derive(move || {
                         ctx.status_loading.get() || ctx.sync_in_flight.with(Option::is_some)
                     });
+                    let (action_label, on_action) = if invalid_repo {
+                        (
+                            "Reset repository selection",
+                            ctx.actions().reset_repo_selection,
+                        )
+                    } else {
+                        ("Retry", ctx.actions().refresh)
+                    };
                     view! {
                         <InlineBanner
                             banner=GitBanner {
@@ -472,9 +485,9 @@ fn GitDrawerBanners(ctx: GitPanelCtx) -> impl IntoView {
                                 detail: Some(msg),
                             }
                             on_dismiss=Some(ctx.actions().dismiss_status_error)
-                            action_label="Retry"
-                            on_action=ctx.actions().refresh
-                            action_disabled=retry_disabled
+                            action_label=action_label
+                            on_action=on_action
+                            action_disabled=action_disabled
                         />
                     }
                 })
@@ -607,16 +620,37 @@ fn GitDrawerBody(ctx: GitPanelCtx, is_compact: Memo<bool>) -> impl IntoView {
                         "Git status unavailable"
                     </p>
                     <p class="text-[12.4px] text-text-muted max-w-[34ch]">
-                        "Reload Git status to check this workspace."
+                        {move || {
+                            if ctx.status_error_is_invalid_repo.get() {
+                                "Selected repository is unavailable in this workspace."
+                            } else {
+                                "Reload Git status to check this workspace."
+                            }
+                        }}
                     </p>
-                    <button
-                        type="button"
-                        class="mt-1 h-[30px] px-3 rounded-[8px] bg-hover hover:bg-active text-[12px] font-medium text-text-strong inline-flex items-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus"
-                        on:click=move |_| ctx.actions().refresh.run(())
-                    >
-                        <IconRotateCcw class="!w-3.5 !h-3.5" />
-                        <span>"Retry"</span>
-                    </button>
+                    <div class="mt-1 flex items-center justify-center gap-2 flex-wrap">
+                        <Show when=move || {
+                            ctx.status_error_is_invalid_repo.get()
+                                || ctx.selected_repo.with(Option::is_some)
+                        }>
+                            <button
+                                type="button"
+                                class="h-[30px] px-3 rounded-[8px] bg-hover hover:bg-active text-[12px] font-medium text-text-strong inline-flex items-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus"
+                                on:click=move |_| ctx.actions().reset_repo_selection.run(())
+                            >
+                                <IconRotateCcw class="!w-3.5 !h-3.5" />
+                                <span>"Reset repository selection"</span>
+                            </button>
+                        </Show>
+                        <button
+                            type="button"
+                            class="h-[30px] px-3 rounded-[8px] bg-hover hover:bg-active text-[12px] font-medium text-text-strong inline-flex items-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-focus"
+                            on:click=move |_| ctx.actions().refresh.run(())
+                        >
+                            <IconRotateCcw class="!w-3.5 !h-3.5" />
+                            <span>"Retry"</span>
+                        </button>
+                    </div>
                 </div>
             </Show>
 
@@ -875,9 +909,9 @@ fn GitFileGroupSection(
                 >
                     <span class=move || {
                         if is_collapsed.get() {
-                            "inline-flex text-text-faint flex-none -rotate-90 transition-transform"
+                            "inline-flex text-text-faint flex-none -rotate-90 transition-transform motion-reduce:transition-none"
                         } else {
-                            "inline-flex text-text-faint flex-none transition-transform"
+                            "inline-flex text-text-faint flex-none transition-transform motion-reduce:transition-none"
                         }
                     }>
                         <IconChevronDown class="!w-3 !h-3" />

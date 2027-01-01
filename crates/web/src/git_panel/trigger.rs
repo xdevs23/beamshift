@@ -12,8 +12,8 @@ use crate::spinner::Spinner;
 
 use super::GitPanelCtx;
 use super::model::{
-    GitTriggerTone, GitTriggerVisibility, branch_display_label, dirty_summary_label,
-    format_repo_count_label, sync_action_label, trigger_tone, trigger_visibility,
+    GitTriggerTone, GitTriggerVisibility, is_multi_repo_partial_clean, sync_action_label,
+    trigger_branch_label, trigger_status_tone, trigger_summary_label, trigger_visibility,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -51,12 +51,13 @@ pub fn GitStatusTrigger(
     };
 
     let visible = Memo::new(move |_| {
-        ctx.status.with(|status| {
-            ctx.status_error.with(|error| {
-                trigger_visibility(status.as_ref(), error.as_deref())
-                    != GitTriggerVisibility::Hidden
+        ctx.drawer_open.get()
+            || ctx.status.with(|status| {
+                ctx.status_error.with(|error| {
+                    trigger_visibility(status.as_ref(), error.as_deref())
+                        != GitTriggerVisibility::Hidden
+                })
             })
-        })
     });
 
     view! {
@@ -165,33 +166,32 @@ fn GitStatusTriggerButton(ctx: GitPanelCtx, compact: bool, mobile: bool) -> impl
     let is_error_only = Memo::new(move |_| {
         ctx.status
             .with(|status| status.as_ref().is_none_or(|st| !st.has_git_workspace()))
+            && !ctx.status_loading.get()
     });
 
     let tone = Memo::new(move |_| {
         let in_flight = ctx.sync_in_flight.get();
+        let loading = ctx.status_loading.get();
         ctx.status.with(|status| match status.as_ref() {
-            Some(st) => match st.as_repo() {
-                Some(repo) => trigger_tone(repo, in_flight),
-                None if st.is_multi_repo() => GitTriggerTone::Info,
-                None => GitTriggerTone::Failed,
-            },
+            Some(st) => trigger_status_tone(st, in_flight),
+            None if loading => GitTriggerTone::Info,
             None => GitTriggerTone::Failed,
         })
     });
 
     let icon_kind = Memo::new(move |_| {
+        let loading = ctx.status_loading.get();
         ctx.status.with(|status| match status.as_ref() {
             Some(st) => match st.as_repo() {
-                Some(repo) => match &repo.head {
-                    GitHeadState::Detached { .. } => TriggerIconKind::Detached,
-                    GitHeadState::Branch { .. }
-                    | GitHeadState::Unborn { .. }
-                    | GitHeadState::Unknown => TriggerIconKind::Branch,
-                },
-                None if st.is_multi_repo() => TriggerIconKind::MultiRepo,
+                Some(repo) if matches!(&repo.head, GitHeadState::Detached { .. }) => {
+                    TriggerIconKind::Detached
+                }
+                Some(_) | None if st.is_multi_repo() => TriggerIconKind::MultiRepo,
+                Some(_) => TriggerIconKind::Branch,
                 None if mobile => TriggerIconKind::Branch,
                 None => TriggerIconKind::Alert,
             },
+            None if loading => TriggerIconKind::Branch,
             None if mobile => TriggerIconKind::Branch,
             None => TriggerIconKind::Alert,
         })
@@ -199,37 +199,35 @@ fn GitStatusTriggerButton(ctx: GitPanelCtx, compact: bool, mobile: bool) -> impl
 
     let branch_label = Memo::new(move |_| {
         ctx.status.with(|status| match status.as_ref() {
-            Some(st) => match st.as_repo() {
-                Some(repo) => branch_display_label(repo, mobile),
-                None if st.is_multi_repo() => {
-                    format_repo_count_label(st.repos.len(), st.repos_truncated)
-                }
-                None => String::from("Git"),
-            },
+            Some(st) => trigger_branch_label(st, mobile),
             None => String::from("Git"),
         })
     });
 
     let summary_label = Memo::new(move |_| {
+        let loading = ctx.status_loading.get();
         ctx.status.with(|status| match status.as_ref() {
-            Some(st) => match st.as_repo() {
-                Some(repo) => dirty_summary_label(repo),
-                None if st.is_multi_repo() => String::from("Select repo"),
-                None => String::from("Error"),
-            },
+            Some(st) => trigger_summary_label(st),
+            None if loading => String::from("Loading…"),
             None => String::from("Error"),
         })
     });
 
     let dirty_style = Memo::new(move |_| {
+        let loading = ctx.status_loading.get();
         ctx.status.with(|status| match status.as_ref() {
             Some(st) => match st.as_repo() {
                 Some(repo) if !repo.conflicts.is_empty() => DesktopDirtyStyle::Danger,
-                Some(repo) if repo.total_changed_files() == 0 => DesktopDirtyStyle::Done,
+                Some(repo)
+                    if repo.total_changed_files() == 0 && !is_multi_repo_partial_clean(st) =>
+                {
+                    DesktopDirtyStyle::Done
+                }
                 Some(_) => DesktopDirtyStyle::Info,
                 None if st.is_multi_repo() => DesktopDirtyStyle::Info,
                 None => DesktopDirtyStyle::Danger,
             },
+            None if loading => DesktopDirtyStyle::Info,
             None => DesktopDirtyStyle::Danger,
         })
     });
@@ -250,10 +248,15 @@ fn GitStatusTriggerButton(ctx: GitPanelCtx, compact: bool, mobile: bool) -> impl
 
     let mobile_status = Memo::new(move |_| {
         let in_flight = ctx.sync_in_flight.get();
+        let loading = ctx.status_loading.get();
         let has_counts = sync_counts.get().is_some();
         ctx.status.with(|status| {
             let Some(st) = status.as_ref() else {
-                return MobileTriggerStatus::Error;
+                return if loading {
+                    MobileTriggerStatus::Syncing
+                } else {
+                    MobileTriggerStatus::Error
+                };
             };
             let Some(repo) = st.as_repo() else {
                 return if st.is_multi_repo() {
@@ -272,7 +275,7 @@ fn GitStatusTriggerButton(ctx: GitPanelCtx, compact: bool, mobile: bool) -> impl
             if changed > 0 {
                 return MobileTriggerStatus::Changed(changed);
             }
-            if !has_counts {
+            if !has_counts && !is_multi_repo_partial_clean(st) {
                 return MobileTriggerStatus::Clean;
             }
             MobileTriggerStatus::None
@@ -300,7 +303,7 @@ fn GitStatusTriggerButton(ctx: GitPanelCtx, compact: bool, mobile: bool) -> impl
             aria-expanded=move || if ctx.drawer_open.get() { "true" } else { "false" }
             title=move || {
                 if is_error_only.get() {
-                    String::from("Git status failed to load — open panel to retry")
+                    String::from("Git status failed to load. Open panel to retry.")
                 } else {
                     format!("{} · {}", branch_label.get(), summary_label.get())
                 }
@@ -380,9 +383,9 @@ fn GitStatusTriggerButton(ctx: GitPanelCtx, compact: bool, mobile: bool) -> impl
             {(!mobile).then(|| view! {
                 <span class=move || {
                     if ctx.drawer_open.get() {
-                        format!("inline-flex text-text-muted flex-none rotate-180 transition-transform {TOP_AUX_HIDE_MEDIUM}")
+                        format!("inline-flex text-text-muted flex-none rotate-180 transition-transform motion-reduce:transition-none {TOP_AUX_HIDE_MEDIUM}")
                     } else {
-                        format!("inline-flex text-text-faint flex-none transition-transform {TOP_AUX_HIDE_MEDIUM}")
+                        format!("inline-flex text-text-muted flex-none transition-transform motion-reduce:transition-none {TOP_AUX_HIDE_MEDIUM}")
                     }
                 }>
                     <IconChevronDown class="!w-3 !h-3" />

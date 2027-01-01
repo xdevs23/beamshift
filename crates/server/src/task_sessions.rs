@@ -38,7 +38,9 @@ use uuid::Uuid;
 
 use crate::api::ApiError;
 use crate::fs_browse;
-use crate::git_repos::{self, CreatedWorktree, GitRepoError, WorktreeGitState};
+use crate::git_repos::{
+    self, CreatedWorktree, GitRepoError, ProjectWorktreeBackend, WorktreeGitState,
+};
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_catalog::{CatalogSelectionError, config_block, resolve_config};
 use crate::manager_conversation::{
@@ -112,7 +114,7 @@ pub(crate) async fn start_or_resume_task_session_with_runtime(
         resume_existing_task_checkout(ResumeTaskCheckoutArgs {
             context,
             project: &loaded.project,
-            git_repo: &loaded.git_repo,
+            backend: &loaded.backend,
             task_record: &loaded.task,
             existing_checkout,
             dead_claim,
@@ -124,7 +126,7 @@ pub(crate) async fn start_or_resume_task_session_with_runtime(
         provision_fresh_task_checkout(ProvisionTaskCheckoutArgs {
             context,
             project: &loaded.project,
-            git_repo: &loaded.git_repo,
+            backend: &loaded.backend,
             task_record: &loaded.task,
             base_branch: request.base_branch,
             dead_claim,
@@ -178,10 +180,10 @@ async fn load_task_session_context(
             .get_explicit_project(&pid)
             .map_err(ApiError::from_store)?
             .ok_or_else(|| ApiError::not_found("project_not_found", "Project not found."))?;
-        let git_repo = git_repos::resolve_project_git_repo(&project).ok_or_else(|| {
+        let backend = git_repos::resolve_project_worktree_backend(&project).ok_or_else(|| {
             ApiError::bad_request(
                 "git_repo_required",
-                "Task checkouts require a Git-backed project.",
+                "Task checkouts require a Git-backed or .repo manifest project.",
             )
         })?;
         let board = store.load_board(&pid).map_err(ApiError::from_store)?;
@@ -213,7 +215,7 @@ async fn load_task_session_context(
             .map_err(ApiError::from_store)?;
         Ok(LoadedTaskSessionContext {
             project,
-            git_repo,
+            backend,
             task: target_task,
             subtask_ids,
             project_claims,
@@ -427,10 +429,10 @@ fn prune_task_checkout_sync(
                 "Close active terminals and stop running VMs in this checkout before pruning it.",
             ));
         }
-        if let Some(git_repo) = git_repos::resolve_project_git_repo(project) {
-            match git_repos::remove_worktree(
+        if let Some(backend) = git_repos::resolve_project_worktree_backend(project) {
+            match git_repos::remove_backend_worktree(
                 data_dir,
-                &git_repo,
+                &backend,
                 &project.id,
                 &wt.id,
                 Path::new(&wt.path),
@@ -438,7 +440,9 @@ fn prune_task_checkout_sync(
             ) {
                 Ok(()) => {}
                 Err(GitRepoError::WorktreeMissing { .. }) => {
-                    git_repos::prune_worktrees_best_effort(&git_repo);
+                    if let ProjectWorktreeBackend::SingleGit(git_repo) = &backend {
+                        git_repos::prune_worktrees_best_effort(git_repo);
+                    }
                 }
                 Err(err) => return Err(worktrees_api::map_git_repo_error(&err)),
             }
@@ -522,7 +526,7 @@ pub async fn cleanup_idle_task_checkouts_after_delete(
         let Ok(Some(project)) = store.get_project(&pid) else {
             return;
         };
-        let Some(git_repo) = git_repos::resolve_project_git_repo(&project) else {
+        let Some(backend) = git_repos::resolve_project_worktree_backend(&project) else {
             return;
         };
         for tc in checkouts {
@@ -535,9 +539,9 @@ pub async fn cleanup_idle_task_checkouts_after_delete(
             if worktree_has_active_tab_or_vm(&wt.path, &live_tabs, &store).unwrap_or(true) {
                 continue;
             }
-            let removed = match git_repos::remove_worktree(
+            let removed = match git_repos::remove_backend_worktree(
                 &data_dir,
-                &git_repo,
+                &backend,
                 &project.id,
                 &wt.id,
                 Path::new(&wt.path),
@@ -545,7 +549,9 @@ pub async fn cleanup_idle_task_checkouts_after_delete(
             ) {
                 Ok(()) => true,
                 Err(GitRepoError::WorktreeMissing { .. }) => {
-                    git_repos::prune_worktrees_best_effort(&git_repo);
+                    if let ProjectWorktreeBackend::SingleGit(git_repo) = &backend {
+                        git_repos::prune_worktrees_best_effort(git_repo);
+                    }
                     true
                 }
                 Err(_) => false,
@@ -576,21 +582,30 @@ pub async fn list_project_branches(
             .get_explicit_project(&pid)
             .map_err(ApiError::from_store)?
             .ok_or_else(|| ApiError::not_found("project_not_found", "Project not found."))?;
-        let Some(git_repo) = git_repos::resolve_project_git_repo(&project) else {
+        let Some(backend) = git_repos::resolve_project_worktree_backend(&project) else {
             return Ok(ProjectBranchesResponse {
                 git_backed: false,
                 default_branch: None,
                 branches: Vec::new(),
             });
         };
-        let branches = git_repos::list_branches(&git_repo)
-            .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
-        let default_branch = git_repos::read_default_branch(&git_repo).ok();
-        Ok(ProjectBranchesResponse {
-            git_backed: true,
-            default_branch,
-            branches,
-        })
+        match backend {
+            ProjectWorktreeBackend::SingleGit(git_repo) => {
+                let branches = git_repos::list_branches(&git_repo)
+                    .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
+                let default_branch = git_repos::read_default_branch(&git_repo).ok();
+                Ok(ProjectBranchesResponse {
+                    git_backed: true,
+                    default_branch,
+                    branches,
+                })
+            }
+            ProjectWorktreeBackend::RepoManifest(_) => Ok(ProjectBranchesResponse {
+                git_backed: true,
+                default_branch: None,
+                branches: Vec::new(),
+            }),
+        }
     })
     .await
     .map_err(|_| ApiError::internal("branch list task failed"))?
@@ -603,7 +618,7 @@ pub async fn start_branch_session(
     access_binding: Option<SessionAccessBinding>,
 ) -> Result<StartBranchSessionResponse, ApiError> {
     let lifecycle_guard = context.project_lifecycle_lock.lock().await;
-    let (project, git_repo) = load_git_backed_project(context, project_id).await?;
+    let (project, backend) = load_git_backed_project(context, project_id).await?;
     enforce_session_mutex(context, &project, SessionLaunchKind::Managed).await?;
 
     let selection = SelectionOverride {
@@ -622,7 +637,7 @@ pub async fn start_branch_session(
             &store,
             &harnesses,
             &data_dir,
-            &git_repo,
+            &backend,
             &project_for_create.id,
             requested_branch.as_deref(),
             &selection,
@@ -659,7 +674,7 @@ pub async fn start_branch_session(
 async fn load_git_backed_project(
     context: &ServerContext,
     project_id: &ProjectId,
-) -> Result<(Project, PathBuf), ApiError> {
+) -> Result<(Project, ProjectWorktreeBackend), ApiError> {
     let store = Arc::clone(&context.store);
     let pid = project_id.clone();
     task::spawn_blocking(move || -> Result<_, ApiError> {
@@ -667,13 +682,13 @@ async fn load_git_backed_project(
             .get_explicit_project(&pid)
             .map_err(ApiError::from_store)?
             .ok_or_else(|| ApiError::not_found("project_not_found", "Project not found."))?;
-        let git_repo = git_repos::resolve_project_git_repo(&project).ok_or_else(|| {
+        let backend = git_repos::resolve_project_worktree_backend(&project).ok_or_else(|| {
             ApiError::bad_request(
                 "git_repo_required",
-                "Branch checkouts require a Git-backed project.",
+                "Branch checkouts require a Git-backed or .repo manifest project.",
             )
         })?;
-        Ok((project, git_repo))
+        Ok((project, backend))
     })
     .await
     .map_err(|_| ApiError::internal("branch session lookup failed"))?
@@ -683,22 +698,48 @@ fn create_branch_session_sync(
     store: &SqliteStore,
     harnesses: &HarnessPolicy,
     data_dir: &Path,
-    git_repo: &Path,
+    backend: &ProjectWorktreeBackend,
     project_id: &ProjectId,
     requested_branch: Option<&str>,
     selection: &SelectionOverride,
 ) -> Result<BranchSessionCreated, ApiError> {
-    let (target_branch, base_branch, label_branch) =
-        resolve_branch_session_target(git_repo, requested_branch)?;
+    let (target_branch, base_branch, label_branch) = match backend {
+        ProjectWorktreeBackend::SingleGit(git_repo) => {
+            resolve_branch_session_target(git_repo, requested_branch)?
+        }
+        ProjectWorktreeBackend::RepoManifest(_) => {
+            let trimmed = requested_branch
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            let branch = match trimmed {
+                Some(raw) => git_repos::validate_branch_name(raw)
+                    .map_err(|err| worktrees_api::map_git_repo_error(&err))?,
+                None => git_repos::generate_session_branch(),
+            };
+            (branch.clone(), None, branch)
+        }
+    };
     let wt_id = WorktreeId::new(Uuid::new_v4().to_string());
-    let created_git = git_repos::create_worktree_from_base(
-        data_dir,
-        git_repo,
-        project_id,
-        &wt_id,
-        &target_branch,
-        base_branch.as_deref(),
-    )
+    let created_git = match backend {
+        ProjectWorktreeBackend::SingleGit(git_repo) => git_repos::create_worktree_from_base(
+            data_dir,
+            git_repo,
+            project_id,
+            &wt_id,
+            &target_branch,
+            base_branch.as_deref(),
+        ),
+        ProjectWorktreeBackend::RepoManifest(repo_root) => {
+            crate::workspace_vcs::repo_worktrees::create_repo_worktree(
+                data_dir,
+                repo_root,
+                project_id,
+                &wt_id,
+                &target_branch,
+                &[],
+            )
+        }
+    }
     .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
     let wt_path_str = git_repos::path_to_utf8(&created_git.path)
         .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
@@ -715,7 +756,7 @@ fn create_branch_session_sync(
         Err(err) => {
             cleanup_git_worktree_sync(
                 data_dir,
-                git_repo,
+                backend,
                 project_id,
                 &wt_id,
                 &created_git,
@@ -736,7 +777,7 @@ fn create_branch_session_sync(
         Err(err) => {
             cleanup_git_worktree_sync(
                 data_dir,
-                git_repo,
+                backend,
                 project_id,
                 &wt_record.id,
                 &created_git,
@@ -754,7 +795,7 @@ fn create_branch_session_sync(
     append_auto_title_best_effort(store, project_id, conv.id, stored_title.as_deref());
 
     let git_state =
-        git_repos::inspect_worktree(git_repo, &wt_record.id, Path::new(&wt_record.path));
+        git_repos::inspect_backend_worktree(backend, &wt_record.id, Path::new(&wt_record.path));
     Ok(BranchSessionCreated {
         conversation: conv,
         worktree: wt_record,
@@ -833,14 +874,14 @@ pub fn build_project_task_checkout_dtos(
         .into_iter()
         .map(|wt| (wt.id.clone(), wt))
         .collect();
-    let git_repo = git_repos::resolve_project_git_repo(project);
+    let backend = git_repos::resolve_project_worktree_backend(project);
     let mut out = HashMap::with_capacity(checkouts.len());
     for tc in checkouts {
         let Some(wt) = worktrees.get(&tc.worktree_id) else {
             continue;
         };
-        let state = match git_repo.as_deref() {
-            Some(repo) => git_repos::inspect_worktree(repo, &wt.id, Path::new(&wt.path)),
+        let state = match backend.as_ref() {
+            Some(found) => git_repos::inspect_backend_worktree(found, &wt.id, Path::new(&wt.path)),
             None => WorktreeGitState {
                 current_branch: Some(tc.branch.clone()),
                 dirty: false,
@@ -912,7 +953,7 @@ pub fn resolve_project_conversation_task_links(
 
 struct LoadedTaskSessionContext {
     project: Project,
-    git_repo: PathBuf,
+    backend: ProjectWorktreeBackend,
     task: Task,
     subtask_ids: Vec<TaskId>,
     project_claims: Vec<TaskClaim>,
@@ -1043,7 +1084,7 @@ fn append_task_prompt_block(
 struct ProvisionTaskCheckoutArgs<'a> {
     context: &'a ServerContext,
     project: &'a Project,
-    git_repo: &'a Path,
+    backend: &'a ProjectWorktreeBackend,
     task_record: &'a Task,
     base_branch: Option<String>,
     dead_claim: Option<TaskClaim>,
@@ -1057,7 +1098,7 @@ async fn provision_fresh_task_checkout(
     let ProvisionTaskCheckoutArgs {
         context,
         project,
-        git_repo,
+        backend,
         task_record,
         base_branch,
         dead_claim,
@@ -1068,7 +1109,7 @@ async fn provision_fresh_task_checkout(
     let harnesses = Arc::clone(&context.harnesses);
     let data_dir = context.data_dir.clone();
     let project_id = project.id.clone();
-    let git_repo_owned = git_repo.to_path_buf();
+    let backend_owned = backend.clone();
     let task_owned = task_record.clone();
 
     task::spawn_blocking(move || {
@@ -1076,7 +1117,7 @@ async fn provision_fresh_task_checkout(
             store: &store,
             harnesses: &harnesses,
             data_dir: &data_dir,
-            git_repo: &git_repo_owned,
+            backend: &backend_owned,
             project_id: &project_id,
             task: &task_owned,
             base_branch: base_branch.as_deref(),
@@ -1093,7 +1134,7 @@ struct ProvisionFreshSyncArgs<'a> {
     store: &'a SqliteStore,
     harnesses: &'a HarnessPolicy,
     data_dir: &'a Path,
-    git_repo: &'a Path,
+    backend: &'a ProjectWorktreeBackend,
     project_id: &'a ProjectId,
     task: &'a Task,
     base_branch: Option<&'a str>,
@@ -1112,7 +1153,7 @@ fn rollback_fresh_step(
     rollback_fresh_task_worktree(&RollbackTaskWorktreeArgs {
         store: args.store,
         data_dir: args.data_dir,
-        git_repo: args.git_repo,
+        backend: args.backend,
         project_id: args.project_id,
         worktree_id,
         created,
@@ -1186,7 +1227,7 @@ fn provision_fresh_task_checkout_sync(
     };
 
     let checkout_dto =
-        inspect_task_checkout_dto(args.git_repo, args.task.id, wt_record, branch, conv.id);
+        inspect_task_checkout_dto(args.backend, args.task.id, wt_record, branch, conv.id);
     Ok(TaskSessionProvisionOutcome {
         conversation: conv,
         checkout: checkout_dto,
@@ -1199,21 +1240,37 @@ fn provision_fresh_task_checkout_sync(
 fn create_fresh_task_worktree(
     args: &ProvisionFreshSyncArgs<'_>,
 ) -> Result<(String, CreatedWorktree, ProjectWorktree), ApiError> {
-    let branch = resolve_task_branch_name(
-        args.git_repo,
-        args.task.id,
-        &args.task.title,
-        args.base_branch,
-    )?;
+    let branch = match args.backend {
+        ProjectWorktreeBackend::SingleGit(git_repo) => {
+            resolve_task_branch_name(git_repo, args.task.id, &args.task.title, args.base_branch)?
+        }
+        ProjectWorktreeBackend::RepoManifest(_) => {
+            let candidate = build_task_branch_name(args.task.id, &args.task.title);
+            git_repos::validate_branch_name(&candidate)
+                .map_err(|err| worktrees_api::map_git_repo_error(&err))?
+        }
+    };
     let wt_id = WorktreeId::new(Uuid::new_v4().to_string());
-    let created_git = git_repos::create_worktree_from_base(
-        args.data_dir,
-        args.git_repo,
-        args.project_id,
-        &wt_id,
-        &branch,
-        args.base_branch,
-    )
+    let created_git = match args.backend {
+        ProjectWorktreeBackend::SingleGit(git_repo) => git_repos::create_worktree_from_base(
+            args.data_dir,
+            git_repo,
+            args.project_id,
+            &wt_id,
+            &branch,
+            args.base_branch,
+        ),
+        ProjectWorktreeBackend::RepoManifest(repo_root) => {
+            crate::workspace_vcs::repo_worktrees::create_repo_worktree(
+                args.data_dir,
+                repo_root,
+                args.project_id,
+                &wt_id,
+                &branch,
+                &[],
+            )
+        }
+    }
     .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
     let wt_path_str = git_repos::path_to_utf8(&created_git.path)
         .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
@@ -1230,7 +1287,7 @@ fn create_fresh_task_worktree(
         Err(err) => {
             cleanup_git_worktree_sync(
                 args.data_dir,
-                args.git_repo,
+                args.backend,
                 args.project_id,
                 &wt_id,
                 &created_git,
@@ -1301,14 +1358,14 @@ fn acquire_worktree_task_claim(
 }
 
 fn inspect_task_checkout_dto(
-    git_repo: &Path,
+    backend: &ProjectWorktreeBackend,
     task_id: TaskId,
     wt_record: ProjectWorktree,
     fallback_branch: String,
     conv_id: ConversationId,
 ) -> TaskCheckoutDto {
     let git_state =
-        git_repos::inspect_worktree(git_repo, &wt_record.id, Path::new(&wt_record.path));
+        git_repos::inspect_backend_worktree(backend, &wt_record.id, Path::new(&wt_record.path));
     TaskCheckoutDto {
         task_id: task_id.as_i64(),
         worktree_id: wt_record.id.into_inner(),
@@ -1323,7 +1380,7 @@ fn inspect_task_checkout_dto(
 struct ResumeTaskCheckoutArgs<'a> {
     context: &'a ServerContext,
     project: &'a Project,
-    git_repo: &'a Path,
+    backend: &'a ProjectWorktreeBackend,
     task_record: &'a Task,
     existing_checkout: TaskCheckout,
     dead_claim: Option<TaskClaim>,
@@ -1337,7 +1394,7 @@ async fn resume_existing_task_checkout(
     let ResumeTaskCheckoutArgs {
         context,
         project,
-        git_repo,
+        backend,
         task_record,
         existing_checkout,
         dead_claim,
@@ -1348,7 +1405,7 @@ async fn resume_existing_task_checkout(
     let harnesses = Arc::clone(&context.harnesses);
     let data_dir = context.data_dir.clone();
     let project_id = project.id.clone();
-    let git_repo_owned = git_repo.to_path_buf();
+    let backend_owned = backend.clone();
     let task_owned = task_record.clone();
 
     task::spawn_blocking(move || {
@@ -1356,7 +1413,7 @@ async fn resume_existing_task_checkout(
             store: &store,
             harnesses: &harnesses,
             data_dir: &data_dir,
-            git_repo: &git_repo_owned,
+            backend: &backend_owned,
             project_id: &project_id,
             task: &task_owned,
             existing_checkout: &existing_checkout,
@@ -1373,7 +1430,7 @@ struct ResumeExistingSyncArgs<'a> {
     store: &'a SqliteStore,
     harnesses: &'a HarnessPolicy,
     data_dir: &'a Path,
-    git_repo: &'a Path,
+    backend: &'a ProjectWorktreeBackend,
     project_id: &'a ProjectId,
     task: &'a Task,
     existing_checkout: &'a TaskCheckout,
@@ -1446,14 +1503,26 @@ fn resume_existing_task_checkout_sync(
         })?;
 
     if !Path::new(&wt_record.path).is_dir() {
-        let recreated = git_repos::recreate_worktree(
-            args.data_dir,
-            args.git_repo,
-            args.project_id,
-            &wt_record.id,
-            Path::new(&wt_record.path),
-            &args.existing_checkout.branch,
-        )
+        let recreated = match args.backend {
+            ProjectWorktreeBackend::SingleGit(git_repo) => git_repos::recreate_worktree(
+                args.data_dir,
+                git_repo,
+                args.project_id,
+                &wt_record.id,
+                Path::new(&wt_record.path),
+                &args.existing_checkout.branch,
+            ),
+            ProjectWorktreeBackend::RepoManifest(repo_root) => {
+                crate::workspace_vcs::repo_worktrees::recreate_repo_worktree(
+                    args.data_dir,
+                    repo_root,
+                    args.project_id,
+                    &wt_record.id,
+                    Path::new(&wt_record.path),
+                    &args.existing_checkout.branch,
+                )
+            }
+        }
         .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
         drop(recreated);
     }
@@ -1511,7 +1580,7 @@ fn resume_existing_task_checkout_sync(
     }
 
     let checkout_dto = inspect_task_checkout_dto(
-        args.git_repo,
+        args.backend,
         args.task.id,
         wt_record,
         args.existing_checkout.branch.clone(),
@@ -1759,15 +1828,15 @@ fn build_task_conversation_dto(
 
 fn cleanup_git_worktree_sync(
     data_dir: &Path,
-    git_repo: &Path,
+    backend: &ProjectWorktreeBackend,
     project_id: &ProjectId,
     worktree_id: &WorktreeId,
     created: &CreatedWorktree,
     branch: &str,
 ) {
-    if let Err(err) = git_repos::remove_worktree(
+    if let Err(err) = git_repos::remove_backend_worktree(
         data_dir,
-        git_repo,
+        backend,
         project_id,
         worktree_id,
         &created.path,
@@ -1780,7 +1849,8 @@ fn cleanup_git_worktree_sync(
             "failed to remove git worktree during rollback"
         );
     }
-    if created.branch_created
+    if let ProjectWorktreeBackend::SingleGit(git_repo) = backend
+        && created.branch_created
         && let Err(err) = git_repos::delete_branch(git_repo, branch)
     {
         warn!(branch, %err, "failed to delete auto-created git branch during rollback");
@@ -1790,7 +1860,7 @@ fn cleanup_git_worktree_sync(
 struct RollbackTaskWorktreeArgs<'a> {
     store: &'a SqliteStore,
     data_dir: &'a Path,
-    git_repo: &'a Path,
+    backend: &'a ProjectWorktreeBackend,
     project_id: &'a ProjectId,
     worktree_id: &'a WorktreeId,
     created: &'a CreatedWorktree,
@@ -1802,7 +1872,7 @@ fn rollback_fresh_task_worktree(args: &RollbackTaskWorktreeArgs<'_>) {
     let RollbackTaskWorktreeArgs {
         store,
         data_dir,
-        git_repo,
+        backend,
         project_id,
         worktree_id,
         created,
@@ -1819,7 +1889,7 @@ fn rollback_fresh_task_worktree(args: &RollbackTaskWorktreeArgs<'_>) {
             "failed to delete conversation during task checkout rollback"
         );
     }
-    cleanup_git_worktree_sync(data_dir, git_repo, project_id, worktree_id, created, branch);
+    cleanup_git_worktree_sync(data_dir, backend, project_id, worktree_id, created, branch);
     if let Err(err) = store.delete_worktree(worktree_id) {
         warn!(
             worktree_id = %worktree_id,

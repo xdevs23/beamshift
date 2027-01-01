@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use beamshift_confined_fs::{ConfinedDir, ConfinedPathError};
@@ -10,6 +12,8 @@ use beamshift_confined_fs::{ConfinedDir, ConfinedPathError};
 use super::diff::DiffInspectError;
 
 const MAX_GIT_CONFIG_BYTES: usize = 512 * 1024;
+const MAX_GIT_DIR_WALK_DEPTH: usize = 32;
+const MAX_GIT_DIR_WALK_ENTRIES: usize = 4_096;
 const GIT_CRITICAL_FILES: &[&str] = &[
     "HEAD",
     "index",
@@ -21,12 +25,60 @@ const GIT_CRITICAL_FILES: &[&str] = &[
 const GIT_CRITICAL_DIRS: &[&str] = &["objects", "refs", "logs", "info"];
 const GIT_FORBIDDEN_ALTERNATES: &[&str] = &["alternates", "http-alternates"];
 
+struct DirWalkState {
+    visited_dirs: HashSet<(u64, u64)>,
+    visited_entries: usize,
+}
+
+impl DirWalkState {
+    fn new(root_path: &Path) -> Result<Self, DiffInspectError> {
+        let mut visited_dirs = HashSet::new();
+        let meta =
+            fs::symlink_metadata(root_path).map_err(|_| DiffInspectError::UnsafeGitConfig {
+                path: root_path.to_path_buf(),
+            })?;
+        visited_dirs.extend([(meta.dev(), meta.ino())]);
+        Ok(Self {
+            visited_dirs,
+            visited_entries: 0,
+        })
+    }
+
+    fn enter_dir(&mut self, path: &Path, depth: usize) -> Result<(), DiffInspectError> {
+        if depth > MAX_GIT_DIR_WALK_DEPTH {
+            return Err(DiffInspectError::UnsafeGitConfig {
+                path: path.to_path_buf(),
+            });
+        }
+        let meta = fs::symlink_metadata(path).map_err(|_| DiffInspectError::UnsafeGitConfig {
+            path: path.to_path_buf(),
+        })?;
+        if !self.visited_dirs.insert((meta.dev(), meta.ino())) {
+            return Err(DiffInspectError::UnsafeGitConfig {
+                path: path.to_path_buf(),
+            });
+        }
+        Ok(())
+    }
+
+    fn record_entry(&mut self, path: &Path) -> Result<(), DiffInspectError> {
+        self.visited_entries = self.visited_entries.saturating_add(1);
+        if self.visited_entries > MAX_GIT_DIR_WALK_ENTRIES {
+            return Err(DiffInspectError::UnsafeGitConfig {
+                path: path.to_path_buf(),
+            });
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn verify_git_dir_internals(
     git_dir: &ConfinedDir,
     expected_worktree: Option<&Path>,
     confinement_root: &Path,
     allowed_repo_symlink_root: Option<&Path>,
 ) -> Result<(), DiffInspectError> {
+    let mut walk_state = DirWalkState::new(git_dir.as_path())?;
     for &name in GIT_CRITICAL_FILES {
         let entry_path = git_dir.as_path().join(name);
         match git_dir.verify_regular_file_nofollow(OsStr::new(name)) {
@@ -48,7 +100,12 @@ pub(super) fn verify_git_dir_internals(
                 if name == "objects" {
                     verify_git_objects_alternates(&subdir)?;
                 }
-                verify_dir_tree_no_symlinks(&subdir, allowed_repo_symlink_root)?;
+                verify_dir_tree_no_symlinks(
+                    &subdir,
+                    allowed_repo_symlink_root,
+                    1,
+                    &mut walk_state,
+                )?;
             }
             Err(ConfinedPathError::NotFound) => {}
             Err(ConfinedPathError::Symlink) => {
@@ -60,7 +117,12 @@ pub(super) fn verify_git_dir_internals(
                 if name == "objects" {
                     verify_git_objects_alternates(&subdir)?;
                 }
-                verify_dir_tree_no_symlinks(&subdir, allowed_repo_symlink_root)?;
+                verify_dir_tree_no_symlinks(
+                    &subdir,
+                    allowed_repo_symlink_root,
+                    1,
+                    &mut walk_state,
+                )?;
             }
             Err(_) => {
                 return Err(DiffInspectError::UnsafeGitConfig { path: entry_path });
@@ -109,31 +171,43 @@ fn verify_git_objects_alternates(objects_dir: &ConfinedDir) -> Result<(), DiffIn
 fn verify_dir_tree_no_symlinks(
     dir: &ConfinedDir,
     allowed_repo_symlink_root: Option<&Path>,
+    depth: usize,
+    walk_state: &mut DirWalkState,
 ) -> Result<(), DiffInspectError> {
+    walk_state.enter_dir(dir.as_path(), depth)?;
     let names = dir
         .list_entry_names()
         .map_err(|_| DiffInspectError::UnsafeGitConfig {
             path: dir.as_path().to_path_buf(),
         })?;
     for name in names {
+        let entry_path = dir.as_path().join(&name);
+        walk_state.record_entry(&entry_path)?;
         match dir.open_subdir_nofollow(&name) {
-            Ok(child_dir) => verify_dir_tree_no_symlinks(&child_dir, allowed_repo_symlink_root)?,
+            Ok(child_dir) => verify_dir_tree_no_symlinks(
+                &child_dir,
+                allowed_repo_symlink_root,
+                depth + 1,
+                walk_state,
+            )?,
             Err(ConfinedPathError::NotDirectory(_)) => {
                 match dir.verify_regular_file_nofollow(&name) {
                     Ok(()) | Err(ConfinedPathError::NotFound) => {}
                     Err(_) => {
-                        return Err(DiffInspectError::UnsafeGitConfig {
-                            path: dir.as_path().join(&name),
-                        });
+                        return Err(DiffInspectError::UnsafeGitConfig { path: entry_path });
                     }
                 }
             }
             Err(ConfinedPathError::Symlink) => {
-                let entry_path = dir.as_path().join(&name);
                 if let Some(child_dir) =
                     open_confined_repo_symlink_dir(&entry_path, allowed_repo_symlink_root)
                 {
-                    verify_dir_tree_no_symlinks(&child_dir, allowed_repo_symlink_root)?;
+                    verify_dir_tree_no_symlinks(
+                        &child_dir,
+                        allowed_repo_symlink_root,
+                        depth + 1,
+                        walk_state,
+                    )?;
                 } else if !is_confined_repo_symlink_regular_file(
                     &entry_path,
                     allowed_repo_symlink_root,
@@ -143,9 +217,7 @@ fn verify_dir_tree_no_symlinks(
             }
             Err(ConfinedPathError::NotFound) => {}
             Err(_) => {
-                return Err(DiffInspectError::UnsafeGitConfig {
-                    path: dir.as_path().join(&name),
-                });
+                return Err(DiffInspectError::UnsafeGitConfig { path: entry_path });
             }
         }
     }

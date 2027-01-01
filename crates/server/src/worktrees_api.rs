@@ -947,12 +947,7 @@ fn inspect_backend_worktree(
     worktree_id: &WorktreeId,
     wt_path: &Path,
 ) -> WorktreeGitState {
-    match backend {
-        ProjectWorktreeBackend::SingleGit(git_repo) => {
-            git_repos::inspect_worktree(git_repo, worktree_id, wt_path)
-        }
-        ProjectWorktreeBackend::RepoManifest(_) => repo_worktrees::inspect_repo_worktree(wt_path),
-    }
+    git_repos::inspect_backend_worktree(backend, worktree_id, wt_path)
 }
 
 fn remove_backend_worktree(
@@ -963,19 +958,7 @@ fn remove_backend_worktree(
     wt_path: &Path,
     force: bool,
 ) -> Result<(), GitRepoError> {
-    match backend {
-        ProjectWorktreeBackend::SingleGit(git_repo) => {
-            git_repos::remove_worktree(data_dir, git_repo, project_id, worktree_id, wt_path, force)
-        }
-        ProjectWorktreeBackend::RepoManifest(repo_root) => repo_worktrees::remove_repo_worktree(
-            data_dir,
-            repo_root,
-            project_id,
-            worktree_id,
-            wt_path,
-            force,
-        ),
-    }
+    git_repos::remove_backend_worktree(data_dir, backend, project_id, worktree_id, wt_path, force)
 }
 
 #[derive(Clone, Copy)]

@@ -1244,3 +1244,50 @@ async fn claim_task_defaults_to_in_tree_on_non_git_local_project() -> Result<(),
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn claim_task_defaults_to_in_tree_from_repo_manifest_primary_without_path()
+-> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new("beamshift-claim-default-repo")?;
+    let store = Arc::new(SqliteStore::open(&dir.path)?);
+    let repo_ws = dir.path.join("repo-primary");
+    fs::create_dir_all(repo_ws.join(".repo/manifests"))?;
+    fs::write(
+        repo_ws.join(".repo/manifests/default.xml"),
+        r#"<manifest><project name="p/one" path="apps/one" /></manifest>"#,
+    )?;
+    std::os::unix::fs::symlink("manifests/default.xml", repo_ws.join(".repo/manifest.xml"))?;
+    init_clean_repo(&repo_ws.join("apps/one"))?;
+
+    let pid = ProjectId::new(Uuid::new_v4().to_string());
+    drop(store.create_project(&NewProject {
+        id: pid.clone(),
+        name: String::from("Repo Project"),
+        root_path: repo_ws.to_string_lossy().into_owned(),
+        source_kind: ProjectSourceKind::Local,
+        remote_url: None,
+    })?);
+    let task = create_ready_task(&store, &pid, None, "Repo primary task")?;
+    let session = manual_principal(&pid, 101);
+    let claimed = invoke_with_liveness(
+        &store,
+        &dir.path,
+        &session,
+        BoardTool::ClaimTask,
+        json!({ "task_id": task.id.as_i64() }),
+        SubjectLiveness::Alive,
+    )
+    .await?;
+    assert!(
+        claimed.is_error.is_none(),
+        "expected default claim on .repo primary checkout to succeed, got: {}",
+        extract_text(&claimed)?
+    );
+    let claimed_json: Value = serde_json::from_str(extract_text(&claimed)?)?;
+    assert_eq!(claimed_json["claim"]["isolation_mode"], "in_tree");
+    assert_eq!(
+        claimed_json["claim"]["canonical_path"],
+        fs::canonicalize(&repo_ws)?.to_string_lossy().as_ref()
+    );
+    Ok(())
+}

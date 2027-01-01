@@ -572,7 +572,7 @@ fn resolve_project_scan_paths(
             "Project not found.",
         ));
     };
-    let git_backed = crate::git_repos::resolve_project_git_repo(&project).is_some();
+    let git_backed = crate::git_repos::resolve_project_worktree_backend(&project).is_some();
     if !git_backed {
         if requested_worktree_id.is_some() {
             return Err(ApiError::bad_request(
@@ -619,7 +619,7 @@ fn resolve_import_worktree_id(
     requested_worktree_id: Option<&str>,
     session_cwd: Option<&str>,
 ) -> Result<Option<WorktreeId>, ApiError> {
-    let git_backed = crate::git_repos::resolve_project_git_repo(project).is_some();
+    let git_backed = crate::git_repos::resolve_project_worktree_backend(project).is_some();
     if !git_backed {
         return Ok(None);
     }

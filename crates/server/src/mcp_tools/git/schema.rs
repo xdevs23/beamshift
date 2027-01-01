@@ -79,6 +79,10 @@ pub(super) struct GitStatusOutput {
     pub(super) scanned_repos: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) scan_capped: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) manifest_error: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) failed_repos: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) sample_repos: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -108,6 +112,10 @@ pub(super) struct GitDiffOutput {
     pub(super) scanned_repos: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) scan_capped: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) omitted_repos: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) manifest_error: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) sample_repos: Vec<String>,
 }

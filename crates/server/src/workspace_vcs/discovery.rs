@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use beamshift_confined_fs::{ConfinedDir, ConfinedEntryKind, ConfinedListStop};
 
-use super::WorkspaceRepoEntry;
+use super::{WorkspaceRepoEntry, open_confined_repo_dir};
 
 pub(crate) const MAX_DISCOVERY_DEPTH: usize = 4;
 pub(crate) const MAX_VISITED_DIRS: usize = 2_500;
@@ -68,7 +68,7 @@ pub(crate) fn discover_multi_git_with_limits(
     let mut repos = Vec::new();
     let mut truncated = false;
     let mut visited_dirs = 0_usize;
-    let mut queue: VecDeque<(String, ConfinedDir, usize)> = VecDeque::new();
+    let mut queue: VecDeque<(String, usize)> = VecDeque::new();
 
     enqueue_child_dirs(
         root_dir,
@@ -80,7 +80,7 @@ pub(crate) fn discover_multi_git_with_limits(
         &mut truncated,
     );
 
-    while let Some((rel_path, dir, depth)) = queue.pop_front() {
+    while let Some((rel_path, depth)) = queue.pop_front() {
         if Instant::now() >= deadline
             || visited_dirs >= limits.max_visited_dirs
             || repos.len() >= limits.max_repos
@@ -89,6 +89,10 @@ pub(crate) fn discover_multi_git_with_limits(
             break;
         }
         visited_dirs = visited_dirs.saturating_add(1);
+
+        let Some(dir) = open_confined_repo_dir(root_dir.as_path(), &rel_path) else {
+            continue;
+        };
 
         if is_git_repo_dir(&dir) {
             repos.push(WorkspaceRepoEntry {
@@ -130,7 +134,7 @@ fn enqueue_child_dirs(
     parent_depth: usize,
     max_depth: usize,
     deadline: Instant,
-    queue: &mut VecDeque<(String, ConfinedDir, usize)>,
+    queue: &mut VecDeque<(String, usize)>,
     truncated: &mut bool,
 ) {
     if parent_depth >= max_depth {
@@ -156,15 +160,12 @@ fn enqueue_child_dirs(
             *truncated = true;
             break;
         }
-        let Ok(child_dir) = parent.open_subdir_nofollow(OsStr::new(&name)) else {
-            continue;
-        };
         let child_rel = if parent_rel.is_empty() {
             name
         } else {
             format!("{parent_rel}/{name}")
         };
-        queue.push_back((child_rel, child_dir, parent_depth + 1));
+        queue.push_back((child_rel, parent_depth + 1));
     }
 }
 

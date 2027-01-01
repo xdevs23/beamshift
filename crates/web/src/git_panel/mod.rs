@@ -52,6 +52,7 @@ pub struct GitPanelActions {
     pub refresh: Callback<()>,
     pub sync: Callback<GitSyncAction>,
     pub select_repo: Callback<Option<String>>,
+    pub reset_repo_selection: Callback<()>,
     pub select_file: Callback<Option<GitFileKey>>,
     pub retry_diff: Callback<()>,
     pub dismiss_banner: Callback<()>,
@@ -65,6 +66,7 @@ pub struct GitPanelCtx {
     pub status: RwSignal<Option<GitStatusResponse>>,
     pub status_loading: RwSignal<bool>,
     pub status_error: RwSignal<Option<String>>,
+    pub status_error_is_invalid_repo: RwSignal<bool>,
     pub sync_in_flight: RwSignal<Option<GitSyncAction>>,
     pub last_sync: RwSignal<Option<(GitSyncAction, i64)>>,
     pub banner: RwSignal<Option<GitBanner>>,
@@ -102,6 +104,7 @@ struct PanelSignals {
     status: RwSignal<Option<GitStatusResponse>>,
     status_loading: RwSignal<bool>,
     status_error: RwSignal<Option<String>>,
+    status_error_is_invalid_repo: RwSignal<bool>,
     sync_in_flight: RwSignal<Option<GitSyncAction>>,
     last_sync: RwSignal<Option<(GitSyncAction, i64)>>,
     banner: RwSignal<Option<GitBanner>>,
@@ -138,6 +141,7 @@ impl PanelSignals {
             status: RwSignal::new(None),
             status_loading: RwSignal::new(false),
             status_error: RwSignal::new(None),
+            status_error_is_invalid_repo: RwSignal::new(false),
             sync_in_flight: RwSignal::new(None),
             last_sync: RwSignal::new(None),
             banner: RwSignal::new(None),
@@ -166,6 +170,8 @@ impl PanelSignals {
         self.suppress_next_worktrees_rev.set_value(false);
         self.status_error
             .maybe_update(|cur| model::replace_if_changed(cur, None));
+        self.status_error_is_invalid_repo
+            .maybe_update(|cur| model::replace_if_changed(cur, false));
         self.status_loading
             .maybe_update(|cur| model::replace_if_changed(cur, false));
         self.sync_in_flight
@@ -278,6 +284,7 @@ pub fn setup_git_panel(deps: GitPanelDeps) -> GitPanelCtx {
         status: signals.status,
         status_loading: signals.status_loading,
         status_error: signals.status_error,
+        status_error_is_invalid_repo: signals.status_error_is_invalid_repo,
         sync_in_flight: signals.sync_in_flight,
         last_sync: signals.last_sync,
         banner: signals.banner,
@@ -292,6 +299,52 @@ pub fn setup_git_panel(deps: GitPanelDeps) -> GitPanelCtx {
         chat_turn_running: signals.chat_turn_running,
         actions,
     }
+}
+
+fn apply_repo_switch_reset(signals: &PanelSignals) {
+    signals
+        .diff_req_seq
+        .set_value(signals.diff_req_seq.get_value().wrapping_add(1));
+    signals
+        .sync_req_seq
+        .set_value(signals.sync_req_seq.get_value().wrapping_add(1));
+    signals.status_is_stale_target.set_value(true);
+    signals
+        .status
+        .maybe_update(|cur| model::replace_if_changed(cur, None));
+    signals
+        .status_error
+        .maybe_update(|cur| model::replace_if_changed(cur, None));
+    signals
+        .status_error_is_invalid_repo
+        .maybe_update(|cur| model::replace_if_changed(cur, false));
+    signals
+        .sync_in_flight
+        .maybe_update(|cur| model::replace_if_changed(cur, None));
+    signals
+        .last_sync
+        .maybe_update(|cur| model::replace_if_changed(cur, None));
+    signals
+        .selected_file
+        .maybe_update(|cur| model::replace_if_changed(cur, None));
+    signals
+        .mobile_showing_diff
+        .maybe_update(|cur| model::replace_if_changed(cur, false));
+    signals
+        .diff
+        .maybe_update(|cur| model::replace_if_changed(cur, None));
+    signals
+        .diff_error
+        .maybe_update(|cur| model::replace_if_changed(cur, None));
+    signals
+        .diff_loading
+        .maybe_update(|cur| model::replace_if_changed(cur, false));
+    signals
+        .search_query
+        .maybe_update(|cur| model::replace_if_changed(cur, String::new()));
+    signals
+        .banner
+        .maybe_update(|cur| model::replace_if_changed(cur, None));
 }
 
 fn build_select_repo_callback(
@@ -310,27 +363,7 @@ fn build_select_repo_callback(
             return;
         }
         signals.selected_repo.set(normalized);
-        signals
-            .selected_file
-            .maybe_update(|cur| model::replace_if_changed(cur, None));
-        signals
-            .mobile_showing_diff
-            .maybe_update(|cur| model::replace_if_changed(cur, false));
-        signals
-            .diff
-            .maybe_update(|cur| model::replace_if_changed(cur, None));
-        signals
-            .diff_error
-            .maybe_update(|cur| model::replace_if_changed(cur, None));
-        signals
-            .diff_loading
-            .maybe_update(|cur| model::replace_if_changed(cur, false));
-        signals
-            .search_query
-            .maybe_update(|cur| model::replace_if_changed(cur, String::new()));
-        signals
-            .banner
-            .maybe_update(|cur| model::replace_if_changed(cur, None));
+        apply_repo_switch_reset(&signals);
         load_status.run(false);
     })
 }
@@ -361,6 +394,13 @@ fn build_panel_actions(
     });
 
     let on_select_repo = build_select_repo_callback(&signals, load_status);
+    let on_reset_repo_selection = Callback::new(move |()| {
+        signals
+            .selected_repo
+            .maybe_update(|cur| model::replace_if_changed(cur, None));
+        apply_repo_switch_reset(&signals);
+        load_status.run(false);
+    });
 
     StoredValue::new(GitPanelActions {
         toggle_drawer: Callback::new(move |()| {
@@ -400,6 +440,7 @@ fn build_panel_actions(
         refresh: Callback::new(move |()| load_status.run(true)),
         sync: on_sync,
         select_repo: on_select_repo,
+        reset_repo_selection: on_reset_repo_selection,
         select_file: on_select_file,
         retry_diff: Callback::new(move |()| {
             let key = signals.selected_file.get_untracked();
@@ -414,6 +455,9 @@ fn build_panel_actions(
             signals
                 .status_error
                 .maybe_update(|cur| model::replace_if_changed(cur, None));
+            signals
+                .status_error_is_invalid_repo
+                .maybe_update(|cur| model::replace_if_changed(cur, false));
         }),
     })
 }
@@ -614,14 +658,22 @@ fn build_load_status_callback(
                     signals
                         .status_error
                         .maybe_update(|cur| model::replace_if_changed(cur, None));
+                    signals
+                        .status_error_is_invalid_repo
+                        .maybe_update(|cur| model::replace_if_changed(cur, false));
                 }
                 Err(err) => {
+                    let invalid_repo =
+                        model::is_invalid_git_repo_error(&err, selected_repo.is_some());
                     if signals.status_is_stale_target.get_value() {
                         signals.status_is_stale_target.set_value(false);
                         signals
                             .status
                             .maybe_update(|cur| model::replace_if_changed(cur, None));
                     }
+                    signals
+                        .status_error_is_invalid_repo
+                        .maybe_update(|cur| model::replace_if_changed(cur, invalid_repo));
                     signals
                         .status_error
                         .maybe_update(|cur| model::replace_if_changed(cur, Some(err.to_string())));
@@ -735,6 +787,9 @@ fn build_sync_callback(
                     signals
                         .status_error
                         .maybe_update(|cur| model::replace_if_changed(cur, None));
+                    signals
+                        .status_error_is_invalid_repo
+                        .maybe_update(|cur| model::replace_if_changed(cur, false));
                     signals.banner.set(Some(GitBanner {
                         tone: GitBannerTone::Done,
                         title: response.message,
@@ -918,6 +973,7 @@ fn wire_git_url_sync(
                     .with_untracked(|cur| *cur != overlay.selected_repo);
                 if repo_changed {
                     signals.selected_repo.set(overlay.selected_repo.clone());
+                    apply_repo_switch_reset(&signals);
                     load_status.run(false);
                 }
                 signals.search_query.maybe_update(|cur| {

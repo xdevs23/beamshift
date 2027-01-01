@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,6 +14,7 @@ use super::repo_manifest_fs::{
     FileStatStamp, is_xml_filename, normalize_repo_rel_path, read_bounded_regular_file,
     resolve_confined_manifest_file, resolve_include_target, stat_stamp_nofollow,
 };
+use super::repo_worktrees::{read_repo_worktree_metadata, resolve_local_repo_manifest_root};
 
 pub(crate) use super::repo_manifest_fs::RepoManifestError;
 
@@ -27,7 +28,19 @@ pub(crate) struct RepoManifestFingerprint {
     manifest_target_stamp: Option<FileStatStamp>,
     manifests_dir_mtime: Option<SystemTime>,
     local_manifests_dir_mtime: Option<SystemTime>,
+    worktree_meta_stamp: Option<FileStatStamp>,
     local_manifest_entries: Vec<(String, FileStatStamp)>,
+    tracked_files: Vec<(PathBuf, Option<FileStatStamp>)>,
+}
+
+impl RepoManifestFingerprint {
+    #[must_use]
+    pub(crate) fn tracked_paths(&self) -> Vec<PathBuf> {
+        self.tracked_files
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +50,7 @@ pub(crate) struct ParsedRepoManifest {
     pub(crate) default_remote: Option<String>,
     pub(crate) default_revision: Option<String>,
     pub(crate) repos: Vec<WorkspaceRepoEntry>,
+    pub(crate) parsed_files: Vec<PathBuf>,
 }
 
 #[derive(Default)]
@@ -46,13 +60,18 @@ struct ManifestAccumulator {
     remotes: HashSet<String>,
     projects_by_path: BTreeMap<String, WorkspaceRepoEntry>,
     parsed_files: usize,
+    tracked_files: BTreeSet<PathBuf>,
 }
 
-pub(crate) fn compute_repo_manifest_fingerprint(repo_dir: &ConfinedDir) -> RepoManifestFingerprint {
+pub(crate) fn compute_repo_manifest_fingerprint(
+    repo_dir: &ConfinedDir,
+    extra_files: &[PathBuf],
+) -> RepoManifestFingerprint {
     let repo_root = repo_dir.as_path();
+    let allowed_roots = resolve_allowed_manifest_roots(repo_dir);
     let manifest_xml = repo_root.join("manifest.xml");
     let manifest_link_stamp = stat_stamp_nofollow(&manifest_xml);
-    let manifest_target_path = resolve_confined_manifest_file(repo_root, &manifest_xml).ok();
+    let manifest_target_path = resolve_confined_manifest_file(&allowed_roots, &manifest_xml).ok();
     let manifest_target_stamp = manifest_target_path
         .as_deref()
         .and_then(stat_stamp_nofollow);
@@ -63,6 +82,7 @@ pub(crate) fn compute_repo_manifest_fingerprint(repo_dir: &ConfinedDir) -> RepoM
     let local_manifests_dir_mtime = fs::symlink_metadata(&local_dir)
         .ok()
         .and_then(|meta| meta.modified().ok());
+    let worktree_meta_stamp = stat_stamp_nofollow(&repo_root.join("beamshift-worktree.json"));
 
     let mut local_manifest_entries = Vec::new();
     if let Ok(local_confined) = repo_dir.open_subdir_nofollow(OsStr::new("local_manifests"))
@@ -82,38 +102,69 @@ pub(crate) fn compute_repo_manifest_fingerprint(repo_dir: &ConfinedDir) -> RepoM
         }
     }
 
+    let unique_files: BTreeSet<&PathBuf> = extra_files.iter().collect();
+    let tracked_files: Vec<(PathBuf, Option<FileStatStamp>)> = unique_files
+        .into_iter()
+        .map(|path| (path.clone(), stat_stamp_nofollow(path)))
+        .collect();
+
     RepoManifestFingerprint {
         manifest_link_stamp,
         manifest_target_path,
         manifest_target_stamp,
         manifests_dir_mtime,
         local_manifests_dir_mtime,
+        worktree_meta_stamp,
         local_manifest_entries,
+        tracked_files,
     }
 }
 
+#[cfg(test)]
 pub(crate) fn parse_repo_manifest(
     repo_dir: &ConfinedDir,
 ) -> Result<ParsedRepoManifest, RepoManifestError> {
+    parse_repo_manifest_with_tracked_files(repo_dir).0
+}
+
+pub(crate) fn parse_repo_manifest_with_tracked_files(
+    repo_dir: &ConfinedDir,
+) -> (Result<ParsedRepoManifest, RepoManifestError>, Vec<PathBuf>) {
+    let mut acc = ManifestAccumulator::default();
+    let result = parse_repo_manifest_inner(repo_dir, &mut acc);
+    let tracked: Vec<PathBuf> = acc.tracked_files.into_iter().collect();
+    match result {
+        Ok(mut parsed) => {
+            parsed.parsed_files.clone_from(&tracked);
+            (Ok(parsed), tracked)
+        }
+        Err(err) => (Err(err), tracked),
+    }
+}
+
+fn parse_repo_manifest_inner(
+    repo_dir: &ConfinedDir,
+    acc: &mut ManifestAccumulator,
+) -> Result<ParsedRepoManifest, RepoManifestError> {
     let repo_root = repo_dir.as_path();
+    let allowed_roots = resolve_allowed_manifest_roots(repo_dir);
     let entry_path = repo_root.join("manifest.xml");
-    let resolved_entry = resolve_confined_manifest_file(repo_root, &entry_path)?;
-    let manifest_file = resolved_entry
-        .strip_prefix(repo_root)
-        .ok()
+    let resolved_entry = resolve_confined_manifest_file(&allowed_roots, &entry_path)?;
+    let manifest_file = allowed_roots
+        .iter()
+        .find_map(|root| resolved_entry.strip_prefix(root).ok())
         .and_then(Path::to_str)
         .map_or_else(|| String::from("manifest.xml"), str::to_owned);
 
     let manifests_root = repo_root.join("manifests");
-    let mut acc = ManifestAccumulator::default();
     let mut active_stack = HashSet::new();
     parse_manifest_file_recursive(
-        repo_root,
+        &allowed_roots,
         &manifests_root,
         &resolved_entry,
         0,
         &mut active_stack,
-        &mut acc,
+        acc,
     )?;
 
     let mut local_manifests = Vec::new();
@@ -128,7 +179,7 @@ pub(crate) fn parse_repo_manifest(
         xml_names.sort();
         for name in xml_names {
             let candidate = local_dir.as_path().join(&name);
-            let resolved_local = match resolve_confined_manifest_file(repo_root, &candidate) {
+            let resolved_local = match resolve_confined_manifest_file(&allowed_roots, &candidate) {
                 Ok(path) => path,
                 Err(err) => {
                     warn!(
@@ -140,29 +191,77 @@ pub(crate) fn parse_repo_manifest(
                 }
             };
             parse_manifest_file_recursive(
-                repo_root,
+                &allowed_roots,
                 &manifests_root,
                 &resolved_local,
                 0,
                 &mut active_stack,
-                &mut acc,
+                acc,
             )?;
             local_manifests.push(format!("local_manifests/{name}"));
         }
     }
 
-    let repos = acc.projects_by_path.into_values().collect();
+    let repos = std::mem::take(&mut acc.projects_by_path)
+        .into_values()
+        .collect();
     Ok(ParsedRepoManifest {
         manifest_file,
         local_manifests,
-        default_remote: acc.default_remote,
-        default_revision: acc.default_revision,
+        default_remote: acc.default_remote.take(),
+        default_revision: acc.default_revision.take(),
         repos,
+        parsed_files: Vec::new(),
     })
 }
 
+fn resolve_allowed_manifest_roots(repo_dir: &ConfinedDir) -> Vec<PathBuf> {
+    let repo_root = repo_dir.as_path();
+    let canonical_repo = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let mut roots = vec![canonical_repo.clone()];
+    if let Some(primary_repo) = resolve_verified_worktree_primary_repo_root(&canonical_repo)
+        && primary_repo != canonical_repo
+    {
+        roots.push(primary_repo);
+    }
+    roots
+}
+
+fn resolve_verified_worktree_primary_repo_root(wt_repo_dir: &Path) -> Option<PathBuf> {
+    let wt_root = wt_repo_dir.parent()?;
+    let meta = read_repo_worktree_metadata(wt_root)?;
+    let primary_path = Path::new(&meta.primary_root);
+    if !primary_path.is_absolute() {
+        return None;
+    }
+    let canonical_primary = resolve_local_repo_manifest_root(primary_path)?;
+    let primary_repo = canonical_primary.join(".repo");
+    let primary_repo_meta = fs::symlink_metadata(&primary_repo).ok()?;
+    if primary_repo_meta.file_type().is_symlink() || !primary_repo_meta.is_dir() {
+        return None;
+    }
+    let canonical_primary_repo = fs::canonicalize(&primary_repo).ok()?;
+    if canonical_primary_repo == wt_repo_dir {
+        return None;
+    }
+
+    let wt_manifest_link = wt_repo_dir.join("manifest.xml");
+    let link_meta = fs::symlink_metadata(&wt_manifest_link).ok()?;
+    if !link_meta.file_type().is_symlink() {
+        return None;
+    }
+    let resolved_target = resolve_confined_manifest_file(
+        std::slice::from_ref(&canonical_primary_repo),
+        &wt_manifest_link,
+    )
+    .ok()?;
+    resolved_target
+        .starts_with(&canonical_primary_repo)
+        .then_some(canonical_primary_repo)
+}
+
 fn parse_manifest_file_recursive(
-    repo_root: &Path,
+    allowed_roots: &[PathBuf],
     manifests_root: &Path,
     file_path: &Path,
     depth: usize,
@@ -173,6 +272,7 @@ fn parse_manifest_file_recursive(
         return Err(RepoManifestError::TooManyManifestFiles);
     }
     let canonical = file_path.to_path_buf();
+    acc.tracked_files.extend([canonical.clone()]);
     if !active_stack.insert(canonical.clone()) {
         return Err(RepoManifestError::IncludeCycle { path: canonical });
     }
@@ -213,10 +313,14 @@ fn parse_manifest_file_recursive(
                                 include: name.to_owned(),
                             });
                         }
-                        let include_path =
-                            resolve_include_target(repo_root, manifests_root, current_dir, name)?;
+                        let include_path = resolve_include_target(
+                            allowed_roots,
+                            manifests_root,
+                            current_dir,
+                            name,
+                        )?;
                         parse_manifest_file_recursive(
-                            repo_root,
+                            allowed_roots,
                             manifests_root,
                             &include_path,
                             depth + 1,

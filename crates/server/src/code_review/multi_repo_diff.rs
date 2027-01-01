@@ -27,6 +27,7 @@ struct MultiRepoDiffAcc {
     diff_stat: String,
     diff_excerpt: String,
     truncated: bool,
+    omitted_repos: usize,
     inspected_any: bool,
 }
 
@@ -37,11 +38,36 @@ pub(super) fn inspect_multi_repo_workspace_diff(
     agents_md: Option<String>,
 ) -> Result<Option<WorkspaceDiffSnapshot>, DiffInspectError> {
     let topology = inspect_workspace_topology_sync(workspace_root);
-    if !matches!(
-        topology.as_ref(),
-        WorkspaceVcsTopology::RepoManifest { .. } | WorkspaceVcsTopology::MultiGit { .. }
-    ) {
-        return Ok(None);
+    match topology.as_ref() {
+        WorkspaceVcsTopology::RepoManifest {
+            parse_error: Some(err),
+            ..
+        } => {
+            let notice = format!(
+                "[truncated: failed to parse .repo manifest ({err}); repository diffs were omitted]"
+            );
+            return Ok(Some(WorkspaceDiffSnapshot {
+                base_ref: validated_base_ref.map(str::to_owned),
+                workspace_subdir: normalized_subdir.to_owned(),
+                git_root: String::new(),
+                scope_rel_to_git_root: String::new(),
+                is_git_repo: true,
+                repo_paths: Vec::new(),
+                touched_paths: Vec::new(),
+                extensions: BTreeSet::new(),
+                diff_stat: notice.clone(),
+                diff_excerpt: notice,
+                diff_truncated: true,
+                agents_md,
+            }));
+        }
+        WorkspaceVcsTopology::RepoManifest {
+            parse_error: None, ..
+        }
+        | WorkspaceVcsTopology::MultiGit { .. } => {}
+        WorkspaceVcsTopology::SingleGit | WorkspaceVcsTopology::PlainDirectory => {
+            return Ok(None);
+        }
     }
     let matching_repos: Vec<String> = topology
         .repos_under_prefix(normalized_subdir)
@@ -52,10 +78,11 @@ pub(super) fn inspect_multi_repo_workspace_diff(
         return Ok(None);
     }
 
-    let (candidate_repos, scan_capped) =
+    let (candidate_repos, scan_truncated, initial_omitted) =
         select_candidate_repos(workspace_root, matching_repos, validated_base_ref);
     let mut acc = MultiRepoDiffAcc {
-        truncated: scan_capped,
+        truncated: scan_truncated || topology.is_truncated() || initial_omitted > 0,
+        omitted_repos: initial_omitted,
         ..MultiRepoDiffAcc::default()
     };
 
@@ -65,6 +92,23 @@ pub(super) fn inspect_multi_repo_workspace_diff(
 
     if validated_base_ref.is_some() && !acc.inspected_any {
         return Err(DiffInspectError::NotAGitRepo);
+    }
+
+    if acc.omitted_repos > 0 || acc.truncated {
+        let marker = if acc.omitted_repos > 0 {
+            format!(
+                "\n[truncated: omitted {} additional or unreadable repositories due to multi-repo inspection limits]\n",
+                acc.omitted_repos
+            )
+        } else {
+            String::from("\n[truncated: multi-repo diff output exceeded inspection bounds]\n")
+        };
+        if !acc.diff_stat.ends_with(&marker) {
+            acc.diff_stat.push_str(&marker);
+        }
+        if !acc.diff_excerpt.ends_with(&marker) {
+            acc.diff_excerpt.push_str(&marker);
+        }
     }
 
     let touched_paths: Vec<String> = acc.touched_paths.into_iter().collect();
@@ -94,23 +138,31 @@ fn select_candidate_repos(
     workspace_root: &Path,
     matching_repos: Vec<String>,
     validated_base_ref: Option<&str>,
-) -> (Vec<String>, bool) {
+) -> (Vec<String>, bool, usize) {
     if validated_base_ref.is_some() {
-        let capped = matching_repos.len() > MAX_MULTI_REPO_REVIEW_REPOS;
+        let total = matching_repos.len();
         let selected: Vec<String> = matching_repos
             .into_iter()
             .take(MAX_MULTI_REPO_REVIEW_REPOS)
             .collect();
-        return (selected, capped);
+        let omitted = total.saturating_sub(selected.len());
+        return (selected, omitted > 0, omitted);
     }
     let scan = scan_dirty_repos_sync(workspace_root, &matching_repos, DirtyScanOptions::default());
+    let total_dirty = scan.dirty_repos.len();
     let selected: Vec<String> = scan
         .dirty_repos
         .into_iter()
         .take(MAX_MULTI_REPO_REVIEW_REPOS)
         .map(|dirty| dirty.rel_path)
         .collect();
-    (selected, scan.capped)
+    let unverified_by_cap = scan.total_repos.saturating_sub(scan.scanned_repos);
+    let omitted = total_dirty
+        .saturating_sub(selected.len())
+        .saturating_add(scan.failed_repos.len())
+        .saturating_add(unverified_by_cap);
+    let truncated = scan.capped || omitted > 0 || !scan.failed_repos.is_empty();
+    (selected, truncated, omitted)
 }
 
 fn inspect_single_multi_repo(
@@ -120,24 +172,38 @@ fn inspect_single_multi_repo(
     acc: &mut MultiRepoDiffAcc,
 ) {
     let Ok(chain) = open_confined_workspace_chain(workspace_root, rel_path) else {
+        acc.omitted_repos = acc.omitted_repos.saturating_add(1);
+        acc.truncated = true;
         return;
     };
     let Ok(Some(resolved)) = resolve_confined_git_repo(chain, rel_path) else {
+        acc.omitted_repos = acc.omitted_repos.saturating_add(1);
+        acc.truncated = true;
         return;
     };
     let repo_root = resolved.git_root_dir.as_path();
     if !check_inside_work_tree(repo_root).unwrap_or(false) {
+        acc.omitted_repos = acc.omitted_repos.saturating_add(1);
+        acc.truncated = true;
         return;
     }
     let resolved_ref = match validated_base_ref {
-        Some(spec) => match resolve_commit_rev_spec(repo_root, spec, true) {
-            Ok(val) => Some(val),
-            Err(_) => return,
-        },
+        Some(spec) => {
+            if let Ok(val) = resolve_commit_rev_spec(repo_root, spec, true) {
+                Some(val)
+            } else {
+                acc.omitted_repos = acc.omitted_repos.saturating_add(1);
+                acc.truncated = true;
+                return;
+            }
+        }
         None => None,
     };
     acc.inspected_any = true;
     if let Ok(paths) = collect_repo_paths(repo_root, ".") {
+        if paths.len() > MAX_REPO_PATHS_PER_REPO {
+            acc.truncated = true;
+        }
         for path in paths.into_iter().take(MAX_REPO_PATHS_PER_REPO) {
             acc.repo_paths.push(format!("{rel_path}/{path}"));
         }
@@ -155,6 +221,8 @@ fn inspect_single_multi_repo(
         &uncommitted,
         status_trunc,
     ) else {
+        acc.omitted_repos = acc.omitted_repos.saturating_add(1);
+        acc.truncated = true;
         return;
     };
     acc.truncated |= collected.diff_truncated;

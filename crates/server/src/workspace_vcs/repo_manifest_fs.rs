@@ -129,23 +129,66 @@ pub(crate) struct FileStatStamp {
 }
 
 pub(super) fn resolve_include_target(
-    repo_root: &Path,
+    allowed_roots: &[PathBuf],
     manifests_root: &Path,
     current_dir: &Path,
     include_name: &str,
 ) -> Result<PathBuf, RepoManifestError> {
     let rel = normalize_manifest_include_path(include_name)?;
-    let manifests_boundary =
-        fs::canonicalize(manifests_root).unwrap_or_else(|_| repo_root.to_path_buf());
-    let candidate_in_current = current_dir.join(&rel);
-    if candidate_in_current.exists()
-        && let Ok(resolved) =
-            resolve_confined_manifest_file(&manifests_boundary, &candidate_in_current)
-    {
-        return Ok(resolved);
+    let manifests_boundary = resolve_confined_manifests_dir(allowed_roots, manifests_root)?;
+    let current_in_allowed = fs::canonicalize(current_dir)
+        .ok()
+        .filter(|canon| is_within_any_root(canon, allowed_roots));
+
+    if let Some(canon_current) = current_in_allowed.as_deref() {
+        let candidate_in_current = canon_current.join(&rel);
+        if fs::symlink_metadata(&candidate_in_current).is_ok() {
+            let current_roots: Vec<PathBuf> = match manifests_boundary.as_ref() {
+                Some(boundary) if canon_current.starts_with(boundary) => vec![boundary.clone()],
+                _ => allowed_roots.to_vec(),
+            };
+            return resolve_confined_manifest_file(&current_roots, &candidate_in_current);
+        }
     }
-    let candidate_in_manifests = manifests_root.join(&rel);
-    resolve_confined_manifest_file(&manifests_boundary, &candidate_in_manifests)
+
+    if let Some(boundary) = manifests_boundary {
+        let candidate_in_manifests = boundary.join(&rel);
+        return resolve_confined_manifest_file(&[boundary], &candidate_in_manifests);
+    }
+
+    let candidate = manifests_root.join(&rel);
+    resolve_confined_manifest_file(allowed_roots, &candidate)
+}
+
+fn resolve_confined_manifests_dir(
+    allowed_roots: &[PathBuf],
+    manifests_root: &Path,
+) -> Result<Option<PathBuf>, RepoManifestError> {
+    match fs::symlink_metadata(manifests_root) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(RepoManifestError::ReadIo {
+            path: manifests_root.to_path_buf(),
+            source,
+        }),
+        Ok(_) => {
+            let canonical =
+                fs::canonicalize(manifests_root).map_err(|source| RepoManifestError::ReadIo {
+                    path: manifests_root.to_path_buf(),
+                    source,
+                })?;
+            if !is_within_any_root(&canonical, allowed_roots) {
+                return Err(RepoManifestError::OutsideRepoRoot { path: canonical });
+            }
+            if !canonical.is_dir() {
+                return Err(RepoManifestError::MissingManifest { path: canonical });
+            }
+            Ok(Some(canonical))
+        }
+    }
+}
+
+pub(super) fn is_within_any_root(path: &Path, allowed_roots: &[PathBuf]) -> bool {
+    allowed_roots.iter().any(|root| path.starts_with(root))
 }
 
 fn normalize_manifest_include_path(raw: &str) -> Result<PathBuf, RepoManifestError> {
@@ -223,14 +266,15 @@ pub(crate) fn normalize_repo_rel_path(raw: &str) -> Result<String, RepoManifestE
 }
 
 pub(super) fn resolve_confined_manifest_file(
-    allowed_root: &Path,
+    allowed_roots: &[PathBuf],
     candidate: &Path,
 ) -> Result<PathBuf, RepoManifestError> {
-    let canonical_root =
-        fs::canonicalize(allowed_root).map_err(|source| RepoManifestError::ReadIo {
-            path: allowed_root.to_path_buf(),
-            source,
-        })?;
+    if allowed_roots.is_empty() {
+        return Err(RepoManifestError::OutsideRepoRoot {
+            path: candidate.to_path_buf(),
+        });
+    }
+    let fallback_parent = &allowed_roots[0];
     let mut current = candidate.to_path_buf();
     for _ in 0..=MAX_SYMLINK_HOPS {
         let meta = fs::symlink_metadata(&current).map_err(|source| {
@@ -256,7 +300,7 @@ pub(super) fn resolve_confined_manifest_file(
             } else {
                 current
                     .parent()
-                    .unwrap_or(&canonical_root)
+                    .unwrap_or(fallback_parent)
                     .join(link_target)
             };
             current = next;
@@ -267,7 +311,7 @@ pub(super) fn resolve_confined_manifest_file(
                 path: current.clone(),
                 source,
             })?;
-        if !canonical_file.starts_with(&canonical_root) {
+        if !is_within_any_root(&canonical_file, allowed_roots) {
             return Err(RepoManifestError::OutsideRepoRoot {
                 path: canonical_file,
             });

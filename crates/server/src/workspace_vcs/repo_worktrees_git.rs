@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
+use std::os::unix::fs::symlink;
 use std::path::{Component, Path, PathBuf};
 
 use tracing::warn;
@@ -13,10 +15,112 @@ use crate::git_hardening::{
 use crate::git_repos::{GitOperation, GitRepoError};
 use crate::private_files::{self, PreviousAccess};
 
-use super::WorkspaceRepoEntry;
+use super::repo_manifest_fs::normalize_repo_rel_path;
+use super::{WorkspaceRepoEntry, open_confined_repo_dir};
 
 pub(super) const WORKTREE_MANIFEST_FILENAME: &str = "beamshift-worktree.xml";
 pub(super) const WORKTREE_META_FILENAME: &str = "beamshift-worktree.json";
+const AUTO_MATERIALIZE_MAX_REPOS: usize = 16;
+
+pub(super) enum ConfinedWorktreeCheckout {
+    Present(PathBuf),
+    Missing(PathBuf),
+    Escaped,
+}
+
+pub(super) fn resolve_confined_worktree_checkout(
+    canonical_wt: &Path,
+    raw_rel_path: &str,
+) -> ConfinedWorktreeCheckout {
+    let Ok(normalized) = normalize_repo_rel_path(raw_rel_path) else {
+        return ConfinedWorktreeCheckout::Escaped;
+    };
+    let candidate = canonical_wt.join(&normalized);
+    match fs::symlink_metadata(&candidate) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if has_symlink_ancestor_within(canonical_wt, &normalized) {
+                ConfinedWorktreeCheckout::Escaped
+            } else {
+                ConfinedWorktreeCheckout::Missing(candidate)
+            }
+        }
+        Err(_) => ConfinedWorktreeCheckout::Escaped,
+        Ok(_) => {
+            let Some(confined) = open_confined_repo_dir(canonical_wt, &normalized) else {
+                return ConfinedWorktreeCheckout::Escaped;
+            };
+            let resolved = confined.as_path().to_path_buf();
+            if resolved.starts_with(canonical_wt) && resolved != canonical_wt {
+                ConfinedWorktreeCheckout::Present(resolved)
+            } else {
+                ConfinedWorktreeCheckout::Escaped
+            }
+        }
+    }
+}
+
+fn has_symlink_ancestor_within(canonical_wt: &Path, normalized_rel: &str) -> bool {
+    let mut acc = canonical_wt.to_path_buf();
+    for seg in normalized_rel.split('/').filter(|s| !s.is_empty()) {
+        acc.push(seg);
+        match fs::symlink_metadata(&acc) {
+            Ok(meta) if meta.file_type().is_symlink() => return true,
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return false,
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+pub(super) fn setup_repo_worktree_layout(
+    canonical_primary: &Path,
+    wt_path: &Path,
+) -> Result<(), GitRepoError> {
+    let wt_repo_dir = wt_path.join(".repo");
+    let wt_local_manifests = wt_repo_dir.join("local_manifests");
+    fs::create_dir_all(&wt_local_manifests).map_err(|source| GitRepoError::PrepareDirectory {
+        path: wt_local_manifests.clone(),
+        source,
+    })?;
+
+    let primary_repo = canonical_primary.join(".repo");
+    for shared_name in ["manifests", "manifest.xml", "projects", "project-objects"] {
+        let src = primary_repo.join(shared_name);
+        if fs::symlink_metadata(&src).is_ok() {
+            let dst = wt_repo_dir.join(shared_name);
+            symlink(&src, &dst)
+                .map_err(|source| GitRepoError::PrepareDirectory { path: dst, source })?;
+        }
+    }
+
+    let primary_local = primary_repo.join("local_manifests");
+    if let Ok(read_dir) = fs::read_dir(&primary_local) {
+        for entry in read_dir.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let is_xml = Path::new(name_str)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"));
+            if !is_xml || name_str == WORKTREE_MANIFEST_FILENAME {
+                continue;
+            }
+            let src = primary_local.join(name_str);
+            let dst = wt_local_manifests.join(name_str);
+            if let Err(err) = symlink(&src, &dst) {
+                warn!(
+                    src = %src.display(),
+                    dst = %dst.display(),
+                    %err,
+                    "failed to link primary local manifest into worktree"
+                );
+            }
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn resolve_confined_repo_project_git_dir(
     canonical_primary_root: &Path,
@@ -307,4 +411,43 @@ pub(super) fn write_worktree_metadata_json(
         path: meta_path,
         source,
     })
+}
+
+pub(super) fn resolve_requested_manifest_repos(
+    canonical_primary: &Path,
+    manifest_repos: &[WorkspaceRepoEntry],
+    requested_repos: &[String],
+) -> Result<Vec<WorkspaceRepoEntry>, GitRepoError> {
+    if requested_repos.is_empty() {
+        if manifest_repos.len() <= AUTO_MATERIALIZE_MAX_REPOS {
+            let auto_selected: Vec<WorkspaceRepoEntry> = manifest_repos
+                .iter()
+                .filter(|entry| {
+                    resolve_confined_repo_project_git_dir(canonical_primary, &entry.rel_path)
+                        .is_some()
+                })
+                .cloned()
+                .collect();
+            return Ok(auto_selected);
+        }
+        return Ok(Vec::new());
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut selected = Vec::with_capacity(requested_repos.len());
+    for raw in requested_repos {
+        let trimmed = raw.trim().trim_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(entry) = manifest_repos.iter().find(|r| r.rel_path == trimmed) else {
+            return Err(GitRepoError::InvalidIdentifier {
+                kind: "manifest repository path",
+            });
+        };
+        if seen.insert(entry.rel_path.clone()) {
+            selected.push(entry.clone());
+        }
+    }
+    Ok(selected)
 }

@@ -104,6 +104,8 @@ pub(super) async fn handle_git_status(
         total_repos: None,
         scanned_repos: None,
         scan_capped: None,
+        manifest_error: None,
+        failed_repos: Vec::new(),
         sample_repos: Vec::new(),
         dirty_repos: Vec::new(),
     })
@@ -207,6 +209,8 @@ pub(super) async fn handle_git_diff(
         total_repos: None,
         scanned_repos: None,
         scan_capped: None,
+        omitted_repos: None,
+        manifest_error: None,
         sample_repos: Vec::new(),
     })
 }

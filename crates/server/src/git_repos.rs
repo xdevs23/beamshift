@@ -604,6 +604,59 @@ pub enum ProjectWorktreeBackend {
     RepoManifest(PathBuf),
 }
 
+impl ProjectWorktreeBackend {
+    #[must_use]
+    pub fn vm_git_mount_dir(&self) -> Option<PathBuf> {
+        match self {
+            Self::SingleGit(git_repo) => git_repo.is_dir().then(|| git_repo.clone()),
+            Self::RepoManifest(repo_root) => {
+                let dot_repo = repo_root.join(".repo");
+                dot_repo.is_dir().then_some(dot_repo)
+            }
+        }
+    }
+}
+
+pub fn inspect_backend_worktree(
+    backend: &ProjectWorktreeBackend,
+    worktree_id: &WorktreeId,
+    wt_path: &Path,
+) -> WorktreeGitState {
+    match backend {
+        ProjectWorktreeBackend::SingleGit(git_repo) => {
+            inspect_worktree(git_repo, worktree_id, wt_path)
+        }
+        ProjectWorktreeBackend::RepoManifest(_) => {
+            crate::workspace_vcs::repo_worktrees::inspect_repo_worktree(wt_path)
+        }
+    }
+}
+
+pub fn remove_backend_worktree(
+    data_dir: &Path,
+    backend: &ProjectWorktreeBackend,
+    project_id: &ProjectId,
+    worktree_id: &WorktreeId,
+    wt_path: &Path,
+    force: bool,
+) -> Result<(), GitRepoError> {
+    match backend {
+        ProjectWorktreeBackend::SingleGit(git_repo) => {
+            remove_worktree(data_dir, git_repo, project_id, worktree_id, wt_path, force)
+        }
+        ProjectWorktreeBackend::RepoManifest(repo_root) => {
+            crate::workspace_vcs::repo_worktrees::remove_repo_worktree(
+                data_dir,
+                repo_root,
+                project_id,
+                worktree_id,
+                wt_path,
+                force,
+            )
+        }
+    }
+}
+
 pub fn resolve_project_git_repo(project: &Project) -> Option<PathBuf> {
     match project.source_kind {
         ProjectSourceKind::ManagedGit => Some(PathBuf::from(&project.root_path)),

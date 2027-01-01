@@ -25,6 +25,8 @@ use super::repo_worktrees::{
 use super::scan::{DirtyScanOptions, scan_dirty_repos_async};
 use super::{WorkspaceVcsKind, WorkspaceVcsTopology, format_agent_topology_summary};
 
+mod security_tests;
+
 struct TempWorkspace(PathBuf);
 
 impl TempWorkspace {
@@ -145,6 +147,7 @@ fn parses_repo_manifest_includes_local_manifests_extends_and_removes() -> Result
         default_remote: parsed.default_remote,
         default_revision: parsed.default_revision,
         repos: parsed.repos,
+        parse_error: None,
     };
     assert_eq!(
         topology

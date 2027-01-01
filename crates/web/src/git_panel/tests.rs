@@ -12,11 +12,15 @@ use super::model::{
     branch_display_label, can_open_git_drawer, change_kind_code, classify_target_change,
     compute_sync_controls, dirty_summary_label, filter_files, filter_repos,
     format_changed_files_summary, format_repo_count_label, group_label, group_row_tone,
-    last_sync_label, replace_if_changed, resolve_diff_response, should_highlight_conflict_marker,
-    should_show_file_filter, split_dir_and_name, status_find_file, sync_action_label,
-    topology_badge_label, trigger_tone, trigger_visibility,
+    is_invalid_git_repo_error, is_multi_repo_partial_clean, last_sync_label, replace_if_changed,
+    resolve_diff_response, should_highlight_conflict_marker, should_show_file_filter,
+    split_dir_and_name, status_find_file, sync_action_label, topology_badge_label,
+    trigger_branch_label, trigger_status_tone, trigger_summary_label, trigger_tone,
+    trigger_visibility,
 };
-use crate::api::{project_git_diff_url, project_git_status_url, project_git_sync_url};
+use crate::api::{
+    ClientApiError, project_git_diff_url, project_git_status_url, project_git_sync_url,
+};
 use crate::styles::RimTone;
 
 fn sample_file(
@@ -289,8 +293,47 @@ fn multi_repo_visibility_filtering_and_labels_support_repo_manifest_workspaces()
         topology_badge_label(WorkspaceVcsTopologyWire::RepoManifest),
         ".repo manifest"
     );
-    assert_eq!(format_repo_count_label(1, false), "1 repo");
-    assert_eq!(format_repo_count_label(256, true), "256+ repos");
+    assert_eq!(format_repo_count_label(1, false), "1 repository");
+    assert_eq!(format_repo_count_label(256, true), "256+ repositories");
+
+    let unselected_sync = compute_sync_controls(Some(&unselected), false, None);
+    assert!(!unselected_sync.fetch.enabled);
+    assert_eq!(
+        unselected_sync.fetch.disabled_reason,
+        Some("Select a repository first")
+    );
+
+    let selected_clean_multi = GitStatusResponse {
+        is_primary_worktree: false,
+        repo: GitRepoStatus::Repo(clean_repo_snapshot()),
+        topology: WorkspaceVcsTopologyWire::RepoManifest,
+        selected_repo: Some(String::from("frameworks/base")),
+        repos: repos.clone(),
+        repos_truncated: false,
+    };
+    assert!(is_multi_repo_partial_clean(&selected_clean_multi));
+    assert_eq!(
+        trigger_branch_label(&selected_clean_multi, false),
+        "frameworks/base · main"
+    );
+    assert_eq!(trigger_branch_label(&selected_clean_multi, true), "base");
+    assert_eq!(
+        trigger_summary_label(&selected_clean_multi),
+        "2 repositories"
+    );
+    assert_eq!(
+        trigger_status_tone(&selected_clean_multi, None),
+        GitTriggerTone::Info
+    );
+
+    let invalid_err = ClientApiError::Server {
+        status: 400,
+        code: Some(String::from("invalid_git_repo")),
+        message: String::from("Requested repository is not part of this workspace."),
+        details: None,
+    };
+    assert!(is_invalid_git_repo_error(&invalid_err, true));
+    assert!(!is_invalid_git_repo_error(&invalid_err, false));
 
     let (filtered, total) = filter_repos(&repos, "settings");
     assert_eq!(total, 1);

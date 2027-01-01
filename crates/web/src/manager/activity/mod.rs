@@ -27,9 +27,7 @@ use crate::live_clock::use_live_clock;
 use crate::manager::subagents::{CodeReviewGroupSummary, resolve_subagent_harness_name};
 
 use background_drawer::BackgroundTaskDrawer;
-pub(super) use extract::{
-    collect_backend_task_keys, is_background_command_tool, is_background_turn_boundary,
-};
+pub(super) use extract::{collect_backend_task_keys, is_background_command_tool};
 use extract::{extract_background_tasks, partition_subagents, reconcile_stream_start_times};
 use model::active_concerns;
 pub use model::{ActivityConcern, ActivityTrayState};

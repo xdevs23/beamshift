@@ -11,7 +11,7 @@ use crate::manager::tool_view::{ToolExecution, ToolRunStatus};
 
 use super::{AssistantSegment, TurnItem, build_turns_with_running};
 
-fn tool_presentation(
+pub(super) fn tool_presentation(
     kind: ManagerToolKind,
     label: &str,
     summary: &str,
@@ -30,7 +30,7 @@ fn tool_presentation(
     }
 }
 
-fn command_call_block(id: i64, call_id: &str, cmd: &str) -> ManagerBlockDto {
+pub(super) fn command_call_block(id: i64, call_id: &str, cmd: &str) -> ManagerBlockDto {
     ManagerBlockDto {
         id,
         created_at: id * 100,
@@ -44,7 +44,7 @@ fn command_call_block(id: i64, call_id: &str, cmd: &str) -> ManagerBlockDto {
     }
 }
 
-fn tool_call_block(
+pub(super) fn tool_call_block(
     id: i64,
     call_id: &str,
     name: &str,
@@ -64,7 +64,30 @@ fn tool_call_block(
     }
 }
 
-fn text_block(id: i64, role: ManagerRole, content: &str) -> ManagerBlockDto {
+pub(super) fn tool_result_block(
+    id: i64,
+    source_block_id: i64,
+    call_id: &str,
+    content: &str,
+) -> ManagerBlockDto {
+    ManagerBlockDto {
+        id,
+        created_at: id * 100,
+        payload: ManagerBlockPayloadDto::ToolResult {
+            call_id: call_id.to_owned(),
+            source_block_id,
+            content: content.to_owned(),
+            render_version: 1,
+            task_id: None,
+            draft_path: None,
+            status_label: None,
+            description: None,
+            quotes: Vec::new(),
+        },
+    }
+}
+
+pub(super) fn text_block(id: i64, role: ManagerRole, content: &str) -> ManagerBlockDto {
     ManagerBlockDto {
         id,
         created_at: id * 100,
@@ -76,7 +99,7 @@ fn text_block(id: i64, role: ManagerRole, content: &str) -> ManagerBlockDto {
     }
 }
 
-fn bg_task_dto(
+pub(super) fn bg_task_dto(
     id: &str,
     call_id: Option<&str>,
     tool_name: &str,
@@ -133,7 +156,10 @@ fn collect_tools(turns: &[TurnItem]) -> Vec<&ToolExecution> {
     tools
 }
 
-fn find_tool<'a>(turns: &'a [TurnItem], call_id: &str) -> Result<&'a ToolExecution, &'static str> {
+pub(super) fn find_tool<'a>(
+    turns: &'a [TurnItem],
+    call_id: &str,
+) -> Result<&'a ToolExecution, &'static str> {
     collect_tools(turns)
         .into_iter()
         .find(|tool| tool.call_id == call_id)
@@ -274,21 +300,12 @@ fn backgrounded_command_transitions_to_done_or_error_when_outcome_block_arrives(
     )];
 
     let mut succeeded_blocks = base_blocks.clone();
-    succeeded_blocks.push(ManagerBlockDto {
-        id: 4,
-        created_at: 400,
-        payload: ManagerBlockPayloadDto::ToolResult {
-            call_id: String::from("call-bg-1"),
-            source_block_id: 2,
-            content: String::from("test result: ok. 42 passed"),
-            render_version: 1,
-            task_id: None,
-            draft_path: None,
-            status_label: None,
-            description: None,
-            quotes: Vec::new(),
-        },
-    });
+    succeeded_blocks.push(tool_result_block(
+        4,
+        2,
+        "call-bg-1",
+        "test result: ok. 42 passed",
+    ));
     let done_turns = build_turns_with_running(&succeeded_blocks, &[], false, true, &backend_tasks);
     let done_tool = find_tool(&done_turns, "call-bg-1")?;
     assert_eq!(done_tool.status, ToolRunStatus::Done);
@@ -384,9 +401,16 @@ fn earlier_turn_untracked_command_stays_error_while_live_background_command_stay
         command_call_block(2, "call-old-abandoned", "cargo test --old"),
         command_call_block(3, "call-old-dev-server", "npm run dev"),
         text_block(4, ManagerRole::Assistant, "First turn finished."),
-        text_block(5, ManagerRole::User, "Second turn"),
-        command_call_block(6, "call-new-bg", "cargo clippy"),
-        text_block(7, ManagerRole::Assistant, "Running clippy in background."),
+        ManagerBlockDto {
+            id: 5,
+            created_at: 500,
+            payload: ManagerBlockPayloadDto::TurnError {
+                message: String::from("Turn ended with unfinished tool calls"),
+            },
+        },
+        text_block(6, ManagerRole::User, "Second turn"),
+        command_call_block(7, "call-new-bg", "cargo clippy"),
+        text_block(8, ManagerRole::Assistant, "Running clippy in background."),
     ];
     let backend_tasks = vec![
         bg_task_dto(
@@ -415,58 +439,6 @@ fn earlier_turn_untracked_command_stays_error_while_live_background_command_stay
     assert_eq!(
         find_tool(&turns, "call-new-bg")?.status,
         ToolRunStatus::Running
-    );
-    Ok(())
-}
-
-#[test]
-fn streaming_command_tool_stays_running_alongside_streaming_text_unlike_non_background_tool()
--> Result<(), &'static str> {
-    let tails = vec![
-        ManagerStreamingTailDto {
-            stream_id: String::from("s-cmd"),
-            kind: ManagerStreamKind::ToolCall {
-                call_id: String::from("call-stream-cmd"),
-                name: String::from("run_command"),
-                presentation: Box::new(tool_presentation(
-                    ManagerToolKind::Command,
-                    "cargo test",
-                    "cargo test",
-                )),
-            },
-            content: String::from(r#"{"CommandLine":"cargo test"}"#),
-            updated_at: 100,
-        },
-        ManagerStreamingTailDto {
-            stream_id: String::from("s-read"),
-            kind: ManagerStreamKind::ToolCall {
-                call_id: String::from("call-stream-read"),
-                name: String::from("read_file"),
-                presentation: Box::new(tool_presentation(
-                    ManagerToolKind::FileRead,
-                    "src/lib.rs",
-                    "src/lib.rs",
-                )),
-            },
-            content: String::from(r#"{"Path":"src/lib.rs"}"#),
-            updated_at: 110,
-        },
-        ManagerStreamingTailDto {
-            stream_id: String::from("s-text"),
-            kind: ManagerStreamKind::Text,
-            content: String::from("Checking progress…"),
-            updated_at: 120,
-        },
-    ];
-
-    let turns = build_turns_with_running(&[], &tails, true, false, &[]);
-    assert_eq!(
-        find_tool(&turns, "call-stream-cmd")?.status,
-        ToolRunStatus::Running
-    );
-    assert_eq!(
-        find_tool(&turns, "call-stream-read")?.status,
-        ToolRunStatus::Error
     );
     Ok(())
 }

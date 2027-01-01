@@ -18,7 +18,12 @@ use super::rich_copy::RichCopyButton;
 #[cfg(test)]
 mod background_tests;
 mod liveness;
-use self::liveness::TurnLivenessWindow;
+#[cfg(test)]
+mod working_placement_tests;
+use self::liveness::{
+    ToolLiveness, TurnLivenessWindow, segment_has_foreground_indicator,
+    spine_node_has_foreground_indicator,
+};
 use crate::attachment_blocks::{AttachmentBlockItem, AttachmentBlockList};
 use crate::chat_role::ChatSurfaceRole;
 use crate::dom_events::update_rim_pointer;
@@ -30,15 +35,14 @@ use crate::icons::{
 };
 use crate::manager::attachments::conversation_attachments_base_url;
 use crate::manager::boot_status::{format_run_detail, format_stage_label};
-use crate::manager::chain_summary::CollapsibleTool;
 use crate::manager::error_groups::ErrorGroupRow;
 use crate::manager::exploration::{
     ActivityChainRow, ExplorationFileScope, StandaloneToolRow, ToolChainRow,
 };
 use crate::manager::skill_injection::SkillInjectionSpineRow;
 use crate::manager::spine_chains::{
-    ApprovalOutcome, QuietStep, RawTraceEntry, SpineNode, ThinkingChainRow, ThinkingSpineRow,
-    ThinkingStep, group_trace_entries,
+    ApprovalOutcome, RawTraceEntry, SpineNode, ThinkingChainRow, ThinkingSpineRow, ThinkingStep,
+    group_trace_entries,
 };
 use crate::manager::subagents::{
     CodeReviewSpineCard, InlineSubagentCard, SubagentSpineContext, extract_spawned_subagent_id,
@@ -49,7 +53,7 @@ use crate::manager::system_notice::SystemNoticeSpineRow;
 use crate::manager::time_format::{UtcSecondsFormat, format_timestamp_utc};
 use crate::manager::tool_view::{
     ExpandKey, InlineWorkingStatus, MilestoneToolRow, ThinkingStableId, ToolExecution,
-    ToolRunStatus, spine_item_class, working_spine_dot_node,
+    ToolRunStatus, ToolStableId, spine_item_class, working_spine_dot_node,
 };
 use crate::markdown::{
     MarkdownFileScope, render_markdown, render_markdown_preserving_breaks, render_markdown_prose,
@@ -301,6 +305,7 @@ enum TurnItem {
     Assistant {
         key: String,
         segments: Vec<AssistantSegment>,
+        background_only_tools: HashSet<ToolStableId>,
     },
     ModelSwitch {
         key: String,
@@ -560,18 +565,30 @@ fn assistant_working_placement(
     if !active_working || !is_last_turn {
         return ActiveWorkingPlacement::None;
     }
-    let TurnItem::Assistant { segments, .. } = turn else {
+    let TurnItem::Assistant {
+        segments,
+        background_only_tools,
+        ..
+    } = turn
+    else {
         return ActiveWorkingPlacement::None;
     };
     if let Some((earlier_segments, earlier_nodes)) = trailing_quiet_split(segments) {
-        let earlier_active = earlier_segments.iter().any(segment_has_active_indicator)
-            || earlier_nodes.iter().any(spine_node_has_active_indicator);
+        let earlier_active = earlier_segments
+            .iter()
+            .any(|segment| segment_has_foreground_indicator(segment, background_only_tools))
+            || earlier_nodes
+                .iter()
+                .any(|node| spine_node_has_foreground_indicator(node, background_only_tools));
         if earlier_active {
             ActiveWorkingPlacement::None
         } else {
             ActiveWorkingPlacement::TrailingQuietNode
         }
-    } else if segments.iter().any(segment_has_active_indicator) {
+    } else if segments
+        .iter()
+        .any(|segment| segment_has_foreground_indicator(segment, background_only_tools))
+    {
         ActiveWorkingPlacement::None
     } else {
         ActiveWorkingPlacement::WorkingRow
@@ -627,32 +644,9 @@ fn WorkingSpineRow(run_status: Memo<Option<ManagerRunStatusDto>>) -> impl IntoVi
     }
 }
 
-fn spine_node_has_active_indicator(node: &SpineNode) -> bool {
-    match node {
-        SpineNode::Thinking(step) => step.streaming,
-        SpineNode::ThinkingChain { steps, .. } => steps.iter().any(|step| step.streaming),
-        SpineNode::Tool(tool) => tool.is_running(),
-        SpineNode::Milestone(tool) => tool.status == ToolRunStatus::Running,
-        SpineNode::ToolChain { tools, .. } => tools.iter().any(CollapsibleTool::is_running),
-        SpineNode::ActivityChain { items, .. } => items.iter().any(|item| match item {
-            QuietStep::Thinking(step) => step.streaming,
-            QuietStep::Tool(tool) => tool.is_running(),
-        }),
-        SpineNode::ErrorGroup { .. }
-        | SpineNode::Approval { .. }
-        | SpineNode::Stopped { .. }
-        | SpineNode::TurnError { .. }
-        | SpineNode::SkillInjection { .. }
-        | SpineNode::SystemNotice { .. } => false,
-    }
-}
-
+#[cfg(test)]
 fn segment_has_active_indicator(segment: &AssistantSegment) -> bool {
-    match segment {
-        AssistantSegment::Prose { streaming, .. } => *streaming,
-        AssistantSegment::CommandOutput { .. } => false,
-        AssistantSegment::Spine(nodes) => nodes.iter().any(spine_node_has_active_indicator),
-    }
+    segment_has_foreground_indicator(segment, &HashSet::new())
 }
 
 #[component]
@@ -2484,6 +2478,7 @@ impl BlockOutcomeIndex {
 struct TurnBuilder {
     turns: Vec<TurnItem>,
     segments: Vec<AssistantSegment>,
+    background_only_tools: HashSet<ToolStableId>,
     trace: Vec<RawTraceEntry>,
     active_key: String,
     seen_calls: HashSet<String>,
@@ -2520,11 +2515,14 @@ impl TurnBuilder {
 
     fn flush_assistant(&mut self) {
         self.flush_trace();
-        if !self.segments.is_empty() {
+        if self.segments.is_empty() {
+            self.background_only_tools.clear();
+        } else {
             let key = std::mem::take(&mut self.active_key);
             self.turns.push(TurnItem::Assistant {
                 key,
                 segments: std::mem::take(&mut self.segments),
+                background_only_tools: std::mem::take(&mut self.background_only_tools),
             });
         }
         self.turn_thinking_ordinal = 0;
@@ -2689,8 +2687,7 @@ impl TurnBuilder {
         self.ensure_key(format!("a-{}", block.id));
         self.seen_calls.extend(std::iter::once(call_id.clone()));
         let outcome = index.results_by_block.get(&block.id);
-        let allow_running =
-            liveness.allows_running_tool(block_idx, call_id, presentation.kind, name);
+        let tool_liveness = liveness.tool_liveness(block_idx, call_id, presentation.kind, name);
         let tool = build_tool_execution(
             block.id,
             call_id,
@@ -2698,8 +2695,12 @@ impl TurnBuilder {
             input,
             presentation,
             outcome,
-            allow_running,
+            tool_liveness.allows_running(),
         );
+        if outcome.is_none() && tool_liveness == ToolLiveness::BackgroundOnly {
+            self.background_only_tools
+                .extend(std::iter::once(tool.stable_id()));
+        }
         self.trace.push(RawTraceEntry::Tool {
             tool,
             started_at_ms: block.created_at,
@@ -2834,8 +2835,8 @@ impl TurnBuilder {
                 presentation,
             } => {
                 if !self.seen_calls.contains(call_id) {
-                    let allow_running =
-                        liveness.allows_running_tool(tail_idx, call_id, presentation.kind, name);
+                    let tool_liveness =
+                        liveness.tool_liveness(tail_idx, call_id, presentation.kind, name);
                     let tool = build_tool_execution(
                         synthetic_id,
                         call_id,
@@ -2843,8 +2844,12 @@ impl TurnBuilder {
                         &tail.content,
                         presentation.as_ref(),
                         None,
-                        allow_running,
+                        tool_liveness.allows_running(),
                     );
+                    if tool_liveness == ToolLiveness::BackgroundOnly {
+                        self.background_only_tools
+                            .extend(std::iter::once(tool.stable_id()));
+                    }
                     self.trace.push(RawTraceEntry::Tool {
                         tool,
                         started_at_ms: tail.updated_at,
@@ -4681,6 +4686,7 @@ mod tests {
         let TurnItem::Assistant {
             key: out_key,
             segments: out_segments,
+            ..
         } = &turns[2]
         else {
             return Err("expected assistant turn for command output");
@@ -4709,6 +4715,7 @@ mod tests {
         let TurnItem::Assistant {
             key: err_key,
             segments: err_segments,
+            ..
         } = &turns[4]
         else {
             return Err("expected assistant turn for error output and turn error");
@@ -5197,6 +5204,7 @@ mod tests {
         let TurnItem::Assistant {
             key: err_key,
             segments: err_segments,
+            ..
         } = &turns[3]
         else {
             return Err("expected assistant turn for empty error command output");

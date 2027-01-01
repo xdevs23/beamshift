@@ -31,8 +31,7 @@ pub(in crate::manager) fn is_background_command_tool(
     kind == ManagerToolKind::Command && !is_shell_control_tool(tool_name)
 }
 
-#[must_use]
-pub(in crate::manager) fn is_background_turn_boundary(payload: &ManagerBlockPayloadDto) -> bool {
+fn is_background_turn_boundary(payload: &ManagerBlockPayloadDto) -> bool {
     matches!(
         payload,
         ManagerBlockPayloadDto::Text {

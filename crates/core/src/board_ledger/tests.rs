@@ -11,7 +11,9 @@ use crate::board::{
     TaskStatus, TaskStatusGuard, TaskStatusTransition, TaskTrack, TaskType, TaskWriteGuard,
 };
 use crate::board_comment::{CommentAttachmentId, CommentBlock, TaskCommentId};
-use crate::board_draft::{DraftId, DraftKind, DraftStatus, DraftTarget};
+use crate::board_draft::{
+    DraftId, DraftKind, DraftSlug, DraftStatus, DraftTarget, StoredDraftStatus,
+};
 use crate::board_event::{BoardEventActor, BoardEventKind};
 use crate::board_evidence::{TaskEvidenceId, TaskEvidenceKind};
 use crate::board_request::{TaskRequestId, TaskRequestStatus};
@@ -26,7 +28,7 @@ use super::{
     InMemoryBoardLedgerError, InMemoryBoardLedgerStore, NewBoardEntry, TaskWriteRefusal,
     copy_all_project_ledgers, copy_project_ledger, derive_board_events_since, fold_board,
     plan_create_milestone_dependency, plan_create_task, plan_create_task_relation,
-    plan_delete_task_relation, plan_update_task, validate_comment_write,
+    plan_delete_task_relation, plan_update_task, validate_comment_write, validate_draft_decision,
     validate_draft_write_guarded, validate_request_resolution, validate_snippet_write,
 };
 
@@ -1513,7 +1515,7 @@ fn sample_draft_event_entries(
             vec![
                 BoardFact::DraftStatus {
                     draft_id,
-                    status: DraftStatus::Rejected,
+                    status: StoredDraftStatus::Rejected,
                 },
                 BoardFact::DraftFeedback {
                     draft_id,
@@ -1779,7 +1781,7 @@ fn populate_migration_source(
                 },
                 BoardFact::DraftStatus {
                     draft_id: DraftId::new(1),
-                    status: DraftStatus::Rejected,
+                    status: StoredDraftStatus::Rejected,
                 },
                 BoardFact::DraftFeedback {
                     draft_id: DraftId::new(1),
@@ -1989,6 +1991,324 @@ fn acyclic_two_layer_parent_effective_status_tracks_subtasks_without_mutating_pa
         fold.visible_task(parent_id)
             .map(|t| (t.status, t.stored_status)),
         Some((TaskStatus::Ready, Some(TaskStatus::Ready)))
+    );
+    Ok(())
+}
+
+fn draft_attach_facts(
+    draft_id: DraftId,
+    target: DraftTarget,
+    slug: Option<DraftSlug>,
+    title: &str,
+) -> Vec<BoardFact> {
+    let mut facts = vec![
+        BoardFact::DraftTarget { draft_id, target },
+        BoardFact::DraftKind {
+            draft_id,
+            kind: DraftKind::Design,
+        },
+        BoardFact::DraftTitle {
+            draft_id,
+            title: title.to_owned(),
+        },
+        BoardFact::DraftFilePath {
+            draft_id,
+            file_path: format!("drafts/{}.html", draft_id.as_i64()),
+        },
+        BoardFact::DraftAuthor {
+            draft_id,
+            author: String::from("Designer"),
+        },
+        BoardFact::DraftStatus {
+            draft_id,
+            status: StoredDraftStatus::Waiting,
+        },
+    ];
+    if let Some(slug) = slug {
+        facts.push(BoardFact::DraftSlug {
+            draft_id,
+            slug: Some(slug),
+        });
+    }
+    facts
+}
+
+fn seed_slug_test_board(
+    proj: &ProjectId,
+    task_a: TaskId,
+    task_b: TaskId,
+    ms_1: MilestoneId,
+) -> Result<BoardFold, Box<dyn Error>> {
+    let mut fold = BoardFold::new(proj.clone());
+    fold.apply_entry(&entry(
+        1,
+        proj,
+        100,
+        vec![
+            BoardFact::TaskTitle {
+                task_id: task_a,
+                title: String::from("Task A"),
+            },
+            BoardFact::TaskStoredStatus {
+                task_id: task_a,
+                status: Some(TaskStatus::InProgress),
+            },
+            BoardFact::TaskTitle {
+                task_id: task_b,
+                title: String::from("Task B"),
+            },
+            BoardFact::TaskStoredStatus {
+                task_id: task_b,
+                status: Some(TaskStatus::InProgress),
+            },
+            BoardFact::MilestoneTitle {
+                milestone_id: ms_1,
+                title: String::from("Milestone 1"),
+            },
+        ],
+    )?)?;
+    Ok(fold)
+}
+
+fn draft_summary(
+    fold: &BoardFold,
+    id: DraftId,
+) -> Option<(DraftStatus, StoredDraftStatus, Option<DraftId>)> {
+    fold.visible_draft(id)
+        .map(|draft| (draft.status, draft.stored_status, draft.superseded_by))
+}
+
+#[test]
+fn draft_slugs_derive_superseding_and_restore_on_delete_without_mutating_history()
+-> Result<(), Box<dyn Error>> {
+    let proj = project("p-draft-slugs");
+    let (task_a, task_b, ms_1) = (TaskId::new(1), TaskId::new(2), MilestoneId::new(1));
+    let hero = DraftSlug::parse("hero-layout")?;
+    let mut fold = seed_slug_test_board(&proj, task_a, task_b, ms_1)?;
+
+    let (d1, d2, d3) = (DraftId::new(1), DraftId::new(2), DraftId::new(3));
+    for (row, id, title) in [(2, d1, "Hero v1"), (3, d2, "Hero v2")] {
+        fold.apply_entry(&entry(
+            row,
+            &proj,
+            100 + row,
+            draft_attach_facts(id, DraftTarget::Task(task_a), Some(hero.clone()), title),
+        )?)?;
+    }
+
+    assert_eq!(
+        draft_summary(&fold, d1),
+        Some((
+            DraftStatus::Superseded,
+            StoredDraftStatus::Waiting,
+            Some(d2)
+        ))
+    );
+    assert_eq!(
+        draft_summary(&fold, d2),
+        Some((DraftStatus::Waiting, StoredDraftStatus::Waiting, None))
+    );
+    assert_eq!(
+        validate_draft_decision(&fold, d1),
+        Err(BoardRuleError::DraftSuperseded {
+            id: d1,
+            superseded_by: Some(d2),
+        })
+    );
+    assert!(validate_draft_decision(&fold, d2).is_ok());
+
+    fold.apply_entry(&entry(
+        4,
+        &proj,
+        104,
+        draft_attach_facts(d3, DraftTarget::Task(task_a), Some(hero), "Hero v3"),
+    )?)?;
+    assert_eq!(
+        draft_summary(&fold, d1),
+        Some((
+            DraftStatus::Superseded,
+            StoredDraftStatus::Waiting,
+            Some(d3)
+        ))
+    );
+    assert_eq!(
+        draft_summary(&fold, d2),
+        Some((
+            DraftStatus::Superseded,
+            StoredDraftStatus::Waiting,
+            Some(d3)
+        ))
+    );
+    assert_eq!(
+        draft_summary(&fold, d3),
+        Some((DraftStatus::Waiting, StoredDraftStatus::Waiting, None))
+    );
+
+    fold.apply_entry(&entry(
+        5,
+        &proj,
+        105,
+        vec![BoardFact::DraftDeleted {
+            draft_id: d3,
+            deleted: true,
+        }],
+    )?)?;
+    assert_eq!(
+        draft_summary(&fold, d2),
+        Some((DraftStatus::Waiting, StoredDraftStatus::Waiting, None))
+    );
+    assert_eq!(
+        draft_summary(&fold, d1),
+        Some((
+            DraftStatus::Superseded,
+            StoredDraftStatus::Waiting,
+            Some(d2)
+        ))
+    );
+
+    fold.apply_entry(&entry(
+        6,
+        &proj,
+        106,
+        vec![BoardFact::DraftDeleted {
+            draft_id: d2,
+            deleted: true,
+        }],
+    )?)?;
+    assert_eq!(
+        draft_summary(&fold, d1),
+        Some((DraftStatus::Waiting, StoredDraftStatus::Waiting, None))
+    );
+    assert!(validate_draft_decision(&fold, d1).is_ok());
+    Ok(())
+}
+
+#[test]
+fn unslugged_and_distinct_slug_or_target_drafts_never_supersede_each_other()
+-> Result<(), Box<dyn Error>> {
+    let proj = project("p-draft-slug-isolation");
+    let (task_a, task_b, ms_1) = (TaskId::new(1), TaskId::new(2), MilestoneId::new(1));
+    let hero = DraftSlug::parse("hero-layout")?;
+    let nav = DraftSlug::parse("nav-bar")?;
+    let mut fold = seed_slug_test_board(&proj, task_a, task_b, ms_1)?;
+
+    let cases = [
+        (
+            DraftId::new(1),
+            DraftTarget::Task(task_a),
+            Some(hero.clone()),
+            "Hero",
+        ),
+        (DraftId::new(2), DraftTarget::Task(task_a), Some(nav), "Nav"),
+        (
+            DraftId::new(3),
+            DraftTarget::Task(task_b),
+            Some(hero.clone()),
+            "Task B Hero",
+        ),
+        (
+            DraftId::new(4),
+            DraftTarget::Milestone(ms_1),
+            Some(hero),
+            "Milestone Hero",
+        ),
+        (DraftId::new(5), DraftTarget::Task(task_a), None, "Legacy 1"),
+        (DraftId::new(6), DraftTarget::Task(task_a), None, "Legacy 2"),
+    ];
+    for (idx, (id, target, slug, title)) in cases.iter().enumerate() {
+        let row = i64::try_from(idx)? + 2;
+        fold.apply_entry(&entry(
+            row,
+            &proj,
+            100 + row,
+            draft_attach_facts(*id, *target, slug.clone(), title),
+        )?)?;
+    }
+    for (id, _, _, _) in cases {
+        assert_eq!(
+            draft_summary(&fold, id),
+            Some((DraftStatus::Waiting, StoredDraftStatus::Waiting, None))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn decided_drafts_keep_effective_decision_and_record_superseded_by_lineage()
+-> Result<(), Box<dyn Error>> {
+    let proj = project("p-draft-decided-lineage");
+    let task = TaskId::new(1);
+    let slug = DraftSlug::parse("checkout-flow")?;
+    let mut fold = seed_slug_test_board(&proj, task, TaskId::new(2), MilestoneId::new(1))?;
+
+    let decided_cases = [
+        (
+            DraftId::new(1),
+            "v1",
+            StoredDraftStatus::Approved,
+            DraftStatus::Approved,
+        ),
+        (
+            DraftId::new(2),
+            "v2",
+            StoredDraftStatus::Rejected,
+            DraftStatus::Rejected,
+        ),
+        (
+            DraftId::new(3),
+            "v3",
+            StoredDraftStatus::Dismissed,
+            DraftStatus::Dismissed,
+        ),
+    ];
+    let mut row_id = 2_i64;
+    for (draft_id, title, stored_status, _) in decided_cases {
+        fold.apply_entry(&entry(
+            row_id,
+            &proj,
+            100 + row_id,
+            draft_attach_facts(draft_id, DraftTarget::Task(task), Some(slug.clone()), title),
+        )?)?;
+        row_id += 1;
+        fold.apply_entry(&entry(
+            row_id,
+            &proj,
+            100 + row_id,
+            vec![BoardFact::DraftStatus {
+                draft_id,
+                status: stored_status,
+            }],
+        )?)?;
+        row_id += 1;
+    }
+
+    let latest_id = DraftId::new(4);
+    fold.apply_entry(&entry(
+        row_id,
+        &proj,
+        100 + row_id,
+        draft_attach_facts(latest_id, DraftTarget::Task(task), Some(slug), "v4"),
+    )?)?;
+
+    let by_id: std::collections::BTreeMap<DraftId, _> = fold
+        .visible_drafts()
+        .into_iter()
+        .map(|draft| (draft.id, draft))
+        .collect();
+    for (draft_id, _, stored_status, expected_status) in decided_cases {
+        assert_eq!(
+            by_id
+                .get(&draft_id)
+                .map(|d| (d.status, d.stored_status, d.superseded_by)),
+            Some((expected_status, stored_status, Some(latest_id)))
+        );
+        assert!(validate_draft_decision(&fold, draft_id).is_ok());
+    }
+    assert_eq!(
+        by_id
+            .get(&latest_id)
+            .map(|d| (d.status, d.stored_status, d.superseded_by)),
+        Some((DraftStatus::Waiting, StoredDraftStatus::Waiting, None))
     );
     Ok(())
 }

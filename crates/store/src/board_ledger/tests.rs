@@ -12,7 +12,9 @@ use beamshift_core::board::{
     TaskRelationId, TaskRelationKind, TaskStatus, TaskTrack, TaskType,
 };
 use beamshift_core::board_comment::{CommentAttachmentId, CommentBlock, TaskCommentId};
-use beamshift_core::board_draft::{DraftId, DraftKind, DraftStatus, DraftTarget};
+use beamshift_core::board_draft::{
+    DraftId, DraftKind, DraftSlug, DraftStatus, DraftTarget, StoredDraftStatus,
+};
 use beamshift_core::board_event::BoardEventActor;
 use beamshift_core::board_evidence::{TaskEvidenceId, TaskEvidenceKind};
 use beamshift_core::board_ledger::{
@@ -589,7 +591,11 @@ fn populate_rich_drafts(
             },
             BoardFact::DraftStatus {
                 draft_id: ids.draft_task,
-                status: DraftStatus::Waiting,
+                status: StoredDraftStatus::Waiting,
+            },
+            BoardFact::DraftSlug {
+                draft_id: ids.draft_task,
+                slug: Some(DraftSlug::parse("schema-layout")?),
             },
             BoardFact::DraftLastTouchedConversation {
                 draft_id: ids.draft_task,
@@ -621,7 +627,7 @@ fn populate_rich_drafts(
             },
             BoardFact::DraftStatus {
                 draft_id: ids.draft_milestone,
-                status: DraftStatus::Rejected,
+                status: StoredDraftStatus::Rejected,
             },
             BoardFact::DraftFeedback {
                 draft_id: ids.draft_milestone,
@@ -685,7 +691,7 @@ fn populate_rich_draft_decisions(
             },
             BoardFact::DraftStatus {
                 draft_id: ids.draft_task,
-                status: DraftStatus::Rejected,
+                status: StoredDraftStatus::Rejected,
             },
             BoardFact::DraftFeedback {
                 draft_id: ids.draft_task,
@@ -1046,7 +1052,7 @@ fn persistence_across_reopen_preserves_sequences_and_folded_state() -> Result<()
     }
 
     let reopened = SqliteStore::open(&dir.path)?;
-    assert_eq!(reopened.status()?.schema_version, SchemaVersion::new(63));
+    assert_eq!(reopened.status()?.schema_version, SchemaVersion::new(64));
     assert_eq!(
         reopened.fold_project(&proj_keep)?.to_project_board(),
         board_before
@@ -1426,7 +1432,7 @@ fn migration_v46_upgrades_from_v45_and_validates_inputs() -> Result<(), Box<dyn 
     }
 
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(63));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(64));
 
     let orphan = NewBoardEntry::new(
         ProjectId::new("does-not-exist"),
@@ -1872,7 +1878,7 @@ fn migration_v47_migrates_legacy_board_data_cursors_and_drops_legacy_tables()
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(63));
+    assert_eq!(status.schema_version, SchemaVersion::new(64));
     assert!(status.foreign_keys_enabled);
     assert_legacy_board_objects_dropped(&store)?;
 

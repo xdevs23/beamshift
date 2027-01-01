@@ -9,7 +9,7 @@ use beamshift_core::board::{
     TaskRelationKind, TaskStatus, TaskTrack, TaskType,
 };
 use beamshift_core::board_comment::{CommentAttachmentId, CommentBlock, TaskCommentId};
-use beamshift_core::board_draft::{DraftId, DraftKind, DraftStatus, DraftTarget};
+use beamshift_core::board_draft::{DraftId, DraftKind, DraftTarget, StoredDraftStatus};
 use beamshift_core::board_event::BoardEventActor;
 use beamshift_core::board_evidence::{TaskEvidenceId, TaskEvidenceKind};
 use beamshift_core::board_ledger::{
@@ -1601,7 +1601,7 @@ fn build_draft_create_facts(
         },
         BoardFact::DraftStatus {
             draft_id,
-            status: DraftStatus::Waiting,
+            status: StoredDraftStatus::Waiting,
         },
     ];
     if let Some(stored_file) = &row.stored_file {
@@ -1639,14 +1639,14 @@ fn plan_draft_row(
         }
     };
     let kind = parse_draft_kind(row.kind.clone())?;
-    let status = DraftStatus::from_str(&row.status).map_err(|_| {
+    let status = StoredDraftStatus::from_str(&row.status).map_err(|_| {
         StoreError::from(StoredValueError::DraftStatus {
             raw: row.status.clone(),
         })
     })?;
     let has_pending_rejection =
         row.pending_rejection_event_seq.is_some() && row.last_touched_conversation_id.is_some();
-    let has_decision = status != DraftStatus::Waiting || row.decided_at.is_some();
+    let has_decision = status != StoredDraftStatus::Waiting || row.decided_at.is_some();
 
     let create_event = planner.events.find_draft_create(
         &project_id,
@@ -1714,7 +1714,7 @@ fn plan_draft_row(
 struct DraftFollowup {
     project_id: ProjectId,
     draft_id: DraftId,
-    status: DraftStatus,
+    status: StoredDraftStatus,
     feedback: String,
     decided_at: Option<i64>,
     created_at: i64,

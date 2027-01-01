@@ -1196,7 +1196,7 @@ mod tests {
     fn setup() -> Result<(TempDir, SqliteStore, ProjectId), Box<dyn Error>> {
         let dir = TempDir::new("beamshift-claims-store")?;
         let store = SqliteStore::open(&dir.path)?;
-        assert_eq!(store.status()?.schema_version, SchemaVersion::new(63));
+        assert_eq!(store.status()?.schema_version, SchemaVersion::new(64));
         let project_id = ProjectId::new(Uuid::new_v4().to_string());
         let project_root = dir.path.join("repo");
         fs::create_dir_all(&project_root)?;

@@ -126,6 +126,7 @@ pub enum StoredValueError {
     TaskRequestStatus { raw: String },
     TaskRelationKind { raw: String },
     DraftKind { raw: String },
+    DraftSlug { raw: String },
     DraftStatus { raw: String },
     DraftTarget { id: i64 },
     BoardEventKind { raw: String },
@@ -172,6 +173,7 @@ impl fmt::Display for StoredValueError {
             }
             Self::TaskRelationKind { raw } => fmt_invalid_str(formatter, "task relation kind", raw),
             Self::DraftKind { raw } => fmt_invalid_str(formatter, "draft kind", raw),
+            Self::DraftSlug { raw } => fmt_invalid_str(formatter, "draft slug", raw),
             Self::DraftStatus { raw } => fmt_invalid_str(formatter, "draft status", raw),
             Self::DraftTarget { id } => {
                 write!(
@@ -274,6 +276,7 @@ impl Error for StoredValueError {
             | Self::TaskRequestStatus { .. }
             | Self::TaskRelationKind { .. }
             | Self::DraftKind { .. }
+            | Self::DraftSlug { .. }
             | Self::DraftStatus { .. }
             | Self::DraftTarget { .. }
             | Self::BoardEventKind { .. }
@@ -531,6 +534,10 @@ pub enum StoreError {
     DraftNotFound {
         id: i64,
     },
+    DraftSuperseded {
+        id: i64,
+        superseded_by: Option<i64>,
+    },
     ParentCommentNotFound {
         id: i64,
     },
@@ -642,6 +649,9 @@ impl fmt::Display for StoreError {
                 "task #{task_id} is currently claimed by {owner_label}, not by this session"
             ),
             Self::DraftNotFound { id } => write!(f, "draft {id} not found"),
+            Self::DraftSuperseded { id, superseded_by } => {
+                fmt_draft_superseded(f, *id, *superseded_by)
+            }
             Self::ParentCommentNotFound { id } => {
                 write!(f, "parent comment {id} not found on this task")
             }
@@ -750,6 +760,20 @@ fn fmt_draft_store_error(err: &StoreError, f: &mut fmt::Formatter<'_>) -> fmt::R
             write!(f, "server draft item position {raw} exceeds SQLite range")
         }
         _ => Ok(()),
+    }
+}
+
+fn fmt_draft_superseded(
+    f: &mut fmt::Formatter<'_>,
+    id: i64,
+    superseded_by: Option<i64>,
+) -> fmt::Result {
+    match superseded_by {
+        Some(newer_id) => write!(
+            f,
+            "draft {id} has been superseded by draft {newer_id} and cannot be decided"
+        ),
+        None => write!(f, "draft {id} has been superseded and cannot be decided"),
     }
 }
 
@@ -872,6 +896,7 @@ impl Error for StoreError {
             | Self::TaskClaimRevoked(_)
             | Self::TaskClaimNotOwned { .. }
             | Self::DraftNotFound { .. }
+            | Self::DraftSuperseded { .. }
             | Self::ParentCommentNotFound { .. }
             | Self::TaskRequestNotFound { .. }
             | Self::TaskRequestAlreadyResolved { .. }

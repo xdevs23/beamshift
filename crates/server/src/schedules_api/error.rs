@@ -77,6 +77,7 @@ impl SchedulesApiError {
             | StoreError::TaskClaimRevoked(_)
             | StoreError::TaskClaimNotOwned { .. }
             | StoreError::DraftNotFound { .. }
+            | StoreError::DraftSuperseded { .. }
             | StoreError::ParentCommentNotFound { .. }
             | StoreError::TaskRequestNotFound { .. }
             | StoreError::TaskRequestAlreadyResolved { .. }

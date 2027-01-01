@@ -8,7 +8,7 @@ use crate::board::{
     TaskStatus, TaskTrack, TaskType,
 };
 use crate::board_comment::{CommentBlock, TaskCommentId};
-use crate::board_draft::{DraftId, DraftKind, DraftStatus, DraftTarget};
+use crate::board_draft::{DraftId, DraftKind, DraftSlug, DraftTarget, StoredDraftStatus};
 use crate::board_event::BoardEventActor;
 use crate::board_evidence::{TaskEvidenceId, TaskEvidenceKind};
 use crate::board_request::{TaskRequestId, TaskRequestStatus};
@@ -230,6 +230,10 @@ pub enum BoardFact {
         draft_id: DraftId,
         kind: DraftKind,
     },
+    DraftSlug {
+        draft_id: DraftId,
+        slug: Option<DraftSlug>,
+    },
     DraftTitle {
         draft_id: DraftId,
         title: String,
@@ -248,7 +252,7 @@ pub enum BoardFact {
     },
     DraftStatus {
         draft_id: DraftId,
-        status: DraftStatus,
+        status: StoredDraftStatus,
     },
     DraftFeedback {
         draft_id: DraftId,
@@ -381,6 +385,7 @@ impl BoardFact {
 
             Self::DraftTarget { draft_id, .. }
             | Self::DraftKind { draft_id, .. }
+            | Self::DraftSlug { draft_id, .. }
             | Self::DraftTitle { draft_id, .. }
             | Self::DraftFilePath { draft_id, .. }
             | Self::DraftStoredFile { draft_id, .. }

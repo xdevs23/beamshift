@@ -1908,6 +1908,7 @@ async fn exercise_snippet_and_draft_attribution(
             Some(cookie),
             &CreateBoardDraftRequest {
                 kind: DraftKindWire::Design,
+                slug: None,
                 title: String::from("Access Draft"),
                 file_path: String::from("drafts/access.html"),
                 author: String::from("Operator"),

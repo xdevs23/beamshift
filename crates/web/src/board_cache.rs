@@ -759,14 +759,19 @@ mod tests {
             task_id,
             milestone_id,
             kind: DraftKindWire::Design,
+            slug: None,
             title: format!("Draft {id}"),
             file_path: format!(".cache/specs/draft-{id}.html"),
             author: String::from("Agent"),
             status,
+            stored_status: None,
+            superseded_by: None,
             feedback: feedback.to_owned(),
             created_at: id,
             updated_at: id + 100,
-            decided_at: (status != DraftStatusWire::Waiting).then_some(id + 100),
+            decided_at: (status != DraftStatusWire::Waiting
+                && status != DraftStatusWire::Superseded)
+                .then_some(id + 100),
         }
     }
 

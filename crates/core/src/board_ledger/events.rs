@@ -661,7 +661,7 @@ impl BoardFold {
                     "Marked draft \"{}\" on {} as {}{feedback_suffix}",
                     truncate_preview(&raw_after.title, 80),
                     target.display_key(),
-                    raw_after.status.as_str()
+                    raw_after.stored_status.as_str()
                 ),
             )
         };

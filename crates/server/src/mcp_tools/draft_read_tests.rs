@@ -150,10 +150,15 @@ struct DraftMetaPayload {
     task_id: Option<i64>,
     milestone_id: Option<i64>,
     kind: String,
+    #[serde(default)]
+    slug: Option<String>,
     title: String,
     file_path: String,
     author: String,
     status: String,
+    stored_status: String,
+    #[serde(default)]
+    superseded_by: Option<i64>,
     feedback: String,
     created_at: i64,
     updated_at: i64,
@@ -171,8 +176,14 @@ struct DraftTextPayload {
     task_id: Option<i64>,
     milestone_id: Option<i64>,
     kind: String,
+    #[serde(default)]
+    slug: Option<String>,
     title: String,
     file_path: String,
+    status: String,
+    stored_status: String,
+    #[serde(default)]
+    superseded_by: Option<i64>,
     media_type: String,
     size_bytes: u64,
     offset_bytes: u64,
@@ -1533,4 +1544,150 @@ async fn board_get_draft_enforces_cross_project_and_orchestrated_scope_isolation
         assert_eq!(blocked, "Draft not found.");
     }
     Ok(())
+}
+
+fn setup_pm_draft_workspace(fx: &DraftFixture) -> Result<McpPrincipal, DraftReadTestError> {
+    use beamshift_core::ledger::LedgerStore;
+    use beamshift_core::mcp_auth::McpSubject;
+
+    use crate::manager_vm::workspace_dir_for;
+
+    let conv = fx.store.create_conversation(&fx.project_id)?;
+    let workspace = workspace_dir_for(&fx.dir.path, conv.id);
+    fs::create_dir_all(workspace.join("drafts"))?;
+    fs::write(workspace.join("drafts/v1.html"), "<h1>v1</h1>")?;
+    fs::write(workspace.join("drafts/v2.html"), "<h1>v2</h1>")?;
+
+    let mut pm = principal(&fx.project_id, McpRole::ProjectManager);
+    pm.sub = McpSubject::ManagerConversation(conv.id);
+    Ok(pm)
+}
+
+async fn attach_slugged_draft(
+    fx: &DraftFixture,
+    pm: &McpPrincipal,
+    title: &str,
+    file_path: &str,
+    slug: &str,
+) -> Result<DraftMetaPayload, DraftReadTestError> {
+    call_ok_json(
+        &fx.store,
+        &fx.dir.path,
+        pm,
+        BoardTool::AttachDraft,
+        json!({
+            "task_id": fx.orch_parent.as_i64(),
+            "kind": "design",
+            "title": title,
+            "file_path": file_path,
+            "slug": slug
+        }),
+    )
+    .await
+}
+
+async fn assert_superseded_draft_in_get_and_task(
+    fx: &DraftFixture,
+    pm: &McpPrincipal,
+    v1_id: i64,
+    v2_id: i64,
+) -> Result<(), DraftReadTestError> {
+    let fetched_v1: DraftTextPayload = call_ok_json(
+        &fx.store,
+        &fx.dir.path,
+        pm,
+        BoardTool::GetDraft,
+        json!({ "draft_id": v1_id }),
+    )
+    .await?;
+    assert_eq!(fetched_v1.slug.as_deref(), Some("layout-slot"));
+    assert_eq!(fetched_v1.status, "superseded");
+    assert_eq!(fetched_v1.stored_status, "waiting");
+    assert_eq!(fetched_v1.superseded_by, Some(v2_id));
+    assert_eq!(fetched_v1.content, "<h1>v1</h1>");
+
+    let task_detail: Value = call_ok_json(
+        &fx.store,
+        &fx.dir.path,
+        pm,
+        BoardTool::GetTask,
+        json!({ "task_id": fx.orch_parent.as_i64() }),
+    )
+    .await?;
+    let task_drafts: Vec<DraftMetaPayload> = serde_json::from_value(
+        task_detail
+            .get("drafts")
+            .cloned()
+            .ok_or(DraftReadTestError::UnexpectedOutcome("missing task drafts"))?,
+    )?;
+    let task_v1 = task_drafts
+        .iter()
+        .find(|draft| draft.id == v1_id)
+        .ok_or(DraftReadTestError::UnexpectedOutcome("missing v1 in task"))?;
+    assert_eq!(task_v1.status, "superseded");
+    assert_eq!(task_v1.stored_status, "waiting");
+    assert_eq!(task_v1.superseded_by, Some(v2_id));
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_draft_tools_support_slug_attachment_and_superseded_status_filtering()
+-> Result<(), DraftReadTestError> {
+    let fx = setup_fixture("beamshift-draft-slug-mcp")?;
+    let pm = setup_pm_draft_workspace(&fx)?;
+
+    let bad_slug = call_err_text(
+        &fx.store,
+        &fx.dir.path,
+        &pm,
+        BoardTool::AttachDraft,
+        json!({
+            "task_id": fx.orch_parent.as_i64(),
+            "kind": "design",
+            "title": "Bad slug",
+            "file_path": "drafts/v1.html",
+            "slug": "not_valid_slug"
+        }),
+    )
+    .await?;
+    assert!(bad_slug.contains("Draft slug must use lowercase ASCII"));
+
+    let v1 = attach_slugged_draft(&fx, &pm, "Layout v1", "drafts/v1.html", "Layout-Slot").await?;
+    let v2 = attach_slugged_draft(&fx, &pm, "Layout v2", "drafts/v2.html", "layout-slot").await?;
+    assert_eq!(v1.slug.as_deref(), Some("layout-slot"));
+    assert_eq!(v1.status, "waiting");
+    assert_eq!(v1.superseded_by, None);
+    assert_eq!(v2.slug.as_deref(), Some("layout-slot"));
+    assert_eq!(v2.status, "waiting");
+    assert_eq!(v2.superseded_by, None);
+
+    let waiting: ListDraftsPayload = call_ok_json(
+        &fx.store,
+        &fx.dir.path,
+        &pm,
+        BoardTool::ListDrafts,
+        json!({ "task_id": fx.orch_parent.as_i64(), "status": "waiting" }),
+    )
+    .await?;
+    assert_eq!(
+        waiting.drafts.iter().map(|d| d.id).collect::<Vec<_>>(),
+        vec![v2.id]
+    );
+
+    let superseded: ListDraftsPayload = call_ok_json(
+        &fx.store,
+        &fx.dir.path,
+        &pm,
+        BoardTool::ListDrafts,
+        json!({ "task_id": fx.orch_parent.as_i64(), "status": "superseded" }),
+    )
+    .await?;
+    assert_eq!(superseded.drafts.len(), 1);
+    assert_eq!(superseded.drafts[0].id, v1.id);
+    assert_eq!(superseded.drafts[0].slug.as_deref(), Some("layout-slot"));
+    assert_eq!(superseded.drafts[0].status, "superseded");
+    assert_eq!(superseded.drafts[0].stored_status, "waiting");
+    assert_eq!(superseded.drafts[0].superseded_by, Some(v2.id));
+
+    assert_superseded_draft_in_get_and_task(&fx, &pm, v1.id, v2.id).await
 }

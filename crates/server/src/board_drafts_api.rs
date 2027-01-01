@@ -15,13 +15,13 @@ use axum::response::Response;
 use beamshift_confined_fs::{ConfinedOpenError, ConfinedRoot};
 use beamshift_contracts::{
     BoardDraftRecord, CreateBoardDraftRequest, DecideBoardDraftRequest, DraftDecisionActionWire,
-    DraftKindWire, DraftStatusWire,
+    DraftKindWire, DraftStatusWire, StoredDraftStatusWire,
 };
 use beamshift_core::access::{AccessLinkId, Permission};
 use beamshift_core::board::{BoardStore, MilestoneId, TaskId};
 use beamshift_core::board_draft::{
     BoardDraft, BoardDraftRejection, DraftDecision, DraftDecisionAction, DraftId, DraftKind,
-    DraftStatus, DraftTarget, NewBoardDraft,
+    DraftSlug, DraftStatus, DraftTarget, NewBoardDraft, StoredDraftStatus,
 };
 use beamshift_core::board_event::BoardEventActor;
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
@@ -419,8 +419,17 @@ async fn create_draft(
     actor_link_id: AccessLinkId,
 ) -> Result<(StatusCode, Json<BoardDraftRecord>), BoardApiError> {
     let kind = wire_to_kind(payload.kind)?;
-    let input = NewBoardDraft::new(kind, &payload.title, &payload.file_path, &payload.author)
+    let slug = payload
+        .slug
+        .as_deref()
+        .map(DraftSlug::parse)
+        .transpose()
         .map_err(rejected_draft)?;
+    let mut input = NewBoardDraft::new(kind, &payload.title, &payload.file_path, &payload.author)
+        .map_err(rejected_draft)?;
+    if let Some(slug) = slug {
+        input = input.with_slug(slug);
+    }
     let actor = BoardEventActor::user_with_link(actor_link_id);
     let store = Arc::clone(&context.store);
     let created = task::spawn_blocking(move || store.create_board_draft(target, &input, &actor))
@@ -441,10 +450,13 @@ pub(crate) fn board_draft_to_record(draft: BoardDraft) -> BoardDraftRecord {
         task_id: draft.target.task_id().map(TaskId::as_i64),
         milestone_id: draft.target.milestone_id().map(MilestoneId::as_i64),
         kind: draft_kind_to_wire(draft.kind),
+        slug: draft.slug.map(DraftSlug::into_inner),
         title: draft.title,
         file_path: draft.file_path,
         author: draft.author,
         status: status_to_wire(draft.status),
+        stored_status: Some(stored_status_to_wire(draft.stored_status)),
+        superseded_by: draft.superseded_by.map(DraftId::as_i64),
         feedback: draft.feedback,
         created_at: draft.created_at,
         updated_at: draft.updated_at,
@@ -484,6 +496,16 @@ const fn status_to_wire(status: DraftStatus) -> DraftStatusWire {
         DraftStatus::Approved => DraftStatusWire::Approved,
         DraftStatus::Rejected => DraftStatusWire::Rejected,
         DraftStatus::Dismissed => DraftStatusWire::Dismissed,
+        DraftStatus::Superseded => DraftStatusWire::Superseded,
+    }
+}
+
+const fn stored_status_to_wire(status: StoredDraftStatus) -> StoredDraftStatusWire {
+    match status {
+        StoredDraftStatus::Waiting => StoredDraftStatusWire::Waiting,
+        StoredDraftStatus::Approved => StoredDraftStatusWire::Approved,
+        StoredDraftStatus::Rejected => StoredDraftStatusWire::Rejected,
+        StoredDraftStatus::Dismissed => StoredDraftStatusWire::Dismissed,
     }
 }
 
@@ -497,6 +519,9 @@ const fn wire_to_action(wire: DraftDecisionActionWire) -> DraftDecisionAction {
 
 fn rejected_draft(rejection: BoardDraftRejection) -> BoardApiError {
     let code = match rejection {
+        BoardDraftRejection::SlugBlank => "empty_draft_slug",
+        BoardDraftRejection::SlugTooLong => "draft_slug_too_long",
+        BoardDraftRejection::SlugInvalid => "invalid_draft_slug",
         BoardDraftRejection::TitleBlank => "empty_draft_title",
         BoardDraftRejection::TitleTooLong => "draft_title_too_long",
         BoardDraftRejection::FilePathBlank => "empty_draft_file_path",

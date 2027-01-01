@@ -237,7 +237,7 @@ impl BoardTool {
         BoardToolSpec {
             tool: Self::AttachDraft,
             name: "board_attach_draft",
-            description: "Attach a visual design draft file from the Project Manager workspace to an authorized task for review.",
+            description: "Attach a visual design draft file from the Project Manager workspace to an authorized task for review. Pass an optional kebab-case slug so newer revisions in the same slot supersede earlier waiting drafts.",
             reply_only_description: None,
         },
         BoardToolSpec {
@@ -794,6 +794,7 @@ fn is_unexpected_store_error(err: &StoreError) -> bool {
         StoreError::ProjectNotFound { .. }
             | StoreError::MilestoneNotFound { .. }
             | StoreError::TaskNotFound { .. }
+            | StoreError::DraftSuperseded { .. }
             | StoreError::TaskWriteRefused(_)
             | StoreError::TaskClaimConflict(_)
             | StoreError::TaskClaimRevoked(_)

@@ -4,7 +4,8 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use beamshift_contracts::{
-    BoardDraftRecord, BoardSnapshot, CreateBoardDraftRequest, DraftKindWire, TaskRecord,
+    BoardDraftRecord, BoardSnapshot, CreateBoardDraftRequest, DraftKindWire, DraftStatusWire,
+    TaskRecord,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -16,7 +17,7 @@ use crate::board_draft_badge::{DraftKindIcon, DraftStatusButton, PILL_COMPACT};
 use crate::board_draft_index::{DraftIndex, describe_draft};
 use crate::board_fields::{SaveError, SaveFailure, SaveIndicator, SaveState, run_save};
 use crate::board_state::BoardCtx;
-use crate::icons::{IconPlus, IconTrash};
+use crate::icons::{IconChevronDown, IconChevronRight, IconPlus, IconTrash};
 use crate::styles::{BTN, BTN_PRIMARY, FIELD, ROW_ACTION};
 
 const INPUT: &str = "w-full h-9 max-md:h-11 px-[11px] rounded-[9px]";
@@ -113,6 +114,23 @@ fn DraftSection(
     let can_write = can_project_memo(ctx.project_id, AccessCtx::can_project_board_write);
     let removal = RwSignal::new(SaveState::Idle);
     let attaching = RwSignal::new(false);
+    let show_superseded = RwSignal::new(false);
+    let active_rows = Memo::new(move |_| {
+        rows.with(|all| {
+            all.iter()
+                .filter(|row| row.draft.status != DraftStatusWire::Superseded)
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+    let superseded_rows = Memo::new(move |_| {
+        rows.with(|all| {
+            all.iter()
+                .filter(|row| row.draft.status == DraftStatusWire::Superseded)
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
 
     view! {
         <section class="flex flex-col gap-2">
@@ -120,14 +138,58 @@ fn DraftSection(
                 <h3 class="text-[13px] font-semibold text-text-strong">"Drafts"</h3>
                 <span class="ml-auto"><SaveIndicator state=removal /></span>
             </div>
-            <Show when=move || rows.with(|rows| !rows.is_empty())>
+            <Show when=move || active_rows.with(|rows| !rows.is_empty())>
                 <ul class="flex flex-col gap-0.5 -mx-1">
                     <For
-                        each=move || rows.get()
-                        key=|row| (row.draft.id, row.draft.status, row.draft.updated_at)
-                        children=move |row| view! { <DraftRowItem ctx=ctx row=row removal=removal can_write=can_write /> }
+                        each=move || active_rows.get()
+                        key=|row| {
+                            (
+                                row.draft.id,
+                                row.draft.status,
+                                row.draft.superseded_by,
+                                row.draft.updated_at,
+                            )
+                        }
+                        children=move |row| view! { <DraftRowItem ctx=ctx row=row removal=removal can_write=can_write quiet=false /> }
                     />
                 </ul>
+            </Show>
+            <Show when=move || superseded_rows.with(|rows| !rows.is_empty())>
+                <div class="flex flex-col gap-1">
+                    <button
+                        type="button"
+                        class="self-start inline-flex items-center gap-1.5 min-h-8 max-md:min-h-11 px-1 rounded-lg text-[12px] font-medium text-text-muted hover:bg-hover hover:text-text-strong cursor-pointer transition-colors tabular-nums focus-visible:outline-2 focus-visible:outline-focus"
+                        aria-expanded=move || if show_superseded.get() { "true" } else { "false" }
+                        on:click=move |_| show_superseded.update(|open| *open = !*open)
+                    >
+                        {move || if show_superseded.get() {
+                            view! { <IconChevronDown class="!w-3.5 !h-3.5" /> }.into_any()
+                        } else {
+                            view! { <IconChevronRight class="!w-3.5 !h-3.5" /> }.into_any()
+                        }}
+                        <span>{move || {
+                            let count = superseded_rows.with(Vec::len);
+                            let noun = if count == 1 { "revision" } else { "revisions" };
+                            format!("Superseded {noun} ({count})")
+                        }}</span>
+                    </button>
+                    <Show when=move || show_superseded.get()>
+                        <ul class="flex flex-col gap-0.5 -mx-1">
+                            <For
+                                each=move || superseded_rows.get()
+                                key=|row| {
+                                    (
+                                        row.draft.id,
+                                        row.draft.status,
+                                        row.draft.superseded_by,
+                                        row.draft.updated_at,
+                                    )
+                                }
+                                children=move |row| view! { <DraftRowItem ctx=ctx row=row removal=removal can_write=can_write quiet=true /> }
+                            />
+                        </ul>
+                    </Show>
+                </div>
             </Show>
             <SaveError state=removal />
             <Show when=move || can_write.get()>
@@ -160,6 +222,7 @@ fn DraftRowItem(
     row: DraftRow,
     removal: RwSignal<SaveState>,
     can_write: Memo<bool>,
+    quiet: bool,
 ) -> impl IntoView {
     let DraftRow { draft, subtask_key } = row;
     let draft_id = draft.id;
@@ -168,21 +231,39 @@ fn DraftRowItem(
         Some(key) => format!("Remove draft {} on {key}", draft.title),
         None => format!("Remove draft {}", draft.title),
     };
+    let slug = draft.slug.clone();
     let author = (!draft.author.is_empty()).then(|| draft.author.clone());
+    let row_tone = if quiet {
+        "opacity-75 hover:opacity-100 transition-opacity"
+    } else {
+        ""
+    };
+    let title_tone = if quiet {
+        "text-text-muted"
+    } else {
+        "text-text-strong"
+    };
 
     view! {
-        <li class="group flex items-center gap-2.5 min-h-[52px] pl-1 pr-0.5 py-1 rounded-[9px]">
+        <li class=format!("group flex items-center gap-2.5 min-h-[52px] pl-1 pr-0.5 py-1 rounded-[9px] {row_tone}")>
             <span class="w-8 h-8 grid place-items-center flex-none rounded-lg bg-surface-hi text-text-muted shadow-[inset_0_0_0_1px_var(--border)]" aria-hidden="true">
                 <DraftKindIcon kind=draft.kind class="!w-[15px] !h-[15px]" />
             </span>
             <div class="flex-1 min-w-0 flex flex-col gap-0.5">
                 <p class="flex items-center gap-2 min-w-0">
                     {subtask_key.map(|key| view! { <span class="font-mono text-[12px] text-text-muted flex-none">{key}</span> })}
-                    <span class="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap text-[13.5px] font-medium text-text-strong" title=draft.title.clone()>{draft.title.clone()}</span>
+                    <span class=format!("min-w-0 overflow-hidden text-ellipsis whitespace-nowrap text-[13.5px] font-medium {title_tone}") title=draft.title.clone()>{draft.title.clone()}</span>
                 </p>
                 <p class="flex items-center gap-1.5 min-w-0 text-[12px] text-text-muted whitespace-nowrap">
+                    {slug.map(|slug| {
+                        let slug_title = format!("Slug: {slug}");
+                        view! {
+                            <span class="flex-none max-w-[35%] overflow-hidden text-ellipsis font-mono text-[11.5px] text-text-muted" title=slug_title>{slug}</span>
+                            <span class="flex-none" aria-hidden="true">"·"</span>
+                        }
+                    })}
                     {author.map(|author| view! {
-                        <span class="flex-none max-w-[40%] overflow-hidden text-ellipsis">{author}</span>
+                        <span class="flex-none max-w-[35%] overflow-hidden text-ellipsis">{author}</span>
                         <span class="flex-none" aria-hidden="true">"·"</span>
                     })}
                     <span class="min-w-0 overflow-hidden text-ellipsis font-mono text-[11.5px]" title=draft.file_path.clone()>{draft.file_path.clone()}</span>
@@ -220,6 +301,7 @@ fn AttachDraftForm(
 ) -> impl IntoView {
     let title = RwSignal::new(String::new());
     let file_path = RwSignal::new(String::new());
+    let slug = RwSignal::new(String::new());
     let author = RwSignal::new(String::new());
     let state = RwSignal::new(SaveState::Idle);
     let is_incomplete = Memo::new(move |_| {
@@ -228,12 +310,14 @@ fn AttachDraftForm(
     let is_untouched = move || {
         title.with_untracked(String::is_empty)
             && file_path.with_untracked(String::is_empty)
+            && slug.with_untracked(String::is_empty)
             && author.with_untracked(String::is_empty)
     };
 
     let close = move || {
         title.set(String::new());
         file_path.set(String::new());
+        slug.set(String::new());
         author.set(String::new());
         state.set(SaveState::Idle);
         attaching.set(false);
@@ -246,8 +330,11 @@ fn AttachDraftForm(
             return;
         };
         ctx.mark_edited();
+        let slug_value = slug.get_untracked();
+        let trimmed_slug = slug_value.trim();
         let request = CreateBoardDraftRequest {
             kind: DraftKindWire::Design,
+            slug: (!trimmed_slug.is_empty()).then(|| trimmed_slug.to_owned()),
             title: title.get_untracked(),
             file_path: file_path.get_untracked(),
             author: author.get_untracked(),
@@ -315,6 +402,18 @@ fn AttachDraftForm(
                 spellcheck="false"
                 prop:value=move || file_path.get()
                 on:input=text_input(file_path)
+                on:keydown=on_field_keydown
+            />
+            <input
+                type="text"
+                class=format!("{INPUT} {FIELD} font-mono !text-[12.5px] max-md:!text-[15px]")
+                aria-label="Draft slug"
+                placeholder="Slug (optional, e.g. login-flow)"
+                maxlength="80"
+                autocomplete="off"
+                spellcheck="false"
+                prop:value=move || slug.get()
+                on:input=text_input(slug)
                 on:keydown=on_field_keydown
             />
             <input

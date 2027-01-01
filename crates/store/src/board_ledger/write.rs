@@ -254,6 +254,7 @@ fn insert_fact_payload(
         }
         BoardFact::DraftTarget { .. }
         | BoardFact::DraftKind { .. }
+        | BoardFact::DraftSlug { .. }
         | BoardFact::DraftTitle { .. }
         | BoardFact::DraftFilePath { .. }
         | BoardFact::DraftStoredFile { .. }
@@ -835,6 +836,19 @@ fn insert_draft_core_fact(
             "INSERT INTO board_fact_draft_kind (entry_row_id, fact_index, draft_id, kind)
              VALUES (?1, ?2, ?3, ?4);",
             params![entry_row_id, fact_index, draft_id.as_i64(), kind.as_str()],
+        ),
+        BoardFact::DraftSlug { draft_id, slug } => execute_single_row(
+            tx,
+            "insert board_fact_draft_slug",
+            "INSERT INTO board_fact_draft_slug (entry_row_id, fact_index, draft_id, slug)
+             VALUES (?1, ?2, ?3, ?4);",
+            params![
+                entry_row_id,
+                fact_index,
+                draft_id.as_i64(),
+                slug.as_ref()
+                    .map(beamshift_core::board_draft::DraftSlug::as_str),
+            ],
         ),
         BoardFact::DraftTitle { draft_id, title } => execute_single_row(
             tx,

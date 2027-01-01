@@ -246,10 +246,11 @@ impl TaskQuery {
                 .snippets
                 .for_card(task)
                 .any(|snippet| found(&snippet.content) || found(&snippet.source))
-            || indices
-                .drafts
-                .for_card(task)
-                .any(|draft| found(&draft.title) || found(&draft.file_path))
+            || indices.drafts.for_card(task).any(|draft| {
+                found(&draft.title)
+                    || found(&draft.file_path)
+                    || draft.slug.as_deref().is_some_and(&found)
+            })
             || indices.comments.for_task(task.id).iter().any(|comment| {
                 comment.blocks.iter().any(|block| match block {
                     CommentBlockRecord::Text { content } => found(content),

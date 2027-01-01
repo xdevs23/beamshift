@@ -1400,11 +1400,23 @@ pub enum DraftKindWire {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum StoredDraftStatusWire {
+    Waiting,
+    Approved,
+    Rejected,
+    Dismissed,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DraftStatusWire {
     Waiting,
     Approved,
     Rejected,
     Dismissed,
+    Superseded,
     #[serde(other)]
     Unknown,
 }
@@ -1424,10 +1436,16 @@ pub struct BoardDraftRecord {
     pub task_id: Option<i64>,
     pub milestone_id: Option<i64>,
     pub kind: DraftKindWire,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
     pub title: String,
     pub file_path: String,
     pub author: String,
     pub status: DraftStatusWire,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_status: Option<StoredDraftStatusWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<i64>,
     pub feedback: String,
     pub created_at: i64,
     pub updated_at: i64,
@@ -1437,6 +1455,8 @@ pub struct BoardDraftRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateBoardDraftRequest {
     pub kind: DraftKindWire,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
     pub title: String,
     pub file_path: String,
     #[serde(default)]
@@ -1808,8 +1828,9 @@ impl fmt::Debug for DecideHostCommandRequest {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChangeTopic, ComponentKind, ComponentVersions, CreateTaskRequest, HealthStatus,
-        PROTOCOL_VERSION, ServerMessage, SubTaskRecord, TaskCommentRecord, TaskRecord,
+        BoardDraftRecord, ChangeTopic, ComponentKind, ComponentVersions, CreateBoardDraftRequest,
+        CreateTaskRequest, DraftKindWire, DraftStatusWire, HealthStatus, PROTOCOL_VERSION,
+        ServerMessage, StoredDraftStatusWire, SubTaskRecord, TaskCommentRecord, TaskRecord,
         TaskStatusWire, TaskTrackWire, TaskTypeWire, TermClientMessage, TermColor, TermHistoryRow,
         TermServerMessage, TermSpan, UpdateTaskRequest, VoiceClientMessage, VoiceServerMessage,
     };
@@ -2132,6 +2153,74 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<VoiceServerMessage>(&encoded_paused)?,
             paused
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn board_draft_contracts_round_trip_and_accept_legacy_payloads() -> Result<(), serde_json::Error>
+    {
+        let legacy_record: BoardDraftRecord = serde_json::from_str(
+            r#"{
+                "id": 7,
+                "project_id": "p1",
+                "task_id": 12,
+                "milestone_id": null,
+                "kind": "design",
+                "title": "Legacy",
+                "file_path": "drafts/legacy.html",
+                "author": "PM",
+                "status": "waiting",
+                "feedback": "",
+                "created_at": 100,
+                "updated_at": 100,
+                "decided_at": null
+            }"#,
+        )?;
+        assert_eq!(legacy_record.slug, None);
+        assert_eq!(legacy_record.stored_status, None);
+        assert_eq!(legacy_record.superseded_by, None);
+
+        let superseded = BoardDraftRecord {
+            id: 7,
+            project_id: String::from("p1"),
+            task_id: Some(12),
+            milestone_id: None,
+            kind: DraftKindWire::Design,
+            slug: Some(String::from("login-flow")),
+            title: String::from("Login v1"),
+            file_path: String::from("drafts/login-v1.html"),
+            author: String::from("PM"),
+            status: DraftStatusWire::Superseded,
+            stored_status: Some(StoredDraftStatusWire::Waiting),
+            superseded_by: Some(9),
+            feedback: String::new(),
+            created_at: 100,
+            updated_at: 100,
+            decided_at: None,
+        };
+        let encoded = serde_json::to_string(&superseded)?;
+        assert_eq!(
+            serde_json::from_str::<BoardDraftRecord>(&encoded)?,
+            superseded
+        );
+
+        let legacy_create: CreateBoardDraftRequest =
+            serde_json::from_str(r#"{"kind":"design","title":"V1","file_path":"drafts/v1.html"}"#)?;
+        assert_eq!(legacy_create.slug, None);
+
+        let create_with_slug = CreateBoardDraftRequest {
+            kind: DraftKindWire::Design,
+            slug: Some(String::from("login-flow")),
+            title: String::from("V2"),
+            file_path: String::from("drafts/v2.html"),
+            author: String::from("Agent"),
+        };
+        assert_eq!(
+            serde_json::from_str::<CreateBoardDraftRequest>(&serde_json::to_string(
+                &create_with_slug
+            )?)?,
+            create_with_slug
         );
         Ok(())
     }

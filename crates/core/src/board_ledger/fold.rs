@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry};
 
 use crate::access::AccessLinkId;
 use crate::board::{
@@ -13,7 +13,8 @@ use crate::board_comment::{
     CommentAttachmentId, CommentAttachmentRecord, CommentBlock, TaskComment, TaskCommentId,
 };
 use crate::board_draft::{
-    BoardDraft, DraftId, DraftKind, DraftStatus, DraftTarget, PendingDraftRejection,
+    BoardDraft, DraftId, DraftKind, DraftSlug, DraftTarget, PendingDraftRejection,
+    StoredDraftStatus, derive_effective_draft_status,
 };
 use crate::board_evidence::{TaskEvidence, TaskEvidenceId, TaskEvidenceKind};
 use crate::board_request::{TaskRequest, TaskRequestId, TaskRequestStatus};
@@ -191,11 +192,12 @@ pub(crate) struct RawDraftState {
     pub id: DraftId,
     pub target: Option<DraftTarget>,
     pub kind: Option<DraftKind>,
+    pub slug: Option<DraftSlug>,
     pub title: String,
     pub file_path: String,
     pub stored_file: Option<String>,
     pub author: String,
-    pub status: DraftStatus,
+    pub stored_status: StoredDraftStatus,
     pub feedback: String,
     pub decided_at: Option<i64>,
     pub last_touched_conversation_id: Option<ConversationId>,
@@ -211,11 +213,12 @@ impl RawDraftState {
             id,
             target: None,
             kind: None,
+            slug: None,
             title: String::new(),
             file_path: String::new(),
             stored_file: None,
             author: String::new(),
-            status: DraftStatus::Waiting,
+            stored_status: StoredDraftStatus::Waiting,
             feedback: String::new(),
             decided_at: None,
             last_touched_conversation_id: None,
@@ -521,6 +524,7 @@ impl BoardFold {
 
             BoardFact::DraftTarget { .. }
             | BoardFact::DraftKind { .. }
+            | BoardFact::DraftSlug { .. }
             | BoardFact::DraftTitle { .. }
             | BoardFact::DraftFilePath { .. }
             | BoardFact::DraftStoredFile { .. }
@@ -982,6 +986,11 @@ impl BoardFold {
                 draft.kind = Some(*kind);
                 draft.updated_at = created_at;
             }
+            BoardFact::DraftSlug { draft_id, slug } => {
+                let draft = self.draft_entry_mut(*draft_id, created_at);
+                draft.slug.clone_from(slug);
+                draft.updated_at = created_at;
+            }
             BoardFact::DraftTitle { draft_id, title } => {
                 let draft = self.draft_entry_mut(*draft_id, created_at);
                 draft.title.clone_from(title);
@@ -1010,7 +1019,7 @@ impl BoardFold {
             }
             BoardFact::DraftStatus { draft_id, status } => {
                 let draft = self.draft_entry_mut(*draft_id, created_at);
-                draft.status = *status;
+                draft.stored_status = *status;
                 draft.updated_at = created_at;
             }
             BoardFact::DraftFeedback { draft_id, feedback } => {
@@ -1538,6 +1547,55 @@ impl BoardFold {
         None
     }
 
+    fn is_draft_target_visible(&self, target: DraftTarget) -> bool {
+        match target {
+            DraftTarget::Task(task_id) => self.is_task_visible(task_id),
+            DraftTarget::Milestone(milestone_id) => self.is_milestone_visible(milestone_id),
+        }
+    }
+
+    fn latest_draft_for_slug(&self, target: DraftTarget, slug: &DraftSlug) -> Option<DraftId> {
+        self.drafts
+            .iter()
+            .rev()
+            .find(|(_, candidate)| {
+                !candidate.deleted
+                    && candidate.kind.is_some()
+                    && candidate.target == Some(target)
+                    && candidate.slug.as_ref() == Some(slug)
+            })
+            .map(|(&id, _)| id)
+    }
+
+    fn project_draft(
+        &self,
+        raw: &RawDraftState,
+        target: DraftTarget,
+        kind: DraftKind,
+        superseded_by: Option<DraftId>,
+    ) -> BoardDraft {
+        let status = derive_effective_draft_status(raw.stored_status, superseded_by);
+        BoardDraft {
+            id: raw.id,
+            project_id: self.project_id.clone(),
+            target,
+            kind,
+            slug: raw.slug.clone(),
+            title: raw.title.clone(),
+            file_path: raw.file_path.clone(),
+            stored_file: raw.stored_file.clone(),
+            author: raw.author.clone(),
+            status,
+            stored_status: raw.stored_status,
+            superseded_by,
+            feedback: raw.feedback.clone(),
+            created_at: raw.created_at,
+            updated_at: raw.updated_at,
+            decided_at: raw.decided_at,
+            last_touched_conversation_id: raw.last_touched_conversation_id,
+        }
+    }
+
     #[must_use]
     pub fn visible_draft(&self, id: DraftId) -> Option<BoardDraft> {
         let raw = self.drafts.get(&id)?;
@@ -1545,38 +1603,54 @@ impl BoardFold {
             return None;
         }
         let target = raw.target?;
-        let target_visible = match target {
-            DraftTarget::Task(task_id) => self.is_task_visible(task_id),
-            DraftTarget::Milestone(milestone_id) => self.is_milestone_visible(milestone_id),
-        };
-        if !target_visible {
+        if !self.is_draft_target_visible(target) {
             return None;
         }
         let kind = raw.kind?;
-        Some(BoardDraft {
-            id: raw.id,
-            project_id: self.project_id.clone(),
-            target,
-            kind,
-            title: raw.title.clone(),
-            file_path: raw.file_path.clone(),
-            stored_file: raw.stored_file.clone(),
-            author: raw.author.clone(),
-            status: raw.status,
-            feedback: raw.feedback.clone(),
-            created_at: raw.created_at,
-            updated_at: raw.updated_at,
-            decided_at: raw.decided_at,
-            last_touched_conversation_id: raw.last_touched_conversation_id,
-        })
+        let superseded_by = raw
+            .slug
+            .as_ref()
+            .and_then(|slug| self.latest_draft_for_slug(target, slug))
+            .filter(|&latest_id| latest_id > raw.id);
+        Some(self.project_draft(raw, target, kind, superseded_by))
     }
 
     #[must_use]
     pub fn visible_drafts(&self) -> Vec<BoardDraft> {
+        let mut latest_by_slug: HashMap<(DraftTarget, &DraftSlug), DraftId> = HashMap::new();
+        for (&id, raw) in &self.drafts {
+            if raw.deleted || raw.kind.is_none() {
+                continue;
+            }
+            let Some(target) = raw.target else {
+                continue;
+            };
+            if !self.is_draft_target_visible(target) {
+                continue;
+            }
+            if let Some(slug) = raw.slug.as_ref() {
+                latest_by_slug.extend([((target, slug), id)]);
+            }
+        }
         self.drafts
-            .keys()
+            .values()
             .rev()
-            .filter_map(|&id| self.visible_draft(id))
+            .filter_map(|raw| {
+                if raw.deleted {
+                    return None;
+                }
+                let target = raw.target?;
+                if !self.is_draft_target_visible(target) {
+                    return None;
+                }
+                let kind = raw.kind?;
+                let superseded_by = raw
+                    .slug
+                    .as_ref()
+                    .and_then(|slug| latest_by_slug.get(&(target, slug)).copied())
+                    .filter(|&latest_id| latest_id > raw.id);
+                Some(self.project_draft(raw, target, kind, superseded_by))
+            })
             .collect()
     }
 

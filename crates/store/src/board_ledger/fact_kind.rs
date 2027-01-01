@@ -5,7 +5,7 @@ use std::str::FromStr;
 use beamshift_core::board::{
     AuthorKind, BoardAuthor, TaskRelationKind, TaskStatus, TaskTrack, TaskType,
 };
-use beamshift_core::board_draft::{DraftKind, DraftStatus};
+use beamshift_core::board_draft::{DraftKind, DraftSlug, StoredDraftStatus};
 use beamshift_core::board_evidence::TaskEvidenceKind;
 use beamshift_core::board_ledger::{BoardEntityKind, BoardFact};
 use beamshift_core::board_request::TaskRequestStatus;
@@ -47,6 +47,7 @@ pub(super) enum FactKind {
     CommentDeleted,
     DraftTarget,
     DraftKind,
+    DraftSlug,
     DraftTitle,
     DraftFilePath,
     DraftStoredFile,
@@ -107,6 +108,7 @@ impl FactKind {
             BoardFact::CommentDeleted { .. } => Self::CommentDeleted,
             BoardFact::DraftTarget { .. } => Self::DraftTarget,
             BoardFact::DraftKind { .. } => Self::DraftKind,
+            BoardFact::DraftSlug { .. } => Self::DraftSlug,
             BoardFact::DraftTitle { .. } => Self::DraftTitle,
             BoardFact::DraftFilePath { .. } => Self::DraftFilePath,
             BoardFact::DraftStoredFile { .. } => Self::DraftStoredFile,
@@ -167,6 +169,7 @@ impl FactKind {
             Self::CommentDeleted => "comment_deleted",
             Self::DraftTarget => "draft_target",
             Self::DraftKind => "draft_kind",
+            Self::DraftSlug => "draft_slug",
             Self::DraftTitle => "draft_title",
             Self::DraftFilePath => "draft_file_path",
             Self::DraftStoredFile => "draft_stored_file",
@@ -231,6 +234,7 @@ impl FromStr for FactKind {
             "comment_deleted" => Ok(Self::CommentDeleted),
             "draft_target" => Ok(Self::DraftTarget),
             "draft_kind" => Ok(Self::DraftKind),
+            "draft_slug" => Ok(Self::DraftSlug),
             "draft_title" => Ok(Self::DraftTitle),
             "draft_file_path" => Ok(Self::DraftFilePath),
             "draft_stored_file" => Ok(Self::DraftStoredFile),
@@ -326,8 +330,12 @@ pub(super) fn parse_draft_kind(raw: String) -> Result<DraftKind, StoreError> {
     DraftKind::from_str(&raw).map_err(|_| StoredValueError::DraftKind { raw }.into())
 }
 
-pub(super) fn parse_draft_status(raw: String) -> Result<DraftStatus, StoreError> {
-    DraftStatus::from_str(&raw).map_err(|_| StoredValueError::DraftStatus { raw }.into())
+pub(super) fn parse_draft_slug(raw: String) -> Result<DraftSlug, StoreError> {
+    DraftSlug::parse(&raw).map_err(|_| StoredValueError::DraftSlug { raw }.into())
+}
+
+pub(super) fn parse_draft_status(raw: String) -> Result<StoredDraftStatus, StoreError> {
+    StoredDraftStatus::from_str(&raw).map_err(|_| StoredValueError::DraftStatus { raw }.into())
 }
 
 pub(super) fn parse_evidence_kind(raw: String) -> Result<TaskEvidenceKind, StoreError> {

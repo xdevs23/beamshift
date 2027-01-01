@@ -29,6 +29,7 @@ const fn decided_heading(status: DraftStatusWire) -> &'static str {
         DraftStatusWire::Approved => "Approved",
         DraftStatusWire::Rejected => "Rejected",
         DraftStatusWire::Dismissed => "Dismissed",
+        DraftStatusWire::Superseded => "Superseded",
         DraftStatusWire::Waiting | DraftStatusWire::Unknown => "Not decided",
     }
 }
@@ -38,6 +39,7 @@ fn decision_toast(draft: &BoardDraftRecord) -> String {
         DraftStatusWire::Approved => format!("Approved \"{}\"", draft.title),
         DraftStatusWire::Rejected => format!("Rejected \"{}\"", draft.title),
         DraftStatusWire::Dismissed => format!("Dismissed \"{}\"", draft.title),
+        DraftStatusWire::Superseded => format!("Superseded \"{}\"", draft.title),
         DraftStatusWire::Waiting | DraftStatusWire::Unknown => {
             format!("Updated \"{}\"", draft.title)
         }
@@ -125,12 +127,18 @@ pub fn DraftDecisionFooter(ctx: BoardCtx, draft: Memo<Option<BoardDraftRecord>>)
                 .map_or(DraftStatusWire::Unknown, |draft| draft.status)
         })
     });
+    let superseded_by = Memo::new(move |_| {
+        draft.with(|current| current.as_ref().and_then(|draft| draft.superseded_by))
+    });
 
     view! {
         <footer class="flex-none sticky bottom-0 flex flex-col gap-2 p-4 bg-surface shadow-[inset_0_1px_0_0_var(--border)]">
             {move || {
                 let allowed = can_decide.get();
                 match (flow.step.get(), status.get(), allowed) {
+                    (_, DraftStatusWire::Superseded, _) => {
+                        view! { <SupersededSummary ctx=flow.ctx superseded_by=superseded_by /> }.into_any()
+                    }
                     (FooterStep::Rejecting, _, true) => view! { <RejectionForm flow=flow /> }.into_any(),
                     (FooterStep::Choosing, current, true) => {
                         view! { <DecisionChoices flow=flow current=current /> }.into_any()
@@ -157,6 +165,47 @@ pub fn DraftDecisionFooter(ctx: BoardCtx, draft: Memo<Option<BoardDraftRecord>>)
         </footer>
     }
     .into_any()
+}
+
+#[component]
+fn SupersededSummary(ctx: BoardCtx, superseded_by: Memo<Option<i64>>) -> impl IntoView {
+    let tone = status_tone(DraftStatusWire::Superseded);
+    view! {
+        <div class=format!("flex items-center gap-2 min-h-10 px-3 rounded-[10px] text-[13.5px] font-semibold {tone}") role="status">
+            <span>{decided_heading(DraftStatusWire::Superseded)}</span>
+        </div>
+        {move || match superseded_by.get() {
+            Some(newer_id) => view! {
+                <div class="grid grid-cols-2 gap-2">
+                    <button
+                        type="button"
+                        class=format!("{BTN_PRIMARY} max-md:min-h-11")
+                        on:click=move |_| ctx.open_draft(newer_id)
+                    >
+                        "Review latest"
+                    </button>
+                    <button
+                        type="button"
+                        class=format!("{BTN} max-md:min-h-11")
+                        on:click=move |_| ctx.close_draft()
+                    >
+                        "Close"
+                    </button>
+                </div>
+            }
+            .into_any(),
+            None => view! {
+                <button
+                    type="button"
+                    class=format!("{BTN} w-full max-md:min-h-11")
+                    on:click=move |_| ctx.close_draft()
+                >
+                    "Close"
+                </button>
+            }
+            .into_any(),
+        }}
+    }
 }
 
 #[component]
@@ -266,9 +315,10 @@ fn DecidedSummary(flow: DecisionFlow, status: DraftStatusWire, can_change: bool)
         DraftStatusWire::Rejected => {
             view! { <IconClose class="!w-4 !h-4 [stroke-width:2]" /> }.into_any()
         }
-        DraftStatusWire::Dismissed | DraftStatusWire::Waiting | DraftStatusWire::Unknown => {
-            ().into_any()
-        }
+        DraftStatusWire::Dismissed
+        | DraftStatusWire::Superseded
+        | DraftStatusWire::Waiting
+        | DraftStatusWire::Unknown => ().into_any(),
     };
     view! {
         <div class=format!("flex items-center gap-2 min-h-10 px-3 rounded-[10px] text-[13.5px] font-semibold {tone}") role="status">

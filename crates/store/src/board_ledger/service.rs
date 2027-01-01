@@ -13,8 +13,8 @@ use beamshift_core::board_comment::{
     CommentAttachmentId, CommentAttachmentRecord, NewTaskComment, TaskComment, TaskCommentId,
 };
 use beamshift_core::board_draft::{
-    BoardDraft, DraftDecision, DraftId, DraftStatus, DraftTarget, NewBoardDraft,
-    PendingDraftRejection, PendingDraftRejectionRef,
+    BoardDraft, DraftDecision, DraftId, DraftTarget, NewBoardDraft, PendingDraftRejection,
+    PendingDraftRejectionRef, StoredDraftStatus,
 };
 use beamshift_core::board_event::{BoardEvent, BoardEventActor};
 use beamshift_core::board_evidence::{NewTaskEvidence, TaskEvidence, TaskEvidenceId};
@@ -24,8 +24,8 @@ use beamshift_core::board_ledger::{
     BoardTransitionError as CoreBoardTransitionError, NewBoardEntry,
     TaskWriteRefusal as CoreTaskWriteRefusal, plan_create_milestone_dependency, plan_create_task,
     plan_create_task_relation, plan_delete_task_relation, plan_update_task, validate_comment_write,
-    validate_draft_write_guarded, validate_new_task, validate_request_resolution,
-    validate_snippet_write, validate_task_writable,
+    validate_draft_decision, validate_draft_write_guarded, validate_new_task,
+    validate_request_resolution, validate_snippet_write, validate_task_writable,
 };
 use beamshift_core::board_request::{
     NewTaskRequest, TaskRequest, TaskRequestId, TaskRequestResolution, TaskRequestStatus,
@@ -773,10 +773,8 @@ impl BoardStore for SqliteStore {
                     return Err(StoreError::DraftNotFound { id: id.as_i64() });
                 };
                 let mut working = cache.checkout_mutable_in_tx(tx, &project_id)?;
-                let existing = working
-                    .fold()
-                    .visible_draft(id)
-                    .ok_or(StoreError::DraftNotFound { id: id.as_i64() })?;
+                let existing =
+                    validate_draft_decision(working.fold(), id).map_err(map_board_rule_error)?;
                 let should_queue_pending = matches!(decision, DraftDecision::Reject { .. })
                     && match existing.last_touched_conversation_id {
                         Some(conv_id) => is_project_manager_conversation(tx, conv_id, &project_id)?,
@@ -1813,9 +1811,15 @@ fn append_board_draft_in_tx(
         },
         BoardFact::DraftStatus {
             draft_id,
-            status: DraftStatus::Waiting,
+            status: StoredDraftStatus::Waiting,
         },
     ];
+    if let Some(slug) = input.slug() {
+        facts.push(BoardFact::DraftSlug {
+            draft_id,
+            slug: Some(slug.clone()),
+        });
+    }
     if let Some(stored_file) = input.stored_file() {
         facts.push(BoardFact::DraftStoredFile {
             draft_id,
@@ -1959,6 +1963,10 @@ pub(crate) fn map_board_rule_error(err: BoardRuleError) -> StoreError {
             StoreError::ParentCommentNotFound { id: id.as_i64() }
         }
         BoardRuleError::DraftNotFound { id } => StoreError::DraftNotFound { id: id.as_i64() },
+        BoardRuleError::DraftSuperseded { id, superseded_by } => StoreError::DraftSuperseded {
+            id: id.as_i64(),
+            superseded_by: superseded_by.map(DraftId::as_i64),
+        },
         BoardRuleError::TaskRequestNotFound { id } => {
             StoreError::TaskRequestNotFound { id: id.as_i64() }
         }

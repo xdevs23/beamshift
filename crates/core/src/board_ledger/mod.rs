@@ -18,7 +18,7 @@ pub use fold::{BoardFold, fold_board};
 pub use rules::{
     ResolvedNewTask, find_milestone_dependency_path, find_task_dependency_path,
     plan_create_milestone_dependency, plan_create_task, plan_create_task_relation,
-    plan_delete_task_relation, plan_update_task, validate_comment_write,
+    plan_delete_task_relation, plan_update_task, validate_comment_write, validate_draft_decision,
     validate_draft_write_guarded, validate_new_task, validate_request_resolution,
     validate_snippet_write, validate_task_writable, validate_task_write_guard_access,
 };

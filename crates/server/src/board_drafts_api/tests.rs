@@ -76,6 +76,7 @@ async fn decide_draft_publishes_board_change_for_project_across_all_actions()
         Path(task.id.as_i64()),
         Json(CreateBoardDraftRequest {
             kind: DraftKindWire::Design,
+            slug: None,
             title: String::from("Design pass"),
             file_path: String::from(".cache/specs/design.html"),
             author: String::from("Agent"),
@@ -165,6 +166,7 @@ async fn create_milestone_draft_and_delete_draft_publish_board_change_for_projec
         Path(milestone.id.as_i64()),
         Json(CreateBoardDraftRequest {
             kind: DraftKindWire::Design,
+            slug: None,
             title: String::from("Milestone architecture"),
             file_path: String::from(".cache/specs/milestone.html"),
             author: String::from("Agent"),
@@ -185,5 +187,144 @@ async fn create_milestone_draft_and_delete_draft_publish_board_change_for_projec
     assert_eq!(delete_status, StatusCode::NO_CONTENT);
     assert_eq!(next_signal(&mut rx)?, expected);
 
+    Ok(())
+}
+
+async fn seed_slug_api_task()
+-> Result<(StopVmRouteFixture, beamshift_core::board::TaskId), Box<dyn Error>> {
+    let (fixture, tabs_changed) = StopVmRouteFixture::new("beamshift-draft-slug-api").await?;
+    drop(tabs_changed);
+    let project_id = ProjectId::new("proj-draft-slug");
+    drop(
+        fixture.context.store.create_project(&NewProject {
+            id: project_id.clone(),
+            name: String::from("Draft Slug"),
+            root_path: fixture
+                .context
+                .data_dir
+                .join("repo")
+                .to_string_lossy()
+                .into_owned(),
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+        })?,
+    );
+    let task = fixture.context.store.create_task(
+        &NewTask {
+            project_id,
+            parent_task_id: None,
+            milestone_id: None,
+            title: String::from("Slugged task"),
+            description: String::new(),
+            status: Some(TaskStatus::InReview),
+            track: None,
+            task_type: None,
+        },
+        None,
+    )?;
+    Ok((fixture, task.id))
+}
+
+#[tokio::test]
+async fn draft_slug_superseding_blocks_stale_decisions_and_validates_slug_input()
+-> Result<(), Box<dyn Error>> {
+    use beamshift_contracts::StoredDraftStatusWire;
+
+    let (fixture, task_id) = seed_slug_api_task().await?;
+    let session = owner_session(&fixture.context.store)?;
+    let bad_slug = create_task_draft(
+        session.clone(),
+        State(Arc::clone(&fixture.context)),
+        Path(task_id.as_i64()),
+        Json(CreateBoardDraftRequest {
+            kind: DraftKindWire::Design,
+            slug: Some(String::from("bad--slug")),
+            title: String::from("Bad slug"),
+            file_path: String::from("drafts/bad.html"),
+            author: String::from("Agent"),
+        }),
+    )
+    .await;
+    assert_eq!(
+        bad_slug.err().map(|err| err.into_response().status()),
+        Some(StatusCode::BAD_REQUEST)
+    );
+
+    let (_, Json(v1)) = create_task_draft(
+        session.clone(),
+        State(Arc::clone(&fixture.context)),
+        Path(task_id.as_i64()),
+        Json(CreateBoardDraftRequest {
+            kind: DraftKindWire::Design,
+            slug: Some(String::from("Hero-View")),
+            title: String::from("Hero v1"),
+            file_path: String::from("drafts/hero-v1.html"),
+            author: String::from("Agent"),
+        }),
+    )
+    .await
+    .map_err(|err| unexpected_api_error("create v1", err))?;
+    assert_eq!(v1.slug.as_deref(), Some("hero-view"));
+    assert_eq!(v1.status, DraftStatusWire::Waiting);
+    assert_eq!(v1.stored_status, Some(StoredDraftStatusWire::Waiting));
+    assert_eq!(v1.superseded_by, None);
+
+    let (_, Json(v2)) = create_task_draft(
+        session.clone(),
+        State(Arc::clone(&fixture.context)),
+        Path(task_id.as_i64()),
+        Json(CreateBoardDraftRequest {
+            kind: DraftKindWire::Design,
+            slug: Some(String::from("hero-view")),
+            title: String::from("Hero v2"),
+            file_path: String::from("drafts/hero-v2.html"),
+            author: String::from("Agent"),
+        }),
+    )
+    .await
+    .map_err(|err| unexpected_api_error("create v2", err))?;
+    assert_eq!(v2.status, DraftStatusWire::Waiting);
+
+    let decide_stale = decide_draft(
+        session.clone(),
+        State(Arc::clone(&fixture.context)),
+        Path(v1.id),
+        Json(DecideBoardDraftRequest {
+            action: DraftDecisionActionWire::Approve,
+            feedback: String::new(),
+        }),
+    )
+    .await;
+    assert_eq!(
+        decide_stale.err().map(|err| err.into_response().status()),
+        Some(StatusCode::CONFLICT)
+    );
+
+    let delete_v2 = delete_draft(
+        session.clone(),
+        State(Arc::clone(&fixture.context)),
+        Path(v2.id),
+    )
+    .await
+    .map_err(|err| unexpected_api_error("delete v2", err))?;
+    assert_eq!(delete_v2, StatusCode::NO_CONTENT);
+
+    let Json(decided_v1) = decide_draft(
+        session,
+        State(Arc::clone(&fixture.context)),
+        Path(v1.id),
+        Json(DecideBoardDraftRequest {
+            action: DraftDecisionActionWire::Approve,
+            feedback: String::new(),
+        }),
+    )
+    .await
+    .map_err(|err| unexpected_api_error("decide restored v1", err))?;
+    assert_eq!(decided_v1.status, DraftStatusWire::Approved);
+    assert_eq!(
+        decided_v1.stored_status,
+        Some(StoredDraftStatusWire::Approved)
+    );
+    assert_eq!(decided_v1.superseded_by, None);
     Ok(())
 }

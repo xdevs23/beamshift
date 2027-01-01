@@ -117,6 +117,22 @@ impl BoardApiError {
             StoreError::DraftNotFound { .. } => {
                 Self::not_found("draft_not_found", "Draft not found.")
             }
+            StoreError::DraftSuperseded {
+                id,
+                superseded_by: Some(newer_id),
+            } => Self::conflict(
+                "draft_superseded",
+                format!(
+                    "Draft {id} has been superseded by draft {newer_id} and cannot be decided."
+                ),
+            ),
+            StoreError::DraftSuperseded {
+                id,
+                superseded_by: None,
+            } => Self::conflict(
+                "draft_superseded",
+                format!("Draft {id} has been superseded and cannot be decided."),
+            ),
             StoreError::ParentCommentNotFound { id } => Self::not_found(
                 "parent_comment_not_found",
                 format!("Parent comment {id} not found on this task."),

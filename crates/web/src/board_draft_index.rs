@@ -55,7 +55,7 @@ const fn review_rank(status: DraftStatusWire) -> Option<u8> {
     match status {
         DraftStatusWire::Waiting => Some(0),
         DraftStatusWire::Approved | DraftStatusWire::Rejected => Some(1),
-        DraftStatusWire::Dismissed | DraftStatusWire::Unknown => None,
+        DraftStatusWire::Dismissed | DraftStatusWire::Superseded | DraftStatusWire::Unknown => None,
     }
 }
 
@@ -106,6 +106,7 @@ pub const fn status_label(status: DraftStatusWire) -> &'static str {
         DraftStatusWire::Approved => "Approved",
         DraftStatusWire::Rejected => "Rejected",
         DraftStatusWire::Dismissed => "Dismissed",
+        DraftStatusWire::Superseded => "Superseded",
         DraftStatusWire::Unknown => "Unknown status",
     }
 }
@@ -116,6 +117,7 @@ pub const fn status_phrase(status: DraftStatusWire) -> &'static str {
         DraftStatusWire::Approved => "approved",
         DraftStatusWire::Rejected => "rejected",
         DraftStatusWire::Dismissed => "dismissed",
+        DraftStatusWire::Superseded => "superseded",
         DraftStatusWire::Unknown => "in an unknown state",
     }
 }
@@ -140,7 +142,7 @@ pub const fn status_tone(status: DraftStatusWire) -> &'static str {
         DraftStatusWire::Rejected => {
             "bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)]"
         }
-        DraftStatusWire::Dismissed | DraftStatusWire::Unknown => {
+        DraftStatusWire::Dismissed | DraftStatusWire::Superseded | DraftStatusWire::Unknown => {
             "bg-hover text-text-muted shadow-[inset_0_0_0_1px_var(--border)]"
         }
     }
@@ -159,14 +161,19 @@ mod tests {
             task_id: Some(30),
             milestone_id: None,
             kind: DraftKindWire::Design,
+            slug: None,
             title: format!("Draft {id}"),
             file_path: format!(".cache/specs/draft-{id}.html"),
             author: String::from("agent"),
             status,
+            stored_status: None,
+            superseded_by: None,
             feedback: String::new(),
             created_at: id,
             updated_at: id,
-            decided_at: (status != DraftStatusWire::Waiting).then_some(id),
+            decided_at: (status != DraftStatusWire::Waiting
+                && status != DraftStatusWire::Superseded)
+                .then_some(id),
         }
     }
 
@@ -230,6 +237,66 @@ mod tests {
         assert_eq!(
             selected.map(|item| (item.id, item.status)),
             Some((2, DraftStatusWire::Approved))
+        );
+    }
+
+    #[test]
+    fn primary_draft_and_lane_review_deprioritize_and_exclude_superseded_revisions() {
+        use super::{
+            DraftIndex, LaneReview, lane_review, status_label, status_phrase, status_tone,
+        };
+        use beamshift_contracts::{BoardSnapshot, ProjectSessionMutexDto, StatusBuckets};
+
+        let drafts = [
+            draft(1, DraftStatusWire::Superseded),
+            draft(2, DraftStatusWire::Approved),
+            draft(3, DraftStatusWire::Superseded),
+        ];
+        assert_eq!(
+            primary_draft(drafts.iter()).map(|item| (item.id, item.status)),
+            Some((2, DraftStatusWire::Approved))
+        );
+
+        let only_superseded = [draft(1, DraftStatusWire::Superseded)];
+        assert_eq!(primary_draft(only_superseded.iter()), None);
+
+        let mut superseded_ms = draft(10, DraftStatusWire::Superseded);
+        superseded_ms.task_id = None;
+        superseded_ms.milestone_id = Some(5);
+        superseded_ms.slug = Some(String::from("hero"));
+        superseded_ms.superseded_by = Some(11);
+
+        let mut active_ms = draft(11, DraftStatusWire::Waiting);
+        active_ms.task_id = None;
+        active_ms.milestone_id = Some(5);
+        active_ms.slug = Some(String::from("hero"));
+
+        let snapshot = BoardSnapshot {
+            project_id: String::from("p1"),
+            milestones: Vec::new(),
+            unassigned: StatusBuckets::default(),
+            task_relations: Vec::new(),
+            milestone_dependencies: Vec::new(),
+            task_snippets: Vec::new(),
+            drafts: vec![active_ms, superseded_ms],
+            comments: Vec::new(),
+            evidence: Vec::new(),
+            requests: Vec::new(),
+            session_mutex: ProjectSessionMutexDto::default(),
+        };
+        let index = DraftIndex::new(&snapshot);
+        assert_eq!(
+            lane_review(&index, 5),
+            Some(LaneReview {
+                draft_id: 11,
+                waiting_draft_count: 1,
+            })
+        );
+        assert_eq!(status_label(DraftStatusWire::Superseded), "Superseded");
+        assert_eq!(status_phrase(DraftStatusWire::Superseded), "superseded");
+        assert_eq!(
+            status_tone(DraftStatusWire::Superseded),
+            status_tone(DraftStatusWire::Dismissed)
         );
     }
 }

@@ -2937,4 +2937,101 @@ pub const MIGRATIONS: &[Migration] = &[
         ALTER TABLE subagent_invocations_next RENAME TO subagent_invocations;",
         disables_foreign_keys: false,
     },
+    Migration {
+        version: SchemaVersion::new(64),
+        name: "add_board_draft_slugs",
+        sql: "CREATE TABLE board_entry_facts_v64 (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            fact_kind TEXT NOT NULL CHECK (fact_kind IN (
+                'task_title',
+                'task_description',
+                'task_stored_status',
+                'task_parent',
+                'task_milestone',
+                'task_track',
+                'task_type',
+                'task_actor_link',
+                'task_deleted',
+                'milestone_title',
+                'milestone_description',
+                'milestone_deleted',
+                'task_relation_from',
+                'task_relation_to',
+                'task_relation_kind',
+                'task_relation_deleted',
+                'milestone_dependency_milestone',
+                'milestone_dependency_target',
+                'milestone_dependency_deleted',
+                'snippet_task',
+                'snippet_content',
+                'snippet_source',
+                'snippet_deleted',
+                'comment_task',
+                'comment_parent',
+                'comment_author',
+                'comment_actor_link',
+                'comment_block',
+                'comment_deleted',
+                'draft_target',
+                'draft_kind',
+                'draft_slug',
+                'draft_title',
+                'draft_file_path',
+                'draft_stored_file',
+                'draft_author',
+                'draft_status',
+                'draft_feedback',
+                'draft_decided_at',
+                'draft_last_touched_conversation',
+                'draft_pending_rejection',
+                'draft_deleted',
+                'evidence_task',
+                'evidence_kind',
+                'evidence_title',
+                'evidence_summary',
+                'evidence_reference',
+                'evidence_author',
+                'evidence_deleted',
+                'request_task',
+                'request_question',
+                'request_status',
+                'request_answer',
+                'request_author',
+                'request_resolved_at',
+                'request_deleted'
+            )),
+            entity_kind TEXT NOT NULL CHECK (entity_kind IN (
+                'task',
+                'milestone',
+                'task_relation',
+                'milestone_dependency',
+                'task_snippet',
+                'task_comment',
+                'draft',
+                'task_evidence',
+                'task_request'
+            )),
+            entity_id INTEGER NOT NULL,
+            PRIMARY KEY (entry_row_id, fact_index)
+        ) STRICT;
+        INSERT INTO board_entry_facts_v64 (
+            entry_row_id, fact_index, fact_kind, entity_kind, entity_id
+        )
+        SELECT entry_row_id, fact_index, fact_kind, entity_kind, entity_id
+        FROM board_entry_facts;
+        DROP TABLE board_entry_facts;
+        ALTER TABLE board_entry_facts_v64 RENAME TO board_entry_facts;
+        CREATE INDEX idx_board_entry_facts_entity
+            ON board_entry_facts(entity_kind, entity_id, entry_row_id);
+        CREATE TABLE board_fact_draft_slug (
+            entry_row_id INTEGER NOT NULL REFERENCES board_entries(row_id) ON DELETE CASCADE,
+            fact_index INTEGER NOT NULL CHECK (fact_index >= 0),
+            draft_id INTEGER NOT NULL,
+            slug TEXT CHECK (slug IS NULL OR (length(slug) > 0 AND length(slug) <= 80)),
+            PRIMARY KEY (entry_row_id, fact_index),
+            FOREIGN KEY (entry_row_id, fact_index) REFERENCES board_entry_facts(entry_row_id, fact_index) ON DELETE CASCADE
+        ) STRICT;",
+        disables_foreign_keys: true,
+    },
 ];

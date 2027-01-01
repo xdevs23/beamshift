@@ -11,7 +11,7 @@ use beamshift_confined_fs::{
 };
 use beamshift_core::board::{BoardStore, TaskId};
 use beamshift_core::board_draft::{
-    BoardDraftRejection, DraftKind, MAX_DRAFT_FILE_PATH_CHARS, NewBoardDraft,
+    BoardDraftRejection, DraftKind, DraftSlug, MAX_DRAFT_FILE_PATH_CHARS, NewBoardDraft,
 };
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpSubject};
 use beamshift_core::project::ProjectId;
@@ -104,6 +104,12 @@ pub(super) async fn handle_attach_draft(
         .kind
         .parse::<DraftKind>()
         .map_err(ToolCallError::InvalidDraftKind)?;
+    let slug = args
+        .slug
+        .as_deref()
+        .map(DraftSlug::parse)
+        .transpose()
+        .map_err(ToolCallError::Draft)?;
 
     let raw_path = args.file_path.trim();
     let parsed_path = parse_draft_source_path(raw_path)?;
@@ -119,10 +125,14 @@ pub(super) async fn handle_attach_draft(
         &workspace_dir,
         managed_name.as_str(),
     );
-    let new_draft = NewBoardDraft::new(kind, &args.title, &display_path, &principal.author_label)
-        .and_then(|draft| draft.with_stored_file(managed_name.as_str()))
-        .map(|draft| draft.with_touched_conversation(*conv_id))
-        .map_err(ToolCallError::Draft)?;
+    let mut new_draft =
+        NewBoardDraft::new(kind, &args.title, &display_path, &principal.author_label)
+            .and_then(|draft| draft.with_stored_file(managed_name.as_str()))
+            .map(|draft| draft.with_touched_conversation(*conv_id))
+            .map_err(ToolCallError::Draft)?;
+    if let Some(slug) = slug {
+        new_draft = new_draft.with_slug(slug);
+    }
 
     let mut draft_guard = copy_draft_from_manager_workspace(
         data_dir,

@@ -7,7 +7,7 @@ use beamshift_core::board::{
     TaskTrack, TaskType,
 };
 use beamshift_core::board_comment::{CommentBlock, TaskComment, TaskCommentId};
-use beamshift_core::board_draft::{BoardDraft, DraftKind, DraftStatus};
+use beamshift_core::board_draft::{BoardDraft, DraftId, DraftKind, DraftStatus};
 use beamshift_core::board_event::BoardChangesPage;
 use beamshift_core::board_evidence::{TaskEvidence, TaskEvidenceKind};
 use beamshift_core::board_request::TaskRequest;
@@ -245,6 +245,8 @@ pub(crate) struct AttachDraftArgs {
     pub kind: String,
     pub title: String,
     pub file_path: String,
+    #[serde(default)]
+    pub slug: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -536,10 +538,15 @@ pub(crate) struct DraftOutput {
     pub task_id: Option<i64>,
     pub milestone_id: Option<i64>,
     pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
     pub title: String,
     pub file_path: String,
     pub author: String,
     pub status: &'static str,
+    pub stored_status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<i64>,
     pub feedback: String,
     pub created_at: i64,
     pub updated_at: i64,
@@ -553,10 +560,13 @@ impl From<&BoardDraft> for DraftOutput {
             task_id: draft.target.task_id().map(TaskId::as_i64),
             milestone_id: draft.target.milestone_id().map(MilestoneId::as_i64),
             kind: draft.kind.as_str(),
+            slug: draft.slug.as_ref().map(|slug| slug.as_str().to_owned()),
             title: draft.title.clone(),
             file_path: draft.file_path.clone(),
             author: draft.author.clone(),
             status: draft.status.as_str(),
+            stored_status: draft.stored_status.as_str(),
+            superseded_by: draft.superseded_by.map(DraftId::as_i64),
             feedback: draft.feedback.clone(),
             created_at: draft.created_at,
             updated_at: draft.updated_at,
@@ -1060,7 +1070,11 @@ pub(crate) fn schema_attach_draft() -> Value {
                 "enum": draft_kind_names()
             },
             "title": { "type": "string" },
-            "file_path": { "type": "string" }
+            "file_path": { "type": "string" },
+            "slug": {
+                "type": "string",
+                "description": "Optional lowercase ASCII kebab-case revision slot (up to 80 chars, e.g. 'login-flow'). Attaching a newer draft with the same slug on the same task supersedes earlier waiting revisions."
+            }
         },
         "required": ["task_id", "kind", "title", "file_path"],
         "additionalProperties": false

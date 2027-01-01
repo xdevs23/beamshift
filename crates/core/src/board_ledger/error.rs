@@ -392,6 +392,10 @@ pub enum BoardRuleError {
     DraftNotFound {
         id: DraftId,
     },
+    DraftSuperseded {
+        id: DraftId,
+        superseded_by: Option<DraftId>,
+    },
     TaskRequestNotFound {
         id: TaskRequestId,
     },
@@ -428,6 +432,20 @@ impl fmt::Display for BoardRuleError {
                 write!(formatter, "parent comment {id} not found on this task")
             }
             Self::DraftNotFound { id } => write!(formatter, "draft {id} not found"),
+            Self::DraftSuperseded {
+                id,
+                superseded_by: Some(newer_id),
+            } => write!(
+                formatter,
+                "draft {id} has been superseded by draft {newer_id} and cannot be decided"
+            ),
+            Self::DraftSuperseded {
+                id,
+                superseded_by: None,
+            } => write!(
+                formatter,
+                "draft {id} has been superseded and cannot be decided"
+            ),
             Self::TaskRequestNotFound { id } => write!(formatter, "task request {id} not found"),
             Self::TaskRequestAlreadyResolved { id } => {
                 write!(formatter, "task request {id} is already resolved")
@@ -462,6 +480,7 @@ impl Error for BoardRuleError {
             | Self::MilestoneNotFound { .. }
             | Self::ParentCommentNotFound { .. }
             | Self::DraftNotFound { .. }
+            | Self::DraftSuperseded { .. }
             | Self::TaskRequestNotFound { .. }
             | Self::TaskRequestAlreadyResolved { .. }
             | Self::CannotNestSelf { .. }

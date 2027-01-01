@@ -246,7 +246,7 @@ fn migration_28_upgrades_v27_db_and_enforces_subagent_constraints() -> Result<()
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(63));
+    assert_eq!(status.schema_version, SchemaVersion::new(64));
     assert!(status.foreign_keys_enabled);
 
     let project_id = ProjectId::new("proj-v27");
@@ -1248,7 +1248,7 @@ fn migration_42_defaults_existing_subagents_to_not_pending_and_adds_partial_inde
     }
 
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(63));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(64));
     let existing = store
         .get_subagent(SubagentId::new(7))?
         .ok_or(SubagentTestError::MissingSubagent(SubagentId::new(7)))?;
@@ -1319,7 +1319,7 @@ fn migration_v59_persists_code_review_groups_and_subagent_links() -> Result<(), 
     seed_pre_v59_database(&dir.path.join("state.db"))?;
 
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(63));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(64));
 
     let legacy = store
         .get_subagent(SubagentId::new(9))?
@@ -1509,7 +1509,7 @@ fn migration_v60_persists_invocations_joins_live_fallback_and_preserves_legacy_r
     seed_pre_v59_database(&dir.path.join("state.db"))?;
 
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(63));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(64));
 
     let legacy_id = SubagentId::new(9);
     let legacy = store
@@ -1693,7 +1693,7 @@ fn migration_v63_preserves_subagent_invocations_and_accepts_low_level_engineerin
     seed_v62_invocations_database(&dir.path.join("state.db"))?;
 
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(63));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(64));
 
     let expected_spawn = sample_spawn_invocation()?;
     assert_eq!(

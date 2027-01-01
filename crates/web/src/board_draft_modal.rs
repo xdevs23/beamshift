@@ -238,6 +238,21 @@ fn DraftContext(
                 .filter(|author| !author.is_empty())
         })
     });
+    let slug = Memo::new(move |_| {
+        draft.with(|current| current.as_ref().and_then(|draft| draft.slug.clone()))
+    });
+    let superseded_by = Memo::new(move |_| {
+        ctx.snapshot.with(|snapshot| {
+            draft.with(|current| {
+                let newer_id = current.as_ref()?.superseded_by?;
+                let newer_title = snapshot
+                    .as_ref()
+                    .and_then(|snap| find_draft(snap, newer_id))
+                    .map(|newer| newer.title.clone());
+                Some((newer_id, newer_title))
+            })
+        })
+    });
     let feedback = Memo::new(move |_| {
         draft.with(|current| {
             current
@@ -261,6 +276,25 @@ fn DraftContext(
             <dl class="grid grid-cols-[64px_minmax(0,1fr)] gap-x-3 gap-y-2.5 text-[13px]">
                 <dt class="text-text-muted">"File"</dt>
                 <dd class="font-mono text-[12.5px] text-text-strong break-all">{move || file_path.get()}</dd>
+                {move || slug.get().map(|slug| view! {
+                    <dt class="text-text-muted">"Slug"</dt>
+                    <dd class="font-mono text-[12.5px] text-text-strong break-all">{slug}</dd>
+                })}
+                {move || superseded_by.get().map(|(newer_id, newer_title)| {
+                    let label = newer_title.unwrap_or_else(|| format!("Revision #{newer_id}"));
+                    view! {
+                        <dt class="text-text-muted">"Latest"</dt>
+                        <dd class="min-w-0">
+                            <button
+                                type="button"
+                                class=format!("{TEXT_LINK} text-left text-[12.5px] break-words")
+                                on:click=move |_| ctx.open_draft(newer_id)
+                            >
+                                {label}
+                            </button>
+                        </dd>
+                    }
+                })}
                 {move || author.get().map(|author| view! {
                     <dt class="text-text-muted">"Author"</dt>
                     <dd class="text-text-strong break-words">{author}</dd>

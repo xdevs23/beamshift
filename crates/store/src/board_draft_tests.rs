@@ -10,8 +10,8 @@ use beamshift_core::board::{
     BoardStore, MilestoneId, NewMilestone, NewTask, TaskId, TaskStatus, TaskTrack,
 };
 use beamshift_core::board_draft::{
-    DraftDecision, DraftDecisionAction, DraftId, DraftKind, DraftStatus, DraftTarget,
-    NewBoardDraft, PendingDraftRejectionRef,
+    DraftDecision, DraftDecisionAction, DraftId, DraftKind, DraftSlug, DraftStatus, DraftTarget,
+    NewBoardDraft, PendingDraftRejectionRef, StoredDraftStatus,
 };
 use beamshift_core::board_event::BoardEventActor;
 use beamshift_core::ledger::{
@@ -231,7 +231,7 @@ fn migration_30_backfills_matching_manager_drafts_and_ignores_invalid_or_cross_p
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(63));
+    assert_eq!(status.schema_version, SchemaVersion::new(64));
     assert!(status.foreign_keys_enabled);
 
     let expected = [
@@ -844,5 +844,129 @@ fn retired_technical_draft_ledger_row_loads_as_design_without_rewriting_ledger()
         |row| row.get(0),
     )?;
     assert_eq!(stored_kind, "technical");
+    Ok(())
+}
+
+fn seed_v63_legacy_draft_db(db_path: &Path) -> Result<(), DraftTestError> {
+    let mut conn = Connection::open(db_path)?;
+    configure_connection(&conn)?;
+    let pre_v64: Vec<_> = migrations::MIGRATIONS
+        .iter()
+        .copied()
+        .filter(|migration| migration.version < SchemaVersion::new(64))
+        .collect();
+    apply_migrations(&mut conn, &pre_v64, &crate::build_permission_registry()?)?;
+    conn.execute_batch(
+        "INSERT INTO projects (id, name, root_path, source_kind, remote_url, is_implicit, created_at, updated_at)
+         VALUES ('proj-v64', 'V64 Project', '/tmp/proj-v64', 'local', NULL, 0, 100, 100);
+         INSERT INTO board_entries (row_id, project_id, actor_kind, actor_label, actor_subject, actor_link_id, created_at)
+         VALUES (1, 'proj-v64', 'user', 'User', NULL, NULL, 100);
+         INSERT INTO board_entry_facts (entry_row_id, fact_index, fact_kind, entity_kind, entity_id)
+         VALUES
+           (1, 0, 'task_title', 'task', 1),
+           (1, 1, 'task_stored_status', 'task', 1),
+           (1, 2, 'draft_target', 'draft', 1),
+           (1, 3, 'draft_kind', 'draft', 1),
+           (1, 4, 'draft_title', 'draft', 1),
+           (1, 5, 'draft_file_path', 'draft', 1),
+           (1, 6, 'draft_author', 'draft', 1),
+           (1, 7, 'draft_status', 'draft', 1);
+         INSERT INTO board_fact_task_title (entry_row_id, fact_index, task_id, title)
+         VALUES (1, 0, 1, 'Legacy task');
+         INSERT INTO board_fact_task_stored_status (entry_row_id, fact_index, task_id, status)
+         VALUES (1, 1, 1, 'in_progress');
+         INSERT INTO board_fact_draft_target (entry_row_id, fact_index, draft_id, task_id, milestone_id)
+         VALUES (1, 2, 1, 1, NULL);
+         INSERT INTO board_fact_draft_kind (entry_row_id, fact_index, draft_id, kind)
+         VALUES (1, 3, 1, 'design');
+         INSERT INTO board_fact_draft_title (entry_row_id, fact_index, draft_id, title)
+         VALUES (1, 4, 1, 'Legacy unslugged');
+         INSERT INTO board_fact_draft_file_path (entry_row_id, fact_index, draft_id, file_path)
+         VALUES (1, 5, 1, 'drafts/legacy.html');
+         INSERT INTO board_fact_draft_author (entry_row_id, fact_index, draft_id, author)
+         VALUES (1, 6, 1, 'PM');
+         INSERT INTO board_fact_draft_status (entry_row_id, fact_index, draft_id, status)
+         VALUES (1, 7, 1, 'waiting');
+         INSERT INTO board_entity_sequences (entity_kind, last_id)
+         VALUES ('task', 1), ('draft', 1)
+         ON CONFLICT(entity_kind) DO UPDATE SET last_id = excluded.last_id;",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn migration_v64_upgrades_from_v63_and_derives_draft_superseding_without_mutating_older_drafts()
+-> Result<(), DraftTestError> {
+    let dir = TempDirGuard::new("beamshift-migration-v64-draft-slugs")?;
+    let db_path = dir.path.join("state.db");
+    seed_v63_legacy_draft_db(&db_path)?;
+
+    let store = SqliteStore::open(&dir.path)?;
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(64));
+
+    let legacy = store
+        .get_board_draft(DraftId::new(1))?
+        .ok_or(DraftTestError::MissingDraft(DraftId::new(1)))?;
+    assert_eq!(legacy.slug, None);
+    assert_eq!(legacy.status, DraftStatus::Waiting);
+    assert_eq!(legacy.stored_status, StoredDraftStatus::Waiting);
+    assert_eq!(legacy.superseded_by, None);
+
+    let slug = DraftSlug::parse("Hero-Card")?;
+    let v1 = store.create_board_draft(
+        DraftTarget::Task(TaskId::new(1)),
+        &NewBoardDraft::new(DraftKind::Design, "Hero v1", "drafts/hero-v1.html", "PM")?
+            .with_slug(slug.clone()),
+        &BoardEventActor::user(),
+    )?;
+    let v2 = store.create_board_draft(
+        DraftTarget::Task(TaskId::new(1)),
+        &NewBoardDraft::new(DraftKind::Design, "Hero v2", "drafts/hero-v2.html", "PM")?
+            .with_slug(slug.clone()),
+        &BoardEventActor::user(),
+    )?;
+    assert_eq!(v2.status, DraftStatus::Waiting);
+    assert_eq!(v2.superseded_by, None);
+
+    let v1_reloaded = store
+        .get_board_draft(v1.id)?
+        .ok_or(DraftTestError::MissingDraft(v1.id))?;
+    assert_eq!(v1_reloaded.status, DraftStatus::Superseded);
+    assert_eq!(v1_reloaded.stored_status, StoredDraftStatus::Waiting);
+    assert_eq!(v1_reloaded.superseded_by, Some(v2.id));
+
+    let verify_conn = Connection::open(&db_path)?;
+    let v1_status_fact_count: i64 = verify_conn.query_row(
+        "SELECT COUNT(*) FROM board_fact_draft_status WHERE draft_id = ?1;",
+        [v1.id.as_i64()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(v1_status_fact_count, 1);
+    drop(verify_conn);
+
+    let decision = DraftDecision::new(DraftDecisionAction::Approve, "")?;
+    assert!(matches!(
+        store.decide_board_draft(v1.id, &decision),
+        Err(StoreError::DraftSuperseded { id, superseded_by })
+            if id == v1.id.as_i64() && superseded_by == Some(v2.id.as_i64())
+    ));
+
+    assert!(store.delete_board_draft(v2.id)?.is_some());
+    let v1_restored = store
+        .get_board_draft(v1.id)?
+        .ok_or(DraftTestError::MissingDraft(v1.id))?;
+    assert_eq!(v1_restored.status, DraftStatus::Waiting);
+    assert_eq!(v1_restored.superseded_by, None);
+
+    let approved = store.decide_board_draft(v1.id, &decision)?;
+    assert_eq!(approved.status, DraftStatus::Approved);
+    assert_eq!(approved.stored_status, StoredDraftStatus::Approved);
+
+    let reopened = SqliteStore::open(&dir.path)?;
+    let persisted = reopened
+        .get_board_draft(v1.id)?
+        .ok_or(DraftTestError::MissingDraft(v1.id))?;
+    assert_eq!(persisted.slug.as_ref(), Some(&slug));
+    assert_eq!(persisted.status, DraftStatus::Approved);
     Ok(())
 }

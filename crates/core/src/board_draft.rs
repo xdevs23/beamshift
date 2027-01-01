@@ -8,6 +8,15 @@ use crate::board::{MilestoneId, TaskId};
 use crate::ledger::ConversationId;
 use crate::project::ProjectId;
 
+mod slug;
+mod status;
+
+pub use slug::{DraftSlug, MAX_DRAFT_SLUG_CHARS};
+pub use status::{
+    DraftStatus, DraftStatusParseError, StoredDraftStatus, StoredDraftStatusParseError,
+    derive_effective_draft_status,
+};
+
 pub const MAX_DRAFT_TITLE_CHARS: usize = 240;
 pub const MAX_DRAFT_FILE_PATH_CHARS: usize = 512;
 pub const MAX_DRAFT_STORED_FILE_CHARS: usize = 128;
@@ -84,68 +93,6 @@ impl FromStr for DraftKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DraftStatus {
-    Waiting,
-    Approved,
-    Rejected,
-    Dismissed,
-}
-
-impl DraftStatus {
-    pub const ALL: &'static [Self] = &[
-        Self::Waiting,
-        Self::Approved,
-        Self::Rejected,
-        Self::Dismissed,
-    ];
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Waiting => "waiting",
-            Self::Approved => "approved",
-            Self::Rejected => "rejected",
-            Self::Dismissed => "dismissed",
-        }
-    }
-}
-
-impl fmt::Display for DraftStatus {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DraftStatusParseError {
-    pub raw: String,
-}
-
-impl fmt::Display for DraftStatusParseError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "unknown draft status: {}", self.raw)
-    }
-}
-
-impl Error for DraftStatusParseError {}
-
-impl FromStr for DraftStatus {
-    type Err = DraftStatusParseError;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        match raw {
-            "waiting" => Ok(Self::Waiting),
-            "approved" => Ok(Self::Approved),
-            "rejected" => Ok(Self::Rejected),
-            "dismissed" => Ok(Self::Dismissed),
-            other => Err(DraftStatusParseError {
-                raw: other.to_owned(),
-            }),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DraftTarget {
     Task(TaskId),
     Milestone(MilestoneId),
@@ -183,11 +130,14 @@ pub struct BoardDraft {
     pub project_id: ProjectId,
     pub target: DraftTarget,
     pub kind: DraftKind,
+    pub slug: Option<DraftSlug>,
     pub title: String,
     pub file_path: String,
     pub stored_file: Option<String>,
     pub author: String,
     pub status: DraftStatus,
+    pub stored_status: StoredDraftStatus,
+    pub superseded_by: Option<DraftId>,
     pub feedback: String,
     pub created_at: i64,
     pub updated_at: i64,
@@ -210,6 +160,7 @@ pub struct PendingDraftRejectionRef {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewBoardDraft {
     kind: DraftKind,
+    slug: Option<DraftSlug>,
     title: String,
     file_path: String,
     stored_file: Option<String>,
@@ -238,12 +189,19 @@ impl NewBoardDraft {
         }
         Ok(Self {
             kind,
+            slug: None,
             title: title.to_owned(),
             file_path: file_path.to_owned(),
             stored_file: None,
             author: author.to_owned(),
             last_touched_conversation_id: None,
         })
+    }
+
+    #[must_use]
+    pub fn with_slug(mut self, slug: DraftSlug) -> Self {
+        self.slug = Some(slug);
+        self
     }
 
     pub fn with_stored_file(mut self, stored_file: &str) -> Result<Self, BoardDraftRejection> {
@@ -261,6 +219,11 @@ impl NewBoardDraft {
     #[must_use]
     pub const fn kind(&self) -> DraftKind {
         self.kind
+    }
+
+    #[must_use]
+    pub const fn slug(&self) -> Option<&DraftSlug> {
+        self.slug.as_ref()
     }
 
     #[must_use]
@@ -411,11 +374,11 @@ impl DraftDecision {
     }
 
     #[must_use]
-    pub const fn status(&self) -> DraftStatus {
+    pub const fn status(&self) -> StoredDraftStatus {
         match self {
-            Self::Approve => DraftStatus::Approved,
-            Self::Reject { .. } => DraftStatus::Rejected,
-            Self::Dismiss => DraftStatus::Dismissed,
+            Self::Approve => StoredDraftStatus::Approved,
+            Self::Reject { .. } => StoredDraftStatus::Rejected,
+            Self::Dismiss => StoredDraftStatus::Dismissed,
         }
     }
 
@@ -430,6 +393,9 @@ impl DraftDecision {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoardDraftRejection {
+    SlugBlank,
+    SlugTooLong,
+    SlugInvalid,
     TitleBlank,
     TitleTooLong,
     FilePathBlank,
@@ -448,6 +414,14 @@ pub enum BoardDraftRejection {
 impl fmt::Display for BoardDraftRejection {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::SlugBlank => formatter.write_str("Draft slug cannot be empty."),
+            Self::SlugTooLong => write!(
+                formatter,
+                "Draft slug must be at most {MAX_DRAFT_SLUG_CHARS} characters."
+            ),
+            Self::SlugInvalid => formatter.write_str(
+                "Draft slug must use lowercase ASCII letters, digits, and single hyphens.",
+            ),
             Self::TitleBlank => formatter.write_str("Draft title cannot be empty."),
             Self::TitleTooLong => write!(
                 formatter,
@@ -488,3 +462,6 @@ impl fmt::Display for BoardDraftRejection {
 }
 
 impl Error for BoardDraftRejection {}
+
+#[cfg(test)]
+mod tests;

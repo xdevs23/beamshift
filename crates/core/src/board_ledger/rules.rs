@@ -9,6 +9,7 @@ use crate::board::{
     is_paused_by_parent,
 };
 use crate::board_comment::TaskCommentId;
+use crate::board_draft::{BoardDraft, DraftId, DraftStatus};
 use crate::board_event::BoardEventActor;
 use crate::board_request::{TaskRequest, TaskRequestId, TaskRequestStatus};
 
@@ -478,6 +479,22 @@ pub fn validate_draft_write_guarded(
         .into());
     }
     Ok(task)
+}
+
+pub fn validate_draft_decision(
+    fold: &BoardFold,
+    draft_id: DraftId,
+) -> Result<BoardDraft, BoardRuleError> {
+    let draft = fold
+        .visible_draft(draft_id)
+        .ok_or(BoardRuleError::DraftNotFound { id: draft_id })?;
+    if draft.status == DraftStatus::Superseded {
+        return Err(BoardRuleError::DraftSuperseded {
+            id: draft_id,
+            superseded_by: draft.superseded_by,
+        });
+    }
+    Ok(draft)
 }
 
 pub fn validate_request_resolution(

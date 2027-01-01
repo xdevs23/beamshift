@@ -21,9 +21,10 @@ use crate::{StoreError, StoredValueError};
 
 use super::error::BoardLedgerStoreError;
 use super::fact_kind::{
-    FactKind, parse_author_kind, parse_board_author, parse_draft_kind, parse_draft_status,
-    parse_entity_kind, parse_evidence_kind, parse_request_status, parse_sqlite_flag,
-    parse_task_relation_kind, parse_task_status, parse_task_track, parse_task_type,
+    FactKind, parse_author_kind, parse_board_author, parse_draft_kind, parse_draft_slug,
+    parse_draft_status, parse_entity_kind, parse_evidence_kind, parse_request_status,
+    parse_sqlite_flag, parse_task_relation_kind, parse_task_status, parse_task_track,
+    parse_task_type,
 };
 
 type FactKey = (i64, i64);
@@ -442,9 +443,10 @@ fn read_facts_for_kind(
         | FactKind::CommentActorLink
         | FactKind::CommentBlock
         | FactKind::CommentDeleted => read_comment_facts(tx, kind, window, out),
-        FactKind::DraftTarget | FactKind::DraftKind | FactKind::DraftTitle => {
-            read_draft_core_facts(tx, kind, window, out)
-        }
+        FactKind::DraftTarget
+        | FactKind::DraftKind
+        | FactKind::DraftSlug
+        | FactKind::DraftTitle => read_draft_core_facts(tx, kind, window, out),
         FactKind::DraftFilePath | FactKind::DraftStoredFile | FactKind::DraftAuthor => {
             read_draft_file_facts(tx, kind, window, out)
         }
@@ -1171,6 +1173,23 @@ fn read_draft_core_facts(
                 Ok(BoardFact::DraftKind {
                     draft_id: DraftId::new(draft_id),
                     kind: parse_draft_kind(raw_kind)?,
+                })
+            },
+            out,
+        ),
+        FactKind::DraftSlug => read_fact_batch(
+            tx,
+            "read board_fact_draft_slug",
+            "SELECT f.entry_row_id, f.fact_index, f.draft_id, f.slug
+             FROM board_fact_draft_slug AS f
+             JOIN board_entries AS e ON e.row_id = f.entry_row_id
+             WHERE e.project_id = ?1 AND f.entry_row_id >= ?2 AND f.entry_row_id <= ?3;",
+            window,
+            read_pair::<Option<String>>,
+            |_, (draft_id, raw_slug)| {
+                Ok(BoardFact::DraftSlug {
+                    draft_id: DraftId::new(draft_id),
+                    slug: raw_slug.map(parse_draft_slug).transpose()?,
                 })
             },
             out,

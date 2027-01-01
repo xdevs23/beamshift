@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod deadline;
+mod evidence;
 mod terminal_import;
 
+pub use evidence::{
+    EvidenceTextBody, MAX_EVIDENCE_TEXT_PREVIEW_BYTES, board_evidence_content_url,
+    fetch_evidence_text,
+};
 pub use terminal_import::{
     import_terminal_session, list_terminal_import_sessions, preview_terminal_import_session,
 };
@@ -1159,7 +1164,6 @@ pub use file_urls::{
     draft_content_url, manager_conversation_file_url, project_file_url, project_worktree_file_url,
     scratch_file_url,
 };
-
 pub async fn list_project_schedules(
     project_id: &str,
 ) -> Result<ScheduleListResponse, ClientApiError> {

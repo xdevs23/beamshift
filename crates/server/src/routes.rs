@@ -32,15 +32,8 @@ use crate::access_api;
 use crate::agentd_bridge::{self, AgentdBroker};
 use crate::assets::{self, FontAssetCache};
 use crate::attachments_api;
-use crate::board_api;
+use crate::auth;
 use crate::board_attachments::BoardAttachmentStore;
-use crate::board_attachments_api;
-use crate::board_comments_api;
-use crate::board_drafts_api;
-use crate::board_events_api;
-use crate::board_relations_api;
-use crate::board_requests_api;
-use crate::board_snippets_api;
 use crate::bus::ChangeHub;
 use crate::clipboard::{self, ClipboardBroker};
 use crate::dashboard::{self, DashboardHub};
@@ -89,7 +82,11 @@ use crate::voice_ws;
 use crate::worktrees_api;
 use crate::ws;
 use crate::ws_origin;
-use crate::{api, auth};
+use crate::api;
+use crate::{
+    board_api, board_attachments_api, board_comments_api, board_drafts_api, board_events_api,
+    board_evidence_api, board_relations_api, board_requests_api, board_snippets_api,
+};
 
 pub struct ServerContext {
     pub data_dir: PathBuf,
@@ -447,6 +444,7 @@ fn board_routes() -> Router<Arc<ServerContext>> {
             get(board_attachments_api::serve_attachment)
                 .delete(board_attachments_api::delete_attachment),
         )
+        .merge(board_evidence_api::routes())
         .route(
             "/api/tasks/{id}/comments",
             post(board_comments_api::create_task_comment),

@@ -22,6 +22,7 @@ mod board_attachments_api;
 mod board_comments_api;
 mod board_drafts_api;
 mod board_events_api;
+mod board_evidence_api;
 mod board_notifier;
 mod board_relations_api;
 mod board_requests_api;
@@ -38,6 +39,7 @@ mod draft_renderer;
 mod draft_storage;
 mod drafts_api;
 mod error;
+mod evidence_storage;
 mod favicon_api;
 mod file_share;
 mod files_api;
@@ -136,7 +138,6 @@ use beamshift_guest_wire::{CLIPBOARD_API_PREFIX, MCP_API_PATH};
 use beamshift_harness::HarnessManifest;
 use beamshift_isolated_vm::VmToolchain;
 use beamshift_ledger::reactivity::DeferSignal;
-use beamshift_server::baked_paths;
 use beamshift_server::build_info::{
     HandoffIdentityDecision, ServerBuildIdentity, current_executable_sha256,
     current_runtime_env_sha256,

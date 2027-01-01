@@ -1606,7 +1606,7 @@ fn EditTaskFields(
                 </div>
             </div>
             <SubtaskSection ctx=ctx parent_id=id task=task />
-            <TaskEvidenceSection ctx=ctx task_id=id />
+            <TaskEvidenceSection ctx=ctx task_id=id task=task />
             <TaskCommentSection ctx=ctx task_id=id track=track now_secs=now_secs />
             <TaskQuoteSection ctx=ctx task=task />
             <TaskDraftSection ctx=ctx task=task />

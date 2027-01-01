@@ -39,10 +39,8 @@ use uuid::Uuid;
 use crate::agentd_bridge::AgentdBroker;
 use crate::auth::AuthenticatedSession;
 use crate::bus::ChangeHub;
-use crate::draft_storage;
 use crate::fs_browse::{self, FsBrowseError};
 use crate::git_prompt::{GitPromptExecContext, GitPromptOperation, GitPromptOwner};
-use crate::git_repos;
 use crate::harness_consent_api::ensure_entrypoint_allowed_async;
 use crate::harness_policy::{HarnessPolicy, InvalidEntrypoint};
 use crate::manager_runner::{ManagerRunner, StopOwningVmOutcome};
@@ -51,13 +49,11 @@ use crate::mcp_auth::{McpAccessPolicy, McpTokenBroker};
 use crate::routes::ServerContext;
 use crate::scratch::{self, ProjectRoots, ScratchError};
 use crate::scratch_cleanup::load_project_roots;
-use crate::session_mutex;
 use crate::tab_launch::{
     complete_detached, ensure_entrypoint_authenticated_for_api, launch_scratch_tab,
     open_reserved_project_tab, open_terminal_tab, tab_change_scope,
 };
-use crate::vms;
-use crate::worktrees_api;
+use crate::{draft_storage, evidence_storage, git_repos, session_mutex, vms, worktrees_api};
 
 // Product decision: keep project display names short enough to fit cleanly in the floating dock.
 const MAX_PROJECT_NAME_CHARS: usize = 120;
@@ -1082,6 +1078,7 @@ async fn remove_deleted_project_dirs(
 ) {
     if let Err(err) = task::spawn_blocking(move || {
         draft_storage::remove_project_drafts_dir(&data_dir, &project.id);
+        evidence_storage::remove_project_evidence_dir(&data_dir, &project.id);
         if !delete_files {
             return;
         }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod add_evidence;
 mod attach_draft;
 #[cfg(test)]
 mod claim_tests;
@@ -52,9 +53,7 @@ use beamshift_core::board_draft::{
     BoardDraftRejection, DraftKind, DraftKindParseError, DraftStatus, DraftStatusParseError,
     DraftTarget,
 };
-use beamshift_core::board_evidence::{
-    NewTaskEvidence, TaskEvidenceKind, TaskEvidenceKindParseError, TaskEvidenceRejection,
-};
+use beamshift_core::board_evidence::{TaskEvidenceKindParseError, TaskEvidenceRejection};
 use beamshift_core::board_request::{NewTaskRequest, TaskRequestRejection, TaskRequestStatus};
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal, McpSubject};
 use beamshift_core::subagent::MAX_SUBAGENT_DEPTH;
@@ -89,14 +88,14 @@ use crate::task_claims::{ClaimPathError, ClaimRuntime};
 use media::MAX_MCP_TEXT_BYTES;
 use scope::{index_task_scopes, is_draft_authorized_in_snapshot};
 use types::{
-    AddCommentArgs, AddEvidenceArgs, BoardChangesOutput, ClaimOutput, CommentOutput,
-    CreateMilestoneArgs, CreateRequestArgs, CreateTaskArgs, CreateTaskRelationArgs,
-    DeleteTaskRelationArgs, EvidenceOutput, GetChangesArgs, GetOverviewArgs, GetTaskArgs,
-    MilestoneOutput, MoveTaskStatusArgs, OverviewOutput, OverviewTaskOutput, RelationOutput,
-    RequestOutput, SnippetOutput, SubtaskOutput, TaskDetailOutput, TaskMutationOutput,
-    UpdateMilestoneArgs, UpdateTaskArgs, schema_add_comment, schema_add_evidence,
-    schema_add_snippet, schema_attach_draft, schema_claim_task, schema_create_milestone,
-    schema_create_request, schema_create_task, schema_create_task_relation, schema_delete_snippet,
+    AddCommentArgs, BoardChangesOutput, ClaimOutput, CommentOutput, CreateMilestoneArgs,
+    CreateRequestArgs, CreateTaskArgs, CreateTaskRelationArgs, DeleteTaskRelationArgs,
+    EvidenceOutput, GetChangesArgs, GetOverviewArgs, GetTaskArgs, MilestoneOutput,
+    MoveTaskStatusArgs, OverviewOutput, OverviewTaskOutput, RelationOutput, RequestOutput,
+    SnippetOutput, SubtaskOutput, TaskDetailOutput, TaskMutationOutput, UpdateMilestoneArgs,
+    UpdateTaskArgs, schema_add_comment, schema_add_evidence, schema_add_snippet,
+    schema_attach_draft, schema_claim_task, schema_create_milestone, schema_create_request,
+    schema_create_task, schema_create_task_relation, schema_delete_snippet,
     schema_delete_task_relation, schema_force_unclaim_task, schema_get_attachment,
     schema_get_changes, schema_get_draft, schema_get_overview, schema_get_task, schema_list_drafts,
     schema_move_task_status, schema_release_claim, schema_update_milestone, schema_update_task,
@@ -1296,7 +1295,9 @@ async fn dispatch_board_tool(
             handle_move_task_status_with_liveness(&ctx.claim_runtime, principal, arguments).await
         }
         BoardTool::AddComment => handle_add_comment(ctx.store, principal, arguments).await,
-        BoardTool::AddEvidence => handle_add_evidence(ctx.store, principal, arguments).await,
+        BoardTool::AddEvidence => {
+            add_evidence::handle_add_evidence(ctx, principal, arguments).await
+        }
         BoardTool::CreateRequest => handle_create_request(ctx.store, principal, arguments).await,
         BoardTool::CreateMilestone => {
             handle_create_milestone(ctx.store, principal, arguments).await
@@ -2095,36 +2096,6 @@ async fn handle_add_comment(
         run_store(move || store.create_task_comment(task_id, &input, Some(&guard))).await?;
 
     encode_json_result(&CommentOutput::from(&created))
-}
-
-async fn handle_add_evidence(
-    store: &Arc<SqliteStore>,
-    principal: &McpPrincipal,
-    arguments: Option<Value>,
-) -> Result<CallToolResult, ToolCallError> {
-    require_permission(principal, McpPermission::BoardEvidenceWrite)?;
-    let args: AddEvidenceArgs = parse_args(arguments)?;
-    let kind = args
-        .kind
-        .parse::<TaskEvidenceKind>()
-        .map_err(ToolCallError::InvalidEvidenceKind)?;
-    let author = BoardAuthor::new(AuthorKind::Agent, &principal.author_label)
-        .map_err(ToolCallError::Author)?;
-    let input = NewTaskEvidence::new(
-        kind,
-        &args.title,
-        args.summary.unwrap_or_default(),
-        args.reference.as_deref().unwrap_or(""),
-        author,
-    )
-    .map_err(ToolCallError::Evidence)?;
-    let task_id = TaskId::new(args.task_id);
-    let guard = principal.task_write_guard(false);
-    let store = Arc::clone(store);
-    let created =
-        run_store(move || store.create_task_evidence(task_id, &input, Some(&guard))).await?;
-
-    encode_json_result(&EvidenceOutput::from(&created))
 }
 
 async fn handle_create_request(

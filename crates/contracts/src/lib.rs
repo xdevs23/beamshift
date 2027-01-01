@@ -3,6 +3,7 @@
 
 mod access;
 mod attachments;
+mod board_evidence;
 mod components;
 mod dashboard;
 mod dictation;
@@ -43,6 +44,7 @@ pub use attachments::{
     is_html_draft_file_name, is_model_inline_image, is_safe_inline_image,
     sniff_attachment_media_type, sniff_draft_media_type,
 };
+pub use board_evidence::{TaskEvidenceKindWire, TaskEvidenceRecord};
 pub use components::{
     ComponentKind, ComponentUpdateDecision, ComponentVersions, DaemonRolloutStatusDto,
     DaemonRolloutWarningWire, compare_component_hash, effective_web_assets_hash,
@@ -1560,31 +1562,6 @@ pub struct CreateTaskCommentRequest {
     pub attachment_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_revision: Option<i64>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskEvidenceKindWire {
-    Command,
-    File,
-    Link,
-    Note,
-    #[serde(other)]
-    Unknown,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskEvidenceRecord {
-    pub id: i64,
-    pub task_id: i64,
-    pub kind: TaskEvidenceKindWire,
-    pub title: String,
-    pub summary: String,
-    pub reference: String,
-    pub author_kind: AuthorKindWire,
-    pub author_label: String,
-    pub created_at: i64,
-    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

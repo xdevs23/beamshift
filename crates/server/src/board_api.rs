@@ -12,8 +12,8 @@ use beamshift_contracts::{
     ApiErrorResponse, AuthorKindWire, BoardSnapshot, ConversationKindWire, CreateMilestoneRequest,
     CreateTaskRequest, MilestoneLane, MilestoneRecord, PatchField, ProjectSessionMutexDto,
     StatusBuckets, SubTaskRecord, TaskCheckoutDto, TaskClaimDto, TaskCreatorConversationDto,
-    TaskCreatorDto, TaskEvidenceKindWire, TaskEvidenceRecord, TaskRecord, TaskStatusWire,
-    TaskTrackWire, TaskTypeWire, UpdateMilestoneRequest, UpdateTaskRequest,
+    TaskCreatorDto, TaskRecord, TaskStatusWire, TaskTrackWire, TaskTypeWire,
+    UpdateMilestoneRequest, UpdateTaskRequest,
 };
 use beamshift_core::access::{AccessLinkId, Permission};
 use beamshift_core::board::{
@@ -23,7 +23,7 @@ use beamshift_core::board::{
     validate_board_title_with_policy,
 };
 use beamshift_core::board_event::BoardEventActor;
-use beamshift_core::board_evidence::{TaskEvidence, TaskEvidenceKind};
+use beamshift_core::board_evidence::TaskEvidenceId;
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{ConversationId, ConversationKind};
 use beamshift_core::project::{ProjectId, ProjectStore};
@@ -39,9 +39,11 @@ use crate::api::ApiError;
 use crate::auth::AuthenticatedSession;
 use crate::board_comments_api::task_comment_to_record;
 use crate::board_drafts_api::board_draft_to_record;
+use crate::board_evidence_api::{collect_evidence_content_meta, task_evidence_to_record};
 use crate::board_relations_api::{milestone_dependency_to_record, task_relation_to_record};
 use crate::board_requests_api::task_request_to_record;
 use crate::board_snippets_api::task_snippet_to_record;
+use crate::evidence_storage::EvidenceContentMeta;
 use crate::routes::ServerContext;
 use crate::session_mutex::evaluate_project_session_mutex_dto;
 use crate::task_claims::{ClaimRuntime, build_claim_dto, build_project_claim_dtos};
@@ -251,7 +253,8 @@ pub async fn get_board(
         .map_err(BoardApiError::from)?;
     let visibility = TaskCreatorVisibility::for_session(&session, &pid);
     let store = Arc::clone(&context.store);
-    let (project, board, claims, checkouts_by_task, creator_titles) =
+    let data_dir = context.data_dir.clone();
+    let (project, board, claims, checkouts_by_task, creator_titles, evidence_meta) =
         task::spawn_blocking(move || {
             let project = store
                 .get_explicit_project(&pid)
@@ -269,7 +272,15 @@ pub async fn get_board(
                 build_project_task_checkout_dtos(&store, &project).map_err(BoardApiError::from)?;
             let creator_titles =
                 resolve_creator_titles_for_tasks(&store, &pid, &board.tasks, visibility)?;
-            Ok::<_, BoardApiError>((project, board, claims, checkouts_by_task, creator_titles))
+            let evidence_meta = collect_evidence_content_meta(&data_dir, &pid, &board.evidence);
+            Ok::<_, BoardApiError>((
+                project,
+                board,
+                claims,
+                checkouts_by_task,
+                creator_titles,
+                evidence_meta,
+            ))
         })
         .await
         .map_err(|_| BoardApiError::internal("Storage task failed."))??;
@@ -284,6 +295,7 @@ pub async fn get_board(
         checkouts_by_task,
         session_mutex,
         &TaskCreatorResolver::new(visibility, creator_titles),
+        evidence_meta,
     )))
 }
 
@@ -1132,6 +1144,7 @@ fn build_board_snapshot(project_id: String, board: ProjectBoard) -> BoardSnapsho
         HashMap::new(),
         ProjectSessionMutexDto::default(),
         &resolver,
+        HashMap::new(),
     )
 }
 
@@ -1142,6 +1155,7 @@ fn build_board_snapshot_full(
     mut checkouts_by_task: HashMap<TaskId, TaskCheckoutDto>,
     session_mutex: ProjectSessionMutexDto,
     creator_resolver: &TaskCreatorResolver,
+    mut evidence_meta: HashMap<TaskEvidenceId, EvidenceContentMeta>,
 ) -> BoardSnapshot {
     let task_relations = board
         .task_relations
@@ -1171,7 +1185,10 @@ fn build_board_snapshot_full(
     let evidence = board
         .evidence
         .into_iter()
-        .map(task_evidence_to_record)
+        .map(|item| {
+            let meta = evidence_meta.remove(&item.id);
+            task_evidence_to_record(item, meta)
+        })
         .collect();
     let requests = board
         .requests
@@ -1255,30 +1272,6 @@ fn push_to_bucket(buckets: &mut StatusBuckets, status: TaskStatus, record: TaskR
         TaskStatus::InProgress => buckets.in_progress.push(record),
         TaskStatus::InReview => buckets.in_review.push(record),
         TaskStatus::Done => buckets.done.push(record),
-    }
-}
-
-fn task_evidence_to_record(evidence: TaskEvidence) -> TaskEvidenceRecord {
-    TaskEvidenceRecord {
-        id: evidence.id.as_i64(),
-        task_id: evidence.task_id.as_i64(),
-        kind: evidence_kind_to_wire(evidence.kind),
-        title: evidence.title,
-        summary: evidence.summary,
-        reference: evidence.reference,
-        author_kind: author_kind_to_wire(evidence.author.kind()),
-        author_label: evidence.author.label().to_owned(),
-        created_at: evidence.created_at,
-        updated_at: evidence.updated_at,
-    }
-}
-
-const fn evidence_kind_to_wire(kind: TaskEvidenceKind) -> TaskEvidenceKindWire {
-    match kind {
-        TaskEvidenceKind::Command => TaskEvidenceKindWire::Command,
-        TaskEvidenceKind::File => TaskEvidenceKindWire::File,
-        TaskEvidenceKind::Link => TaskEvidenceKindWire::Link,
-        TaskEvidenceKind::Note => TaskEvidenceKindWire::Note,
     }
 }
 
@@ -1867,6 +1860,7 @@ mod tests {
             HashMap::new(),
             ProjectSessionMutexDto::default(),
             &TaskCreatorResolver::new(vis, titles),
+            HashMap::new(),
         ))
     }
 

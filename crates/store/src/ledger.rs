@@ -38,11 +38,10 @@ use beamshift_core::{
 use beamshift_ledger::agency::{
     active_queued_count, is_prefix_settled, queued_state, send_admissible, unresumed_interrupt,
 };
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tracing::debug;
 
 pub use error::LedgerError;
-use rows::{RawConversationRow, parse_raw_conversation};
 pub(crate) use spelling::StoredSpelling;
 
 pub struct LedgerReadView<'a> {
@@ -176,7 +175,7 @@ use crate::board_ledger::{
     BoardFoldCache, MutableBoardSnapshot, clear_conversation_draft_references_in_tx,
     clear_pending_draft_rejections_in_tx, query_latest_board_event_cursor_i64,
 };
-use crate::ledger::rows::{execute, query_rows};
+use crate::ledger::rows::{execute, parse_raw_conversation, query_rows, read_raw_conversation_row};
 use crate::{SqliteStore, StoreError, ensure_project_exists, unix_millis_now};
 
 impl LedgerStore for SqliteStore {
@@ -1938,6 +1937,7 @@ fn move_project_conversation(
         "DELETE FROM manager_sessions WHERE conversation_id = ?1;",
         params![id.as_i64()],
     )?;
+    let removed_imports = crate::imported_terminal_sessions::delete_for_conversation_in_tx(tx, id)?;
     streaming::clear_tails(tx, id)?;
     streaming::clear_tails_for_owner(tx, id)?;
     debug!(
@@ -1949,6 +1949,7 @@ fn move_project_conversation(
         moved_subagents,
         cleared_drafts,
         removed_sessions,
+        removed_imports,
         demoted_count = demoted_messages.len(),
         "moved manager conversation between projects"
     );
@@ -2169,23 +2170,6 @@ fn conversation_tail(connection: &Connection, id: ConversationId) -> Result<i64,
             operation: "read conversation tail",
             source,
         })
-}
-
-fn read_raw_conversation_row(row: &Row<'_>) -> rusqlite::Result<RawConversationRow> {
-    Ok(RawConversationRow {
-        id: row.get(0)?,
-        project_id: row.get(1)?,
-        parent_id: row.get(2)?,
-        inherited_block_count: row.get(3)?,
-        last_processed_block_id: row.get(4)?,
-        created_at: row.get(5)?,
-        board_notifications_enabled: row.get(6)?,
-        board_notifications_cursor: row.get(7)?,
-        conversation_kind: row.get(8)?,
-        worktree_id: row.get(9)?,
-        checkout_pruned: row.get(10)?,
-        in_tree: row.get(11)?,
-    })
 }
 
 pub(crate) fn insert_blocks_in_tx(

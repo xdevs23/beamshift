@@ -23,6 +23,7 @@ use crate::turn_cursor::normalize_optional_field;
 use crate::{SqliteStore, StoreError, unix_millis_now};
 
 pub use error::ImportedTerminalSessionError;
+pub(crate) use queries::delete_for_conversation_in_tx;
 use queries::{
     find_existing_resumed_import_in_tx, insert_imported_session_rows_in_tx,
     mark_conversation_processed_in_tx, parse_raw_row, read_raw_row,
@@ -44,7 +45,8 @@ impl ImportedTerminalSessionStore for SqliteStore {
                             its.created_at
                      FROM imported_terminal_sessions its
                      INNER JOIN conversations c ON c.id = its.conversation_id
-                     WHERE its.conversation_id = ?1;",
+                     WHERE its.conversation_id = ?1
+                       AND c.project_id = its.project_id;",
                     params![conversation_id.as_i64()],
                     read_raw_row,
                 )
@@ -72,6 +74,7 @@ impl ImportedTerminalSessionStore for SqliteStore {
                      FROM imported_terminal_sessions its
                      INNER JOIN conversations c ON c.id = its.conversation_id
                      WHERE its.project_id = ?1
+                       AND c.project_id = its.project_id
                      ORDER BY its.created_at DESC, its.conversation_id DESC;",
                 )
                 .map_err(|source| StoreError::Query {

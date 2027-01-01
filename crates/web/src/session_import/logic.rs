@@ -77,10 +77,7 @@ pub(crate) fn can_resolved_access_import_target(
     project_id: &str,
     target: ImportTargetKind,
 ) -> bool {
-    match target {
-        ImportTargetKind::Coding => access.can_project_vm_use(project_id),
-        ImportTargetKind::Manager => access.can_project_manager_write(project_id),
-    }
+    access.can_project_import_target(project_id, target)
 }
 
 #[must_use]

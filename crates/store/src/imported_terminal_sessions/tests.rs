@@ -286,3 +286,140 @@ fn manager_import_skips_coding_checkout_and_rejects_cross_kind_resume_without_bl
     drop(dir);
     Ok(())
 }
+
+#[test]
+fn moving_imported_manager_conversation_detaches_import_record()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (dir, store, source_project_id, base_tx) =
+        seed_import_store("beamshift-store-pm-move-detach")?;
+    let target_project_id = ProjectId::new("proj-target");
+    let target_dir = dir.path.join("target");
+    fs::create_dir_all(&target_dir)?;
+    let target = store.create_project(&NewProject {
+        id: target_project_id.clone(),
+        name: String::from("Target Project"),
+        root_path: target_dir.to_string_lossy().into_owned(),
+        source_kind: ProjectSourceKind::Local,
+        remote_url: None,
+    })?;
+    assert_eq!(target.id, target_project_id);
+
+    let manager_tx = ImportTerminalSessionTx {
+        kind: ConversationKind::Manager,
+        in_tree: false,
+        ..base_tx
+    };
+    let imported = store.import_terminal_session_conversation(&manager_tx)?;
+    assert!(!imported.reused_existing);
+    assert!(
+        store
+            .get_imported_terminal_session(imported.conversation.id)?
+            .is_some()
+    );
+
+    let moved = store.move_conversation(
+        &source_project_id,
+        imported.conversation.id,
+        &target_project_id,
+    )?;
+    assert_eq!(
+        moved.conversation.project_id,
+        Some(target_project_id.clone())
+    );
+
+    assert!(
+        store
+            .get_imported_terminal_session(imported.conversation.id)?
+            .is_none()
+    );
+    assert!(
+        store
+            .list_imported_terminal_sessions_for_project(&source_project_id)?
+            .is_empty()
+    );
+    assert!(
+        store
+            .list_imported_terminal_sessions_for_project(&target_project_id)?
+            .is_empty()
+    );
+
+    let reimported = store.import_terminal_session_conversation(&manager_tx)?;
+    assert!(!reimported.reused_existing);
+    assert_ne!(reimported.conversation.id, imported.conversation.id);
+    assert_eq!(
+        reimported.conversation.project_id,
+        Some(source_project_id.clone())
+    );
+
+    drop(dir);
+    Ok(())
+}
+
+#[test]
+fn imported_terminal_session_queries_ignore_project_mismatched_rows()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (dir, store, source_project_id, base_tx) =
+        seed_import_store("beamshift-store-pm-mismatch-guard")?;
+    let target_project_id = ProjectId::new("proj-other");
+    let target_dir = dir.path.join("other");
+    fs::create_dir_all(&target_dir)?;
+    let target = store.create_project(&NewProject {
+        id: target_project_id.clone(),
+        name: String::from("Other Project"),
+        root_path: target_dir.to_string_lossy().into_owned(),
+        source_kind: ProjectSourceKind::Local,
+        remote_url: None,
+    })?;
+    assert_eq!(target.id, target_project_id);
+
+    let manager_tx = ImportTerminalSessionTx {
+        kind: ConversationKind::Manager,
+        in_tree: false,
+        ..base_tx
+    };
+    let imported = store.import_terminal_session_conversation(&manager_tx)?;
+    let conv_id = imported.conversation.id;
+    let target_pid_str = target_project_id.as_str().to_owned();
+    store.with_connection(move |conn| {
+        let updated = conn
+            .execute(
+                "UPDATE conversations SET project_id = ?1 WHERE id = ?2;",
+                params![target_pid_str, conv_id.as_i64()],
+            )
+            .map_err(|source| StoreError::Query {
+                operation: "simulate mismatched conversation project_id",
+                source,
+            })?;
+        assert_eq!(updated, 1);
+        Ok(())
+    })?;
+
+    assert!(store.get_imported_terminal_session(conv_id)?.is_none());
+    assert!(
+        store
+            .list_imported_terminal_sessions_for_project(&source_project_id)?
+            .is_empty()
+    );
+    assert!(
+        store
+            .list_imported_terminal_sessions_for_project(&target_project_id)?
+            .is_empty()
+    );
+
+    let fork_tx = ImportTerminalSessionTx {
+        import_mode: TerminalSessionImportMode::Fork,
+        ..manager_tx
+    };
+    let forked = store.import_terminal_session_conversation(&fork_tx)?;
+    assert!(!forked.reused_existing);
+    assert_ne!(forked.conversation.id, conv_id);
+
+    let resume_err = store.import_terminal_session_conversation(&ImportTerminalSessionTx {
+        import_mode: TerminalSessionImportMode::Resume,
+        ..fork_tx
+    });
+    assert!(matches!(resume_err, Err(StoreError::Query { .. })));
+
+    drop(dir);
+    Ok(())
+}

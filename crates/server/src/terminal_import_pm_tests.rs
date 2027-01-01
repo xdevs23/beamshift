@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#[path = "terminal_import_pm_transfer_tests.rs"]
+mod transfer_tests;
+
 use std::sync::Arc;
 
 use axum::Json;

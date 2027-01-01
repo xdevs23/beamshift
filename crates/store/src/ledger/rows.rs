@@ -5,53 +5,43 @@ use beamshift_core::project::ProjectId;
 use beamshift_core::worktree::WorktreeId;
 use rusqlite::{Connection, Params, Row};
 
+use super::error::LedgerError;
+use super::spelling::StoredSpelling;
 use crate::StoreError;
-use crate::ledger::LedgerError;
-use crate::ledger::spelling::StoredSpelling;
 
-pub fn execute(
-    connection: &Connection,
-    operation: &'static str,
-    sql: &str,
-    params: impl Params,
-) -> Result<usize, StoreError> {
-    connection
-        .execute(sql, params)
-        .map_err(|source| StoreError::Query { operation, source })
+pub struct RawConversationRow {
+    id: i64,
+    project_id: Option<String>,
+    parent_id: Option<i64>,
+    inherited_block_count: i64,
+    last_processed_block_id: i64,
+    created_at: i64,
+    board_notifications_enabled: bool,
+    board_notifications_cursor: i64,
+    conversation_kind: String,
+    worktree_id: Option<String>,
+    checkout_pruned: bool,
+    in_tree: bool,
 }
 
-pub fn query_rows<T>(
-    connection: &Connection,
-    operation: &'static str,
-    sql: &str,
-    params: impl Params,
-    map_row: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
-) -> Result<Vec<T>, StoreError> {
-    let mut statement = connection
-        .prepare(sql)
-        .map_err(|source| StoreError::Query { operation, source })?;
-    statement
-        .query_map(params, map_row)
-        .and_then(Iterator::collect)
-        .map_err(|source| StoreError::Query { operation, source })
+pub fn read_raw_conversation_row(row: &Row<'_>) -> rusqlite::Result<RawConversationRow> {
+    Ok(RawConversationRow {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        parent_id: row.get(2)?,
+        inherited_block_count: row.get(3)?,
+        last_processed_block_id: row.get(4)?,
+        created_at: row.get(5)?,
+        board_notifications_enabled: row.get(6)?,
+        board_notifications_cursor: row.get(7)?,
+        conversation_kind: row.get(8)?,
+        worktree_id: row.get(9)?,
+        checkout_pruned: row.get(10)?,
+        in_tree: row.get(11)?,
+    })
 }
 
-pub(super) struct RawConversationRow {
-    pub(super) id: i64,
-    pub(super) project_id: Option<String>,
-    pub(super) conversation_kind: String,
-    pub(super) worktree_id: Option<String>,
-    pub(super) parent_id: Option<i64>,
-    pub(super) inherited_block_count: i64,
-    pub(super) last_processed_block_id: i64,
-    pub(super) created_at: i64,
-    pub(super) board_notifications_enabled: bool,
-    pub(super) board_notifications_cursor: i64,
-    pub(super) checkout_pruned: bool,
-    pub(super) in_tree: bool,
-}
-
-pub(super) fn parse_raw_conversation(raw: RawConversationRow) -> Result<Conversation, StoreError> {
+pub fn parse_raw_conversation(raw: RawConversationRow) -> Result<Conversation, StoreError> {
     let kind = ConversationKind::parse_stored(&raw.conversation_kind)?;
     let project_id = match (kind, raw.project_id) {
         (ConversationKind::Scratch, None) => None,
@@ -81,4 +71,31 @@ pub(super) fn parse_raw_conversation(raw: RawConversationRow) -> Result<Conversa
         board_notifications_enabled: raw.board_notifications_enabled,
         board_notifications_cursor: raw.board_notifications_cursor,
     })
+}
+
+pub fn execute(
+    connection: &Connection,
+    operation: &'static str,
+    sql: &str,
+    params: impl Params,
+) -> Result<usize, StoreError> {
+    connection
+        .execute(sql, params)
+        .map_err(|source| StoreError::Query { operation, source })
+}
+
+pub fn query_rows<T>(
+    connection: &Connection,
+    operation: &'static str,
+    sql: &str,
+    params: impl Params,
+    map_row: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>, StoreError> {
+    let mut statement = connection
+        .prepare(sql)
+        .map_err(|source| StoreError::Query { operation, source })?;
+    statement
+        .query_map(params, map_row)
+        .and_then(Iterator::collect)
+        .map_err(|source| StoreError::Query { operation, source })
 }

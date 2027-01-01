@@ -1172,6 +1172,7 @@ impl ManagerVmPool {
                         &store,
                         &harnesses,
                         cid,
+                        project_id,
                         &validated_project_dir,
                         &conv_session_dir,
                         &env,
@@ -5744,105 +5745,6 @@ mod launch_mode_tests {
             envs.get(OsStr::new("BEAMSHIFT_IMPORT_SHARE_SRC")),
             Some(&None)
         );
-        Ok(())
-    }
-
-    #[test]
-    fn resolve_imported_session_mount_enforces_confinement_and_rejects_symlinks()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use std::collections::BTreeMap;
-        use std::fs;
-        use std::os::unix::fs::symlink;
-        use std::sync::Arc;
-
-        use beamshift_contracts::HarnessId;
-        use beamshift_core::imported_terminal_session::{
-            ImportTerminalSessionTx, ImportedTerminalSessionStore, TerminalSessionImportMode,
-        };
-        use beamshift_core::manager_session::HarnessSessionId;
-        use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
-        use beamshift_harness::{
-            HarnessManifest, ImportedSessionVmMount, TerminalSessionDiscoveryEnv,
-        };
-        use beamshift_store::SqliteStore;
-        use uuid::Uuid;
-
-        use super::imported_mount::resolve_imported_session_mount;
-        use crate::harness_policy::HarnessPolicy;
-
-        let base =
-            std::env::temp_dir().join(format!("beamshift-vm-import-mount-{}", Uuid::new_v4()));
-        let store = SqliteStore::open(&base.join("db"))?;
-        let project_dir = base.join("workspace/demo");
-        let conv_sess = base.join("sessions/conv-1");
-        let agy_fork_dir = conv_sess.join("agy-state");
-        fs::create_dir_all(&project_dir)?;
-        fs::create_dir_all(agy_fork_dir.join("conversations"))?;
-        fs::create_dir_all(agy_fork_dir.join("brain/agy-1"))?;
-        fs::write(agy_fork_dir.join("conversations/agy-1.pb"), b"pb")?;
-
-        let project_id = ProjectId::new("proj-vm-mount");
-        let created = store.create_project(&NewProject {
-            id: project_id.clone(),
-            name: String::from("VM Mount"),
-            root_path: project_dir.to_string_lossy().into_owned(),
-            source_kind: ProjectSourceKind::Local,
-            remote_url: None,
-        })?;
-        assert_eq!(created.id, project_id);
-
-        let manifest = HarnessManifest::from_nonfree_flags(BTreeMap::new(), BTreeMap::new());
-        let harnesses =
-            HarnessPolicy::new(Arc::new(beamshift_harnesses::load_harness_layer(manifest)?));
-        let agy_outcome = store.import_terminal_session_conversation(&ImportTerminalSessionTx {
-            project_id,
-            kind: beamshift_core::ledger::ConversationKind::Coding,
-            worktree_id: None,
-            in_tree: true,
-            harness: HarnessId::parse("agy")?,
-            source_session_id: HarnessSessionId::new("agy-1"),
-            import_mode: TerminalSessionImportMode::Fork,
-            source_root: agy_fork_dir.to_string_lossy().into_owned(),
-            history_truncated: false,
-            imported_turn_count: 1,
-            initial_blocks: Vec::new(),
-        })?;
-        let conv_id = agy_outcome.conversation.id;
-        let env = TerminalSessionDiscoveryEnv::isolated(
-            Some(base.join("home")),
-            Some(base.join("state")),
-            BTreeMap::new(),
-        );
-        let resolve = || {
-            resolve_imported_session_mount(
-                &store,
-                &harnesses,
-                conv_id,
-                &project_dir,
-                &conv_sess,
-                &env,
-            )
-        };
-        let Some(ImportedSessionVmMount::RwRules(rules)) = resolve() else {
-            return Err("expected surgical AGY RwRules mount".into());
-        };
-        assert_eq!(rules.len(), 2);
-
-        let evil_dir = base.join("outside/secret");
-        fs::create_dir_all(evil_dir.join("conversations"))?;
-        fs::write(evil_dir.join("conversations/agy-1.pb"), b"secret")?;
-        let symlink_root = conv_sess.join("agy-symlink");
-        symlink(&evil_dir, &symlink_root)?;
-        store.update_imported_terminal_session_source_root(
-            conv_id,
-            &symlink_root.to_string_lossy(),
-        )?;
-        assert!(resolve().is_none());
-
-        store.update_imported_terminal_session_source_root(conv_id, &evil_dir.to_string_lossy())?;
-        assert!(resolve().is_none());
-
-        fs::remove_dir_all(&base)?;
         Ok(())
     }
 

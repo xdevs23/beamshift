@@ -51,6 +51,9 @@ pub(super) const BTN_QUIET_BASE: &str = "rounded-[8.5px] inline-flex items-cente
 pub struct SessionImportCtx {
     open: RwSignal<bool>,
     pub(super) target: RwSignal<ImportTargetKind>,
+    harness_filter: RwSignal<Option<HarnessId>>,
+    search_query: RwSignal<String>,
+    initial_url_open: StoredValue<bool>,
     project_id: Memo<Option<String>>,
     url_state: ReadSignal<UrlState>,
     set_url_state: WriteSignal<UrlState>,
@@ -71,10 +74,21 @@ impl SessionImportCtx {
     ) -> Self {
         let initial_import = url_state.with_untracked(|state| state.overlays.import.clone());
         let initial_open = initial_import.is_some();
-        let initial_target = initial_import.map_or(ImportTargetKind::Coding, |cfg| cfg.target);
+        let initial_target = initial_import
+            .as_ref()
+            .map_or(ImportTargetKind::Coding, |cfg| cfg.target);
+        let initial_harness_filter = initial_import
+            .as_ref()
+            .and_then(|cfg| cfg.harness_filter.clone());
+        let initial_search_query = initial_import
+            .map(|cfg| cfg.search_query)
+            .unwrap_or_default();
         Self {
             open: RwSignal::new(initial_open),
             target: RwSignal::new(initial_target),
+            harness_filter: RwSignal::new(initial_harness_filter),
+            search_query: RwSignal::new(initial_search_query),
+            initial_url_open: StoredValue::new(initial_open),
             project_id,
             url_state,
             set_url_state,
@@ -89,6 +103,9 @@ impl SessionImportCtx {
             return;
         }
         self.on_before_open.run(());
+        self.initial_url_open.set_value(false);
+        self.harness_filter.set(None);
+        self.search_query.set(String::new());
         self.target.set(target);
         self.open.set(true);
     }
@@ -106,8 +123,6 @@ pub(super) struct SessionImportState {
     pub(super) loading: RwSignal<bool>,
     has_scanned: RwSignal<bool>,
     pub(super) importing: RwSignal<bool>,
-    pub(super) harness_filter: RwSignal<Option<HarnessId>>,
-    pub(super) search_query: RwSignal<String>,
     selected: RwSignal<Option<SessionKey>>,
     import_mode: RwSignal<TerminalSessionImportModeWire>,
     preview: RwSignal<Option<TerminalSessionPreviewResponse>>,
@@ -133,23 +148,10 @@ impl SessionImportState {
     fn new(ctx: SessionImportCtx) -> Self {
         let access = use_context::<AccessCtx>();
         let harness_consent = use_context::<HarnessConsentCtx>();
-        let initial_import = ctx
-            .url_state
-            .with_untracked(|state| state.overlays.import.clone());
         let sessions = RwSignal::new(Vec::<TerminalSessionSummaryDto>::new());
         let loading = RwSignal::new(false);
         let has_scanned = RwSignal::new(false);
         let importing = RwSignal::new(false);
-        let harness_filter = RwSignal::new(
-            initial_import
-                .as_ref()
-                .and_then(|cfg| cfg.harness_filter.clone()),
-        );
-        let search_query = RwSignal::new(
-            initial_import
-                .map(|cfg| cfg.search_query)
-                .unwrap_or_default(),
-        );
         let selected = RwSignal::new(Option::<SessionKey>::None);
         let import_mode = RwSignal::new(TerminalSessionImportModeWire::Resume);
         let preview = RwSignal::new(Option::<TerminalSessionPreviewResponse>::None);
@@ -171,7 +173,7 @@ impl SessionImportState {
                 return false;
             };
             let target = ctx.target.get();
-            access.is_none_or(|a| can_import_for_target(a, &pid, target))
+            access.is_some_and(|a| can_import_for_target(a, &pid, target))
         });
         let now_ms = Memo::new(move |_| {
             clock_tick.track();
@@ -186,8 +188,8 @@ impl SessionImportState {
             sessions.with(|list| available_harness_tabs(&registered, list))
         });
         let filtered = Memo::new(move |_| {
-            let filter = harness_filter.get();
-            let query = search_query.get();
+            let filter = ctx.harness_filter.get();
+            let query = ctx.search_query.get();
             sessions.with(|list| filter_sessions(list, filter.as_ref(), &query))
         });
         let selected_session = Memo::new(move |_| {
@@ -208,8 +210,6 @@ impl SessionImportState {
             loading,
             has_scanned,
             importing,
-            harness_filter,
-            search_query,
             selected,
             import_mode,
             preview,
@@ -235,8 +235,8 @@ impl SessionImportState {
     fn reset_sheet_state(self) {
         self.sessions.set(Vec::new());
         self.selected.set(None);
-        self.harness_filter.set(None);
-        self.search_query.set(String::new());
+        self.ctx.harness_filter.set(None);
+        self.ctx.search_query.set(String::new());
         self.import_mode.set(TerminalSessionImportModeWire::Resume);
         self.mobile_detail.set(false);
         self.copied_id.set(false);
@@ -333,26 +333,20 @@ impl SessionImportState {
 
     fn wire_effects(&self) {
         let state = *self;
-        let initial_url_open = StoredValue::new(
-            state
-                .ctx
-                .url_state
-                .with_untracked(|url| url.overlays.import.is_some()),
-        );
-        let open_and_project_sync = state.wire_open_and_project_sync(initial_url_open);
+        let open_and_project_sync = state.wire_open_and_project_sync();
         let keep_harness_filter_valid = Effect::new(move |_| {
             if !state.has_scanned.get() || state.loading.get() {
                 return;
             }
             let tabs = state.harness_tabs.get();
-            let current = state.harness_filter.get_untracked();
+            let current = state.ctx.harness_filter.get_untracked();
             let reconciled = reconcile_harness_filter(current.as_ref(), &tabs);
             if reconciled != current {
-                state.harness_filter.set(reconciled);
+                state.ctx.harness_filter.set(reconciled);
             }
         });
 
-        state.wire_url_sync(initial_url_open);
+        state.wire_url_sync();
 
         let keep_selection_valid = Effect::new(move |_| {
             let list = state.filtered.get();
@@ -380,10 +374,7 @@ impl SessionImportState {
         });
     }
 
-    fn wire_open_and_project_sync(
-        self,
-        initial_url_open: StoredValue<bool>,
-    ) -> Effect<LocalStorage> {
+    fn wire_open_and_project_sync(self) -> Effect<LocalStorage> {
         Effect::new(
             move |previous: Option<(bool, Option<String>, ImportTargetKind)>| {
                 let open = self.is_open.get();
@@ -399,9 +390,9 @@ impl SessionImportState {
                                     || *prev_target != target
                             });
                     if changed {
-                        let consume_initial = initial_url_open.get_value();
+                        let consume_initial = self.ctx.initial_url_open.get_value();
                         if consume_initial {
-                            initial_url_open.set_value(false);
+                            self.ctx.initial_url_open.set_value(false);
                             self.has_scanned.set(false);
                         } else {
                             self.has_scanned.set(false);
@@ -461,7 +452,7 @@ impl SessionImportState {
         })
     }
 
-    fn wire_url_sync(self, initial_url_open: StoredValue<bool>) {
+    fn wire_url_sync(self) {
         let inbound_url_sync = Effect::new(move |prev: Option<Option<UrlImportOverlay>>| {
             let current = self.ctx.url_state.with(|url| url.overlays.import.clone());
             if prev.as_ref().is_some_and(|previous| previous != &current) {
@@ -469,18 +460,23 @@ impl SessionImportState {
                     if self.ctx.target.get_untracked() != cfg.target {
                         self.ctx.target.set(cfg.target);
                     }
-                    if self.harness_filter.get_untracked() != cfg.harness_filter {
-                        self.harness_filter.set(cfg.harness_filter.clone());
+                    if self.ctx.harness_filter.get_untracked() != cfg.harness_filter {
+                        self.ctx.harness_filter.set(cfg.harness_filter.clone());
                     }
-                    if self.search_query.get_untracked() != cfg.search_query {
-                        self.search_query.set(cfg.search_query.clone());
+                    if self.ctx.search_query.get_untracked() != cfg.search_query {
+                        self.ctx.search_query.set(cfg.search_query.clone());
                     }
                     if !self.ctx.open.get_untracked() {
-                        initial_url_open.set_value(true);
+                        self.ctx.initial_url_open.set_value(true);
                         self.ctx.open.set(true);
                     }
-                } else if self.ctx.open.get_untracked() {
-                    self.ctx.open.set(false);
+                } else {
+                    self.ctx.initial_url_open.set_value(false);
+                    self.ctx.harness_filter.set(None);
+                    self.ctx.search_query.set(String::new());
+                    if self.ctx.open.get_untracked() {
+                        self.ctx.open.set(false);
+                    }
                 }
             }
             current
@@ -489,8 +485,8 @@ impl SessionImportState {
         let outbound_url_sync = Effect::new(move |prev: Option<Option<UrlImportOverlay>>| {
             let current = self.ctx.open.get().then(|| UrlImportOverlay {
                 target: self.ctx.target.get(),
-                harness_filter: self.harness_filter.get(),
-                search_query: self.search_query.get(),
+                harness_filter: self.ctx.harness_filter.get(),
+                search_query: self.ctx.search_query.get(),
             });
             if prev.as_ref().is_some_and(|previous| previous != &current)
                 && self.ctx.url_state.with_untracked(|url| {
@@ -519,9 +515,9 @@ impl SessionImportState {
         HeaderProps {
             target: state.ctx.target,
             filtered: state.filtered,
-            harness_filter: state.harness_filter,
+            harness_filter: state.ctx.harness_filter,
             harness_tabs: state.harness_tabs,
-            search_query: state.search_query,
+            search_query: state.ctx.search_query,
             loading: state.loading,
             importing: state.importing,
             on_refresh: Callback::new(move |()| state.trigger_scan()),

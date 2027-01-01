@@ -10,6 +10,7 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{self, ClientApiError};
+use crate::chat_role::ImportTargetKind;
 use crate::server_identity::{HTTP_FORBIDDEN, HTTP_UNAUTHORIZED, reload_for_revoked_session};
 use crate::settings::SettingsSection;
 use crate::supervision::SupervisionFilter;
@@ -536,6 +537,14 @@ impl ResolvedAccess {
     }
 
     #[must_use]
+    pub fn can_project_import_target(&self, project_id: &str, target: ImportTargetKind) -> bool {
+        match target {
+            ImportTargetKind::Coding => self.can_project_vm_use(project_id),
+            ImportTargetKind::Manager => self.can_project_manager_write(project_id),
+        }
+    }
+
+    #[must_use]
     pub fn can_project_files_read(&self, project_id: &str) -> bool {
         self.can_project(&["project", "files"], "read", project_id)
     }
@@ -754,6 +763,14 @@ impl ResolvedAccess {
                 next.overlays.git = None;
                 changed = true;
             }
+        }
+        if let Some(import_overlay) = next.overlays.import.as_ref()
+            && !next
+                .project_id()
+                .is_some_and(|pid| self.can_project_import_target(pid, import_overlay.target))
+        {
+            next.overlays.import = None;
+            changed = true;
         }
         if let Some(draft) = next.overlays.draft.as_ref()
             && !self.can_project_board_read(&draft.project_id)
@@ -1192,6 +1209,10 @@ pub fn setup_access_redirect(
     });
     on_cleanup(move || redirect.stop());
 }
+
+#[cfg(test)]
+#[path = "access_overlay_tests.rs"]
+mod overlay_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1656,44 +1677,6 @@ pub(crate) mod tests {
         assert!(
             dag.get(&11)
                 .is_some_and(|entry| !entry.direct_global && entry.implied_global_by.contains(&10))
-        );
-    }
-
-    #[test]
-    fn host_shell_use_gates_tab_reading_and_home_terminal_route() {
-        let with_home = ResolvedAccess::from_me(MeResponse {
-            link_id: 1,
-            label: None,
-            role_id: 1,
-            role_name: String::from("Owner"),
-            effective: EffectivePermissionsDto {
-                global_permission_ids: vec![32],
-                project_permission_ids: BTreeMap::new(),
-            },
-            schema: builtin_schema(),
-        });
-        assert!(with_home.can_host_shell_use());
-        assert!(with_home.can_read_tabs());
-        let home_url = UrlState::parse_path("/home-terminal/tab-home-1");
-        assert_eq!(with_home.reconcile_url_for_access(&home_url, &[]), None);
-
-        let without_home = ResolvedAccess::from_me(MeResponse {
-            link_id: 2,
-            label: None,
-            role_id: 2,
-            role_name: String::from("Dashboard"),
-            effective: EffectivePermissionsDto {
-                global_permission_ids: vec![23],
-                project_permission_ids: BTreeMap::new(),
-            },
-            schema: builtin_schema(),
-        });
-        assert!(!without_home.can_host_shell_use());
-        assert!(!without_home.can_read_tabs());
-        let reconciled = without_home.reconcile_url_for_access(&home_url, &[]);
-        assert_eq!(
-            reconciled.as_ref().map(|url| &url.target),
-            Some(&super::WorkspaceTarget::None)
         );
     }
 }

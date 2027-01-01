@@ -31,6 +31,20 @@ pub(super) struct RawImportedRow {
     created_at: i64,
 }
 
+pub(crate) fn delete_for_conversation_in_tx(
+    tx: &Transaction<'_>,
+    conversation_id: ConversationId,
+) -> Result<usize, StoreError> {
+    tx.execute(
+        "DELETE FROM imported_terminal_sessions WHERE conversation_id = ?1;",
+        params![conversation_id.as_i64()],
+    )
+    .map_err(|source| StoreError::Query {
+        operation: "delete imported_terminal_sessions on conversation move",
+        source,
+    })
+}
+
 pub(super) fn find_existing_resumed_import_in_tx(
     tx: &Transaction<'_>,
     input: &ImportTerminalSessionTx,
@@ -44,6 +58,7 @@ pub(super) fn find_existing_resumed_import_in_tx(
              FROM imported_terminal_sessions its
              INNER JOIN conversations c ON c.id = its.conversation_id
              WHERE its.project_id = ?1
+               AND c.project_id = its.project_id
                AND its.harness = ?2
                AND its.source_session_id = ?3
                AND its.import_mode = ?4
@@ -69,6 +84,9 @@ pub(super) fn find_existing_resumed_import_in_tx(
     let Some(conversation) = query_conversation(tx, record.conversation_id)? else {
         return Ok(None);
     };
+    if conversation.project_id.as_ref() != Some(&input.project_id) {
+        return Ok(None);
+    }
     if conversation.kind != input.kind {
         return Err(ImportedTerminalSessionError::AlreadyResumedInOtherKind {
             existing_kind: conversation.kind,

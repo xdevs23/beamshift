@@ -8,7 +8,10 @@ use beamshift_contracts::{
     TerminalSessionSummaryDto,
 };
 
-use crate::access::ResolvedAccess;
+use leptos::prelude::*;
+
+use super::{SessionImportCtx, SessionImportState};
+use crate::access::{AccessCtx, ResolvedAccess};
 use crate::chat_role::{ChatSurfaceRole, ImportTargetKind};
 use crate::session_import::logic::{
     ListPaneEmptyState, PrimaryImportCta, already_imported_banner_prefix, available_harness_tabs,
@@ -367,4 +370,84 @@ fn routes_imported_chat_to_manager_or_sessions_and_gates_access_by_target_kind()
         "proj-1",
         ImportTargetKind::Manager
     ));
+}
+
+#[test]
+fn is_open_fails_closed_without_access_ctx_and_explicit_open_clears_denied_url_filters()
+-> Result<(), InvalidHarnessId> {
+    let cc = HarnessId::parse("cc")?;
+    let schema = crate::access::tests::builtin_schema();
+
+    let no_ctx_owner = Owner::new();
+    no_ctx_owner.with(|| {
+        let (url_state, set_url_state) = signal(UrlState::parse_url(
+            "/p/proj-1/sessions?import=1&import_h=cc&import_q=foo",
+        ));
+        let (_ledger_rev, set_ledger_rev) = signal(0_u64);
+        let project_id = Memo::new(move |_| url_state.with(|u| u.project_id().map(str::to_owned)));
+        let ctx = SessionImportCtx::new(
+            project_id,
+            url_state,
+            set_url_state,
+            set_ledger_rev,
+            Callback::new(|_: (String, bool)| {}),
+            Callback::new(|()| {}),
+        );
+        let state = SessionImportState::new(ctx);
+        assert!(
+            !state.is_open.get_untracked(),
+            "import sheet must fail closed when AccessCtx is missing"
+        );
+    });
+
+    let owner = Owner::new();
+    owner.with(|| {
+        let (_access_rev, set_access_rev) = signal(0_u64);
+        let access_ctx = AccessCtx::new(set_access_rev);
+        access_ctx.apply_resolved(ResolvedAccess::from_me(MeResponse {
+            link_id: 2,
+            label: None,
+            role_id: 3,
+            role_name: String::from("VM Only"),
+            effective: EffectivePermissionsDto {
+                global_permission_ids: Vec::new(),
+                project_permission_ids: BTreeMap::from([(String::from("proj-1"), vec![12])]),
+            },
+            schema,
+        }));
+        provide_context(access_ctx);
+
+        let (url_state, set_url_state) = signal(UrlState::parse_url(
+            "/p/proj-1/sessions?import=1&import_target=manager&import_h=cc&import_q=foo",
+        ));
+        let (_ledger_rev, set_ledger_rev) = signal(0_u64);
+        let project_id = Memo::new(move |_| url_state.with(|u| u.project_id().map(str::to_owned)));
+        let ctx = SessionImportCtx::new(
+            project_id,
+            url_state,
+            set_url_state,
+            set_ledger_rev,
+            Callback::new(|_: (String, bool)| {}),
+            Callback::new(|()| {}),
+        );
+        let state = SessionImportState::new(ctx);
+
+        assert_eq!(ctx.target.get_untracked(), ImportTargetKind::Manager);
+        assert_eq!(ctx.harness_filter.get_untracked(), Some(cc));
+        assert_eq!(ctx.search_query.get_untracked(), "foo");
+        assert!(ctx.initial_url_open.get_value());
+        assert!(
+            !state.is_open.get_untracked(),
+            "denied manager import link must not open for VM-only user"
+        );
+
+        ctx.open_sheet_for(ImportTargetKind::Coding);
+
+        assert_eq!(ctx.target.get_untracked(), ImportTargetKind::Coding);
+        assert!(state.is_open.get_untracked());
+        assert!(!ctx.initial_url_open.get_value());
+        assert_eq!(ctx.harness_filter.get_untracked(), None);
+        assert_eq!(ctx.search_query.get_untracked(), "");
+    });
+    Ok(())
 }

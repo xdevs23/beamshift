@@ -7005,12 +7005,16 @@ fn ScrollableThreadPane(
     on_edit_project: Option<Callback<ProjectRecord>>,
 ) -> impl IntoView {
     let thread_ref = NodeRef::<Div>::new();
+    let active_conv_id = Memo::new(move |_| {
+        thread
+            .active_conversation
+            .with(|conv| conv.as_ref().map(|item| item.id))
+    });
+    let has_background_work = Memo::new(move |_| thread.activity.get().background_work);
 
     let scroll_key = Memo::new(move |_| {
         let scope = thread.scope.get()?;
-        let cid = thread
-            .active_conversation
-            .with(|conv| conv.as_ref().map(|item| item.id))?;
+        let cid = active_conv_id.get()?;
         let scope_key = scope.project_id().unwrap_or("scratch");
         Some(format!("chat:{}:{scope_key}:{cid}", role.route_segment()))
     });
@@ -7184,9 +7188,7 @@ fn ScrollableThreadPane(
         if reveal == SentMessageReveal::Idle {
             return;
         }
-        let active_id = thread
-            .active_conversation
-            .with(|conv| conv.as_ref().map(|item| item.id));
+        let active_id = active_conv_id.get();
         let step = thread.blocks.with(|blocks| {
             thread
                 .streaming_tails
@@ -7426,16 +7428,14 @@ fn ScrollableThreadPane(
                                 project_id=thread.project_id
                                 project_root=project_root
                                 worktree_id=worktree_id
-                                conversation_id=Memo::new(move |_| {
-                                    thread
-                                        .active_conversation
-                                        .with(|conv| conv.as_ref().map(|item| item.id))
-                                })
+                                conversation_id=active_conv_id
                                 ui=spine_ui
                                 callbacks=spine_callbacks
                                 recovery=thread.recovery
                                 recovering_mode=recovering_mode
                                 subagents=subagent_spine_ctx
+                                background_tasks=thread.background_tasks
+                                has_background_work=has_background_work
                             />
                         </div>
                     </Show>

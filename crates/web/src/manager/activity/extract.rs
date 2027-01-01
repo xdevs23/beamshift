@@ -24,11 +24,15 @@ fn is_shell_control_tool(tool_name: &str) -> bool {
 }
 
 #[must_use]
-pub(super) fn is_background_command_tool(kind: ManagerToolKind, tool_name: &str) -> bool {
+pub(in crate::manager) fn is_background_command_tool(
+    kind: ManagerToolKind,
+    tool_name: &str,
+) -> bool {
     kind == ManagerToolKind::Command && !is_shell_control_tool(tool_name)
 }
 
-fn is_background_turn_boundary(payload: &ManagerBlockPayloadDto) -> bool {
+#[must_use]
+pub(in crate::manager) fn is_background_turn_boundary(payload: &ManagerBlockPayloadDto) -> bool {
     matches!(
         payload,
         ManagerBlockPayloadDto::Text {
@@ -263,6 +267,24 @@ pub fn reconcile_stream_start_times(
 }
 
 #[must_use]
+pub(in crate::manager) fn collect_backend_task_keys(
+    backend_tasks: &[ManagerBackgroundTaskDto],
+) -> HashSet<&str> {
+    let mut keys = HashSet::with_capacity(backend_tasks.len());
+    for task in backend_tasks {
+        if !task.id.is_empty() {
+            keys.extend(std::iter::once(task.id.as_str()));
+        }
+        if let Some(call_id) = task.call_id.as_deref()
+            && !call_id.is_empty()
+        {
+            keys.extend(std::iter::once(call_id));
+        }
+    }
+    keys
+}
+
+#[must_use]
 pub fn extract_background_tasks(
     blocks: &[ManagerBlockDto],
     streaming_tails: &[ManagerStreamingTailDto],
@@ -271,16 +293,8 @@ pub fn extract_background_tasks(
     stream_start_times: &HashMap<String, i64>,
 ) -> Vec<ActivityBackgroundTask> {
     let mut tasks = Vec::with_capacity(backend_tasks.len());
-    let mut backend_keys = HashSet::<&str>::new();
+    let backend_keys = collect_backend_task_keys(backend_tasks);
     for task in backend_tasks {
-        if !task.id.is_empty() {
-            backend_keys.extend(std::iter::once(task.id.as_str()));
-        }
-        if let Some(call_id) = task.call_id.as_deref()
-            && !call_id.is_empty()
-        {
-            backend_keys.extend(std::iter::once(call_id));
-        }
         let full_command = if task.full_command.trim().is_empty() {
             if task.command.trim().is_empty() {
                 task.id.clone()

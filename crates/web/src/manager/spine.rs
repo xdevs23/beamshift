@@ -4,16 +4,21 @@ use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::{
     AttachmentBlockDto, BlockTurnRole, ForkManagerContinuationKind, HarnessId,
-    ManagerApprovalDecisionKind, ManagerBlockDto, ManagerBlockPayloadDto, ManagerCompactionReason,
-    ManagerRecoveryTargetKind, ManagerRole, ManagerRunStatusDto, ManagerStatusKind,
-    ManagerStreamKind, ManagerStreamingTailDto, ManagerSubagentStatus, ManagerTurnRecoveryDto,
-    RecoverManagerTurnMode, classify_block_turn_role, is_turn_trigger_payload,
+    ManagerApprovalDecisionKind, ManagerBackgroundTaskDto, ManagerBlockDto, ManagerBlockPayloadDto,
+    ManagerCompactionReason, ManagerRecoveryTargetKind, ManagerRole, ManagerRunStatusDto,
+    ManagerStatusKind, ManagerStreamKind, ManagerStreamingTailDto, ManagerSubagentStatus,
+    ManagerTurnRecoveryDto, RecoverManagerTurnMode, classify_block_turn_role,
+    is_turn_trigger_payload,
 };
 use leptos::html::Textarea;
 use leptos::prelude::*;
 use web_sys::KeyboardEvent;
 
 use super::rich_copy::RichCopyButton;
+#[cfg(test)]
+mod background_tests;
+mod liveness;
+use self::liveness::TurnLivenessWindow;
 use crate::attachment_blocks::{AttachmentBlockItem, AttachmentBlockList};
 use crate::chat_role::ChatSurfaceRole;
 use crate::dom_events::update_rim_pointer;
@@ -383,6 +388,8 @@ pub fn ManagerThreadView(
     #[prop(optional)] recovery: Option<Memo<Option<ManagerTurnRecoveryDto>>>,
     #[prop(optional)] recovering_mode: Option<Memo<Option<RecoverManagerTurnMode>>>,
     #[prop(optional)] subagents: Option<SubagentSpineContext>,
+    #[prop(optional)] background_tasks: Option<Memo<Vec<ManagerBackgroundTaskDto>>>,
+    #[prop(optional)] has_background_work: Option<Memo<bool>>,
     #[prop(default = false)] read_only: bool,
 ) -> impl IntoView {
     let recovery_ctx = SpineRecoveryCtx {
@@ -406,8 +413,14 @@ pub fn ManagerThreadView(
     });
     let turns = Memo::new(move |_| {
         let running = active_working.get();
+        let bg_work = has_background_work.is_some_and(|signal| signal.get());
         blocks.with(|block_list| {
-            streaming_tails.with(|tails| build_turns_with_running(block_list, tails, running))
+            streaming_tails.with(|tails| match background_tasks {
+                Some(bg_signal) => bg_signal.with(|bg_list| {
+                    build_turns_with_running(block_list, tails, running, bg_work, bg_list)
+                }),
+                None => build_turns_with_running(block_list, tails, running, bg_work, &[]),
+            })
         })
     });
     let turn_keys = Memo::new(move |_| {
@@ -2602,7 +2615,7 @@ impl TurnBuilder {
         block: &ManagerBlockDto,
         prev_block_id: Option<i64>,
         index: &BlockOutcomeIndex,
-        liveness: &TurnLivenessWindow,
+        liveness: &TurnLivenessWindow<'_>,
     ) {
         match classify_block_turn_role(&block.payload) {
             BlockTurnRole::TurnTrigger | BlockTurnRole::StandaloneBoundary => {
@@ -2661,7 +2674,7 @@ impl TurnBuilder {
         block_idx: usize,
         block: &ManagerBlockDto,
         index: &BlockOutcomeIndex,
-        liveness: &TurnLivenessWindow,
+        liveness: &TurnLivenessWindow<'_>,
     ) {
         let ManagerBlockPayloadDto::ToolCall {
             call_id,
@@ -2676,7 +2689,8 @@ impl TurnBuilder {
         self.ensure_key(format!("a-{}", block.id));
         self.seen_calls.extend(std::iter::once(call_id.clone()));
         let outcome = index.results_by_block.get(&block.id);
-        let allow_running = liveness.allows_running_tool(block_idx);
+        let allow_running =
+            liveness.allows_running_tool(block_idx, call_id, presentation.kind, name);
         let tool = build_tool_execution(
             block.id,
             call_id,
@@ -2698,7 +2712,7 @@ impl TurnBuilder {
         block_idx: usize,
         block: &ManagerBlockDto,
         index: &BlockOutcomeIndex,
-        liveness: &TurnLivenessWindow,
+        liveness: &TurnLivenessWindow<'_>,
     ) {
         match &block.payload {
             ManagerBlockPayloadDto::Text {
@@ -2799,7 +2813,7 @@ impl TurnBuilder {
         &mut self,
         tail: &ManagerStreamingTailDto,
         tail_idx: usize,
-        liveness: &TurnLivenessWindow,
+        liveness: &TurnLivenessWindow<'_>,
     ) {
         self.stream_id_seq -= 1;
         let synthetic_id = self.stream_id_seq;
@@ -2810,7 +2824,7 @@ impl TurnBuilder {
                 self.trace.push(RawTraceEntry::Thinking(ThinkingStep {
                     id,
                     content: tail.content.clone(),
-                    streaming: liveness.is_running,
+                    streaming: liveness.is_running(),
                     measured_duration_ms: None,
                 }));
             }
@@ -2820,7 +2834,8 @@ impl TurnBuilder {
                 presentation,
             } => {
                 if !self.seen_calls.contains(call_id) {
-                    let allow_running = liveness.allows_running_tool(tail_idx);
+                    let allow_running =
+                        liveness.allows_running_tool(tail_idx, call_id, presentation.kind, name);
                     let tool = build_tool_execution(
                         synthetic_id,
                         call_id,
@@ -2842,7 +2857,7 @@ impl TurnBuilder {
                 if !tail.content.is_empty() {
                     self.segments.push(AssistantSegment::Prose {
                         content: tail.content.clone(),
-                        streaming: liveness.is_running,
+                        streaming: liveness.is_running(),
                     });
                 }
             }
@@ -3025,82 +3040,21 @@ fn build_tool_execution(
     }
 }
 
-struct TurnLivenessWindow {
-    is_running: bool,
-    active_turn_start: usize,
-    last_terminal_idx: Option<usize>,
-    last_assistant_text_idx: Option<usize>,
-    has_streaming_text: bool,
-}
-
-impl TurnLivenessWindow {
-    fn from_turn(
-        blocks: &[ManagerBlockDto],
-        streaming_tails: &[ManagerStreamingTailDto],
-        is_running: bool,
-    ) -> Self {
-        let active_turn_start = blocks
-            .iter()
-            .rposition(|block| is_turn_boundary_block(&block.payload))
-            .unwrap_or(0);
-        if !is_running {
-            return Self {
-                is_running: false,
-                active_turn_start,
-                last_terminal_idx: None,
-                last_assistant_text_idx: None,
-                has_streaming_text: false,
-            };
-        }
-        let mut last_terminal_idx = None;
-        let mut last_assistant_text_idx = None;
-        for (idx, block) in blocks.iter().enumerate().skip(active_turn_start) {
-            match &block.payload {
-                ManagerBlockPayloadDto::Status {
-                    kind: ManagerStatusKind::Interrupted,
-                    ..
-                }
-                | ManagerBlockPayloadDto::TurnError { .. } => {
-                    last_terminal_idx = Some(idx);
-                }
-                ManagerBlockPayloadDto::Text {
-                    role: ManagerRole::Assistant,
-                    ..
-                }
-                | ManagerBlockPayloadDto::CommandOutput { .. } => {
-                    last_assistant_text_idx = Some(idx);
-                }
-                _ => {}
-            }
-        }
-        let has_streaming_text = streaming_tails
-            .iter()
-            .any(|tail| matches!(tail.kind, ManagerStreamKind::Text));
-        Self {
-            is_running: true,
-            active_turn_start,
-            last_terminal_idx,
-            last_assistant_text_idx,
-            has_streaming_text,
-        }
-    }
-
-    fn allows_running_tool(&self, idx: usize) -> bool {
-        self.is_running
-            && idx >= self.active_turn_start
-            && self.last_terminal_idx.is_none_or(|last| last <= idx)
-            && !self.has_streaming_text
-            && self.last_assistant_text_idx.is_none_or(|last| last <= idx)
-    }
-}
-
 fn build_turns_with_running(
     blocks: &[ManagerBlockDto],
     streaming_tails: &[ManagerStreamingTailDto],
     is_running: bool,
+    has_background_work: bool,
+    background_tasks: &[ManagerBackgroundTaskDto],
 ) -> Vec<TurnItem> {
     let index = BlockOutcomeIndex::from_blocks(blocks);
-    let liveness = TurnLivenessWindow::from_turn(blocks, streaming_tails, is_running);
+    let liveness = TurnLivenessWindow::from_turn(
+        blocks,
+        streaming_tails,
+        is_running,
+        has_background_work,
+        background_tasks,
+    );
     let mut builder = TurnBuilder::default();
     let mut prev_visible_block_id: Option<i64> = None;
     for (idx, block) in blocks.iter().enumerate() {
@@ -3135,7 +3089,7 @@ mod tests {
         blocks: &[ManagerBlockDto],
         streaming_tails: &[ManagerStreamingTailDto],
     ) -> Vec<TurnItem> {
-        build_turns_with_running(blocks, streaming_tails, true)
+        build_turns_with_running(blocks, streaming_tails, true, false, &[])
     }
     use crate::manager::chain_summary::CollapsibleToolKind;
     use crate::manager::tool_view::{
@@ -5092,7 +5046,7 @@ mod tests {
                 queued_from: None,
             },
         }];
-        let idle_prose_turns = build_turns_with_running(&prose_blocks, &[], false);
+        let idle_prose_turns = build_turns_with_running(&prose_blocks, &[], false, false, &[]);
         let Some(idle_prose_tail) = idle_prose_turns.last() else {
             return Err("expected assistant prose turn");
         };
@@ -5102,7 +5056,7 @@ mod tests {
             ActiveWorkingPlacement::None
         );
 
-        let active_prose_turns = build_turns_with_running(&prose_blocks, &[], true);
+        let active_prose_turns = build_turns_with_running(&prose_blocks, &[], true, false, &[]);
         let Some(active_prose_tail) = active_prose_turns.last() else {
             return Err("expected running assistant prose turn");
         };
@@ -5139,7 +5093,7 @@ mod tests {
                 },
             },
         ];
-        let idle_quiet_turns = build_turns_with_running(&quiet_blocks, &[], false);
+        let idle_quiet_turns = build_turns_with_running(&quiet_blocks, &[], false, false, &[]);
         let Some(idle_quiet_tail) = idle_quiet_turns.last() else {
             return Err("expected trailing quiet turn");
         };
@@ -5148,7 +5102,7 @@ mod tests {
             ActiveWorkingPlacement::None
         );
 
-        let active_quiet_turns = build_turns_with_running(&quiet_blocks, &[], true);
+        let active_quiet_turns = build_turns_with_running(&quiet_blocks, &[], true, false, &[]);
         let Some(active_quiet_tail) = active_quiet_turns.last() else {
             return Err("expected running trailing quiet turn");
         };
@@ -5166,7 +5120,7 @@ mod tests {
                 queued_from: None,
             },
         }];
-        let user_turns = build_turns_with_running(&user_blocks, &[], false);
+        let user_turns = build_turns_with_running(&user_blocks, &[], false, false, &[]);
         assert!(!show_standalone_working_row(&user_turns, false));
         assert!(show_standalone_working_row(&user_turns, true));
         Ok(())
@@ -5329,7 +5283,7 @@ mod tests {
             },
         ];
 
-        let running_turns = build_turns_with_running(&blocks, &[], true);
+        let running_turns = build_turns_with_running(&blocks, &[], true, false, &[]);
         let [TurnItem::Assistant { segments, .. }] = running_turns.as_slice() else {
             return Err("expected single assistant turn while running");
         };
@@ -5347,7 +5301,7 @@ mod tests {
             Some((1, String::from("Checked both files.")))
         );
 
-        let finished_turns = build_turns_with_running(&blocks, &[], false);
+        let finished_turns = build_turns_with_running(&blocks, &[], false, false, &[]);
         let [
             TurnItem::Assistant {
                 segments: finished_segments,
@@ -5427,7 +5381,7 @@ mod tests {
             },
         ];
 
-        let turns = build_turns_with_running(&blocks, &[], true);
+        let turns = build_turns_with_running(&blocks, &[], true, false, &[]);
         let Some(TurnItem::Assistant { segments, .. }) = turns.first() else {
             return Err("expected leading assistant turn");
         };
@@ -5552,7 +5506,7 @@ mod tests {
             },
         ];
 
-        let turns = build_turns_with_running(&blocks, &[], false);
+        let turns = build_turns_with_running(&blocks, &[], false, false, &[]);
         let [
             TurnItem::Assistant {
                 segments: session_segments,
@@ -5664,7 +5618,7 @@ mod tests {
                 },
             },
         ];
-        let subagent_turns = build_turns_with_running(&subagent_blocks, &[], false);
+        let subagent_turns = build_turns_with_running(&subagent_blocks, &[], false, false, &[]);
         let [TurnItem::Assistant { segments, .. }] = subagent_turns.as_slice() else {
             return Err("expected single assistant turn for subagent transcript");
         };
@@ -5739,7 +5693,7 @@ mod tests {
             },
         ];
 
-        let turns = build_turns_with_running(&blocks, &[], false);
+        let turns = build_turns_with_running(&blocks, &[], false, false, &[]);
         let [
             TurnItem::User { block_id: 1, .. },
             TurnItem::Assistant { segments, .. },

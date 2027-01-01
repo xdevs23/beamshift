@@ -656,6 +656,7 @@ dependencies = [
  "quinn",
  "rcgen",
  "regex",
+ "roxmltree",
  "rustix",
  "rustls",
  "serde",

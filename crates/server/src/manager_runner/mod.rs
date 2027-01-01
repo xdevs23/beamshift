@@ -8000,7 +8000,7 @@ mod tests {
             scratch_dir_recreated: false,
         };
         assert!(matches!(
-            build_workspace_environment_item(ConversationKind::Coding, &bad_lease),
+            build_workspace_environment_item(ConversationKind::Coding, &bad_lease, None),
             Err(ManagerRunnerError::InvalidPathEncoding { kind: "project" })
         ));
 

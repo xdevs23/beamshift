@@ -3,6 +3,7 @@
 mod diff_view;
 mod drawer;
 mod model;
+mod repo_selector;
 #[cfg(test)]
 mod tests;
 mod trigger;
@@ -50,6 +51,7 @@ pub struct GitPanelActions {
     pub mobile_back_to_files: Callback<()>,
     pub refresh: Callback<()>,
     pub sync: Callback<GitSyncAction>,
+    pub select_repo: Callback<Option<String>>,
     pub select_file: Callback<Option<GitFileKey>>,
     pub retry_diff: Callback<()>,
     pub dismiss_banner: Callback<()>,
@@ -66,6 +68,7 @@ pub struct GitPanelCtx {
     pub sync_in_flight: RwSignal<Option<GitSyncAction>>,
     pub last_sync: RwSignal<Option<(GitSyncAction, i64)>>,
     pub banner: RwSignal<Option<GitBanner>>,
+    pub selected_repo: RwSignal<Option<String>>,
     pub selected_file: RwSignal<Option<GitFileKey>>,
     pub diff: RwSignal<Option<GitFileDiffResponse>>,
     pub diff_loading: RwSignal<bool>,
@@ -102,6 +105,7 @@ struct PanelSignals {
     sync_in_flight: RwSignal<Option<GitSyncAction>>,
     last_sync: RwSignal<Option<(GitSyncAction, i64)>>,
     banner: RwSignal<Option<GitBanner>>,
+    selected_repo: RwSignal<Option<String>>,
     selected_file: RwSignal<Option<GitFileKey>>,
     diff: RwSignal<Option<GitFileDiffResponse>>,
     diff_loading: RwSignal<bool>,
@@ -117,9 +121,14 @@ struct PanelSignals {
 
 impl PanelSignals {
     fn from_url(initial: Option<UrlGitOverlay>) -> Self {
-        let (drawer_open, selected_file, search_query) = match initial {
-            Some(overlay) => (true, overlay.selected_file, overlay.search_query),
-            None => (false, None, String::new()),
+        let (drawer_open, selected_repo, selected_file, search_query) = match initial {
+            Some(overlay) => (
+                true,
+                overlay.selected_repo,
+                overlay.selected_file,
+                overlay.search_query,
+            ),
+            None => (false, None, None, String::new()),
         };
         Self {
             chat_worktree_id: RwSignal::new(None),
@@ -132,6 +141,7 @@ impl PanelSignals {
             sync_in_flight: RwSignal::new(None),
             last_sync: RwSignal::new(None),
             banner: RwSignal::new(None),
+            selected_repo: RwSignal::new(selected_repo),
             selected_file: RwSignal::new(selected_file),
             diff: RwSignal::new(None),
             diff_loading: RwSignal::new(false),
@@ -164,6 +174,8 @@ impl PanelSignals {
             .maybe_update(|cur| model::replace_if_changed(cur, None));
         self.banner
             .maybe_update(|cur| model::replace_if_changed(cur, None));
+        self.selected_repo
+            .maybe_update(|cur| model::replace_if_changed(cur, None));
         self.selected_file
             .maybe_update(|cur| model::replace_if_changed(cur, None));
         self.mobile_showing_diff
@@ -189,9 +201,10 @@ impl PanelSignals {
 
     fn reset_for_worktree_switch(self) {
         self.reset_transient_target_state();
-        let keep_repo_status = self
-            .status
-            .with_untracked(|cur| cur.as_ref().is_some_and(GitStatusResponse::is_git_repo));
+        let keep_repo_status = self.status.with_untracked(|cur| {
+            cur.as_ref()
+                .is_some_and(GitStatusResponse::has_git_workspace)
+        });
         if keep_repo_status {
             self.status_is_stale_target.set_value(true);
         } else {
@@ -239,25 +252,25 @@ pub fn setup_git_panel(deps: GitPanelDeps) -> GitPanelCtx {
     let worktree_id = derive_active_worktree_id(deps, signals.chat_worktree_id);
 
     let load_diff =
-        build_load_diff_callback(deps.access, deps.active_project_id, worktree_id, signals);
+        build_load_diff_callback(deps.access, deps.active_project_id, worktree_id, &signals);
     let load_status = build_load_status_callback(
         deps.access,
         deps.active_project_id,
         worktree_id,
-        signals,
+        &signals,
         load_diff,
     );
-    let on_sync = build_sync_callback(deps, worktree_id, signals, load_status, load_diff);
+    let on_sync = build_sync_callback(deps, worktree_id, &signals, load_status, load_diff);
 
     wire_panel_effects(
         deps,
         in_sessions_stage,
         worktree_id,
-        signals,
+        &signals,
         load_status,
         load_diff,
     );
-    let actions = build_panel_actions(signals, load_status, load_diff, on_sync);
+    let actions = build_panel_actions(&signals, load_status, load_diff, on_sync);
 
     GitPanelCtx {
         drawer_open: signals.drawer_open,
@@ -268,6 +281,7 @@ pub fn setup_git_panel(deps: GitPanelDeps) -> GitPanelCtx {
         sync_in_flight: signals.sync_in_flight,
         last_sync: signals.last_sync,
         banner: signals.banner,
+        selected_repo: signals.selected_repo,
         selected_file: signals.selected_file,
         diff: signals.diff,
         diff_loading: signals.diff_loading,
@@ -280,12 +294,54 @@ pub fn setup_git_panel(deps: GitPanelDeps) -> GitPanelCtx {
     }
 }
 
+fn build_select_repo_callback(
+    signals: &PanelSignals,
+    load_status: Callback<bool>,
+) -> Callback<Option<String>> {
+    let signals = *signals;
+    Callback::new(move |next_repo: Option<String>| {
+        let normalized = next_repo
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        let changed = signals
+            .selected_repo
+            .with_untracked(|cur| *cur != normalized);
+        if !changed {
+            return;
+        }
+        signals.selected_repo.set(normalized);
+        signals
+            .selected_file
+            .maybe_update(|cur| model::replace_if_changed(cur, None));
+        signals
+            .mobile_showing_diff
+            .maybe_update(|cur| model::replace_if_changed(cur, false));
+        signals
+            .diff
+            .maybe_update(|cur| model::replace_if_changed(cur, None));
+        signals
+            .diff_error
+            .maybe_update(|cur| model::replace_if_changed(cur, None));
+        signals
+            .diff_loading
+            .maybe_update(|cur| model::replace_if_changed(cur, false));
+        signals
+            .search_query
+            .maybe_update(|cur| model::replace_if_changed(cur, String::new()));
+        signals
+            .banner
+            .maybe_update(|cur| model::replace_if_changed(cur, None));
+        load_status.run(false);
+    })
+}
+
 fn build_panel_actions(
-    signals: PanelSignals,
+    signals: &PanelSignals,
     load_status: Callback<bool>,
     load_diff: Callback<DiffLoadRequest>,
     on_sync: Callback<GitSyncAction>,
 ) -> StoredValue<GitPanelActions> {
+    let signals = *signals;
     let on_select_file = Callback::new(move |key: Option<GitFileKey>| {
         signals
             .mobile_showing_diff
@@ -303,6 +359,8 @@ fn build_panel_actions(
             .maybe_update(|cur| model::replace_if_changed(cur, key.clone()));
         load_diff.run(DiffLoadRequest { key, silent: false });
     });
+
+    let on_select_repo = build_select_repo_callback(&signals, load_status);
 
     StoredValue::new(GitPanelActions {
         toggle_drawer: Callback::new(move |()| {
@@ -341,6 +399,7 @@ fn build_panel_actions(
         }),
         refresh: Callback::new(move |()| load_status.run(true)),
         sync: on_sync,
+        select_repo: on_select_repo,
         select_file: on_select_file,
         retry_diff: Callback::new(move |()| {
             let key = signals.selected_file.get_untracked();
@@ -394,8 +453,9 @@ fn build_load_diff_callback(
     access: AccessCtx,
     active_project_id: Memo<Option<String>>,
     worktree_id: Memo<Option<String>>,
-    signals: PanelSignals,
+    signals: &PanelSignals,
 ) -> Callback<DiffLoadRequest> {
+    let signals = *signals;
     Callback::new(move |request: DiffLoadRequest| {
         let req = signals.diff_req_seq.get_value().wrapping_add(1);
         signals.diff_req_seq.set_value(req);
@@ -439,6 +499,7 @@ fn build_load_diff_callback(
             return;
         }
         let wt_id = worktree_id.get_untracked();
+        let selected_repo = signals.selected_repo.get_untracked();
         let silent = request.silent;
         if !silent {
             signals
@@ -455,6 +516,7 @@ fn build_load_diff_callback(
             let result = api::fetch_project_git_diff(
                 &pid,
                 wt_id.as_deref(),
+                selected_repo.as_deref(),
                 &target.path,
                 target.old_path.as_deref(),
                 target.group,
@@ -495,9 +557,10 @@ fn build_load_status_callback(
     access: AccessCtx,
     active_project_id: Memo<Option<String>>,
     worktree_id: Memo<Option<String>>,
-    signals: PanelSignals,
+    signals: &PanelSignals,
     load_diff: Callback<DiffLoadRequest>,
 ) -> Callback<bool> {
+    let signals = *signals;
     Callback::new(move |refresh_open_diff: bool| {
         let Some(pid) = active_project_id.get_untracked() else {
             return;
@@ -509,13 +572,16 @@ fn build_load_status_callback(
             return;
         }
         let wt_id = worktree_id.get_untracked();
+        let selected_repo = signals.selected_repo.get_untracked();
         let req = signals.status_req_seq.get_value().wrapping_add(1);
         signals.status_req_seq.set_value(req);
         signals
             .status_loading
             .maybe_update(|cur| model::replace_if_changed(cur, true));
         spawn_local(async move {
-            let result = api::fetch_project_git_status(&pid, wt_id.as_deref()).await;
+            let result =
+                api::fetch_project_git_status(&pid, wt_id.as_deref(), selected_repo.as_deref())
+                    .await;
             if signals.status_req_seq.get_value() != req {
                 return;
             }
@@ -525,7 +591,7 @@ fn build_load_status_callback(
             match result {
                 Ok(fresh) => {
                     signals.status_is_stale_target.set_value(false);
-                    if !fresh.is_git_repo() {
+                    if !fresh.has_git_workspace() {
                         signals
                             .drawer_open
                             .maybe_update(|cur| model::replace_if_changed(cur, false));
@@ -533,7 +599,15 @@ fn build_load_status_callback(
                             .mobile_showing_diff
                             .maybe_update(|cur| model::replace_if_changed(cur, false));
                     }
-                    reconcile_selected_file(signals, &fresh, refresh_open_diff, load_diff);
+                    let next_repo = if fresh.is_multi_repo() {
+                        fresh.selected_repo.clone()
+                    } else {
+                        None
+                    };
+                    signals
+                        .selected_repo
+                        .maybe_update(|cur| model::replace_if_changed(cur, next_repo));
+                    reconcile_selected_file(&signals, &fresh, refresh_open_diff, load_diff);
                     signals
                         .status
                         .maybe_update(|cur| model::replace_if_changed(cur, Some(fresh)));
@@ -558,7 +632,7 @@ fn build_load_status_callback(
 }
 
 fn reconcile_selected_file(
-    signals: PanelSignals,
+    signals: &PanelSignals,
     fresh: &GitStatusResponse,
     refresh_open_diff: bool,
     load_diff: Callback<DiffLoadRequest>,
@@ -610,10 +684,11 @@ fn reconcile_selected_file(
 fn build_sync_callback(
     deps: GitPanelDeps,
     worktree_id: Memo<Option<String>>,
-    signals: PanelSignals,
+    signals: &PanelSignals,
     load_status: Callback<bool>,
     load_diff: Callback<DiffLoadRequest>,
 ) -> Callback<GitSyncAction> {
+    let signals = *signals;
     Callback::new(move |action: GitSyncAction| {
         if signals.sync_in_flight.get_untracked().is_some() {
             return;
@@ -622,6 +697,7 @@ fn build_sync_callback(
             return;
         };
         let wt_id = worktree_id.get_untracked();
+        let selected_repo = signals.selected_repo.get_untracked();
         let managed = deps.is_managed_git.get_untracked();
         let req = signals.sync_req_seq.get_value().wrapping_add(1);
         signals.sync_req_seq.set_value(req);
@@ -629,7 +705,7 @@ fn build_sync_callback(
         signals.banner.set(None);
 
         spawn_local(async move {
-            let result = api::run_project_git_sync(&pid, action, wt_id).await;
+            let result = api::run_project_git_sync(&pid, action, wt_id, selected_repo).await;
             if signals.sync_req_seq.get_value() != req {
                 return;
             }
@@ -644,7 +720,7 @@ fn build_sync_callback(
                         .status_loading
                         .maybe_update(|cur| model::replace_if_changed(cur, false));
                     signals.last_sync.set(Some((action, current_unix_ms())));
-                    if !response.status.is_git_repo() {
+                    if !response.status.has_git_workspace() {
                         signals
                             .drawer_open
                             .maybe_update(|cur| model::replace_if_changed(cur, false));
@@ -652,7 +728,7 @@ fn build_sync_callback(
                             .mobile_showing_diff
                             .maybe_update(|cur| model::replace_if_changed(cur, false));
                     }
-                    reconcile_selected_file(signals, &response.status, true, load_diff);
+                    reconcile_selected_file(&signals, &response.status, true, load_diff);
                     signals
                         .status
                         .maybe_update(|cur| model::replace_if_changed(cur, Some(response.status)));
@@ -691,9 +767,10 @@ fn wire_target_reset_effect(
     deps: GitPanelDeps,
     in_sessions_stage: Memo<bool>,
     worktree_id: Memo<Option<String>>,
-    signals: PanelSignals,
+    signals: &PanelSignals,
     load_status: Callback<bool>,
 ) {
+    let signals = *signals;
     let initial_hydrated_project = StoredValue::new(deps.url_state.with_untracked(|state| {
         (state.stage() == Stage::Sessions && state.overlays.git.is_some())
             .then(|| state.project_id().map(str::to_owned))
@@ -762,12 +839,13 @@ fn wire_panel_effects(
     deps: GitPanelDeps,
     in_sessions_stage: Memo<bool>,
     worktree_id: Memo<Option<String>>,
-    signals: PanelSignals,
+    signals: &PanelSignals,
     load_status: Callback<bool>,
     load_diff: Callback<DiffLoadRequest>,
 ) {
     wire_target_reset_effect(deps, in_sessions_stage, worktree_id, signals, load_status);
-    wire_git_url_sync(deps, signals, load_diff);
+    wire_git_url_sync(deps, signals, load_status, load_diff);
+    let signals = *signals;
 
     let drawer_open_refresh = Effect::new(move |prev: Option<bool>| {
         let open = signals.drawer_open.get();
@@ -823,9 +901,11 @@ fn wire_panel_effects(
 
 fn wire_git_url_sync(
     deps: GitPanelDeps,
-    signals: PanelSignals,
+    signals: &PanelSignals,
+    load_status: Callback<bool>,
     load_diff: Callback<DiffLoadRequest>,
 ) {
+    let signals = *signals;
     let inbound_url_sync = Effect::new(move |prev: Option<Option<UrlGitOverlay>>| {
         let current = deps.url_state.with(|state| state.overlays.git.clone());
         if prev.as_ref().is_some_and(|previous| previous != &current) {
@@ -833,6 +913,13 @@ fn wire_git_url_sync(
                 signals
                     .drawer_open
                     .maybe_update(|cur| model::replace_if_changed(cur, true));
+                let repo_changed = signals
+                    .selected_repo
+                    .with_untracked(|cur| *cur != overlay.selected_repo);
+                if repo_changed {
+                    signals.selected_repo.set(overlay.selected_repo.clone());
+                    load_status.run(false);
+                }
                 signals.search_query.maybe_update(|cur| {
                     model::replace_if_changed(cur, overlay.search_query.clone())
                 });
@@ -851,7 +938,10 @@ fn wire_git_url_sync(
                     .with_untracked(|cur| *cur != next_file);
                 if file_changed {
                     signals.selected_file.set(next_file.clone());
-                    if next_file.is_some() && signals.status.with_untracked(Option::is_some) {
+                    if next_file.is_some()
+                        && !repo_changed
+                        && signals.status.with_untracked(Option::is_some)
+                    {
                         load_diff.run(DiffLoadRequest {
                             key: next_file,
                             silent: false,
@@ -873,6 +963,7 @@ fn wire_git_url_sync(
 
     let outbound_url_sync = Effect::new(move |prev: Option<Option<UrlGitOverlay>>| {
         let current = signals.drawer_open.get().then(|| UrlGitOverlay {
+            selected_repo: signals.selected_repo.get(),
             selected_file: signals.selected_file.get().map(|key| GitFileKey {
                 group: key.group,
                 path: key.path,

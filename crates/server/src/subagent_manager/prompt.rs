@@ -30,6 +30,7 @@ pub(super) struct SubagentSystemPromptInput<'a> {
     pub(super) mounts: SubagentPromptMounts,
     pub(super) can_spawn_nested: bool,
     pub(super) read_only: bool,
+    pub(super) vcs_summary: Option<&'a str>,
 }
 
 #[must_use]
@@ -76,6 +77,10 @@ pub(super) fn build_subagent_system_prompt(input: &SubagentSystemPromptInput<'_>
                 " A read-only Git mirror of the project repository is mounted at /repo.git; inspect code or history with read-only git commands against it.",
             );
         }
+    }
+    if let Some(vcs) = input.vcs_summary.map(str::trim).filter(|s| !s.is_empty()) {
+        prompt.push(' ');
+        prompt.push_str(vcs);
     }
     prompt
 }
@@ -193,6 +198,7 @@ mod tests {
             mounts: SubagentPromptMounts::Coding,
             can_spawn_nested: false,
             read_only: true,
+            vcs_summary: None,
         });
         for tool in [
             "fs_list_dir",
@@ -224,5 +230,22 @@ mod tests {
         assert!(prompt.contains("Focus strictly on implementing the specified low-level details"));
         assert!(prompt.contains("Do not redesign architecture"));
         assert!(prompt.contains("flag the architectural mismatch back to your parent"));
+    }
+
+    #[test]
+    fn subagent_system_prompt_includes_workspace_vcs_summary_when_present() {
+        let prompt = build_subagent_system_prompt(&SubagentSystemPromptInput {
+            role: "explorer",
+            workspace_subdir: "",
+            mounts: SubagentPromptMounts::Coding,
+            can_spawn_nested: false,
+            read_only: true,
+            vcs_summary: Some(
+                "Workspace VCS topology: RepoManifest (.repo/manifests/default.xml, 42 repositories; pass a repo-relative `path` to `git_*` tools; sample paths: frameworks/base).",
+            ),
+        });
+        assert!(prompt.contains("RepoManifest"));
+        assert!(prompt.contains("42 repositories"));
+        assert!(prompt.contains("frameworks/base"));
     }
 }

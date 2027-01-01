@@ -18,6 +18,7 @@ use beamshift_confined_fs::{ConfinedDir, ConfinedPathError, resolve_existing_pat
 use beamshift_contracts::{
     GitChangedFileDto, GitFileDiffResponse, GitFileGroupWire, GitHeadState, GitRepoSnapshot,
     GitRepoStatus, GitStatusResponse, GitSyncAction, GitSyncActionWire, GitSyncResponse,
+    WorkspaceVcsTopologyWire,
 };
 use tracing::warn;
 
@@ -345,9 +346,18 @@ pub fn read_status(
     is_primary_worktree: bool,
 ) -> Result<GitStatusResponse, SessionGitError> {
     let repo = read_repo_status(repo_dir)?;
+    let topology = if repo.is_git_repo() {
+        WorkspaceVcsTopologyWire::SingleGit
+    } else {
+        WorkspaceVcsTopologyWire::PlainDirectory
+    };
     Ok(GitStatusResponse {
         is_primary_worktree,
         repo,
+        topology,
+        selected_repo: None,
+        repos: Vec::new(),
+        repos_truncated: false,
     })
 }
 

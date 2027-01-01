@@ -47,8 +47,9 @@ enum WaitingGuidanceCasResult {
 pub(super) fn build_workspace_environment_item(
     kind: ConversationKind,
     lease: &ManagerVmLease,
+    vcs_summary: Option<&str>,
 ) -> Result<InjectedContextItem, ManagerRunnerError> {
-    let content = match kind {
+    let mut content = match kind {
         ConversationKind::Coding => {
             let project_dir = lease
                 .mounted_project_dir
@@ -104,12 +105,28 @@ pub(super) fn build_workspace_environment_item(
             }
         }
     };
+    if let Some(vcs) = vcs_summary.map(str::trim).filter(|s| !s.is_empty()) {
+        content.push(' ');
+        content.push_str(vcs);
+    }
     Ok(InjectedContextItem {
         id: String::from(WORKSPACE_ENVIRONMENT_ITEM_ID),
         title: String::from(WORKSPACE_ENVIRONMENT_ITEM_TITLE),
         kind: InjectedItemKind::Environment,
         content,
     })
+}
+
+async fn resolve_turn_vcs_summary(dispatch: &PreparedTurnDispatch) -> Option<String> {
+    if !matches!(
+        dispatch.ctx.conversation.kind,
+        ConversationKind::Coding | ConversationKind::Manager
+    ) {
+        return None;
+    }
+    let project_dir = dispatch.lease.mounted_project_dir.as_deref()?;
+    let topology = crate::workspace_vcs::inspect_workspace_topology_async(project_dir).await;
+    Some(super::prompt::format_workspace_vcs_context(&topology))
 }
 
 fn collect_skill_context_text(blocks: &[Block], trailing: &TrailingUserPrompt) -> String {
@@ -240,8 +257,12 @@ impl ManagerRunner {
                 InjectedItemKind::Skill | InjectedItemKind::Environment
             )
         });
-        let workspace_env_item =
-            build_workspace_environment_item(dispatch.ctx.conversation.kind, &dispatch.lease)?;
+        let vcs_summary = resolve_turn_vcs_summary(dispatch).await;
+        let workspace_env_item = build_workspace_environment_item(
+            dispatch.ctx.conversation.kind,
+            &dispatch.lease,
+            vcs_summary.as_deref(),
+        )?;
         let latest_env = latest_announced_item_content(
             &dispatch.ctx.blocks,
             InjectedItemKind::Environment,

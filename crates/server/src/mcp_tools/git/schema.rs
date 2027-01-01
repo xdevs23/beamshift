@@ -52,6 +52,15 @@ pub(super) struct GitShowArgs {
 }
 
 #[derive(Serialize)]
+pub(super) struct MultiRepoDirtySummary {
+    pub(super) rel_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) branch: Option<String>,
+    pub(super) dirty_count: usize,
+    pub(super) sample_entries: Vec<String>,
+}
+
+#[derive(Serialize)]
 pub(super) struct GitStatusOutput {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub(super) workspace_subdir: String,
@@ -62,6 +71,18 @@ pub(super) struct GitStatusOutput {
     pub(super) truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) next_offset_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) workspace_topology: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) total_repos: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) scanned_repos: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) scan_capped: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) sample_repos: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) dirty_repos: Vec<MultiRepoDirtySummary>,
 }
 
 #[derive(Serialize)]
@@ -79,6 +100,16 @@ pub(super) struct GitDiffOutput {
     pub(super) truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) next_offset_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) workspace_topology: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) total_repos: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) scanned_repos: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) scan_capped: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) sample_repos: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -95,6 +126,12 @@ pub(super) struct GitLogOutput {
     pub(super) truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) next_offset_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) workspace_topology: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) total_repos: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) sample_repos: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -111,6 +148,12 @@ pub(super) struct GitShowOutput {
     pub(super) truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) next_offset_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) workspace_topology: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) total_repos: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) sample_repos: Vec<String>,
 }
 
 pub(in crate::mcp_tools) fn schema_git_status() -> Value {

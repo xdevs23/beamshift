@@ -6,6 +6,7 @@ mod diff_error;
 mod git_config_safety;
 pub(crate) mod git_ref;
 pub(crate) mod git_safety;
+mod multi_repo_diff;
 pub(crate) mod prompt;
 #[cfg(test)]
 mod tests;

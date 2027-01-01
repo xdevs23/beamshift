@@ -60,7 +60,7 @@ async fn resolve_claim_isolation_mode(
     }
     let project_for_git = project.clone();
     let git_backed = task::spawn_blocking(move || {
-        crate::git_repos::resolve_project_git_repo(&project_for_git).is_some()
+        crate::git_repos::resolve_project_worktree_backend(&project_for_git).is_some()
     })
     .await
     .map_err(ToolCallError::StorageJoin)?;

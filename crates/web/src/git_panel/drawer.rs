@@ -27,6 +27,7 @@ use super::model::{
     filter_files, format_changed_files_summary, group_label, group_row_tone, last_sync_label,
     should_show_file_filter, split_dir_and_name, sync_action_label, trigger_tone,
 };
+use super::repo_selector::{GitRepoSelectorBar, MultiRepoPickerEmptyState};
 
 const MOBILE_DRAWER_BREAKPOINT_PX: f64 = 820.0;
 
@@ -68,9 +69,11 @@ pub fn GitDrawer(ctx: GitPanelCtx) -> impl IntoView {
     let close_btn_ref = NodeRef::<html::Button>::new();
     let is_open = Memo::new(move |_| {
         ctx.drawer_open.get()
-            && ctx
-                .status
-                .with(|status| status.as_ref().is_none_or(GitStatusResponse::is_git_repo))
+            && ctx.status.with(|status| {
+                status
+                    .as_ref()
+                    .is_none_or(GitStatusResponse::has_git_workspace)
+            })
     });
 
     let on_escape = Callback::new(move |()| {
@@ -120,6 +123,7 @@ pub fn GitDrawer(ctx: GitPanelCtx) -> impl IntoView {
                     on:click=move |event| event.stop_propagation()
                 >
                     <GitDrawerHeader ctx=ctx close_btn_ref=close_btn_ref is_compact=is_compact />
+                    <GitRepoSelectorBar ctx=ctx />
                     <GitSyncProgressRail ctx=ctx />
                     <GitDrawerBanners ctx=ctx />
                     <GitDrawerBody ctx=ctx is_compact=is_compact />
@@ -575,6 +579,12 @@ fn GitDrawerBody(ctx: GitPanelCtx, is_compact: Memo<bool>) -> impl IntoView {
         ctx.status
             .with(|s| s.as_ref().is_some_and(GitStatusResponse::is_git_repo))
     });
+    let is_multi_repo_unselected = Memo::new(move |_| {
+        ctx.status.with(|s| {
+            s.as_ref()
+                .is_some_and(|st| st.is_multi_repo() && !st.is_git_repo())
+        })
+    });
     let total_files = Memo::new(move |_| {
         ctx.status
             .with(|s| s.as_ref().map_or(0, GitStatusResponse::total_changed_files))
@@ -608,6 +618,10 @@ fn GitDrawerBody(ctx: GitPanelCtx, is_compact: Memo<bool>) -> impl IntoView {
                         <span>"Retry"</span>
                     </button>
                 </div>
+            </Show>
+
+            <Show when=move || has_status.get() && is_multi_repo_unselected.get()>
+                <MultiRepoPickerEmptyState ctx=ctx />
             </Show>
 
             <Show when=move || has_status.get() && is_git_repo.get() && total_files.get() == 0>

@@ -2,7 +2,8 @@
 
 use beamshift_contracts::{
     GitChangedFileDto, GitFileChangeKindWire, GitFileDiffResponse, GitFileGroupWire, GitHeadState,
-    GitRepoSnapshot, GitStatusResponse, GitSyncAction,
+    GitRepoSnapshot, GitStatusResponse, GitSyncAction, WorkspaceGitRepoDto,
+    WorkspaceVcsTopologyWire,
 };
 
 use crate::styles::RimTone;
@@ -76,9 +77,57 @@ pub fn trigger_visibility(
     status_error: Option<&str>,
 ) -> GitTriggerVisibility {
     match status {
-        Some(response) if response.is_git_repo() => GitTriggerVisibility::Repo,
+        Some(response) if response.has_git_workspace() => GitTriggerVisibility::Repo,
         None if status_error.is_some() => GitTriggerVisibility::Error,
         Some(_) | None => GitTriggerVisibility::Hidden,
+    }
+}
+
+pub const MAX_VISIBLE_REPOS: usize = 120;
+
+#[must_use]
+pub fn filter_repos<'a>(
+    repos: &'a [WorkspaceGitRepoDto],
+    query: &str,
+) -> (Vec<&'a WorkspaceGitRepoDto>, usize) {
+    let needle = query.trim().to_ascii_lowercase();
+    let mut matched = Vec::new();
+    let mut total_matched = 0_usize;
+    for repo in repos {
+        let is_match = needle.is_empty()
+            || repo.rel_path.to_ascii_lowercase().contains(&needle)
+            || repo
+                .name
+                .as_deref()
+                .is_some_and(|name| name.to_ascii_lowercase().contains(&needle));
+        if is_match {
+            total_matched = total_matched.saturating_add(1);
+            if matched.len() < MAX_VISIBLE_REPOS {
+                matched.push(repo);
+            }
+        }
+    }
+    (matched, total_matched)
+}
+
+#[must_use]
+pub fn format_repo_count_label(count: usize, truncated: bool) -> String {
+    let suffix = if truncated { "+" } else { "" };
+    if count == 1 && !truncated {
+        String::from("1 repo")
+    } else {
+        format!("{count}{suffix} repos")
+    }
+}
+
+#[must_use]
+pub const fn topology_badge_label(topology: WorkspaceVcsTopologyWire) -> &'static str {
+    match topology {
+        WorkspaceVcsTopologyWire::RepoManifest => ".repo manifest",
+        WorkspaceVcsTopologyWire::MultiGit => "Multi-repo",
+        WorkspaceVcsTopologyWire::SingleGit
+        | WorkspaceVcsTopologyWire::PlainDirectory
+        | WorkspaceVcsTopologyWire::Unknown => "Git",
     }
 }
 

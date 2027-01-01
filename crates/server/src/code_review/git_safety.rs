@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::ffi::OsStr;
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use beamshift_confined_fs::{ConfinedDir, ConfinedPathError};
+
+use crate::git_hardening::find_enclosing_repo_storage_dir;
 
 use super::diff::DiffInspectError;
 use super::git_config_safety::verify_git_dir_internals;
@@ -171,20 +174,51 @@ fn verify_workspace_git_entry_confined(
 ) -> Result<WorkspaceGitState, DiffInspectError> {
     let candidate_path = candidate_dir.as_path();
     let dot_git_path = candidate_path.join(".git");
+    let repo_storage_root = open_repo_storage_root(confinement_root);
     match candidate_dir.open_subdir_nofollow(OsStr::new(".git")) {
         Ok(git_dir) => {
-            verify_git_dir_internals(&git_dir, Some(candidate_path), confinement_root)?;
+            verify_git_dir_internals(
+                &git_dir,
+                Some(candidate_path),
+                confinement_root,
+                repo_storage_root.as_deref(),
+            )?;
             if let Some(common_dir) =
                 verify_optional_confined_commondir(&git_dir, confinement_root)?
             {
-                verify_git_dir_internals(&common_dir, None, confinement_root)?;
+                verify_git_dir_internals(
+                    &common_dir,
+                    None,
+                    confinement_root,
+                    repo_storage_root.as_deref(),
+                )?;
             }
             Ok(WorkspaceGitState::GitRepo)
         }
         Err(ConfinedPathError::NotFound) => Ok(WorkspaceGitState::NotAGitRepo),
+        Err(ConfinedPathError::Symlink) => {
+            let Some(repo_root) = repo_storage_root.as_deref() else {
+                return Err(DiffInspectError::UnsafeGitConfig { path: dot_git_path });
+            };
+            let git_dir =
+                open_confined_symlink_git_dir(&dot_git_path, confinement_root, repo_root)?;
+            verify_git_dir_internals(
+                &git_dir,
+                Some(candidate_path),
+                confinement_root,
+                Some(repo_root),
+            )?;
+            if let Some(common_dir) =
+                verify_optional_confined_commondir(&git_dir, confinement_root)?
+            {
+                verify_git_dir_internals(&common_dir, None, confinement_root, Some(repo_root))?;
+            }
+            Ok(WorkspaceGitState::GitRepo)
+        }
         Err(ConfinedPathError::NotDirectory(_)) => {
             verify_confined_gitfile(
                 confinement_root,
+                repo_storage_root.as_deref(),
                 root_linked_wt,
                 candidate_dir,
                 &dot_git_path,
@@ -193,6 +227,40 @@ fn verify_workspace_git_entry_confined(
         }
         Err(_) => Err(DiffInspectError::UnsafeGitConfig { path: dot_git_path }),
     }
+}
+
+fn open_repo_storage_root(confinement_root: &Path) -> Option<PathBuf> {
+    let dot_repo = confinement_root.join(".repo");
+    ConfinedDir::open_nofollow(&dot_repo)
+        .ok()
+        .map(|dir| dir.as_path().to_path_buf())
+}
+
+fn open_confined_symlink_git_dir(
+    dot_git_path: &Path,
+    confinement_root: &Path,
+    repo_root: &Path,
+) -> Result<ConfinedDir, DiffInspectError> {
+    let canonical =
+        fs::canonicalize(dot_git_path).map_err(|_| DiffInspectError::UnsafeGitConfig {
+            path: dot_git_path.to_path_buf(),
+        })?;
+    if !canonical.starts_with(confinement_root) || !canonical.starts_with(repo_root) {
+        return Err(DiffInspectError::UnsafeGitConfig {
+            path: dot_git_path.to_path_buf(),
+        });
+    }
+    let git_dir =
+        ConfinedDir::open_nofollow(&canonical).map_err(|_| DiffInspectError::UnsafeGitConfig {
+            path: dot_git_path.to_path_buf(),
+        })?;
+    if !git_dir.as_path().starts_with(confinement_root) || !git_dir.as_path().starts_with(repo_root)
+    {
+        return Err(DiffInspectError::UnsafeGitConfig {
+            path: dot_git_path.to_path_buf(),
+        });
+    }
+    Ok(git_dir)
 }
 
 pub(crate) fn read_confined_agents_md(
@@ -268,6 +336,7 @@ fn read_gitfile_target(dir: &ConfinedDir, dot_git_path: &Path) -> Result<String,
 
 fn verify_confined_gitfile(
     confinement_root: &Path,
+    repo_storage_root: Option<&Path>,
     root_linked_wt: Option<&LinkedWorktreeRoot>,
     candidate_dir: &ConfinedDir,
     dot_git_path: &Path,
@@ -280,15 +349,31 @@ fn verify_confined_gitfile(
             path: dot_git_path.to_path_buf(),
         })?;
     if git_dir.as_path().starts_with(confinement_root) {
-        verify_git_dir_internals(&git_dir, Some(candidate_path), confinement_root)?;
+        verify_git_dir_internals(
+            &git_dir,
+            Some(candidate_path),
+            confinement_root,
+            repo_storage_root,
+        )?;
         if let Some(common_dir) = verify_optional_confined_commondir(&git_dir, confinement_root)? {
-            verify_git_dir_internals(&common_dir, None, confinement_root)?;
+            verify_git_dir_internals(&common_dir, None, confinement_root, repo_storage_root)?;
         }
         return Ok(());
     }
     if let Some(common_dir) = open_verified_linked_worktree_common_dir(&git_dir, candidate_path) {
-        verify_git_dir_internals(&git_dir, Some(candidate_path), confinement_root)?;
-        verify_git_dir_internals(&common_dir, None, confinement_root)?;
+        let common_repo_root = find_enclosing_repo_storage_dir(common_dir.as_path());
+        verify_git_dir_internals(
+            &git_dir,
+            Some(candidate_path),
+            confinement_root,
+            common_repo_root.as_deref(),
+        )?;
+        verify_git_dir_internals(
+            &common_dir,
+            None,
+            confinement_root,
+            common_repo_root.as_deref(),
+        )?;
         return Ok(());
     }
     if let Some(wt_root) = root_linked_wt {
@@ -302,9 +387,9 @@ fn verify_confined_gitfile(
             } else {
                 wt_root.common_dir.as_path()
             };
-            verify_git_dir_internals(&git_dir, Some(candidate_path), confinement_root)?;
+            verify_git_dir_internals(&git_dir, Some(candidate_path), confinement_root, None)?;
             if let Some(common_dir) = verify_optional_confined_commondir(&git_dir, module_root)? {
-                verify_git_dir_internals(&common_dir, None, confinement_root)?;
+                verify_git_dir_internals(&common_dir, None, confinement_root, None)?;
             }
             return Ok(());
         }

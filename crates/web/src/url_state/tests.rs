@@ -300,6 +300,7 @@ fn manager_overlays_and_expanded_keys_round_trip() -> Result<(), InvalidHarnessI
 fn sessions_git_drawer_board_filters_dashboard_and_supervision_round_trip() {
     let mut sessions = UrlState::parse_url("/p/proj-1/sessions/chat/42");
     sessions.overlays.git = Some(UrlGitOverlay {
+        selected_repo: None,
         selected_file: Some(GitFileKey {
             group: GitFileGroupWire::Unstaged,
             path: String::from("crates/web/src/url state:2.rs"),

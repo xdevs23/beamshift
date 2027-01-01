@@ -17,6 +17,7 @@ use crate::task_claims::{ClaimPathError, resolve_project_checkout_context};
 
 use super::McpToolContext;
 
+#[derive(Clone)]
 pub(super) struct CallerWorkspaceScope {
     pub(super) workspace_root: PathBuf,
     pub(super) confined_subdir: String,

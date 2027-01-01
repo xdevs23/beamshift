@@ -6,20 +6,21 @@ use leptos::prelude::*;
 use crate::dom_events::update_rim_pointer;
 use crate::icons::{
     IconAlertCircle, IconArrowDown, IconArrowUp, IconCheck, IconChevronDown, IconGitBranch,
-    IconGitCommitHorizontal, IconPencil,
+    IconGitCommitHorizontal, IconGitFork, IconPencil,
 };
 use crate::spinner::Spinner;
 
 use super::GitPanelCtx;
 use super::model::{
     GitTriggerTone, GitTriggerVisibility, branch_display_label, dirty_summary_label,
-    sync_action_label, trigger_tone, trigger_visibility,
+    format_repo_count_label, sync_action_label, trigger_tone, trigger_visibility,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TriggerIconKind {
     Branch,
     Detached,
+    MultiRepo,
     Alert,
 }
 
@@ -162,69 +163,75 @@ fn render_mobile_status_kind(status: MobileTriggerStatus) -> AnyView {
 #[component]
 fn GitStatusTriggerButton(ctx: GitPanelCtx, compact: bool, mobile: bool) -> impl IntoView {
     let is_error_only = Memo::new(move |_| {
-        ctx.status.with(|status| {
-            status
-                .as_ref()
-                .and_then(GitStatusResponse::as_repo)
-                .is_none()
-        })
+        ctx.status
+            .with(|status| status.as_ref().is_none_or(|st| !st.has_git_workspace()))
     });
 
     let tone = Memo::new(move |_| {
         let in_flight = ctx.sync_in_flight.get();
-        ctx.status.with(|status| {
-            status
-                .as_ref()
-                .and_then(GitStatusResponse::as_repo)
-                .map_or(GitTriggerTone::Failed, |repo| trigger_tone(repo, in_flight))
+        ctx.status.with(|status| match status.as_ref() {
+            Some(st) => match st.as_repo() {
+                Some(repo) => trigger_tone(repo, in_flight),
+                None if st.is_multi_repo() => GitTriggerTone::Info,
+                None => GitTriggerTone::Failed,
+            },
+            None => GitTriggerTone::Failed,
         })
     });
 
     let icon_kind = Memo::new(move |_| {
-        ctx.status.with(
-            |status| match status.as_ref().and_then(GitStatusResponse::as_repo) {
+        ctx.status.with(|status| match status.as_ref() {
+            Some(st) => match st.as_repo() {
                 Some(repo) => match &repo.head {
                     GitHeadState::Detached { .. } => TriggerIconKind::Detached,
                     GitHeadState::Branch { .. }
                     | GitHeadState::Unborn { .. }
                     | GitHeadState::Unknown => TriggerIconKind::Branch,
                 },
+                None if st.is_multi_repo() => TriggerIconKind::MultiRepo,
                 None if mobile => TriggerIconKind::Branch,
                 None => TriggerIconKind::Alert,
             },
-        )
+            None if mobile => TriggerIconKind::Branch,
+            None => TriggerIconKind::Alert,
+        })
     });
 
     let branch_label = Memo::new(move |_| {
-        ctx.status.with(|status| {
-            status
-                .as_ref()
-                .and_then(GitStatusResponse::as_repo)
-                .map_or_else(
-                    || String::from("Git"),
-                    |repo| branch_display_label(repo, mobile),
-                )
+        ctx.status.with(|status| match status.as_ref() {
+            Some(st) => match st.as_repo() {
+                Some(repo) => branch_display_label(repo, mobile),
+                None if st.is_multi_repo() => {
+                    format_repo_count_label(st.repos.len(), st.repos_truncated)
+                }
+                None => String::from("Git"),
+            },
+            None => String::from("Git"),
         })
     });
 
     let summary_label = Memo::new(move |_| {
-        ctx.status.with(|status| {
-            status
-                .as_ref()
-                .and_then(GitStatusResponse::as_repo)
-                .map_or_else(|| String::from("Error"), dirty_summary_label)
+        ctx.status.with(|status| match status.as_ref() {
+            Some(st) => match st.as_repo() {
+                Some(repo) => dirty_summary_label(repo),
+                None if st.is_multi_repo() => String::from("Select repo"),
+                None => String::from("Error"),
+            },
+            None => String::from("Error"),
         })
     });
 
     let dirty_style = Memo::new(move |_| {
-        ctx.status.with(
-            |status| match status.as_ref().and_then(GitStatusResponse::as_repo) {
+        ctx.status.with(|status| match status.as_ref() {
+            Some(st) => match st.as_repo() {
                 Some(repo) if !repo.conflicts.is_empty() => DesktopDirtyStyle::Danger,
                 Some(repo) if repo.total_changed_files() == 0 => DesktopDirtyStyle::Done,
                 Some(_) => DesktopDirtyStyle::Info,
+                None if st.is_multi_repo() => DesktopDirtyStyle::Info,
                 None => DesktopDirtyStyle::Danger,
             },
-        )
+            None => DesktopDirtyStyle::Danger,
+        })
     });
 
     let sync_counts = Memo::new(move |_| {
@@ -245,8 +252,15 @@ fn GitStatusTriggerButton(ctx: GitPanelCtx, compact: bool, mobile: bool) -> impl
         let in_flight = ctx.sync_in_flight.get();
         let has_counts = sync_counts.get().is_some();
         ctx.status.with(|status| {
-            let Some(repo) = status.as_ref().and_then(GitStatusResponse::as_repo) else {
+            let Some(st) = status.as_ref() else {
                 return MobileTriggerStatus::Error;
+            };
+            let Some(repo) = st.as_repo() else {
+                return if st.is_multi_repo() {
+                    MobileTriggerStatus::None
+                } else {
+                    MobileTriggerStatus::Error
+                };
             };
             if in_flight.is_some() {
                 return MobileTriggerStatus::Syncing;
@@ -313,6 +327,9 @@ fn GitStatusTriggerButton(ctx: GitPanelCtx, compact: bool, mobile: bool) -> impl
                     TriggerIconKind::Branch => view! { <IconGitBranch class="!w-3.5 !h-3.5" /> }.into_any(),
                     TriggerIconKind::Detached => {
                         view! { <IconGitCommitHorizontal class="!w-3.5 !h-3.5" /> }.into_any()
+                    }
+                    TriggerIconKind::MultiRepo => {
+                        view! { <IconGitFork class="!w-3.5 !h-3.5" /> }.into_any()
                     }
                     TriggerIconKind::Alert => view! { <IconAlertCircle class="!w-3.5 !h-3.5" /> }.into_any(),
                 }}

@@ -432,7 +432,11 @@ fn NewWorktreePane(
         spawn_local(async move {
             let result = api::create_project_worktree(
                 &project_id,
-                &CreateWorktreeRequest { name: None, branch },
+                &CreateWorktreeRequest {
+                    name: None,
+                    branch,
+                    repo_paths: Vec::new(),
+                },
             )
             .await;
             let ui_alive = !creating_wt.is_disposed();

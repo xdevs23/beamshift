@@ -858,6 +858,13 @@ pub(crate) fn manager_system_prompt() -> String {
 }
 
 #[must_use]
+pub(crate) fn format_workspace_vcs_context(
+    topology: &crate::workspace_vcs::WorkspaceVcsTopology,
+) -> String {
+    crate::workspace_vcs::format_agent_topology_summary(topology)
+}
+
+#[must_use]
 pub(crate) fn static_system_prompt_for_kind(kind: ConversationKind) -> String {
     match kind {
         ConversationKind::Coding => coding_system_prompt(),

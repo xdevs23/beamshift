@@ -62,7 +62,7 @@ pub use git::{
     GitChangedFileDto, GitDiffHunkDto, GitDiffLineDto, GitDiffLineKindWire, GitDiffQuery,
     GitFileChangeKindWire, GitFileDiffResponse, GitFileGroupWire, GitHeadState, GitRepoSnapshot,
     GitRepoStatus, GitStatusQuery, GitStatusResponse, GitSyncAction, GitSyncActionWire,
-    GitSyncRequest, GitSyncResponse,
+    GitSyncRequest, GitSyncResponse, WorkspaceGitRepoDto, WorkspaceVcsTopologyWire,
 };
 pub use git_prompt::{
     GitPromptKind, GitPromptListResponse, GitPromptOperationWire, GitPromptRecord,
@@ -367,6 +367,8 @@ pub struct CreateWorktreeRequest {
     pub name: Option<String>,
     #[serde(default)]
     pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repo_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

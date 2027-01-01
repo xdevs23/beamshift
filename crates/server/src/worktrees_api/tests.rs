@@ -418,6 +418,7 @@ fn rollback_paths_preserve_preexisting_branch_and_avoid_orphaning_rows()
     let dir = TempDir::new("beamshift-wt-rollback")?;
     let (store, project) = setup_managed_project(&dir, "main", true)?;
     let bare = Path::new(&project.root_path);
+    let backend = crate::git_repos::ProjectWorktreeBackend::SingleGit(bare.to_path_buf());
 
     let head_oid = run_git(bare, &["rev-parse", "refs/heads/main"])?;
     let created_ref = run_git(
@@ -431,10 +432,13 @@ fn rollback_paths_preserve_preexisting_branch_and_avoid_orphaning_rows()
         &dir.path,
         &store,
         &project,
-        bare,
-        None,
-        Some("feat/preexisting"),
-        true,
+        &backend,
+        super::CreateWorktreeSpec {
+            raw_name: None,
+            raw_branch: Some("feat/preexisting"),
+            repo_paths: &[],
+            is_primary: true,
+        },
     );
     let Err(db_err) = db_fail else {
         return Err(WorktreeApiTestError::ExpectedFailure(
@@ -456,13 +460,13 @@ fn rollback_paths_preserve_preexisting_branch_and_avoid_orphaning_rows()
     let attach_rollback = attached
         .rollback
         .ok_or(WorktreeApiTestError::ExpectedFailure(
-            "expected rollback payload for newly created worktree",
+            "expected rollback payload",
         ))?;
     assert_eq!(attach_rollback.created_branch, None);
 
     rollback_created_session_worktree_blocking(
         &dir.path,
-        bare,
+        &backend,
         &project.id,
         &store,
         &attach_rollback,
@@ -482,13 +486,19 @@ fn rollback_paths_preserve_preexisting_branch_and_avoid_orphaning_rows()
     let new_rollback = created_new
         .rollback
         .ok_or(WorktreeApiTestError::ExpectedFailure(
-            "expected rollback payload for new branch worktree",
+            "expected rollback payload",
         ))?;
     assert_eq!(
         new_rollback.created_branch.as_deref(),
         Some("feat/ephemeral")
     );
-    rollback_created_session_worktree_blocking(&dir.path, bare, &project.id, &store, &new_rollback);
+    rollback_created_session_worktree_blocking(
+        &dir.path,
+        &backend,
+        &project.id,
+        &store,
+        &new_rollback,
+    );
     assert!(!Path::new(&new_rollback.path).exists());
     assert_eq!(store.get_worktree(&new_rollback.worktree_id)?, None);
     assert!(!branch_ref_exists(bare, "feat/ephemeral")?);
@@ -504,23 +514,39 @@ fn rollback_paths_preserve_preexisting_branch_and_avoid_orphaning_rows()
     let stuck_rollback = keep_row
         .rollback
         .ok_or(WorktreeApiTestError::ExpectedFailure(
-            "expected rollback payload for stuck worktree",
+            "expected rollback payload",
         ))?;
-    let bogus_bare = dir.path.join("repos").join("missing.git");
+    assert_bogus_bare_rollback_preserves_row(&dir.path, &project.id, &store, &stuck_rollback);
+    Ok(())
+}
+
+fn assert_bogus_bare_rollback_preserves_row(
+    data_dir: &Path,
+    project_id: &ProjectId,
+    store: &SqliteStore,
+    stuck_rollback: &SessionWorktreeRollback,
+) {
+    let bogus_backend =
+        crate::git_repos::ProjectWorktreeBackend::SingleGit(data_dir.join("repos/missing.git"));
     rollback_created_session_worktree_blocking(
-        &dir.path,
-        &bogus_bare,
-        &project.id,
-        &store,
+        data_dir,
+        &bogus_backend,
+        project_id,
+        store,
         &SessionWorktreeRollback {
             worktree_id: stuck_rollback.worktree_id.clone(),
             path: stuck_rollback.path.clone(),
-            created_branch: stuck_rollback.created_branch,
+            created_branch: stuck_rollback.created_branch.clone(),
         },
     );
     assert!(Path::new(&stuck_rollback.path).is_dir());
-    assert!(store.get_worktree(&stuck_rollback.worktree_id)?.is_some());
-    Ok(())
+    assert!(
+        store
+            .get_worktree(&stuck_rollback.worktree_id)
+            .ok()
+            .flatten()
+            .is_some()
+    );
 }
 
 #[test]

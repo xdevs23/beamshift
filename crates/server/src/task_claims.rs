@@ -35,6 +35,9 @@ use crate::session_git::{
     MAX_SMALL_OUTPUT_BYTES, MAX_STATUS_BYTES, SessionGitOperation, extract_concise_git_error,
     run_git_readonly_raw,
 };
+use crate::workspace_vcs::repo_worktrees::read_repo_worktree_metadata;
+use crate::workspace_vcs::scan::{DirtyScanOptions, scan_dirty_repos_sync};
+use crate::workspace_vcs::{WorkspaceVcsTopology, inspect_workspace_topology_sync};
 
 const SHORT_ID_LEN: usize = 8;
 
@@ -1013,6 +1016,13 @@ fn resolve_worktree_root(
         return Ok(normalized);
     }
 
+    if let Some(meta) = read_repo_worktree_metadata(canonical)
+        && let Ok(meta_primary) = fs::canonicalize(&meta.primary_root)
+        && meta_primary == primary.checkout_canon
+    {
+        return Ok(canonical.to_path_buf());
+    }
+
     match verify_linked_worktree_of_primary(canonical, primary) {
         Ok(LinkedWorktreeCheck::Valid(toplevel)) => Ok(toplevel),
         Ok(
@@ -1232,6 +1242,65 @@ fn git_inside_work_tree(dir: &Path) -> Result<GitRepoLookup<bool>, ClaimPathErro
 }
 
 fn verify_git_clean(dir: &Path) -> Result<(), ClaimPathError> {
+    let topology = inspect_workspace_topology_sync(dir);
+    match topology.as_ref() {
+        WorkspaceVcsTopology::SingleGit => verify_single_git_clean(dir),
+        WorkspaceVcsTopology::PlainDirectory => Ok(()),
+        WorkspaceVcsTopology::RepoManifest { repos, .. } => {
+            let scoped_paths: Vec<String> = match read_repo_worktree_metadata(dir) {
+                Some(meta) => meta.materialized_repos,
+                None => repos.iter().map(|entry| entry.rel_path.clone()).collect(),
+            };
+            verify_multi_repo_clean(dir, &scoped_paths)
+        }
+        WorkspaceVcsTopology::MultiGit { repos, .. } => {
+            let scoped_paths: Vec<String> =
+                repos.iter().map(|entry| entry.rel_path.clone()).collect();
+            verify_multi_repo_clean(dir, &scoped_paths)
+        }
+    }
+}
+
+fn verify_multi_repo_clean(dir: &Path, repo_paths: &[String]) -> Result<(), ClaimPathError> {
+    if repo_paths.is_empty() {
+        return Ok(());
+    }
+    let scan = scan_dirty_repos_sync(
+        dir,
+        repo_paths,
+        DirtyScanOptions {
+            stop_on_first_dirty: false,
+            ..DirtyScanOptions::default()
+        },
+    );
+    if scan.dirty_repos.is_empty() {
+        return Ok(());
+    }
+    let preview: Vec<String> = scan
+        .dirty_repos
+        .iter()
+        .take(3)
+        .map(|dirty| {
+            let first = dirty.status_lines.first().map_or("dirty", String::as_str);
+            format!("{}: {first}", dirty.rel_path)
+        })
+        .collect();
+    let summary = if scan.dirty_repos.len() > 3 {
+        format!(
+            "{} (+{} more repos)",
+            preview.join(", "),
+            scan.dirty_repos.len() - 3
+        )
+    } else {
+        preview.join(", ")
+    };
+    Err(ClaimPathError::DirtyWorkingTree {
+        path: dir.display().to_string(),
+        summary,
+    })
+}
+
+fn verify_single_git_clean(dir: &Path) -> Result<(), ClaimPathError> {
     match git_inside_work_tree(dir)? {
         GitRepoLookup::NotAGitRepo => return Ok(()),
         GitRepoLookup::Value(false) => {

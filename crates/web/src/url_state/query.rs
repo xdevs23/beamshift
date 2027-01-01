@@ -204,6 +204,13 @@ fn serialize_stage_overlays(state: &UrlState, params: &mut Vec<(&'static str, St
     ) && let Some(git) = overlays.git.as_ref()
     {
         params.push(("git", String::from("1")));
+        if let Some(repo) = git
+            .selected_repo
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        {
+            params.push(("git_repo", encode_query_value(repo)));
+        }
         if let Some(file) = git.selected_file.as_ref()
             && let Some(encoded) = encode_git_file(file)
         {
@@ -401,12 +408,17 @@ fn parse_git(params: &BTreeMap<&str, &str>) -> Option<UrlGitOverlay> {
     if !open {
         return None;
     }
+    let selected_repo = params
+        .get("git_repo")
+        .map(|v| decode_query_component(v))
+        .filter(|v| !v.is_empty());
     let selected_file = params.get("git_file").and_then(|v| parse_git_file(v));
     let search_query = params
         .get("git_q")
         .map(|v| decode_query_component(v))
         .unwrap_or_default();
     Some(UrlGitOverlay {
+        selected_repo,
         selected_file,
         search_query,
     })

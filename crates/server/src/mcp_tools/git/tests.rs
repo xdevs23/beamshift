@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod fixture;
+mod multi_repo_tests;
 mod security_and_pagination_tests;
 
 use std::collections::BTreeSet;

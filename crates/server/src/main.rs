@@ -103,6 +103,7 @@ mod vm_files;
 mod vms;
 mod voice_api;
 mod voice_ws;
+mod workspace_vcs;
 mod worktrees_api;
 mod ws;
 mod ws_origin;

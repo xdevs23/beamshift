@@ -1082,7 +1082,8 @@ impl SubagentManager {
             .resolve_spawn_vm_paths(validated.new_run.parent_conversation_id)
             .await?;
 
-        let base_system_prompt = build_initial_subagent_system_prompt(&validated, &vm_paths.kind)?;
+        let base_system_prompt =
+            build_initial_subagent_system_prompt(&validated, &vm_paths.kind).await?;
         let injected_items = collect_initial_injected_items(&validated, &vm_paths.kind).await;
 
         let CreatedSubagentRecord {
@@ -3741,7 +3742,7 @@ fn map_skipped_role_chain_error(
     SubagentRuntimeError::ConfigSelection { source }
 }
 
-fn build_initial_subagent_system_prompt(
+async fn build_initial_subagent_system_prompt(
     validated: &ValidatedSpawnPlan,
     workspace_kind: &ConversationWorkspaceKind,
 ) -> Result<String, SubagentRuntimeError> {
@@ -3750,6 +3751,20 @@ fn build_initial_subagent_system_prompt(
         validated.parent_conversation_kind,
         workspace_kind,
     )?;
+    let vcs_root = match workspace_kind {
+        ConversationWorkspaceKind::Coding { project_dir } => Some(project_dir.as_path()),
+        ConversationWorkspaceKind::Manager { project_dir, .. } => project_dir.as_deref(),
+        ConversationWorkspaceKind::Scratch { .. } => None,
+    };
+    let vcs_summary = match vcs_root {
+        Some(root) => {
+            let topology = crate::workspace_vcs::inspect_workspace_topology_async(root).await;
+            Some(crate::workspace_vcs::format_agent_topology_summary(
+                &topology,
+            ))
+        }
+        None => None,
+    };
     Ok(build_subagent_system_prompt(&SubagentSystemPromptInput {
         role: &validated.new_run.role,
         skill_role: validated.skill_role,
@@ -3757,6 +3772,7 @@ fn build_initial_subagent_system_prompt(
         mounts: prompt_mounts,
         can_spawn_nested: validated.can_spawn_nested,
         read_only: validated.read_only,
+        vcs_summary: vcs_summary.as_deref(),
     }))
 }
 

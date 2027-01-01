@@ -2,6 +2,8 @@
 
 mod error;
 mod exec;
+mod multi_repo;
+mod multi_repo_format;
 mod schema;
 #[cfg(test)]
 mod tests;
@@ -47,7 +49,9 @@ pub(super) async fn handle_git_status(
         .await
         .map_err(ToolCallError::Git)?;
     let workspace_subdir = scope.confined_subdir.clone();
-    let result = run_scoped_git(scope, path, move |resolved| {
+    let scope_for_run = scope.clone();
+    let path_for_run = path.clone();
+    let result = match run_scoped_git(scope_for_run, path_for_run, move |resolved| {
         let untracked_flag = if include_untracked {
             "--untracked-files=all"
         } else {
@@ -71,7 +75,22 @@ pub(super) async fn handle_git_status(
         )
     })
     .await
-    .map_err(ToolCallError::Git)?;
+    {
+        Ok(res) => res,
+        Err(GitToolError::NotAGitRepo) => {
+            let multi = multi_repo::handle_non_single_git_status(
+                &scope,
+                &path,
+                include_untracked,
+                offset_bytes,
+                max_bytes,
+            )
+            .await
+            .map_err(ToolCallError::Git)?;
+            return encode_json_result(&multi);
+        }
+        Err(err) => return Err(ToolCallError::Git(err)),
+    };
 
     encode_json_result(&GitStatusOutput {
         workspace_subdir,
@@ -81,6 +100,12 @@ pub(super) async fn handle_git_status(
         offset_bytes: result.offset_bytes,
         truncated: result.truncated,
         next_offset_bytes: result.next_offset_bytes,
+        workspace_topology: None,
+        total_repos: None,
+        scanned_repos: None,
+        scan_capped: None,
+        sample_repos: Vec::new(),
+        dirty_repos: Vec::new(),
     })
 }
 
@@ -114,7 +139,9 @@ pub(super) async fn handle_git_diff(
         .map_err(ToolCallError::Git)?;
     let workspace_subdir = scope.confined_subdir.clone();
     let base_ref_for_cmd = base_ref.clone();
-    let result = run_scoped_git(scope, path, move |resolved| {
+    let scope_for_run = scope.clone();
+    let path_for_run = path.clone();
+    let result = match run_scoped_git(scope_for_run, path_for_run, move |resolved| {
         let resolved_ref = base_ref_for_cmd
             .as_deref()
             .map(|spec| resolve_commit_rev_spec(resolved.git_root_dir.as_path(), spec, true))
@@ -143,7 +170,27 @@ pub(super) async fn handle_git_diff(
         run_paged_git_op(resolved, "diff", offset_bytes, max_bytes, &cmd_args)
     })
     .await
-    .map_err(ToolCallError::Git)?;
+    {
+        Ok(res) => res,
+        Err(GitToolError::NotAGitRepo) => {
+            let multi = multi_repo::handle_non_single_git_diff(
+                &scope,
+                &path,
+                multi_repo::MultiRepoDiffRequest {
+                    staged,
+                    base_ref,
+                    stat_only,
+                    context_lines,
+                    offset_bytes,
+                    max_bytes,
+                },
+            )
+            .await
+            .map_err(ToolCallError::Git)?;
+            return encode_json_result(&multi);
+        }
+        Err(err) => return Err(ToolCallError::Git(err)),
+    };
 
     encode_json_result(&GitDiffOutput {
         workspace_subdir,
@@ -156,6 +203,11 @@ pub(super) async fn handle_git_diff(
         offset_bytes: result.offset_bytes,
         truncated: result.truncated,
         next_offset_bytes: result.next_offset_bytes,
+        workspace_topology: None,
+        total_repos: None,
+        scanned_repos: None,
+        scan_capped: None,
+        sample_repos: Vec::new(),
     })
 }
 
@@ -182,7 +234,9 @@ pub(super) async fn handle_git_log(
         .map_err(ToolCallError::Git)?;
     let workspace_subdir = scope.confined_subdir.clone();
     let rev_for_cmd = rev.clone();
-    let result = run_scoped_git(scope, path, move |resolved| {
+    let scope_for_run = scope.clone();
+    let path_for_run = path.clone();
+    let result = match run_scoped_git(scope_for_run, path_for_run, move |resolved| {
         let resolved_rev =
             resolve_commit_rev_spec(resolved.git_root_dir.as_path(), &rev_for_cmd, true)
                 .map_err(|err| GitToolError::Inspect(Box::new(err)))?;
@@ -224,7 +278,23 @@ pub(super) async fn handle_git_log(
         Ok(res)
     })
     .await
-    .map_err(ToolCallError::Git)?;
+    {
+        Ok(res) => res,
+        Err(GitToolError::NotAGitRepo) => {
+            let multi = multi_repo::handle_non_single_git_log(
+                &scope,
+                &path,
+                rev,
+                limit,
+                offset_bytes,
+                max_bytes,
+            )
+            .await
+            .map_err(ToolCallError::Git)?;
+            return encode_json_result(&multi);
+        }
+        Err(err) => return Err(ToolCallError::Git(err)),
+    };
 
     encode_json_result(&GitLogOutput {
         workspace_subdir,
@@ -236,6 +306,9 @@ pub(super) async fn handle_git_log(
         offset_bytes: result.offset_bytes,
         truncated: result.truncated,
         next_offset_bytes: result.next_offset_bytes,
+        workspace_topology: None,
+        total_repos: None,
+        sample_repos: Vec::new(),
     })
 }
 
@@ -267,7 +340,9 @@ pub(super) async fn handle_git_show(
         .map_err(ToolCallError::Git)?;
     let workspace_subdir = scope.confined_subdir.clone();
     let rev_for_cmd = rev.clone();
-    let result = run_scoped_git(scope, path, move |resolved| {
+    let scope_for_run = scope.clone();
+    let path_for_run = path.clone();
+    let result = match run_scoped_git(scope_for_run, path_for_run, move |resolved| {
         let commit_oid = resolve_commit_oid(resolved.git_root_dir.as_path(), &rev_for_cmd)
             .map_err(|err| GitToolError::Inspect(Box::new(err)))?;
         if file_content {
@@ -299,7 +374,24 @@ pub(super) async fn handle_git_show(
         }
     })
     .await
-    .map_err(ToolCallError::Git)?;
+    {
+        Ok(res) => res,
+        Err(GitToolError::NotAGitRepo) => {
+            let multi = multi_repo::handle_non_single_git_show(
+                &scope,
+                &path,
+                rev,
+                stat_only,
+                file_content,
+                offset_bytes,
+                max_bytes,
+            )
+            .await
+            .map_err(ToolCallError::Git)?;
+            return encode_json_result(&multi);
+        }
+        Err(err) => return Err(ToolCallError::Git(err)),
+    };
 
     encode_json_result(&GitShowOutput {
         workspace_subdir,
@@ -312,6 +404,9 @@ pub(super) async fn handle_git_show(
         offset_bytes: result.offset_bytes,
         truncated: result.truncated,
         next_offset_bytes: result.next_offset_bytes,
+        workspace_topology: None,
+        total_repos: None,
+        sample_repos: Vec::new(),
     })
 }
 

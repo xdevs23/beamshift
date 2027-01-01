@@ -598,11 +598,32 @@ pub fn read_default_branch(bare_repo: &Path) -> Result<String, GitRepoError> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectWorktreeBackend {
+    SingleGit(PathBuf),
+    RepoManifest(PathBuf),
+}
+
 pub fn resolve_project_git_repo(project: &Project) -> Option<PathBuf> {
     match project.source_kind {
         ProjectSourceKind::ManagedGit => Some(PathBuf::from(&project.root_path)),
         ProjectSourceKind::Local => resolve_local_git_common_dir(Path::new(&project.root_path)),
     }
+}
+
+pub fn resolve_project_worktree_backend(project: &Project) -> Option<ProjectWorktreeBackend> {
+    if let Some(git_repo) = resolve_project_git_repo(project) {
+        return Some(ProjectWorktreeBackend::SingleGit(git_repo));
+    }
+    if project.source_kind == ProjectSourceKind::Local
+        && let Some(repo_root) =
+            crate::workspace_vcs::repo_worktrees::resolve_local_repo_manifest_root(Path::new(
+                &project.root_path,
+            ))
+    {
+        return Some(ProjectWorktreeBackend::RepoManifest(repo_root));
+    }
+    None
 }
 
 pub fn resolve_local_git_common_dir(root_path: &Path) -> Option<PathBuf> {

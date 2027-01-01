@@ -152,6 +152,7 @@ pub struct UrlSettingsOverlay {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UrlGitOverlay {
+    pub selected_repo: Option<String>,
     pub selected_file: Option<GitFileKey>,
     pub search_query: String,
 }

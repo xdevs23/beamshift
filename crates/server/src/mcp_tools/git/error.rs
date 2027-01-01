@@ -41,6 +41,12 @@ pub(in crate::mcp_tools) enum GitToolError {
     FileContentRequiresPath,
     ConflictingShowOptions,
     NotAGitRepo,
+    MultiRepoRequiresPath {
+        tool: &'static str,
+        topology: &'static str,
+        total_repos: usize,
+        sample_repos: Vec<String>,
+    },
     Inspect(Box<DiffInspectError>),
     Store(StoreError),
     BlockingTask(task::JoinError),
@@ -86,6 +92,25 @@ impl fmt::Display for GitToolError {
                 "Invalid tool arguments: stat_only cannot be combined with file_content=true.",
             ),
             Self::NotAGitRepo => f.write_str("Workspace directory is not a Git repository."),
+            Self::MultiRepoRequiresPath {
+                tool,
+                topology,
+                total_repos,
+                sample_repos,
+            } => {
+                if sample_repos.is_empty() {
+                    write!(
+                        f,
+                        "Workspace uses multi-repository topology '{topology}' ({total_repos} repositories). Pass a repo-relative `path` to `{tool}`."
+                    )
+                } else {
+                    write!(
+                        f,
+                        "Workspace uses multi-repository topology '{topology}' ({total_repos} repositories). Pass a repo-relative `path` to `{tool}` (sample repos: {}).",
+                        sample_repos.join(", ")
+                    )
+                }
+            }
             Self::Inspect(err) => err.fmt(f),
             Self::Store(err) => write!(f, "Git tool storage lookup failed: {err}"),
             Self::BlockingTask(err) => write!(f, "Git inspection task failed: {err}"),
@@ -112,7 +137,8 @@ impl Error for GitToolError {
             | Self::ConflictingDiffOptions
             | Self::FileContentRequiresPath
             | Self::ConflictingShowOptions
-            | Self::NotAGitRepo => None,
+            | Self::NotAGitRepo
+            | Self::MultiRepoRequiresPath { .. } => None,
         }
     }
 }

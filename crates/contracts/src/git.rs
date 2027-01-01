@@ -154,11 +154,40 @@ impl GitRepoStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkspaceVcsTopologyWire {
+    #[default]
+    SingleGit,
+    RepoManifest,
+    MultiGit,
+    PlainDirectory,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceGitRepoDto {
+    pub rel_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitStatusResponse {
     #[serde(default)]
     pub is_primary_worktree: bool,
     pub repo: GitRepoStatus,
+    #[serde(default)]
+    pub topology: WorkspaceVcsTopologyWire,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repos: Vec<WorkspaceGitRepoDto>,
+    #[serde(default)]
+    pub repos_truncated: bool,
 }
 
 impl GitStatusResponse {
@@ -167,12 +196,29 @@ impl GitStatusResponse {
         Self {
             is_primary_worktree,
             repo: GitRepoStatus::NotGitRepo,
+            topology: WorkspaceVcsTopologyWire::PlainDirectory,
+            selected_repo: None,
+            repos: Vec::new(),
+            repos_truncated: false,
         }
     }
 
     #[must_use]
     pub const fn is_git_repo(&self) -> bool {
         self.repo.is_git_repo()
+    }
+
+    #[must_use]
+    pub const fn is_multi_repo(&self) -> bool {
+        matches!(
+            self.topology,
+            WorkspaceVcsTopologyWire::RepoManifest | WorkspaceVcsTopologyWire::MultiGit
+        )
+    }
+
+    #[must_use]
+    pub const fn has_git_workspace(&self) -> bool {
+        self.repo.is_git_repo() || self.is_multi_repo()
     }
 
     #[must_use]
@@ -191,12 +237,16 @@ impl GitStatusResponse {
 pub struct GitStatusQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitDiffQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old_path: Option<String>,
@@ -296,6 +346,8 @@ impl From<GitSyncAction> for GitSyncActionWire {
 pub struct GitSyncRequest {
     #[serde(default)]
     pub worktree_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -2514,8 +2514,15 @@ fn spawn_new_chat_worktree_create(
     let origin_epoch = ctx.thread_epoch.get_untracked();
     begin_worktree_update(ctx.updating_worktree_projects, &pid);
     spawn_local(async move {
-        let outcome =
-            api::create_project_worktree(&pid, &CreateWorktreeRequest { name: None, branch }).await;
+        let outcome = api::create_project_worktree(
+            &pid,
+            &CreateWorktreeRequest {
+                name: None,
+                branch,
+                repo_paths: Vec::new(),
+            },
+        )
+        .await;
         end_worktree_update(ctx.updating_worktree_projects, &pid);
         let same_project =
             ctx.thread.project_id.try_get_untracked().as_deref() == Some(pid.as_str());

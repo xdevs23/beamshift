@@ -1174,20 +1174,30 @@ pub async fn delete_schedule(schedule_id: i64) -> Result<(), ClientApiError> {
     send_json::<()>("DELETE", &url, None).await
 }
 
-pub(crate) fn project_git_status_url(project_id: &str, worktree_id: Option<&str>) -> String {
+pub(crate) fn project_git_status_url(
+    project_id: &str,
+    worktree_id: Option<&str>,
+    repo: Option<&str>,
+) -> String {
     let encoded_id = encode_path_segment(project_id);
-    match worktree_id.filter(|value| !value.is_empty()) {
-        Some(wt_id) => {
-            let encoded_wt = encode_path_segment(wt_id);
-            format!("/api/projects/{encoded_id}/git/status?worktree_id={encoded_wt}")
-        }
-        None => format!("/api/projects/{encoded_id}/git/status"),
+    let mut params = Vec::new();
+    if let Some(wt_id) = worktree_id.filter(|value| !value.is_empty()) {
+        params.push(format!("worktree_id={}", encode_path_segment(wt_id)));
+    }
+    if let Some(repo_rel) = repo.filter(|value| !value.is_empty()) {
+        params.push(format!("repo={}", encode_path_segment(repo_rel)));
+    }
+    if params.is_empty() {
+        format!("/api/projects/{encoded_id}/git/status")
+    } else {
+        format!("/api/projects/{encoded_id}/git/status?{}", params.join("&"))
     }
 }
 
 pub(crate) fn project_git_diff_url(
     project_id: &str,
     worktree_id: Option<&str>,
+    repo: Option<&str>,
     path: &str,
     old_path: Option<&str>,
     group: GitFileGroupWire,
@@ -1200,6 +1210,11 @@ pub(crate) fn project_git_diff_url(
         let encoded_wt = encode_path_segment(wt_id);
         query.push_str("&worktree_id=");
         query.push_str(&encoded_wt);
+    }
+    if let Some(repo_rel) = repo.filter(|value| !value.is_empty()) {
+        let encoded_repo = encode_path_segment(repo_rel);
+        query.push_str("&repo=");
+        query.push_str(&encoded_repo);
     }
     if let Some(old) = old_path.filter(|value| !value.is_empty()) {
         let encoded_old = encode_path_segment(old);
@@ -1217,19 +1232,21 @@ pub(crate) fn project_git_sync_url(project_id: &str, action: GitSyncAction) -> S
 pub async fn fetch_project_git_status(
     project_id: &str,
     worktree_id: Option<&str>,
+    repo: Option<&str>,
 ) -> Result<GitStatusResponse, ClientApiError> {
-    let url = project_git_status_url(project_id, worktree_id);
+    let url = project_git_status_url(project_id, worktree_id, repo);
     request_json_within(RequestTimeout::Long, "GET", &url).await
 }
 
 pub async fn fetch_project_git_diff(
     project_id: &str,
     worktree_id: Option<&str>,
+    repo: Option<&str>,
     path: &str,
     old_path: Option<&str>,
     group: GitFileGroupWire,
 ) -> Result<GitFileDiffResponse, ClientApiError> {
-    let url = project_git_diff_url(project_id, worktree_id, path, old_path, group);
+    let url = project_git_diff_url(project_id, worktree_id, repo, path, old_path, group);
     request_json_within(RequestTimeout::Long, "GET", &url).await
 }
 
@@ -1237,13 +1254,14 @@ pub async fn run_project_git_sync(
     project_id: &str,
     action: GitSyncAction,
     worktree_id: Option<String>,
+    repo: Option<String>,
 ) -> Result<GitSyncResponse, ClientApiError> {
     let url = project_git_sync_url(project_id, action);
     receive_json_within(
         RequestTimeout::Interactive,
         "POST",
         &url,
-        &GitSyncRequest { worktree_id },
+        &GitSyncRequest { worktree_id, repo },
     )
     .await
 }

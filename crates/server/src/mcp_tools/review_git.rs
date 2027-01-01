@@ -24,6 +24,9 @@ use crate::session_git::{
     run_git_readonly_raw,
 };
 use crate::task_claims::{ClaimPathError, ClaimRuntime, resolve_project_checkout_context};
+use crate::workspace_vcs::repo_worktrees::read_repo_worktree_metadata;
+use crate::workspace_vcs::scan::{DirtyScanOptions, scan_dirty_repos_sync};
+use crate::workspace_vcs::{WorkspaceVcsTopology, inspect_workspace_topology_sync};
 
 use super::scope::is_task_authorized_in_store;
 use super::{ToolCallError, run_store};
@@ -342,7 +345,12 @@ fn verify_checkout_git_clean(
         }
     })?
     else {
-        return Ok(());
+        return verify_non_single_git_checkout_clean(
+            task_id,
+            checkout_root,
+            workspace_subdir,
+            include_paths,
+        );
     };
     let inside = check_inside_work_tree(resolved.git_root_dir.as_path()).map_err(|source| {
         ReviewGitError::UnsafeGitCheckout {
@@ -399,6 +407,78 @@ fn verify_checkout_git_clean(
         dirty_count: summary.dirty_count,
         sample_paths,
     })
+}
+
+fn verify_non_single_git_checkout_clean(
+    task_id: TaskId,
+    checkout_root: &Path,
+    workspace_subdir: &str,
+    include_paths: bool,
+) -> Result<(), ReviewGitError> {
+    let topology = inspect_workspace_topology_sync(checkout_root);
+    let repo_paths: Vec<String> = match topology.as_ref() {
+        WorkspaceVcsTopology::SingleGit | WorkspaceVcsTopology::PlainDirectory => return Ok(()),
+        WorkspaceVcsTopology::RepoManifest { .. } => {
+            match read_repo_worktree_metadata(checkout_root) {
+                Some(meta) => meta
+                    .materialized_repos
+                    .into_iter()
+                    .filter(|rel| repo_matches_subdir(rel, workspace_subdir))
+                    .collect(),
+                None => topology
+                    .repos_under_prefix(workspace_subdir)
+                    .into_iter()
+                    .map(|entry| entry.rel_path.clone())
+                    .collect(),
+            }
+        }
+        WorkspaceVcsTopology::MultiGit { .. } => topology
+            .repos_under_prefix(workspace_subdir)
+            .into_iter()
+            .map(|entry| entry.rel_path.clone())
+            .collect(),
+    };
+
+    if repo_paths.is_empty() {
+        return Ok(());
+    }
+
+    let scan = scan_dirty_repos_sync(checkout_root, &repo_paths, DirtyScanOptions::default());
+    if scan.dirty_repos.is_empty() {
+        return Ok(());
+    }
+
+    let mut dirty_count = 0_usize;
+    let mut sample_paths = Vec::new();
+    for dirty in &scan.dirty_repos {
+        dirty_count = dirty_count.saturating_add(dirty.total_dirty_entries);
+        if include_paths {
+            for entry in &dirty.status_lines {
+                if sample_paths.len() >= SAMPLE_DIRTY_PATHS_LIMIT {
+                    break;
+                }
+                let file_part = entry.get(3..).map_or_else(|| entry.trim(), str::trim);
+                sample_paths.push(format!("{}/{file_part}", dirty.rel_path));
+            }
+        }
+    }
+
+    Err(ReviewGitError::DirtyCheckout {
+        task_id,
+        dirty_count,
+        sample_paths,
+    })
+}
+
+fn repo_matches_subdir(rel_path: &str, workspace_subdir: &str) -> bool {
+    let trimmed = workspace_subdir.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        return true;
+    }
+    rel_path == trimmed
+        || rel_path
+            .strip_prefix(trimmed)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 pub(super) struct DirtyStatusSummary {

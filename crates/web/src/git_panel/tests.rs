@@ -3,19 +3,20 @@
 use beamshift_contracts::{
     GitChangedFileDto, GitDiffHunkDto, GitDiffLineDto, GitDiffLineKindWire, GitFileChangeKindWire,
     GitFileDiffResponse, GitFileGroupWire, GitHeadState, GitRepoSnapshot, GitRepoStatus,
-    GitStatusResponse, GitSyncAction,
+    GitStatusResponse, GitSyncAction, WorkspaceGitRepoDto, WorkspaceVcsTopologyWire,
 };
 
 use super::model::{
     DiffPayloadUpdate, DiffResponseUpdate, GitBannerTone, GitFileKey, GitTriggerTone,
     GitTriggerVisibility, TargetChangeKind, agent_activity_needs_status_refresh,
     branch_display_label, can_open_git_drawer, change_kind_code, classify_target_change,
-    compute_sync_controls, dirty_summary_label, filter_files, format_changed_files_summary,
-    group_label, group_row_tone, last_sync_label, replace_if_changed, resolve_diff_response,
-    should_highlight_conflict_marker, should_show_file_filter, split_dir_and_name,
-    status_find_file, sync_action_label, trigger_tone, trigger_visibility,
+    compute_sync_controls, dirty_summary_label, filter_files, filter_repos,
+    format_changed_files_summary, format_repo_count_label, group_label, group_row_tone,
+    last_sync_label, replace_if_changed, resolve_diff_response, should_highlight_conflict_marker,
+    should_show_file_filter, split_dir_and_name, status_find_file, sync_action_label,
+    topology_badge_label, trigger_tone, trigger_visibility,
 };
-use crate::api::{project_git_diff_url, project_git_sync_url};
+use crate::api::{project_git_diff_url, project_git_status_url, project_git_sync_url};
 use crate::styles::RimTone;
 
 fn sample_file(
@@ -56,6 +57,10 @@ fn clean_git_status() -> GitStatusResponse {
     GitStatusResponse {
         is_primary_worktree: true,
         repo: GitRepoStatus::Repo(clean_repo_snapshot()),
+        topology: WorkspaceVcsTopologyWire::SingleGit,
+        selected_repo: None,
+        repos: Vec::new(),
+        repos_truncated: false,
     }
 }
 
@@ -223,6 +228,7 @@ fn filters_and_locates_files_across_groups_and_renames() {
         project_git_diff_url(
             "proj-1",
             Some("wt-1"),
+            None,
             "new.rs",
             Some("old.rs"),
             GitFileGroupWire::Staged
@@ -230,9 +236,66 @@ fn filters_and_locates_files_across_groups_and_renames() {
         "/api/projects/proj-1/git/diff?path=new.rs&group=staged&worktree_id=wt-1&old_path=old.rs"
     );
     assert_eq!(
+        project_git_diff_url(
+            "proj-1",
+            None,
+            Some("frameworks/base"),
+            "core/Main.java",
+            None,
+            GitFileGroupWire::Unstaged
+        ),
+        "/api/projects/proj-1/git/diff?path=core%2FMain.java&group=unstaged&repo=frameworks%2Fbase"
+    );
+    assert_eq!(
+        project_git_status_url("proj-1", None, Some("frameworks/base")),
+        "/api/projects/proj-1/git/status?repo=frameworks%2Fbase"
+    );
+    assert_eq!(
         project_git_sync_url("proj-1", GitSyncAction::Pull),
         "/api/projects/proj-1/git/pull"
     );
+}
+
+#[test]
+fn multi_repo_visibility_filtering_and_labels_support_repo_manifest_workspaces() {
+    let repos = vec![
+        WorkspaceGitRepoDto {
+            rel_path: String::from("frameworks/base"),
+            name: Some(String::from("platform/frameworks/base")),
+            revision: Some(String::from("main")),
+        },
+        WorkspaceGitRepoDto {
+            rel_path: String::from("packages/apps/Settings"),
+            name: Some(String::from("platform/packages/apps/Settings")),
+            revision: Some(String::from("main")),
+        },
+    ];
+    let unselected = GitStatusResponse {
+        is_primary_worktree: false,
+        repo: GitRepoStatus::NotGitRepo,
+        topology: WorkspaceVcsTopologyWire::RepoManifest,
+        selected_repo: None,
+        repos: repos.clone(),
+        repos_truncated: false,
+    };
+    assert!(unselected.has_git_workspace());
+    assert!(unselected.is_multi_repo());
+    assert_eq!(
+        trigger_visibility(Some(&unselected), None),
+        GitTriggerVisibility::Repo
+    );
+    assert!(can_open_git_drawer(Some(&unselected), None));
+    assert_eq!(
+        topology_badge_label(WorkspaceVcsTopologyWire::RepoManifest),
+        ".repo manifest"
+    );
+    assert_eq!(format_repo_count_label(1, false), "1 repo");
+    assert_eq!(format_repo_count_label(256, true), "256+ repos");
+
+    let (filtered, total) = filter_repos(&repos, "settings");
+    assert_eq!(total, 1);
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].rel_path, "packages/apps/Settings");
 }
 
 #[test]
@@ -282,6 +345,10 @@ fn sync_button_enablement_enforces_in_flight_upstream_and_remote_rules() {
             total_additions: 0,
             total_deletions: 0,
         }),
+        topology: WorkspaceVcsTopologyWire::SingleGit,
+        selected_repo: None,
+        repos: Vec::new(),
+        repos_truncated: false,
     };
     let no_upstream_state = compute_sync_controls(Some(&no_upstream), false, None);
     assert!(no_upstream_state.fetch.enabled);

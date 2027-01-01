@@ -412,18 +412,29 @@ fn neutralization_value_for_key(key: &str) -> Option<&'static str> {
 fn validate_config_files(target: ConfigInspectTarget<'_>) -> Result<(), HardenedGitExecError> {
     match target {
         ConfigInspectTarget::None => Ok(()),
-        ConfigInspectTarget::GitDir(git_dir) => validate_git_dir_config_files(git_dir),
+        ConfigInspectTarget::GitDir(git_dir) => {
+            let repo_root = find_enclosing_repo_storage_dir(git_dir);
+            validate_git_dir_config_files(git_dir, repo_root.as_deref())
+        }
         ConfigInspectTarget::WorkTreeDir(repo_dir) => {
+            let repo_root = find_enclosing_repo_storage_dir(repo_dir);
             let dot_git = repo_dir.join(".git");
             match fs::symlink_metadata(&dot_git) {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
                 Err(_) => Err(HardenedGitExecError::UnsafeConfigFile { path: dot_git }),
                 Ok(meta) => {
                     if meta.file_type().is_symlink() {
-                        return Err(HardenedGitExecError::UnsafeConfigFile { path: dot_git });
+                        let Some(allowed_root) = repo_root.as_deref() else {
+                            return Err(HardenedGitExecError::UnsafeConfigFile { path: dot_git });
+                        };
+                        let resolved = resolve_confined_symlink_dir(&dot_git, allowed_root)
+                            .ok_or_else(|| HardenedGitExecError::UnsafeConfigFile {
+                                path: dot_git.clone(),
+                            })?;
+                        return validate_git_dir_config_files(&resolved, Some(allowed_root));
                     }
                     if meta.is_dir() {
-                        validate_git_dir_config_files(&dot_git)
+                        validate_git_dir_config_files(&dot_git, repo_root.as_deref())
                     } else if meta.file_type().is_file() {
                         let pointer = read_bounded_text_file(&dot_git)?;
                         let Some(raw_target) = pointer
@@ -436,7 +447,9 @@ fn validate_config_files(target: ConfigInspectTarget<'_>) -> Result<(), Hardened
                             return Ok(());
                         };
                         let resolved = resolve_relative_path(repo_dir, Path::new(raw_target));
-                        validate_git_dir_config_files(&resolved)
+                        let effective_root =
+                            repo_root.or_else(|| find_enclosing_repo_storage_dir(&resolved));
+                        validate_git_dir_config_files(&resolved, effective_root.as_deref())
                     } else {
                         Err(HardenedGitExecError::UnsafeConfigFile { path: dot_git })
                     }
@@ -446,9 +459,12 @@ fn validate_config_files(target: ConfigInspectTarget<'_>) -> Result<(), Hardened
     }
 }
 
-fn validate_git_dir_config_files(git_dir: &Path) -> Result<(), HardenedGitExecError> {
-    check_optional_regular_file(&git_dir.join("config"))?;
-    check_optional_regular_file(&git_dir.join("config.worktree"))?;
+fn validate_git_dir_config_files(
+    git_dir: &Path,
+    allowed_repo_root: Option<&Path>,
+) -> Result<(), HardenedGitExecError> {
+    check_optional_regular_file(&git_dir.join("config"), allowed_repo_root)?;
+    check_optional_regular_file(&git_dir.join("config.worktree"), allowed_repo_root)?;
 
     let commondir_file = git_dir.join("commondir");
     match fs::symlink_metadata(&commondir_file) {
@@ -466,17 +482,36 @@ fn validate_git_dir_config_files(git_dir: &Path) -> Result<(), HardenedGitExecEr
             let trimmed = raw_common.trim();
             if !trimmed.is_empty() {
                 let common_dir = resolve_relative_path(git_dir, Path::new(trimmed));
-                check_optional_regular_file(&common_dir.join("config"))?;
+                let common_repo_root = allowed_repo_root
+                    .map(Path::to_path_buf)
+                    .or_else(|| find_enclosing_repo_storage_dir(&common_dir));
+                check_optional_regular_file(
+                    &common_dir.join("config"),
+                    common_repo_root.as_deref(),
+                )?;
             }
             Ok(())
         }
     }
 }
 
-fn check_optional_regular_file(path: &Path) -> Result<(), HardenedGitExecError> {
+fn check_optional_regular_file(
+    path: &Path,
+    allowed_repo_root: Option<&Path>,
+) -> Result<(), HardenedGitExecError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            if meta.file_type().is_symlink() {
+                if let Some(repo_root) = allowed_repo_root
+                    && resolve_confined_symlink_regular_file(path, repo_root).is_some()
+                {
+                    return Ok(());
+                }
+                return Err(HardenedGitExecError::UnsafeConfigFile {
+                    path: path.to_path_buf(),
+                });
+            }
+            if !meta.file_type().is_file() {
                 return Err(HardenedGitExecError::UnsafeConfigFile {
                     path: path.to_path_buf(),
                 });
@@ -488,6 +523,39 @@ fn check_optional_regular_file(path: &Path) -> Result<(), HardenedGitExecError> 
             path: path.to_path_buf(),
         }),
     }
+}
+
+pub(crate) fn find_enclosing_repo_storage_dir(path: &Path) -> Option<PathBuf> {
+    let canonical = fs::canonicalize(path).ok()?;
+    for ancestor in canonical.ancestors() {
+        let dot_repo = ancestor.join(".repo");
+        if let Ok(meta) = fs::symlink_metadata(&dot_repo)
+            && !meta.file_type().is_symlink()
+            && meta.is_dir()
+            && let Ok(canonical_repo) = fs::canonicalize(&dot_repo)
+        {
+            return Some(canonical_repo);
+        }
+    }
+    None
+}
+
+fn resolve_confined_symlink_dir(path: &Path, allowed_root: &Path) -> Option<PathBuf> {
+    let canonical = fs::canonicalize(path).ok()?;
+    if !canonical.starts_with(allowed_root) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(&canonical).ok()?;
+    (!meta.file_type().is_symlink() && meta.is_dir()).then_some(canonical)
+}
+
+fn resolve_confined_symlink_regular_file(path: &Path, allowed_root: &Path) -> Option<PathBuf> {
+    let canonical = fs::canonicalize(path).ok()?;
+    if !canonical.starts_with(allowed_root) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(&canonical).ok()?;
+    (!meta.file_type().is_symlink() && meta.file_type().is_file()).then_some(canonical)
 }
 
 fn read_bounded_text_file(path: &Path) -> Result<String, HardenedGitExecError> {

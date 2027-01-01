@@ -23,9 +23,10 @@ use super::git_safety::{
     ConfinedDirEntry, decode_bounded_text, open_confined_workspace_chain, read_confined_agents_md,
     resolve_confined_git_repo,
 };
+use super::multi_repo_diff::inspect_multi_repo_workspace_diff;
 
-const MAX_DIFF_STAT_BYTES: usize = 64 * 1024;
-const MAX_DIFF_EXCERPT_BYTES: usize = 48 * 1024;
+pub(super) const MAX_DIFF_STAT_BYTES: usize = 64 * 1024;
+pub(super) const MAX_DIFF_EXCERPT_BYTES: usize = 48 * 1024;
 const DIFF_EXTRA_OVERRIDES: &[(&str, &str)] = &[
     ("core.quotePath", "false"),
     ("color.ui", "false"),
@@ -84,6 +85,14 @@ pub(crate) fn inspect_workspace_diff(
     );
 
     let Some(resolved_repo) = resolve_confined_git_repo(chain, &normalized_subdir)? else {
+        if let Some(multi_snapshot) = inspect_multi_repo_workspace_diff(
+            workspace_root,
+            &normalized_subdir,
+            validated_base_ref.as_deref(),
+            agents_md.clone(),
+        )? {
+            return Ok(multi_snapshot);
+        }
         if validated_base_ref.is_some() {
             return Err(DiffInspectError::NotAGitRepo);
         }
@@ -150,12 +159,12 @@ pub(crate) fn inspect_workspace_diff(
     })
 }
 
-struct CollectedGitDiff {
-    is_git_repo: bool,
-    touched_paths: Vec<String>,
-    diff_stat: String,
-    diff_excerpt: String,
-    diff_truncated: bool,
+pub(super) struct CollectedGitDiff {
+    pub(super) is_git_repo: bool,
+    pub(super) touched_paths: Vec<String>,
+    pub(super) diff_stat: String,
+    pub(super) diff_excerpt: String,
+    pub(super) diff_truncated: bool,
 }
 
 fn read_agents_md_from_chain(
@@ -234,7 +243,10 @@ pub(crate) fn check_inside_work_tree(root_path: &Path) -> Result<bool, DiffInspe
     Err(map_failed_git_output("rev-parse", &out))
 }
 
-fn collect_repo_paths(root_path: &Path, pathspec: &str) -> Result<Vec<String>, DiffInspectError> {
+pub(super) fn collect_repo_paths(
+    root_path: &Path,
+    pathspec: &str,
+) -> Result<Vec<String>, DiffInspectError> {
     let out = run_git_raw(
         root_path,
         "ls-files",
@@ -264,7 +276,7 @@ fn collect_repo_paths(root_path: &Path, pathspec: &str) -> Result<Vec<String>, D
     Ok(repo_paths)
 }
 
-fn collect_status_paths(
+pub(super) fn collect_status_paths(
     root_path: &Path,
     pathspec: &str,
 ) -> Result<(Vec<String>, bool), DiffInspectError> {
@@ -290,7 +302,7 @@ fn collect_status_paths(
     Ok((touched, out.stdout_truncated))
 }
 
-fn collect_git_diff(
+pub(super) fn collect_git_diff(
     root_path: &Path,
     pathspec: &str,
     base_ref: Option<&str>,

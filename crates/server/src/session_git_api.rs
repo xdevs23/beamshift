@@ -8,8 +8,8 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use beamshift_contracts::{
-    GitDiffQuery, GitFileDiffResponse, GitStatusQuery, GitStatusResponse, GitSyncAction,
-    GitSyncRequest, GitSyncResponse,
+    GitDiffQuery, GitFileDiffResponse, GitRepoStatus, GitStatusQuery, GitStatusResponse,
+    GitSyncAction, GitSyncRequest, GitSyncResponse, WorkspaceGitRepoDto, WorkspaceVcsTopologyWire,
 };
 use beamshift_core::access::Permission;
 use beamshift_core::project::{ProjectId, ProjectSourceKind, ProjectStore};
@@ -21,11 +21,18 @@ use tracing::{error, warn};
 
 use crate::api::ApiError;
 use crate::auth::AuthenticatedSession;
+use crate::code_review::git_safety::{open_confined_workspace_chain, resolve_confined_git_repo};
 use crate::git_prompt::{GitPromptOperation, GitPromptOwner};
 use crate::git_repos;
 use crate::routes::ServerContext;
 use crate::session_git::{self, SessionGitError, SessionGitOperation};
+use crate::workspace_vcs::{
+    WorkspaceVcsKind, WorkspaceVcsTopology, inspect_workspace_topology_async,
+    open_confined_repo_dir,
+};
 use crate::worktrees_api;
+
+const AUTO_SELECT_MAX_REPOS: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedGitTarget {
@@ -55,16 +62,22 @@ pub async fn get_status(
     session.require_project(Permission::ProjectFilesRead, &pid)?;
     let store = Arc::clone(&context.store);
     let data_dir = context.data_dir.clone();
+    let worktree_id = query.worktree_id.clone();
+
+    let target = task::spawn_blocking(move || {
+        resolve_target_repo_dir(&data_dir, store.as_ref(), &pid, worktree_id.as_deref())
+    })
+    .await
+    .map_err(|err| {
+        error!(%err, "git status target lookup task failed");
+        ApiError::internal("Git status task failed on the server.")
+    })??;
+
+    let topology = inspect_workspace_topology_async(&target.repo_dir).await;
+    let requested_repo = query.repo;
 
     let status = task::spawn_blocking(move || -> Result<GitStatusResponse, ApiError> {
-        let target = resolve_target_repo_dir(
-            &data_dir,
-            store.as_ref(),
-            &pid,
-            query.worktree_id.as_deref(),
-        )?;
-        session_git::read_status(&target.repo_dir, target.is_primary_worktree)
-            .map_err(|err| map_session_git_error(&err))
+        read_topology_aware_status(&target, &topology, requested_repo.as_deref())
     })
     .await
     .map_err(|err| {
@@ -85,16 +98,24 @@ pub async fn get_diff(
     session.require_project(Permission::ProjectFilesRead, &pid)?;
     let store = Arc::clone(&context.store);
     let data_dir = context.data_dir.clone();
+    let worktree_id = query.worktree_id.clone();
+
+    let target = task::spawn_blocking(move || {
+        resolve_target_repo_dir(&data_dir, store.as_ref(), &pid, worktree_id.as_deref())
+    })
+    .await
+    .map_err(|err| {
+        error!(%err, "git diff target lookup task failed");
+        ApiError::internal("Git diff task failed on the server.")
+    })??;
+
+    let topology = inspect_workspace_topology_async(&target.repo_dir).await;
 
     let diff = task::spawn_blocking(move || -> Result<GitFileDiffResponse, ApiError> {
-        let target = resolve_target_repo_dir(
-            &data_dir,
-            store.as_ref(),
-            &pid,
-            query.worktree_id.as_deref(),
-        )?;
+        let repo_dir =
+            resolve_repo_operation_dir(&target.repo_dir, &topology, query.repo.as_deref())?;
         let old_path = query.old_path.as_deref().filter(|value| !value.is_empty());
-        session_git::read_file_diff(&target.repo_dir, &query.path, old_path, query.group)
+        session_git::read_file_diff(&repo_dir, &query.path, old_path, query.group)
             .map_err(|err| map_session_git_error(&err))
     })
     .await
@@ -162,23 +183,50 @@ async fn run_sync_endpoint(
         })?;
     let prompt_ctx = prompt_guard.exec_context();
 
+    let target_store = Arc::clone(&store);
+    let target_data_dir = data_dir.clone();
+    let target_pid = pid.clone();
+    let target_wt = payload.worktree_id.clone();
+    let target = task::spawn_blocking(move || {
+        resolve_target_repo_dir(
+            &target_data_dir,
+            target_store.as_ref(),
+            &target_pid,
+            target_wt.as_deref(),
+        )
+    })
+    .await
+    .map_err(|err| {
+        error!(%err, "git sync target lookup task failed");
+        ApiError::internal("Git sync task failed on the server.")
+    })??;
+    let topology = inspect_workspace_topology_async(&target.repo_dir).await;
+    let requested_repo = payload.repo;
+
     let outcome = task::spawn_blocking(move || -> Result<GitSyncResponse, ApiError> {
-        let target = resolve_target_repo_dir(
-            &data_dir,
-            store.as_ref(),
-            &pid,
-            payload.worktree_id.as_deref(),
-        )?;
-        sync_locks
-            .with_lock(&target.repo_dir, || {
+        let repo_dir =
+            resolve_repo_operation_dir(&target.repo_dir, &topology, requested_repo.as_deref())?;
+        let mut response = sync_locks
+            .with_lock(&repo_dir, || {
                 session_git::run_sync(
-                    &target.repo_dir,
+                    &repo_dir,
                     action,
                     target.is_primary_worktree,
                     Some(&prompt_ctx),
                 )
             })
-            .map_err(|err| map_session_git_error(&err))
+            .map_err(|err| map_session_git_error(&err))?;
+        if topology.is_multi_repo() {
+            response.status.topology = topology_to_wire(topology.kind());
+            response.status.selected_repo = requested_repo
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned);
+            response.status.repos = repos_to_dtos(&topology);
+            response.status.repos_truncated = topology.is_truncated();
+        }
+        Ok(response)
     })
     .await
     .map_err(|err| {
@@ -218,7 +266,7 @@ pub(crate) fn resolve_target_repo_dir(
         }
         ProjectSourceKind::Local => {
             if let Some(wt_id_raw) = requested_wt {
-                if git_repos::resolve_project_git_repo(&project).is_none() {
+                if git_repos::resolve_project_worktree_backend(&project).is_none() {
                     return Err(ApiError::bad_request(
                         "worktrees_not_supported",
                         "Worktrees require a Git-backed project.",
@@ -312,6 +360,164 @@ fn resolve_managed_git_target(
         repo_dir: trusted,
         is_primary_worktree: worktree.is_primary,
     })
+}
+
+fn read_topology_aware_status(
+    target: &ResolvedGitTarget,
+    topology: &WorkspaceVcsTopology,
+    requested_repo: Option<&str>,
+) -> Result<GitStatusResponse, ApiError> {
+    let trimmed_repo = requested_repo.map(str::trim).filter(|v| !v.is_empty());
+    match topology {
+        WorkspaceVcsTopology::SingleGit => {
+            if trimmed_repo.is_some() {
+                return Err(ApiError::bad_request(
+                    "invalid_git_repo",
+                    "Repository selector is not valid for single-repository workspaces.",
+                ));
+            }
+            session_git::read_status(&target.repo_dir, target.is_primary_worktree)
+                .map_err(|err| map_session_git_error(&err))
+        }
+        WorkspaceVcsTopology::PlainDirectory => {
+            if trimmed_repo.is_some() {
+                return Err(ApiError::bad_request(
+                    "invalid_git_repo",
+                    "Requested repository is not part of this workspace.",
+                ));
+            }
+            Ok(GitStatusResponse::not_a_git_repo(
+                target.is_primary_worktree,
+            ))
+        }
+        WorkspaceVcsTopology::RepoManifest { .. } | WorkspaceVcsTopology::MultiGit { .. } => {
+            let repos = repos_to_dtos(topology);
+            let wire_topology = topology_to_wire(topology.kind());
+            let selected = select_multi_repo_dir(&target.repo_dir, topology, trimmed_repo, true)?;
+            let (selected_repo, repo_status) = match selected {
+                Some((rel_path, repo_dir)) => {
+                    let status = session_git::read_repo_status(&repo_dir)
+                        .map_err(|err| map_session_git_error(&err))?;
+                    (Some(rel_path), status)
+                }
+                None => (None, GitRepoStatus::NotGitRepo),
+            };
+            Ok(GitStatusResponse {
+                is_primary_worktree: target.is_primary_worktree,
+                repo: repo_status,
+                topology: wire_topology,
+                selected_repo,
+                repos,
+                repos_truncated: topology.is_truncated(),
+            })
+        }
+    }
+}
+
+fn resolve_repo_operation_dir(
+    workspace_dir: &Path,
+    topology: &WorkspaceVcsTopology,
+    requested_repo: Option<&str>,
+) -> Result<PathBuf, ApiError> {
+    let trimmed_repo = requested_repo.map(str::trim).filter(|v| !v.is_empty());
+    match topology {
+        WorkspaceVcsTopology::SingleGit => {
+            if trimmed_repo.is_some() {
+                return Err(ApiError::bad_request(
+                    "invalid_git_repo",
+                    "Repository selector is not valid for single-repository workspaces.",
+                ));
+            }
+            Ok(workspace_dir.to_path_buf())
+        }
+        WorkspaceVcsTopology::PlainDirectory => Err(ApiError::bad_request(
+            "not_a_git_repo",
+            "This directory is not a Git repository.",
+        )),
+        WorkspaceVcsTopology::RepoManifest { .. } | WorkspaceVcsTopology::MultiGit { .. } => {
+            let Some((_, repo_dir)) =
+                select_multi_repo_dir(workspace_dir, topology, trimmed_repo, false)?
+            else {
+                return Err(ApiError::bad_request(
+                    "git_repo_required",
+                    "Select a repository before inspecting diffs or syncing.",
+                ));
+            };
+            Ok(repo_dir)
+        }
+    }
+}
+
+fn select_multi_repo_dir(
+    workspace_dir: &Path,
+    topology: &WorkspaceVcsTopology,
+    requested_repo: Option<&str>,
+    allow_auto_select: bool,
+) -> Result<Option<(String, PathBuf)>, ApiError> {
+    if let Some(wanted) = requested_repo {
+        let Some(entry) = topology
+            .resolve_repo_for_path(wanted)
+            .filter(|found| found.rel_path == wanted)
+        else {
+            return Err(ApiError::bad_request(
+                "invalid_git_repo",
+                "Requested repository is not part of this workspace.",
+            ));
+        };
+        let repo_dir =
+            open_verified_workspace_repo(workspace_dir, &entry.rel_path).ok_or_else(|| {
+                ApiError::not_found(
+                    "git_repo_missing_on_disk",
+                    "Selected repository directory is not checked out on disk.",
+                )
+            })?;
+        return Ok(Some((entry.rel_path.clone(), repo_dir)));
+    }
+
+    if !allow_auto_select {
+        return Err(ApiError::bad_request(
+            "git_repo_required",
+            "Select a repository before inspecting diffs or syncing.",
+        ));
+    }
+
+    if topology.repos().len() <= AUTO_SELECT_MAX_REPOS {
+        for entry in topology.repos() {
+            if let Some(repo_dir) = open_verified_workspace_repo(workspace_dir, &entry.rel_path) {
+                return Ok(Some((entry.rel_path.clone(), repo_dir)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn open_verified_workspace_repo(workspace_dir: &Path, rel_path: &str) -> Option<PathBuf> {
+    let confined = open_confined_repo_dir(workspace_dir, rel_path)?;
+    let chain = open_confined_workspace_chain(workspace_dir, rel_path).ok()?;
+    let resolved = resolve_confined_git_repo(chain, rel_path).ok()??;
+    (resolved.git_root_dir.as_path() == confined.as_path())
+        .then(|| confined.as_path().to_path_buf())
+}
+
+const fn topology_to_wire(kind: WorkspaceVcsKind) -> WorkspaceVcsTopologyWire {
+    match kind {
+        WorkspaceVcsKind::SingleGit => WorkspaceVcsTopologyWire::SingleGit,
+        WorkspaceVcsKind::RepoManifest => WorkspaceVcsTopologyWire::RepoManifest,
+        WorkspaceVcsKind::MultiGit => WorkspaceVcsTopologyWire::MultiGit,
+        WorkspaceVcsKind::PlainDirectory => WorkspaceVcsTopologyWire::PlainDirectory,
+    }
+}
+
+fn repos_to_dtos(topology: &WorkspaceVcsTopology) -> Vec<WorkspaceGitRepoDto> {
+    topology
+        .repos()
+        .iter()
+        .map(|entry| WorkspaceGitRepoDto {
+            rel_path: entry.rel_path.clone(),
+            name: entry.name.clone(),
+            revision: entry.revision.clone(),
+        })
+        .collect()
 }
 
 pub(crate) fn map_session_git_error(err: &SessionGitError) -> ApiError {

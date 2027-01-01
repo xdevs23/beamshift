@@ -9,6 +9,7 @@ mod workspace_links;
 
 use beamshift_contracts::MANAGER_PROJECT_MOUNT_PATH;
 use leptos::prelude::*;
+use percent_encoding::percent_decode_str;
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
@@ -845,25 +846,23 @@ fn resolve_safe_href(raw: &str, scope: MarkdownFileScope<'_>) -> Option<String> 
         return match target {
             LinkTarget::ExternalUrl(url) => Some(url),
             LinkTarget::LocalFile { path, fragment } => {
-                resolve_local_file_target(&path, fragment.as_deref(), scope)
+                resolve_project_file_path(&path, fragment.as_deref(), scope)
             }
         };
     }
-    safe_project_file_href(raw, scope)
+    resolve_markdown_file_href(raw, scope)
 }
 
-pub(super) fn resolve_local_file_target(
-    path: &str,
-    fragment: Option<&str>,
-    scope: MarkdownFileScope<'_>,
-) -> Option<String> {
-    match fragment {
-        Some(frag) => resolve_project_file_path(path, Some(frag), scope),
-        None => match split_line_col_suffix(path) {
-            Some((base, frag)) => resolve_project_file_path(base, Some(&frag), scope),
-            None => resolve_project_file_path(path, None, scope),
+fn resolve_markdown_file_href(raw: &str, scope: MarkdownFileScope<'_>) -> Option<String> {
+    let (raw_path, fragment) = match split_fragment(raw) {
+        (path, Some(frag)) => (path, Some(frag.to_owned())),
+        (path, None) => match split_line_col_suffix(path) {
+            Some((base, frag)) => (base, Some(frag)),
+            None => (path, None),
         },
-    }
+    };
+    let decoded = percent_decode_str(raw_path).decode_utf8().ok()?;
+    resolve_project_file_path(decoded.as_ref(), fragment.as_deref(), scope)
 }
 
 fn split_fragment(raw: &str) -> (&str, Option<&str>) {

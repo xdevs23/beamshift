@@ -186,7 +186,15 @@ fn parse_file_uri(raw: &str) -> Option<LinkTarget> {
         return None;
     };
 
-    let decoded = percent_decode_utf8(raw_path)?;
+    let (encoded_path, fragment) = match fragment {
+        Some(frag) => (raw_path, Some(frag)),
+        None => match split_line_col_suffix(raw_path) {
+            Some((base, frag)) => (base, Some(frag)),
+            None => (raw_path, None),
+        },
+    };
+
+    let decoded = percent_decode_utf8(encoded_path)?;
     if !decoded.starts_with('/') || decoded.len() < 2 || decoded.chars().any(char::is_control) {
         return None;
     }

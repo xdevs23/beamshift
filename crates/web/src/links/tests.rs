@@ -401,3 +401,28 @@ fn split_line_col_suffix_parses_locations_and_rejects_non_paths() {
     assert_eq!(split_line_col_suffix("javascript:alert(1)"), None);
     assert_eq!(split_line_col_suffix("crates/web/src/lib.rs"), None);
 }
+
+#[test]
+fn parse_file_uri_splits_literal_line_suffix_before_percent_decoding() {
+    assert_eq!(
+        LinkTarget::parse_uri("file:///project/logs/run%3A12"),
+        Some(LinkTarget::LocalFile {
+            path: String::from("/project/logs/run:12"),
+            fragment: None,
+        })
+    );
+    assert_eq!(
+        LinkTarget::parse_uri("file:///project/logs/run.rs:12"),
+        Some(LinkTarget::LocalFile {
+            path: String::from("/project/logs/run.rs"),
+            fragment: Some(String::from("L12")),
+        })
+    );
+    assert_eq!(
+        LinkTarget::parse_uri("file:///project/logs/run%3A12:34:5"),
+        Some(LinkTarget::LocalFile {
+            path: String::from("/project/logs/run:12"),
+            fragment: Some(String::from("L34C5")),
+        })
+    );
+}

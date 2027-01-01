@@ -241,3 +241,92 @@ fn resolves_manager_workspace_image_paths_with_and_without_fragments() {
         ))
     );
 }
+
+#[test]
+fn decodes_percent_encoded_explicit_markdown_links_without_double_encoding() {
+    let scope = manager_scope();
+    let md = concat!(
+        "[report](/var/lib/beamshift/manager-workspaces/conv-42/my%20report.html), ",
+        "[line](/var/lib/beamshift/manager-workspaces/conv-42/my%20report.html:12:4), ",
+        "[bad](/var/lib/beamshift/manager-workspaces/conv-42/bad%FF.html), ",
+        "[escape](/var/lib/beamshift/manager-workspaces/conv-42/%2e%2e/conv-99/secret.txt)",
+    );
+
+    let nodes = parse_markdown(md, scope);
+    assert_eq!(
+        nodes,
+        vec![MdNode::Paragraph(vec![
+            link_text(
+                "/api/projects/proj-1/manager/conversations/42/files/my%20report.html",
+                "report",
+            ),
+            text(", "),
+            link_text(
+                "/api/projects/proj-1/manager/conversations/42/files/my%20report.html#L12C4",
+                "line",
+            ),
+            text(", "),
+            MdNode::Link {
+                href: None,
+                children: vec![text("bad")],
+            },
+            text(", "),
+            MdNode::Link {
+                href: None,
+                children: vec![text("escape")],
+            },
+        ])]
+    );
+
+    assert_eq!(
+        safe_project_file_href(
+            "/var/lib/beamshift/manager-workspaces/conv-42/100% done.txt",
+            scope,
+        ),
+        Some(String::from(
+            "/api/projects/proj-1/manager/conversations/42/files/100%25%20done.txt"
+        ))
+    );
+    assert_eq!(
+        safe_project_file_href(
+            "/var/lib/beamshift/manager-workspaces/conv-42/literal%20name.txt",
+            scope,
+        ),
+        Some(String::from(
+            "/api/projects/proj-1/manager/conversations/42/files/literal%2520name.txt"
+        ))
+    );
+}
+
+#[test]
+fn preserves_percent_encoded_colons_in_file_uris_while_splitting_literal_line_suffixes() {
+    let scope = manager_scope();
+    let md = concat!(
+        "[encoded](file:///project/logs/run%3A12), ",
+        "[line](file:///project/logs/run.rs:12), ",
+        "[both](file:///project/logs/run%3A12:34), ",
+        "file:///project/logs/run%3A12 and file:///project/logs/run.rs:12",
+    );
+
+    let nodes = parse_markdown(md, scope);
+    assert_eq!(
+        nodes,
+        vec![MdNode::Paragraph(vec![
+            link_text("/api/projects/proj-1/files/logs/run%3A12", "encoded"),
+            text(", "),
+            link_text("/api/projects/proj-1/files/logs/run.rs#L12", "line"),
+            text(", "),
+            link_text("/api/projects/proj-1/files/logs/run%3A12#L34", "both"),
+            text(", "),
+            link_text(
+                "/api/projects/proj-1/files/logs/run%3A12",
+                "file:///project/logs/run%3A12",
+            ),
+            text(" and "),
+            link_text(
+                "/api/projects/proj-1/files/logs/run.rs#L12",
+                "file:///project/logs/run.rs:12",
+            ),
+        ])]
+    );
+}

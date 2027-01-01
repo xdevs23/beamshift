@@ -14,38 +14,24 @@ use beamshift_core::access::{
 use beamshift_core::ledger::{ConversationKind, LedgerStore};
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_store::SqliteStore;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::api::tests::StopVmRouteFixture;
 use crate::routes::build_router;
 
-struct HttpReply {
-    status: StatusCode,
-    headers: Vec<(String, String)>,
-    body: String,
-}
+use super::security_http_tests::http_get;
 
-impl HttpReply {
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
-    }
-}
-
-struct TestServer {
-    fixture: StopVmRouteFixture,
-    addr: SocketAddr,
+pub(super) struct TestServer {
+    pub(super) fixture: StopVmRouteFixture,
+    pub(super) addr: SocketAddr,
     shutdown: CancellationToken,
     server_task: JoinHandle<()>,
 }
 
 impl TestServer {
-    async fn start(prefix: &str) -> Result<Self, Box<dyn Error>> {
+    pub(super) async fn start(prefix: &str) -> Result<Self, Box<dyn Error>> {
         let (fixture, tabs_changed) = StopVmRouteFixture::new(prefix).await?;
         drop(tabs_changed);
         let shutdown = CancellationToken::new();
@@ -67,11 +53,11 @@ impl TestServer {
         })
     }
 
-    fn store(&self) -> &SqliteStore {
+    pub(super) fn store(&self) -> &SqliteStore {
         &self.fixture.context.store
     }
 
-    fn create_project(&self, id: &str, name: &str) -> Result<ProjectId, Box<dyn Error>> {
+    pub(super) fn create_project(&self, id: &str, name: &str) -> Result<ProjectId, Box<dyn Error>> {
         let root = self.fixture.dir.path.join(id);
         fs::create_dir_all(&root)?;
         let project_id = ProjectId::new(id);
@@ -127,7 +113,7 @@ impl TestServer {
         Ok(cookie_pair)
     }
 
-    async fn create_role_cookie(
+    pub(super) async fn create_role_cookie(
         &self,
         name: &str,
         permission: Permission,
@@ -138,7 +124,7 @@ impl TestServer {
         self.redeem_role_cookie(role.id).await
     }
 
-    async fn finish(self) -> Result<(), Box<dyn Error>> {
+    pub(super) async fn finish(self) -> Result<(), Box<dyn Error>> {
         self.shutdown.cancel();
         self.server_task.await?;
         self.fixture.shutdown_context().await;
@@ -264,7 +250,7 @@ async fn assert_authorized_reads(
     )
     .await?;
     assert_eq!(inline_resp.status, StatusCode::OK);
-    assert_eq!(inline_resp.body, "<h1>PM Report</h1>");
+    assert_eq!(inline_resp.body_text()?, "<h1>PM Report</h1>");
     assert_eq!(
         inline_resp.header("content-type"),
         Some("text/html; charset=utf-8")
@@ -273,7 +259,14 @@ async fn assert_authorized_reads(
         inline_resp.header("x-content-type-options"),
         Some("nosniff")
     );
-    assert_eq!(inline_resp.header("cache-control"), Some("no-cache"));
+    assert_eq!(
+        inline_resp.header("content-security-policy"),
+        Some("sandbox allow-scripts")
+    );
+    assert_eq!(
+        inline_resp.header("cache-control"),
+        Some("private, no-store")
+    );
     assert_eq!(inline_resp.header("content-disposition"), None);
 
     let force_dl = http_get(
@@ -287,6 +280,11 @@ async fn assert_authorized_reads(
         force_dl.header("content-type"),
         Some("application/octet-stream")
     );
+    assert_eq!(
+        force_dl.header("content-security-policy"),
+        Some("default-src 'none'; sandbox")
+    );
+    assert_eq!(force_dl.header("cache-control"), Some("private, no-store"));
     assert!(
         force_dl
             .header("content-disposition")
@@ -300,10 +298,18 @@ async fn assert_authorized_reads(
     )
     .await?;
     assert_eq!(nested_resp.status, StatusCode::OK);
-    assert_eq!(nested_resp.body, "hello nested");
+    assert_eq!(nested_resp.body_text()?, "hello nested");
     assert_eq!(
         nested_resp.header("content-type"),
         Some("application/octet-stream")
+    );
+    assert_eq!(
+        nested_resp.header("content-security-policy"),
+        Some("default-src 'none'; sandbox")
+    );
+    assert_eq!(
+        nested_resp.header("cache-control"),
+        Some("private, no-store")
     );
     assert!(
         nested_resp
@@ -400,80 +406,13 @@ async fn assert_rejected_requests(
     for (path, cookie, expected) in cases {
         let resp = http_get(addr, &path, cookie).await?;
         assert_eq!(resp.status, expected, "unexpected status for GET {path}");
+        let body_text = resp.body_text()?;
         assert!(
-            !resp.body.contains("PM Report") && !resp.body.contains("secret"),
+            !body_text.contains("PM Report") && !body_text.contains("secret"),
             "response body leaked protected contents for GET {path}"
         );
     }
     Ok(())
-}
-
-async fn http_get(
-    addr: SocketAddr,
-    path: &str,
-    cookie: Option<&str>,
-) -> Result<HttpReply, Box<dyn Error>> {
-    let mut stream = TcpStream::connect(addr).await?;
-    let cookie_header = cookie
-        .map(|value| format!("Cookie: {value}\r\n"))
-        .unwrap_or_default();
-    let raw_request = format!(
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{cookie_header}Connection: close\r\n\r\n"
-    );
-    stream.write_all(raw_request.as_bytes()).await?;
-    stream.flush().await?;
-
-    let mut raw = Vec::new();
-    let bytes = stream.read_to_end(&mut raw).await?;
-    assert!(bytes > 0);
-    let text = String::from_utf8(raw)?;
-    let (head, body_part) = text
-        .split_once("\r\n\r\n")
-        .ok_or("malformed HTTP response")?;
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next().ok_or("missing HTTP status line")?;
-    let code: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .ok_or("missing HTTP status code")?
-        .parse()?;
-    let mut headers = Vec::new();
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            headers.push((name.trim().to_owned(), value.trim().to_owned()));
-        }
-    }
-    let decoded_body = if headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
-    }) {
-        decode_chunked_body(body_part)?
-    } else {
-        body_part.to_owned()
-    };
-    Ok(HttpReply {
-        status: StatusCode::from_u16(code)?,
-        headers,
-        body: decoded_body,
-    })
-}
-
-fn decode_chunked_body(raw: &str) -> Result<String, Box<dyn Error>> {
-    let mut rest = raw;
-    let mut out = String::new();
-    while let Some((len_hex, after_len)) = rest.split_once("\r\n") {
-        let chunk_len = usize::from_str_radix(len_hex.trim(), 16)?;
-        if chunk_len == 0 {
-            break;
-        }
-        let chunk = after_len
-            .get(..chunk_len)
-            .ok_or("truncated chunked HTTP body")?;
-        out.push_str(chunk);
-        rest = after_len
-            .get(chunk_len + 2..)
-            .ok_or("missing CRLF after chunk")?;
-    }
-    Ok(out)
 }
 
 #[tokio::test]

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::borrow::Cow;
 #[cfg(target_arch = "wasm32")]
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -8,7 +7,6 @@ use std::rc::Rc;
 
 use leptos::html::Span;
 use leptos::prelude::*;
-use percent_encoding::percent_decode_str;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 #[cfg(target_arch = "wasm32")]
@@ -36,9 +34,12 @@ use crate::manager::tool_view::{
     resolve_read_file_image_preview, rotating_chevron_class, spine_item_class, spine_status_node,
     toggle_expand, toggle_standalone_expand,
 };
+#[cfg(test)]
+mod agy_brain_tests;
+
 use crate::manager::web_search::{WebSearchChainStepRow, WebSearchSpineRow};
 use crate::manager::web_search_parse::is_web_search_tool;
-use crate::markdown::MarkdownFileScope;
+use crate::markdown::{MarkdownFileScope, decode_preview_relative_path};
 use crate::shimmer::{ShimmerLine, ShimmerMode, ShimmerSegment};
 
 const MAX_COLLAPSED_IMAGE_THUMBS: usize = 3;
@@ -273,24 +274,7 @@ struct CollapsedImageThumbs {
 }
 
 fn preview_relative_path(preview: &ReadFileImagePreview) -> String {
-    let without_fragment = preview.href.split('#').next().unwrap_or(&preview.href);
-    let Some((_, encoded_rel)) = without_fragment.split_once("/files/") else {
-        return preview.alt.clone();
-    };
-    let decoded = encoded_rel
-        .split('/')
-        .map(|segment| {
-            percent_decode_str(segment)
-                .decode_utf8()
-                .map_or_else(|_| segment.to_owned(), Cow::into_owned)
-        })
-        .collect::<Vec<_>>()
-        .join("/");
-    if decoded.is_empty() {
-        preview.alt.clone()
-    } else {
-        decoded
-    }
+    decode_preview_relative_path(&preview.href, &preview.alt)
 }
 
 fn push_unique_image_preview(

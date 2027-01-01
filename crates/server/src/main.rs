@@ -6,6 +6,7 @@ mod access_api_tests;
 #[cfg(test)]
 mod access_enforcement_tests;
 mod agentd_bridge;
+mod agy_brain_files_api;
 mod api;
 mod assets;
 mod attachment_media;
@@ -150,8 +151,7 @@ use beamshift_server::control::{
     format_handoff_summary, format_startup_summary, resolve_handoff_args_paths,
     sanitize_handoff_args, spawn_detached_server, write_readiness_announcement,
 };
-use beamshift_server::ledger_projection;
-use beamshift_server::{private_files, tls};
+use beamshift_server::{ledger_projection, private_files, tls};
 use beamshift_store::SqliteStore;
 use beamshift_voice::VoiceRuntime;
 use clap::Parser;

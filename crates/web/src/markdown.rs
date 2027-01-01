@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod agy_brain_links;
 mod autolink;
 mod math;
 #[cfg(test)]
@@ -13,6 +14,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::spawn_local;
 
+pub(crate) use agy_brain_links::decode_preview_relative_path;
 pub(crate) use autolink::autolink_external_urls;
 pub(crate) use math::{MathKind, fallback_math_source, render_mathml};
 
@@ -286,7 +288,8 @@ fn resolve_project_file_path(
         if let Some(rel) = strip_project_root(path_part, scope) {
             return format_project_href(scope, &rel, fragment);
         }
-        return workspace_links::resolve_manager_workspace_href(path_part, fragment, scope);
+        return workspace_links::resolve_manager_workspace_href(path_part, fragment, scope)
+            .or_else(|| agy_brain_links::resolve_agy_brain_file_href(path_part, fragment, scope));
     }
     if path_part.contains("://") || path_part.contains(':') {
         return None;
@@ -886,11 +889,7 @@ fn normalize_relative_path(raw: &str) -> Option<String> {
         }
         parts.push(segment);
     }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("/"))
-    }
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 fn strip_project_root(absolute_path: &str, scope: MarkdownFileScope<'_>) -> Option<String> {

@@ -30,10 +30,8 @@ use tracing::error;
 
 use crate::access_api;
 use crate::agentd_bridge::{self, AgentdBroker};
-use crate::api;
 use crate::assets::{self, FontAssetCache};
 use crate::attachments_api;
-use crate::auth;
 use crate::board_api;
 use crate::board_attachments::BoardAttachmentStore;
 use crate::board_attachments_api;
@@ -91,6 +89,7 @@ use crate::voice_ws;
 use crate::worktrees_api;
 use crate::ws;
 use crate::ws_origin;
+use crate::{api, auth};
 
 pub struct ServerContext {
     pub data_dir: PathBuf,
@@ -195,6 +194,7 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         .merge(manager_routes())
         .merge(session_routes())
         .merge(scratch_routes())
+        .merge(crate::agy_brain_files_api::routes())
         .merge(subagent_api::routes())
         .merge(schedules_api::routes())
         .merge(access_api::routes())

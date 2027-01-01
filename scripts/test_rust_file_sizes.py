@@ -213,6 +213,12 @@ class RustFileSizeCheckTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 1)
             self.assertIn("symlink", proc.stderr)
 
+            fifo_exemptions = root / "fifo.json"
+            os.mkfifo(fifo_exemptions)
+            fifo_proc = run_cli(root, fifo_exemptions)
+            self.assertEqual(fifo_proc.returncode, 1)
+            self.assertIn("non-regular file", fifo_proc.stderr)
+
     def test_ratchet_tightens_and_removes_stale_entries_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

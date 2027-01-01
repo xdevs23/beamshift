@@ -88,7 +88,7 @@ def count_lines(data: bytes) -> int:
 
 
 def read_regular_bytes(path: Path, error_type: type[Exception]) -> bytes:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
     except OSError as err:

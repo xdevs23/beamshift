@@ -292,7 +292,7 @@ fn App() -> impl IntoView {
     let host_tls = HostTlsCtx::new();
     setup_host_tls_loader(host_tls_rev, host_tls, access);
     let daemon_rollout = DaemonRolloutCtx::new();
-    setup_daemon_rollout_loader(daemon_rollout_rev, daemon_rollout);
+    setup_daemon_rollout_loader(daemon_rollout_rev, daemon_rollout, access);
     let git_prompts = GitPromptCtx::new(show_toast);
     setup_git_prompts_loader(git_prompts_rev, git_prompts, access);
 

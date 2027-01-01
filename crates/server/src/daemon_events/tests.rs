@@ -30,7 +30,7 @@ fn build_handler(fixture: &StopVmRouteFixture) -> DaemonEventHandler {
         opening_tabs: Arc::clone(&context.opening_tabs),
         bus: Arc::clone(&context.bus),
         host_command_conclusions: Arc::clone(&context.host_command_conclusions),
-        on_rollout_check: None,
+        component_rollouts: None,
     })
 }
 

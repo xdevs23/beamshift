@@ -75,7 +75,8 @@ pub struct DaemonEventHandlerConfig {
     pub opening_tabs: Arc<OpeningTabs>,
     pub bus: Arc<ChangeHub>,
     pub host_command_conclusions: Arc<Mutex<()>>,
-    pub on_rollout_check: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub component_rollouts:
+        Option<Arc<beamshift_server::component_rollout::ComponentRolloutCoordinator>>,
 }
 
 pub struct DaemonEventHandler {
@@ -91,7 +92,8 @@ pub struct DaemonEventHandler {
     opening_tabs: Arc<OpeningTabs>,
     bus: Arc<ChangeHub>,
     host_command_conclusions: Arc<Mutex<()>>,
-    on_rollout_check: Option<Arc<dyn Fn() + Send + Sync>>,
+    component_rollouts:
+        Option<Arc<beamshift_server::component_rollout::ComponentRolloutCoordinator>>,
     tab_snapshots: StdMutex<HashMap<TabId, TabSnapshot>>,
 }
 
@@ -111,14 +113,14 @@ impl DaemonEventHandler {
             opening_tabs: config.opening_tabs,
             bus: config.bus,
             host_command_conclusions: config.host_command_conclusions,
-            on_rollout_check: config.on_rollout_check,
+            component_rollouts: config.component_rollouts,
             tab_snapshots: StdMutex::new(HashMap::new()),
         }
     }
 
     fn trigger_rollout_check(&self) {
-        if let Some(callback) = &self.on_rollout_check {
-            callback();
+        if let Some(rollouts) = &self.component_rollouts {
+            rollouts.notify_check();
         }
     }
 }
@@ -197,6 +199,13 @@ impl DaemonEventHandler {
             pending_host_commands = pending_host_commands.len(),
             "attached to terminal daemon"
         );
+        if let Some(rollouts) = &self.component_rollouts {
+            rollouts.set_background_boots(
+                background_boots
+                    .iter()
+                    .map(|tab| tab.id.as_str().to_owned()),
+            );
+        }
         self.adopt_tabs(live_tabs, background_boots, opening).await;
         hostdo_reconcile::adopt_waiting_requests(
             &self.store,
@@ -430,6 +439,9 @@ impl DaemonEventHandler {
                     }
                 })
                 .await;
+                if let Some(rollouts) = &self.component_rollouts {
+                    rollouts.clear_background_boot(tab_id.as_str());
+                }
                 let removed = lock_unpoison(&self.tab_snapshots).remove(&tab_id);
                 let resolved_owner = owner
                     .as_ref()
@@ -443,42 +455,21 @@ impl DaemonEventHandler {
                 self.trigger_rollout_check();
             }
             DaemonEvent::TabClosed { tab_id, owner } => {
-                drop(lock_unpoison(&self.tab_snapshots).remove(&tab_id));
+                let removed = lock_unpoison(&self.tab_snapshots).remove(&tab_id);
+                if removed
+                    .as_ref()
+                    .is_some_and(|snapshot| matches!(snapshot.state, TabState::Booting))
+                    && let Some(rollouts) = &self.component_rollouts
+                {
+                    rollouts.record_background_boot(tab_id.as_str());
+                }
                 self.bus.push(ChangeSignal::scoped(
                     ChangeTopic::Tabs,
                     scope_for_tab_owner(&owner),
                 ));
                 self.trigger_rollout_check();
             }
-            DaemonEvent::TabExited { meta } => {
-                if let Some(vm_id) = meta.vm_id.as_deref() {
-                    let check_vm = vm_id.to_owned();
-                    let running = match task::spawn_blocking(move || is_vm_running(&check_vm)).await
-                    {
-                        Ok(running) => running,
-                        Err(err) => {
-                            error!(%err, "checking VM status on tab exit ended abnormally");
-                            true
-                        }
-                    };
-                    if !running {
-                        self.mcp_auth.revoke_vm(vm_id).await;
-                        self.agentd.revoke_vm(vm_id).await;
-                    }
-                } else {
-                    self.mcp_auth.release_unbound_tab(&meta.id).await;
-                    self.agentd.release_unbound_tab(&meta.id).await;
-                }
-                self.bus.push(ChangeSignal::scoped(
-                    ChangeTopic::Tabs,
-                    scope_for_tab_owner(&meta.owner),
-                ));
-                let scratch_cleanup = Arc::clone(&self.scratch_cleanup);
-                run_blocking(move || {
-                    scratch_cleanup.tab_exited(&meta);
-                })
-                .await;
-            }
+            DaemonEvent::TabExited { meta } => self.handle_tab_exited(*meta).await,
             DaemonEvent::HostCommandPending(request) => {
                 hostdo_reconcile::record_waiting_request(&self.store, daemon, *request).await;
             }
@@ -486,6 +477,35 @@ impl DaemonEventHandler {
                 hostdo_reconcile::cancel_waiting_request(&self.store, id).await;
             }
         }
+    }
+
+    async fn handle_tab_exited(&self, meta: TabMeta) {
+        if let Some(vm_id) = meta.vm_id.as_deref() {
+            let check_vm = vm_id.to_owned();
+            let running = match task::spawn_blocking(move || is_vm_running(&check_vm)).await {
+                Ok(running) => running,
+                Err(err) => {
+                    error!(%err, "checking VM status on tab exit ended abnormally");
+                    true
+                }
+            };
+            if !running {
+                self.mcp_auth.revoke_vm(vm_id).await;
+                self.agentd.revoke_vm(vm_id).await;
+            }
+        } else {
+            self.mcp_auth.release_unbound_tab(&meta.id).await;
+            self.agentd.release_unbound_tab(&meta.id).await;
+        }
+        self.bus.push(ChangeSignal::scoped(
+            ChangeTopic::Tabs,
+            scope_for_tab_owner(&meta.owner),
+        ));
+        let scratch_cleanup = Arc::clone(&self.scratch_cleanup);
+        run_blocking(move || {
+            scratch_cleanup.tab_exited(&meta);
+        })
+        .await;
     }
 }
 

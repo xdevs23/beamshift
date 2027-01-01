@@ -1623,7 +1623,7 @@ pub fn format_component_rollout_warning_lines(status: &ServerStatus) -> Vec<Stri
                 target_hash,
             } => {
                 lines.push(format!(
-                    "  Warning: {} rollout unsupported by running {} (target {}). Close active tabs and restart the terminal daemon.",
+                    "  Warning: {} rollout unsupported by running {} (target {}). Restart the terminal daemon.",
                     rollout.component,
                     short_component_hash(running_hash),
                     short_component_hash(target_hash),
@@ -1640,11 +1640,16 @@ pub fn format_component_rollout_warning_lines(status: &ServerStatus) -> Vec<Stri
                 } else {
                     "backing off"
                 };
+                let attempt_noun = if *attempts == 1 {
+                    "attempt"
+                } else {
+                    "attempts"
+                };
                 let running = running_hash
                     .as_deref()
                     .map_or("unknown", short_component_hash);
                 lines.push(format!(
-                    "  Warning: {} rollout {phase} after {attempts} attempt(s) (running {running}, target {}).",
+                    "  Warning: {} rollout {phase} after {attempts} {attempt_noun} (running {running}, target {}). Check server and daemon logs or restart the terminal daemon.",
                     rollout.component,
                     short_component_hash(target_hash),
                 ));

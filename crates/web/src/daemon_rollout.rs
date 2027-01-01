@@ -4,6 +4,7 @@ use beamshift_contracts::{DaemonRolloutStatusDto, DaemonRolloutWarningWire, shor
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
+use crate::access::{AccessCtx, ResolvedAccess};
 use crate::api;
 use crate::dom_events::update_rim_pointer;
 use crate::icons::{IconAlertCircle, IconClose};
@@ -39,17 +40,17 @@ fn format_warning_copy(warning: &DaemonRolloutWarningWire) -> RolloutWarningCopy
         } => {
             let summary = if *active_sessions == 1 {
                 String::from(
-                    "An outdated terminal daemon is kept alive by 1 active terminal tab or VM.",
+                    "An outdated terminal daemon is kept alive by 1 open terminal tab or VM.",
                 )
             } else {
                 format!(
-                    "An outdated terminal daemon is kept alive by {active_sessions} active terminal tabs or VMs."
+                    "An outdated terminal daemon is kept alive by {active_sessions} open terminal tabs or VMs."
                 )
             };
             RolloutWarningCopy {
                 title: "Terminal daemon update pending",
                 summary,
-                hint: "Close active terminal tabs and VMs so the daemon can restart before launching a new VM.",
+                hint: "Close open terminal tabs and VMs so the daemon can restart before launching a new VM.",
                 version_detail: format_version_detail(
                     running_hash.as_deref(),
                     target_hash.as_deref(),
@@ -64,7 +65,7 @@ fn format_warning_copy(warning: &DaemonRolloutWarningWire) -> RolloutWarningCopy
             summary: String::from(
                 "The running terminal daemon is outdated and cannot be replaced automatically.",
             ),
-            hint: "Close active terminal tabs and restart the terminal daemon before launching a new VM.",
+            hint: "Restart the terminal daemon before launching a new VM.",
             version_detail: format_version_detail(running_hash.as_deref(), target_hash.as_deref()),
         },
         DaemonRolloutWarningWire::BackedOff {
@@ -73,21 +74,16 @@ fn format_warning_copy(warning: &DaemonRolloutWarningWire) -> RolloutWarningCopy
             running_hash,
             target_hash,
         } => {
-            let attempt_label = if *attempts == 1 {
-                "1 attempt"
-            } else {
-                "attempts"
-            };
             let summary = if *exhausted {
                 if *attempts == 1 {
                     String::from("The terminal daemon did not update after 1 attempt.")
                 } else {
-                    format!("The terminal daemon did not update after {attempts} {attempt_label}.")
+                    format!("The terminal daemon did not update after {attempts} attempts.")
                 }
             } else if *attempts == 1 {
                 String::from("Retrying terminal daemon update after 1 failed attempt.")
             } else {
-                format!("Retrying terminal daemon update after {attempts} failed {attempt_label}.")
+                format!("Retrying terminal daemon update after {attempts} failed attempts.")
             };
             RolloutWarningCopy {
                 title: "Terminal daemon update failed",
@@ -102,16 +98,67 @@ fn format_warning_copy(warning: &DaemonRolloutWarningWire) -> RolloutWarningCopy
         DaemonRolloutWarningWire::Unknown => RolloutWarningCopy {
             title: "Terminal daemon update required",
             summary: String::from("The running terminal daemon needs an update."),
-            hint: "Close active terminal tabs and restart the terminal daemon.",
+            hint: "Restart the terminal daemon.",
             version_detail: None,
         },
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DaemonRolloutDismissKey {
+    Deferred {
+        running_hash: Option<String>,
+        target_hash: Option<String>,
+    },
+    Unsupported {
+        running_hash: Option<String>,
+        target_hash: Option<String>,
+    },
+    BackedOff {
+        exhausted: bool,
+        running_hash: Option<String>,
+        target_hash: Option<String>,
+    },
+    Unknown,
+}
+
+impl DaemonRolloutDismissKey {
+    fn from_warning(warning: &DaemonRolloutWarningWire) -> Self {
+        match warning {
+            DaemonRolloutWarningWire::Deferred {
+                running_hash,
+                target_hash,
+                ..
+            } => Self::Deferred {
+                running_hash: running_hash.clone(),
+                target_hash: target_hash.clone(),
+            },
+            DaemonRolloutWarningWire::Unsupported {
+                running_hash,
+                target_hash,
+            } => Self::Unsupported {
+                running_hash: running_hash.clone(),
+                target_hash: target_hash.clone(),
+            },
+            DaemonRolloutWarningWire::BackedOff {
+                exhausted,
+                running_hash,
+                target_hash,
+                ..
+            } => Self::BackedOff {
+                exhausted: *exhausted,
+                running_hash: running_hash.clone(),
+                target_hash: target_hash.clone(),
+            },
+            DaemonRolloutWarningWire::Unknown => Self::Unknown,
+        }
     }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DaemonRolloutBannerState {
     status: Option<DaemonRolloutStatusDto>,
-    dismissed: Option<DaemonRolloutWarningWire>,
+    dismissed: Option<DaemonRolloutDismissKey>,
 }
 
 impl DaemonRolloutBannerState {
@@ -122,17 +169,24 @@ impl DaemonRolloutBannerState {
         self.status = Some(next);
     }
 
+    pub fn clear(&mut self) {
+        self.status = None;
+        self.dismissed = None;
+    }
+
     pub fn dismiss_current(&mut self) {
         self.dismissed = self
             .status
             .as_ref()
-            .and_then(|status| status.warning.clone());
+            .and_then(|status| status.warning.as_ref())
+            .map(DaemonRolloutDismissKey::from_warning);
     }
 
     #[must_use]
     pub fn visible_warning(&self) -> Option<&DaemonRolloutWarningWire> {
         let warning = self.status.as_ref()?.warning.as_ref()?;
-        (self.dismissed.as_ref() != Some(warning)).then_some(warning)
+        let key = DaemonRolloutDismissKey::from_warning(warning);
+        (self.dismissed.as_ref() != Some(&key)).then_some(warning)
     }
 }
 
@@ -161,6 +215,12 @@ impl DaemonRolloutCtx {
         }
     }
 
+    fn clear(self) {
+        if !self.state.is_disposed() {
+            self.state.update(DaemonRolloutBannerState::clear);
+        }
+    }
+
     fn dismiss_current(self) {
         if !self.state.is_disposed() {
             self.state.update(DaemonRolloutBannerState::dismiss_current);
@@ -173,12 +233,24 @@ impl DaemonRolloutCtx {
     }
 }
 
-pub fn setup_daemon_rollout_loader(daemon_rollout_rev: ReadSignal<u64>, ctx: DaemonRolloutCtx) {
+pub fn setup_daemon_rollout_loader(
+    daemon_rollout_rev: ReadSignal<u64>,
+    ctx: DaemonRolloutCtx,
+    access: AccessCtx,
+) {
     let loader = Effect::new(move |_| {
+        let can_read = access.can_host_network_read();
         let requested_rev = daemon_rollout_rev.get();
+        if !can_read {
+            ctx.clear();
+            return;
+        }
         spawn_local(async move {
             let fetched = api::fetch_daemon_rollout().await;
-            if daemon_rollout_rev.try_get_untracked() != Some(requested_rev) {
+            let still_allowed = access
+                .with_resolved_untracked(ResolvedAccess::can_host_network_read)
+                .unwrap_or(false);
+            if !still_allowed || daemon_rollout_rev.try_get_untracked() != Some(requested_rev) {
                 return;
             }
             match fetched {
@@ -192,8 +264,13 @@ pub fn setup_daemon_rollout_loader(daemon_rollout_rev: ReadSignal<u64>, ctx: Dae
 
 #[component]
 pub fn DaemonRolloutBannerCard(ctx: DaemonRolloutCtx) -> impl IntoView {
+    let access = use_context::<AccessCtx>();
+
     view! {
         {move || {
+            if !access.is_some_and(AccessCtx::can_host_network_read) {
+                return None;
+            }
             let warning = ctx.visible_warning()?;
             let copy = format_warning_copy(&warning);
             let version_detail = copy.version_detail;
@@ -278,7 +355,18 @@ mod tests {
         state.apply_status(DaemonRolloutStatusDto {
             warning: Some(deferred_one.clone()),
         });
-        assert_eq!(state.visible_warning(), Some(&deferred_one));
+        assert_eq!(state.visible_warning(), None);
+
+        let backed_off = DaemonRolloutWarningWire::BackedOff {
+            attempts: 1,
+            exhausted: false,
+            running_hash: Some(String::from("1111222233334444")),
+            target_hash: Some(String::from("aaaa555566667777")),
+        };
+        state.apply_status(DaemonRolloutStatusDto {
+            warning: Some(backed_off.clone()),
+        });
+        assert_eq!(state.visible_warning(), Some(&backed_off));
 
         state.dismiss_current();
         assert_eq!(state.visible_warning(), None);
@@ -286,6 +374,14 @@ mod tests {
         state.apply_status(DaemonRolloutStatusDto { warning: None });
         assert_eq!(state.visible_warning(), None);
 
+        state.apply_status(DaemonRolloutStatusDto {
+            warning: Some(deferred_one.clone()),
+        });
+        assert_eq!(state.visible_warning(), Some(&deferred_one));
+
+        state.dismiss_current();
+        state.clear();
+        assert_eq!(state.visible_warning(), None);
         state.apply_status(DaemonRolloutStatusDto {
             warning: Some(deferred_one.clone()),
         });
@@ -338,14 +434,14 @@ mod tests {
         }
 
         let singular = format_warning_copy(&cases[0]);
-        assert!(singular.summary.contains("1 active terminal tab or VM"));
+        assert!(singular.summary.contains("1 open terminal tab or VM"));
         assert_eq!(
             singular.version_detail.as_deref(),
             Some("oldhash1 -> newhash6")
         );
 
         let plural = format_warning_copy(&cases[1]);
-        assert!(plural.summary.contains("3 active terminal tabs or VMs"));
+        assert!(plural.summary.contains("3 open terminal tabs or VMs"));
         assert_eq!(plural.version_detail.as_deref(), Some("legacy -> newhash6"));
     }
 }

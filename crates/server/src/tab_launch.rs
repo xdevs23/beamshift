@@ -200,7 +200,11 @@ async fn open_reserved_tab(
                 .push(ChangeSignal::scoped(ChangeTopic::Tabs, scope));
             Ok(opened)
         }
-        Err(err) => {
+        Err(OpenTabAttemptError::VmLaunchBlocked(block)) => {
+            release_tab_credentials(context, &tab_id).await;
+            Err(vm_launch_daemon_block_error(block))
+        }
+        Err(OpenTabAttemptError::Daemon(err)) => {
             match &err {
                 DaemonClientError::Daemon(DaemonErrorWire::DuplicateTabId { .. }) => {}
                 DaemonClientError::Daemon(_) => release_tab_credentials(context, &tab_id).await,
@@ -212,6 +216,11 @@ async fn open_reserved_tab(
             Err(ApiError::from_daemon(&err))
         }
     }
+}
+
+enum OpenTabAttemptError {
+    VmLaunchBlocked(VmLaunchDaemonBlock),
+    Daemon(DaemonClientError),
 }
 
 async fn ensure_daemon_ready_for_vm_launch(context: &ServerContext) -> Result<(), ApiError> {
@@ -226,9 +235,9 @@ fn vm_launch_daemon_block_error(block: VmLaunchDaemonBlock) -> ApiError {
     match block {
         VmLaunchDaemonBlock::Deferred { active_sessions } => {
             let noun = if active_sessions == 1 {
-                "active terminal tab or VM"
+                "open terminal tab or VM"
             } else {
-                "active terminal tabs or VMs"
+                "open terminal tabs or VMs"
             };
             ApiError::unavailable(
                 "daemon_outdated_active_sessions",
@@ -239,11 +248,19 @@ fn vm_launch_daemon_block_error(block: VmLaunchDaemonBlock) -> ApiError {
         }
         VmLaunchDaemonBlock::Unsupported => ApiError::unavailable(
             "daemon_outdated_unsupported",
-            "The running terminal daemon is outdated and could not be replaced automatically. Close all terminal tabs and restart the terminal daemon before launching a new VM.",
+            "The running terminal daemon is outdated and could not be replaced automatically. Restart the terminal daemon before launching a new VM.",
+        ),
+        VmLaunchDaemonBlock::Retrying => ApiError::unavailable(
+            "daemon_rollout_retrying",
+            "The terminal daemon update is retrying. Try launching the VM again in a few seconds.",
         ),
         VmLaunchDaemonBlock::Outdated => ApiError::unavailable(
             "daemon_outdated",
-            "The running terminal daemon does not match the current server build. Close active terminal tabs or restart the terminal daemon before launching a new VM.",
+            "The terminal daemon update failed. Check server logs or restart the terminal daemon before launching a new VM.",
+        ),
+        VmLaunchDaemonBlock::DaemonUnavailable => ApiError::unavailable(
+            "daemon_unavailable",
+            "The terminal daemon is temporarily unreachable. Try again shortly or restart the terminal daemon.",
         ),
     }
 }
@@ -264,14 +281,23 @@ async fn open_tab_across_daemon_rollout(
     spec: LaunchSpec,
     size: TerminalSize,
     host_files: Vec<HostFileWire>,
-) -> Result<TabMeta, DaemonClientError> {
+) -> Result<TabMeta, OpenTabAttemptError> {
     let mut attempt = 0_usize;
     loop {
-        match context
+        if matches!(spec, LaunchSpec::LaunchVm { .. }) {
+            context
+                .component_rollouts
+                .ensure_daemon_ready_for_vm_launch(&context.daemon, build_info::DAEMON_BUILD_HASH)
+                .await
+                .map_err(OpenTabAttemptError::VmLaunchBlocked)?;
+        }
+        let open_guard = context.component_rollouts.acquire_tab_open_guard().await;
+        let open_result = context
             .daemon
             .open_tab(tab_id.clone(), spec.clone(), size, host_files.clone())
-            .await
-        {
+            .await;
+        drop(open_guard);
+        match open_result {
             Ok(opened) => return Ok(opened),
             Err(DaemonClientError::Daemon(DaemonErrorWire::DuplicateTabId { .. }))
                 if attempt > 0 =>
@@ -279,9 +305,11 @@ async fn open_tab_across_daemon_rollout(
                 if let Ok(Some(existing)) = context.daemon.get_tab(tab_id).await {
                     return Ok(existing);
                 }
-                return Err(DaemonClientError::Daemon(DaemonErrorWire::DuplicateTabId {
-                    tab_id: tab_id.as_str().to_owned(),
-                }));
+                return Err(OpenTabAttemptError::Daemon(DaemonClientError::Daemon(
+                    DaemonErrorWire::DuplicateTabId {
+                        tab_id: tab_id.as_str().to_owned(),
+                    },
+                )));
             }
             Err(err)
                 if attempt < OPEN_TAB_REPLACEMENT_MAX_RETRIES
@@ -304,7 +332,7 @@ async fn open_tab_across_daemon_rollout(
                     );
                 }
             }
-            Err(err) => return Err(err),
+            Err(err) => return Err(OpenTabAttemptError::Daemon(err)),
         }
     }
 }

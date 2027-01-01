@@ -516,6 +516,13 @@ pub fn base_shell_fixtures(
             FixturePolicy::Repeat,
             &tls,
         )?,
+        ResponseFixture::get_json(
+            "shell.daemon_rollout",
+            "/api/system/daemon-rollout",
+            FixturePolicy::Repeat,
+            &beamshift_contracts::DaemonRolloutStatusDto { warning: None },
+        )?
+        .with_optional(),
         ResponseFixture::get_json("shell.tabs", "/api/tabs", FixturePolicy::Repeat, &tabs)?,
         ResponseFixture::get_json("shell.vms", "/api/vms", FixturePolicy::Repeat, &vms)?
             .with_optional(),

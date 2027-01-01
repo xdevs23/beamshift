@@ -695,11 +695,15 @@ fn scratch_routes() -> Router<Arc<ServerContext>> {
         )
 }
 
-async fn daemon_rollout_status(State(context): State<Arc<ServerContext>>) -> impl IntoResponse {
-    (
+async fn daemon_rollout_status(
+    session: auth::AuthenticatedSession,
+    State(context): State<Arc<ServerContext>>,
+) -> Result<impl IntoResponse, api::ApiError> {
+    session.require_untargeted(beamshift_core::access::Permission::HostNetworkRead)?;
+    Ok((
         [(CACHE_CONTROL, HeaderValue::from_static("no-store"))],
         Json(context.component_rollouts.daemon_rollout_status()),
-    )
+    ))
 }
 
 async fn health(

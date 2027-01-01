@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::fs::{OpenOptions, TryLockError};
@@ -22,8 +22,10 @@ use beamshift_daemon_protocol::client::{
 };
 use beamshift_daemon_protocol::protocol::DaemonCapability;
 use rustix::io::Errno;
-use rustix::process::{Pid, Signal, geteuid, kill_process, test_kill_process};
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use rustix::process::{
+    Pid, PidfdFlags, Signal, geteuid, pidfd_open, pidfd_send_signal, test_kill_process,
+};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedRwLockReadGuard, RwLock};
 use tokio::task;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
@@ -72,7 +74,9 @@ pub enum RolloutApplyOutcome {
 pub enum VmLaunchDaemonBlock {
     Deferred { active_sessions: usize },
     Unsupported,
+    Retrying,
     Outdated,
+    DaemonUnavailable,
 }
 
 #[derive(Debug)]
@@ -140,15 +144,37 @@ pub fn is_daemon_compatible_for_vm_launch(daemon: &DaemonClient, target_hash: &s
 pub struct DaemonRolloutBackend {
     daemon: Arc<DaemonClient>,
     target_hash: String,
+    daemon_op_gate: Arc<RwLock<()>>,
+    background_boots: Arc<StdMutex<HashSet<String>>>,
 }
 
 impl DaemonRolloutBackend {
     #[must_use]
     pub fn new(daemon: Arc<DaemonClient>, target_hash: impl Into<String>) -> Self {
+        Self::with_coordination(
+            daemon,
+            target_hash,
+            Arc::new(RwLock::new(())),
+            Arc::new(StdMutex::new(HashSet::new())),
+        )
+    }
+
+    fn with_coordination(
+        daemon: Arc<DaemonClient>,
+        target_hash: impl Into<String>,
+        daemon_op_gate: Arc<RwLock<()>>,
+        background_boots: Arc<StdMutex<HashSet<String>>>,
+    ) -> Self {
         Self {
             daemon,
             target_hash: target_hash.into(),
+            daemon_op_gate,
+            background_boots,
         }
+    }
+
+    fn background_boot_count(&self) -> usize {
+        lock_unpoison(&self.background_boots).len()
     }
 
     async fn replace_idle_daemon(&self) -> Result<RolloutApplyOutcome, ComponentRolloutError> {
@@ -190,17 +216,23 @@ impl DaemonRolloutBackend {
             .list_tabs(None)
             .await
             .map_err(ComponentRolloutError::Daemon)?;
-        if !active_tabs.is_empty() {
-            let active_sessions = active_tabs.len();
-            warn!(
+        let initial_active = active_tabs
+            .len()
+            .saturating_add(self.background_boot_count());
+        if initial_active > 0 {
+            debug!(
                 daemon_pid = self.daemon.daemon_pid(),
                 running_hash = self.daemon.daemon_build_hash().as_deref().unwrap_or("unknown"),
                 target_hash = %self.target_hash,
-                active_sessions,
-                "outdated legacy terminal daemon is kept alive by active tabs or VMs and cannot be replaced until they close"
+                active_sessions = initial_active,
+                "legacy terminal daemon has active tabs or background VM boots"
             );
-            return Ok(RolloutApplyOutcome::Deferred { active_sessions });
+            return Ok(RolloutApplyOutcome::Deferred {
+                active_sessions: initial_active,
+            });
         }
+
+        let op_guard = self.daemon_op_gate.write().await;
 
         let peer = self
             .daemon
@@ -208,36 +240,55 @@ impl DaemonRolloutBackend {
             .await
             .map_err(ComponentRolloutError::Daemon)?;
         if self.daemon.supports(&DaemonCapability::GracefulStop) {
+            drop(op_guard);
             return self.replace_idle_graceful_daemon().await;
         }
         let Some(signal_pid) = verify_legacy_daemon_peer(&self.daemon, peer) else {
             return Ok(RolloutApplyOutcome::Unsupported);
         };
+        let pidfd = match open_verified_legacy_pidfd(signal_pid, peer.reported_pid) {
+            VerifiedLegacyPidfd::Open(fd) => Some(fd),
+            VerifiedLegacyPidfd::AlreadyExited => None,
+            VerifiedLegacyPidfd::Refused => return Ok(RolloutApplyOutcome::Unsupported),
+        };
 
-        let tabs_before_signal = self
+        let recheck_peer = self
             .daemon
-            .list_tabs(None)
+            .probe_connected_peer()
             .await
             .map_err(ComponentRolloutError::Daemon)?;
-        if !tabs_before_signal.is_empty() {
-            let active_sessions = tabs_before_signal.len();
-            warn!(
+        if recheck_peer != peer {
+            debug!(
+                initial_pid = peer.reported_pid,
+                recheck_pid = recheck_peer.reported_pid,
+                "legacy terminal daemon peer identity changed before replacement"
+            );
+            return Ok(RolloutApplyOutcome::Unsupported);
+        }
+
+        let active_before_signal = self.active_legacy_sessions().await?;
+        if active_before_signal > 0 {
+            debug!(
                 daemon_pid = peer.reported_pid,
                 running_hash = self.daemon.daemon_build_hash().as_deref().unwrap_or("unknown"),
                 target_hash = %self.target_hash,
-                active_sessions,
-                "outdated legacy terminal daemon became busy before replacement and cannot be replaced until active tabs or VMs close"
+                active_sessions = active_before_signal,
+                "legacy terminal daemon became busy before replacement"
             );
-            return Ok(RolloutApplyOutcome::Deferred { active_sessions });
+            return Ok(RolloutApplyOutcome::Deferred {
+                active_sessions: active_before_signal,
+            });
         }
 
-        match kill_process(signal_pid, Signal::TERM) {
-            Ok(()) | Err(Errno::SRCH) => {}
-            Err(errno) => {
-                return Err(ComponentRolloutError::LegacyStopFailed {
-                    pid: peer.reported_pid,
-                    source: io::Error::from(errno),
-                });
+        if let Some(fd) = pidfd {
+            match pidfd_send_signal(&fd, Signal::TERM) {
+                Ok(()) | Err(Errno::SRCH) => {}
+                Err(errno) => {
+                    return Err(ComponentRolloutError::LegacyStopFailed {
+                        pid: peer.reported_pid,
+                        source: io::Error::from(errno),
+                    });
+                }
             }
         }
 
@@ -246,6 +297,7 @@ impl DaemonRolloutBackend {
             .ensure_running()
             .await
             .map_err(ComponentRolloutError::Daemon)?;
+        drop(op_guard);
         info!(
             old_pid = peer.reported_pid,
             new_pid = self.daemon.daemon_pid(),
@@ -253,6 +305,38 @@ impl DaemonRolloutBackend {
             "replaced idle legacy terminal daemon"
         );
         Ok(RolloutApplyOutcome::Replaced)
+    }
+
+    async fn active_legacy_sessions(&self) -> Result<usize, ComponentRolloutError> {
+        let active_tabs = self
+            .daemon
+            .list_tabs(None)
+            .await
+            .map_err(ComponentRolloutError::Daemon)?;
+        Ok(active_tabs
+            .len()
+            .saturating_add(self.background_boot_count()))
+    }
+}
+
+enum VerifiedLegacyPidfd {
+    Open(rustix::fd::OwnedFd),
+    AlreadyExited,
+    Refused,
+}
+
+fn open_verified_legacy_pidfd(signal_pid: Pid, reported_pid: u32) -> VerifiedLegacyPidfd {
+    match pidfd_open(signal_pid, PidfdFlags::empty()) {
+        Ok(fd) => VerifiedLegacyPidfd::Open(fd),
+        Err(Errno::SRCH) => VerifiedLegacyPidfd::AlreadyExited,
+        Err(err) => {
+            warn!(
+                pid = reported_pid,
+                %err,
+                "refusing to terminate legacy terminal daemon without a verified pidfd"
+            );
+            VerifiedLegacyPidfd::Refused
+        }
     }
 }
 
@@ -446,6 +530,8 @@ pub struct ComponentRolloutCoordinator {
     backends: StdMutex<Vec<Arc<dyn ComponentRolloutBackend>>>,
     states: StdMutex<BTreeMap<String, RolloutAttemptState>>,
     reconcile_lock: AsyncMutex<()>,
+    daemon_op_gate: Arc<RwLock<()>>,
+    background_boots: Arc<StdMutex<HashSet<String>>>,
     notify: Notify,
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
     max_attempts_per_target: u32,
@@ -456,6 +542,18 @@ pub struct ComponentRolloutCoordinator {
 impl ComponentRolloutCoordinator {
     #[must_use]
     pub fn new(backends: Vec<Arc<dyn ComponentRolloutBackend>>) -> Self {
+        Self::with_coordination(
+            backends,
+            Arc::new(RwLock::new(())),
+            Arc::new(StdMutex::new(HashSet::new())),
+        )
+    }
+
+    fn with_coordination(
+        backends: Vec<Arc<dyn ComponentRolloutBackend>>,
+        daemon_op_gate: Arc<RwLock<()>>,
+        background_boots: Arc<StdMutex<HashSet<String>>>,
+    ) -> Self {
         let mut states = BTreeMap::new();
         for backend in &backends {
             let desc = backend.descriptor();
@@ -465,6 +563,8 @@ impl ComponentRolloutCoordinator {
             backends: StdMutex::new(backends),
             states: StdMutex::new(states),
             reconcile_lock: AsyncMutex::new(()),
+            daemon_op_gate,
+            background_boots,
             notify: Notify::new(),
             on_change: None,
             max_attempts_per_target: DEFAULT_MAX_ATTEMPTS_PER_TARGET,
@@ -475,10 +575,36 @@ impl ComponentRolloutCoordinator {
 
     #[must_use]
     pub fn for_daemon(daemon: Arc<DaemonClient>, target_hash: impl Into<String>) -> Self {
-        Self::new(vec![Arc::new(DaemonRolloutBackend::new(
+        let daemon_op_gate = Arc::new(RwLock::new(()));
+        let background_boots = Arc::new(StdMutex::new(HashSet::new()));
+        let backend = Arc::new(DaemonRolloutBackend::with_coordination(
             daemon,
             target_hash,
-        ))])
+            Arc::clone(&daemon_op_gate),
+            Arc::clone(&background_boots),
+        ));
+        Self::with_coordination(vec![backend], daemon_op_gate, background_boots)
+    }
+
+    pub async fn acquire_tab_open_guard(&self) -> OwnedRwLockReadGuard<()> {
+        Arc::clone(&self.daemon_op_gate).read_owned().await
+    }
+
+    pub fn set_background_boots<I>(&self, tab_ids: I)
+    where
+        I: IntoIterator<Item = String>,
+    {
+        let mut boots = lock_unpoison(&self.background_boots);
+        boots.clear();
+        boots.extend(tab_ids);
+    }
+
+    pub fn record_background_boot(&self, tab_id: &str) {
+        lock_unpoison(&self.background_boots).extend([tab_id.to_owned()]);
+    }
+
+    pub fn clear_background_boot(&self, tab_id: &str) {
+        lock_unpoison(&self.background_boots).retain(|id| id != tab_id);
     }
 
     #[must_use]
@@ -565,11 +691,24 @@ impl ComponentRolloutCoordinator {
             Some(ComponentRolloutState::Unsupported { .. }) => {
                 Err(VmLaunchDaemonBlock::Unsupported)
             }
+            Some(ComponentRolloutState::BackedOff {
+                exhausted: false, ..
+            }) => Err(VmLaunchDaemonBlock::Retrying),
+            Some(ComponentRolloutState::BackedOff {
+                exhausted: true, ..
+            }) => Err(VmLaunchDaemonBlock::Outdated),
             _ => match daemon.list_tabs(None).await {
-                Ok(tabs) if !tabs.is_empty() => Err(VmLaunchDaemonBlock::Deferred {
-                    active_sessions: tabs.len(),
-                }),
-                Ok(_) | Err(_) => Err(VmLaunchDaemonBlock::Outdated),
+                Ok(tabs) => {
+                    let active_sessions = tabs
+                        .len()
+                        .saturating_add(lock_unpoison(&self.background_boots).len());
+                    if active_sessions > 0 {
+                        Err(VmLaunchDaemonBlock::Deferred { active_sessions })
+                    } else {
+                        Err(VmLaunchDaemonBlock::Outdated)
+                    }
+                }
+                Err(_) => Err(VmLaunchDaemonBlock::DaemonUnavailable),
             },
         }
     }
@@ -728,6 +867,7 @@ impl ComponentRolloutCoordinator {
                     previous_status,
                     ComponentRolloutState::Deferred { .. }
                         | ComponentRolloutState::Unsupported { .. }
+                        | ComponentRolloutState::BackedOff { .. }
                 ) {
                     let next_report = ComponentRolloutReport {
                         component: component.to_owned(),
@@ -831,6 +971,7 @@ impl ComponentRolloutCoordinator {
             let entry = states
                 .entry(component.clone())
                 .or_insert_with(|| RolloutAttemptState::new(&component));
+            entry.next_retry_at = None;
             let next_report = ComponentRolloutReport {
                 component,
                 target_hash: Some(target.clone()),
@@ -882,6 +1023,7 @@ impl ComponentRolloutCoordinator {
             let entry = states
                 .entry(component.clone())
                 .or_insert_with(|| RolloutAttemptState::new(&component));
+            entry.next_retry_at = None;
             let next_report = ComponentRolloutReport {
                 component,
                 target_hash: Some(target.clone()),
@@ -1373,5 +1515,74 @@ mod tests {
         assert_eq!(replaced[0].status, ComponentRolloutState::UpToDate);
         assert_eq!(coordinator.daemon_rollout_status().warning, None);
         assert!(notifications.load(Ordering::SeqCst) > count_after_defer);
+    }
+
+    #[tokio::test]
+    async fn deferred_and_unsupported_clear_retry_timer_and_backed_off_stays_visible_during_retry()
+    {
+        let backend = Arc::new(MockDaemonBackend::new(Some("hash-old"), "hash-new", 0));
+        backend.set_next_hash_after_replace(Some("hash-old"));
+        let coordinator = coordinator_with_policy(
+            vec![Arc::clone(&backend) as Arc<dyn ComponentRolloutBackend>],
+            3,
+            Duration::from_millis(0),
+            Duration::from_millis(0),
+        );
+
+        let first = reconcile_and_report(&coordinator).await;
+        assert!(matches!(
+            first[0].status,
+            ComponentRolloutState::BackedOff {
+                attempts: 1,
+                exhausted: false,
+                ..
+            }
+        ));
+        assert!(coordinator.next_backoff_delay().is_some());
+
+        let prev = coordinator.begin_attempt("daemon", Some("hash-old"), "hash-old", "hash-new");
+        assert!(matches!(
+            prev,
+            Some(ComponentRolloutState::BackedOff { .. })
+        ));
+        assert!(matches!(
+            coordinator.daemon_rollout_status().warning,
+            Some(DaemonRolloutWarningWire::BackedOff {
+                attempts: 1,
+                exhausted: false,
+                ..
+            })
+        ));
+
+        backend.set_active_sessions(1);
+        let deferred = reconcile_and_report(&coordinator).await;
+        assert!(matches!(
+            deferred[0].status,
+            ComponentRolloutState::Deferred {
+                active_sessions: 1,
+                ..
+            }
+        ));
+        assert_eq!(coordinator.next_backoff_delay(), None);
+
+        backend.set_active_sessions(0);
+        let backed_again = reconcile_and_report(&coordinator).await;
+        assert!(matches!(
+            backed_again[0].status,
+            ComponentRolloutState::BackedOff {
+                attempts: 2,
+                exhausted: false,
+                ..
+            }
+        ));
+        assert!(coordinator.next_backoff_delay().is_some());
+
+        backend.set_unsupported(true);
+        let unsupported = reconcile_and_report(&coordinator).await;
+        assert!(matches!(
+            unsupported[0].status,
+            ComponentRolloutState::Unsupported { .. }
+        ));
+        assert_eq!(coordinator.next_backoff_delay(), None);
     }
 }

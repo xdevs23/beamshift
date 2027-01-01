@@ -231,10 +231,7 @@ pub(crate) fn signal_allowed_for_permissions(
 ) -> bool {
     match &signal.scope {
         ChangeScope::Global => match signal.topic {
-            ChangeTopic::System
-            | ChangeTopic::Catalog
-            | ChangeTopic::Voice
-            | ChangeTopic::DaemonRollout => true,
+            ChangeTopic::System | ChangeTopic::Catalog | ChangeTopic::Voice => true,
             ChangeTopic::Projects => {
                 perms.allows_untargeted(Permission::ProjectsRead)
                     || perms.allows_any_project(Permission::ProjectRead)
@@ -262,7 +259,9 @@ pub(crate) fn signal_allowed_for_permissions(
                     == AccessibleProjects::All
             }
             ChangeTopic::Hostdo => perms.allows_untargeted(Permission::HostCommandsRead),
-            ChangeTopic::HostTls => perms.allows_untargeted(Permission::HostNetworkRead),
+            ChangeTopic::HostTls | ChangeTopic::DaemonRollout => {
+                perms.allows_untargeted(Permission::HostNetworkRead)
+            }
             ChangeTopic::Access => {
                 perms.allows_untargeted(Permission::AccessRolesRead)
                     || perms.allows_untargeted(Permission::AccessLinksRead)

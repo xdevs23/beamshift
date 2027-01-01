@@ -70,9 +70,17 @@ pub fn normalize_component_hash(hash: Option<&str>) -> Option<&str> {
 #[must_use]
 pub fn short_component_hash(hash: &str) -> &str {
     let trimmed = hash.trim();
-    match trimmed.char_indices().nth(8) {
-        Some((idx, _)) => &trimmed[..idx],
-        None => trimmed,
+    let candidate = if trimmed.starts_with("dev-")
+        && let Some((_, tail)) = trimmed.rsplit_once('-')
+        && !tail.is_empty()
+    {
+        tail
+    } else {
+        trimmed
+    };
+    match candidate.char_indices().nth(8) {
+        Some((idx, _)) => &candidate[..idx],
+        None => candidate,
     }
 }
 
@@ -354,5 +362,15 @@ mod tests {
             effective_web_assets_hash(None, &ComponentVersions::new()),
             None
         );
+    }
+
+    #[test]
+    fn short_component_hash_distinguishes_dev_build_hashes() {
+        use super::short_component_hash;
+
+        assert_eq!(short_component_hash("dev-daemon-1111aaaa2222"), "1111aaaa");
+        assert_eq!(short_component_hash("dev-daemon-9999bbbb8888"), "9999bbbb");
+        assert_eq!(short_component_hash("abcdef0123456789"), "abcdef01");
+        assert_eq!(short_component_hash("legacy"), "legacy");
     }
 }

@@ -1743,7 +1743,7 @@ async fn attach_runtime_daemon(
         opening_tabs: Arc::clone(&opening_tabs),
         bus: Arc::clone(bus),
         host_command_conclusions: Arc::clone(&host_command_conclusions),
-        on_rollout_check: Some(Arc::new(move || rollouts_for_events.notify_check())),
+        component_rollouts: Some(rollouts_for_events),
     });
     let events = match daemon_handler.attach(&daemon).await {
         Ok(events) => events,

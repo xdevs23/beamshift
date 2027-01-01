@@ -6,12 +6,33 @@ use std::io;
 use std::str::FromStr;
 
 use sha2::{Digest, Sha256};
-use tokio_tungstenite::tungstenite;
+use tokio::task::JoinHandle;
+
+pub const MAX_HTML_DRAFT_BYTES: u64 = 4 * 1024 * 1024;
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 const PNG_IHDR_TAG: [u8; 4] = *b"IHDR";
 const PNG_IHDR_MIN_BYTES: usize = 24;
+
+pub struct AbortOnDrop(JoinHandle<()>);
+
+impl AbortOnDrop {
+    #[must_use]
+    pub const fn new(handle: JoinHandle<()>) -> Self {
+        Self(handle)
+    }
+
+    pub fn abort(&self) {
+        self.0.abort();
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DraftRenderLayout {
@@ -159,6 +180,13 @@ pub struct RenderedDraftBatch {
 pub enum DraftRenderError {
     ChromiumNotFound,
     BlankState,
+    HtmlOversized {
+        size_bytes: u64,
+    },
+    ImageOversized {
+        layout: DraftRenderLayout,
+        size_bytes: u64,
+    },
     UnknownState {
         requested: String,
         available: Vec<String>,
@@ -174,7 +202,7 @@ pub enum DraftRenderError {
     ChromiumExited {
         detail: String,
     },
-    WebSocket(Box<tungstenite::Error>),
+    Pipe(io::Error),
     Json(serde_json::Error),
     Protocol {
         method: String,
@@ -196,6 +224,15 @@ impl fmt::Display for DraftRenderError {
             Self::BlankState => {
                 formatter.write_str("Invalid tool arguments: state cannot be blank.")
             }
+            Self::HtmlOversized { size_bytes } => write!(
+                formatter,
+                "HTML draft ({size_bytes} bytes) exceeds the {MAX_HTML_DRAFT_BYTES}-byte render limit."
+            ),
+            Self::ImageOversized { layout, size_bytes } => write!(
+                formatter,
+                "Rendered PNG for layout '{}' ({size_bytes} bytes) exceeds the inline image limit.",
+                layout.as_str()
+            ),
             Self::UnknownState {
                 requested,
                 available,
@@ -229,7 +266,7 @@ impl fmt::Display for DraftRenderError {
             Self::ChromiumExited { detail } => {
                 write!(formatter, "Headless Chromium exited unexpectedly: {detail}")
             }
-            Self::WebSocket(_) => formatter.write_str("DevTools WebSocket communication failed."),
+            Self::Pipe(_) => formatter.write_str("DevTools pipe communication failed."),
             Self::Json(_) => formatter.write_str("Failed to encode or decode DevTools payload."),
             Self::Protocol { method, detail } => {
                 write!(formatter, "DevTools command '{method}' failed: {detail}")
@@ -250,11 +287,13 @@ impl Error for DraftRenderError {
             Self::LoopbackServer(err)
             | Self::ProfileDir(err)
             | Self::CacheIo(err)
-            | Self::ChromiumSpawn(err) => Some(err),
-            Self::WebSocket(err) => Some(err.as_ref()),
+            | Self::ChromiumSpawn(err)
+            | Self::Pipe(err) => Some(err),
             Self::Json(err) => Some(err),
             Self::ChromiumNotFound
             | Self::BlankState
+            | Self::HtmlOversized { .. }
+            | Self::ImageOversized { .. }
             | Self::UnknownState { .. }
             | Self::TimedOut { .. }
             | Self::InvalidPng

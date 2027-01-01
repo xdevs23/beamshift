@@ -5,16 +5,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
-use tokio_tungstenite::connect_async;
-use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot, watch};
 
-use super::types::DraftRenderError;
+use super::types::{AbortOnDrop, DraftRenderError};
 
 const CDP_CALL_TIMEOUT: Duration = Duration::from_secs(15);
+const PIPE_READ_CHUNK_BYTES: usize = 8192;
 
 #[derive(Debug, Clone)]
 pub struct CdpEvent {
@@ -23,106 +21,139 @@ pub struct CdpEvent {
     pub params: Value,
 }
 
-type PendingMap = HashMap<u64, oneshot::Sender<Result<Value, DraftRenderError>>>;
+#[must_use]
+pub fn encode_pipe_frame(json_payload: &str) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(json_payload.len() + 1);
+    frame.extend_from_slice(json_payload.as_bytes());
+    frame.push(0);
+    frame
+}
+
+#[derive(Default)]
+pub struct PipeFrameDecoder {
+    buf: Vec<u8>,
+}
+
+impl PipeFrameDecoder {
+    pub fn push_chunk(&mut self, chunk: &[u8]) -> Vec<Vec<u8>> {
+        self.buf.extend_from_slice(chunk);
+        let mut frames = Vec::new();
+        let mut start = 0_usize;
+        while let Some(rel_nul) = self.buf[start..].iter().position(|&byte| byte == 0) {
+            let end = start + rel_nul;
+            if end > start {
+                frames.push(self.buf[start..end].to_vec());
+            }
+            start = end + 1;
+        }
+        if start > 0 {
+            drop(self.buf.drain(..start));
+        }
+        frames
+    }
+}
+
+struct PendingEntry {
+    method: String,
+    responder: oneshot::Sender<Result<Value, DraftRenderError>>,
+}
+
+#[derive(Default)]
+struct PendingState {
+    closed: Option<String>,
+    entries: HashMap<u64, PendingEntry>,
+}
+
 type SessionMap = HashMap<String, mpsc::UnboundedSender<CdpEvent>>;
 
 pub struct CdpClient {
     next_id: AtomicU64,
-    tx: mpsc::UnboundedSender<String>,
-    pending: Arc<Mutex<PendingMap>>,
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+    pending: Arc<Mutex<PendingState>>,
     sessions: Arc<Mutex<SessionMap>>,
-    io_task: JoinHandle<()>,
+    disconnect_tx: watch::Sender<Option<String>>,
+    io_task: AbortOnDrop,
 }
 
 impl CdpClient {
-    pub async fn connect(ws_url: &str) -> Result<Arc<Self>, DraftRenderError> {
-        let (ws_stream, handshake_resp) = connect_async(ws_url)
-            .await
-            .map_err(|err| DraftRenderError::WebSocket(Box::new(err)))?;
-        if handshake_resp.status().as_u16() != 101 {
-            return Err(DraftRenderError::Protocol {
-                method: String::from("connect"),
-                detail: format!(
-                    "unexpected DevTools WebSocket handshake status {}",
-                    handshake_resp.status()
-                ),
-            });
-        }
-        let (mut sink, mut stream) = ws_stream.split();
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-        let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
+    pub fn from_transport<W, R>(mut writer: W, mut reader: R) -> Arc<Self>
+    where
+        W: AsyncWrite + Unpin + Send + 'static,
+        R: AsyncRead + Unpin + Send + 'static,
+    {
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let pending = Arc::new(Mutex::new(PendingState::default()));
         let sessions: Arc<Mutex<SessionMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let (disconnect_tx, disconnect_rx) = watch::channel(None);
+        drop(disconnect_rx);
 
         let pending_reader = Arc::clone(&pending);
         let sessions_reader = Arc::clone(&sessions);
+        let disconnect_reader = disconnect_tx.clone();
 
-        let io_task = tokio::spawn(async move {
-            let writer = tokio::spawn(async move {
-                while let Some(msg) = rx.recv().await {
-                    if sink.send(WsMessage::Text(msg.into())).await.is_err() {
-                        break;
+        let io_handle = tokio::spawn(async move {
+            let (writer_err_tx, mut writer_err_rx) = oneshot::channel::<String>();
+            let writer_guard = AbortOnDrop::new(tokio::spawn(async move {
+                while let Some(frame) = rx.recv().await {
+                    if let Err(err) = writer.write_all(&frame).await {
+                        drop(writer_err_tx.send(format!("CDP pipe write failed: {err}")));
+                        return;
+                    }
+                    if let Err(err) = writer.flush().await {
+                        drop(writer_err_tx.send(format!("CDP pipe flush failed: {err}")));
+                        return;
                     }
                 }
-            });
+            }));
 
-            while let Some(frame) = stream.next().await {
-                let Ok(WsMessage::Text(text)) = frame else {
-                    if matches!(frame, Ok(WsMessage::Close(_)) | Err(_)) {
-                        break;
+            let mut decoder = PipeFrameDecoder::default();
+            let mut chunk = [0_u8; PIPE_READ_CHUNK_BYTES];
+            let disconnect_reason = loop {
+                tokio::select! {
+                    biased;
+                    writer_err = &mut writer_err_rx => {
+                        break writer_err.unwrap_or_else(|_| String::from("CDP pipe writer closed"));
                     }
-                    continue;
-                };
-                let Ok(val) = serde_json::from_str::<Value>(&text) else {
-                    continue;
-                };
-                if let Some(id) = val.get("id").and_then(Value::as_u64) {
-                    let responder = pending_reader
-                        .lock()
-                        .ok()
-                        .and_then(|mut map| map.remove(&id));
-                    if let Some(tx_resp) = responder {
-                        let outcome = if let Some(err) = val.get("error") {
-                            Err(DraftRenderError::Protocol {
-                                method: String::from("cdp"),
-                                detail: err.to_string(),
-                            })
-                        } else {
-                            Ok(val.get("result").cloned().unwrap_or(Value::Null))
-                        };
-                        drop(tx_resp.send(outcome));
-                    }
-                } else if let Some(method) = val.get("method").and_then(Value::as_str) {
-                    let params = val.get("params").cloned().unwrap_or(Value::Null);
-                    if let Some(sid) = val.get("sessionId").and_then(Value::as_str) {
-                        let sender = sessions_reader
-                            .lock()
-                            .ok()
-                            .and_then(|map| map.get(sid).cloned());
-                        if let Some(session_tx) = sender
-                            && session_tx
-                                .send(CdpEvent {
-                                    session_id: sid.to_owned(),
-                                    method: method.to_owned(),
-                                    params,
-                                })
-                                .is_err()
-                            && let Ok(mut map) = sessions_reader.lock()
-                        {
-                            drop(map.remove(sid));
+                    read_res = reader.read(&mut chunk) => {
+                        match read_res {
+                            Ok(0) => break String::from("CDP pipe closed (EOF)"),
+                            Ok(n) => {
+                                for frame in decoder.push_chunk(&chunk[..n]) {
+                                    dispatch_incoming_frame(
+                                        &frame,
+                                        &pending_reader,
+                                        &sessions_reader,
+                                    );
+                                }
+                            }
+                            Err(err) => break format!("CDP pipe read failed: {err}"),
                         }
                     }
                 }
-            }
-            writer.abort();
+            };
+
+            writer_guard.abort();
+            fail_all_pending_and_sessions(
+                &pending_reader,
+                &sessions_reader,
+                &disconnect_reader,
+                &disconnect_reason,
+            );
         });
 
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             next_id: AtomicU64::new(1),
             tx,
             pending,
             sessions,
-            io_task,
-        }))
+            disconnect_tx,
+            io_task: AbortOnDrop::new(io_handle),
+        })
+    }
+
+    #[must_use]
+    pub fn subscribe_disconnect(&self) -> watch::Receiver<Option<String>> {
+        self.disconnect_tx.subscribe()
     }
 
     pub async fn call(
@@ -149,6 +180,7 @@ impl CdpClient {
             });
         }
         let encoded = serde_json::to_string(&msg).map_err(DraftRenderError::Json)?;
+        let frame = encode_pipe_frame(&encoded);
 
         let (resp_tx, resp_rx) = oneshot::channel();
         {
@@ -159,7 +191,23 @@ impl CdpClient {
                     method: method.to_owned(),
                     detail: String::from("CDP pending map poisoned"),
                 })?;
-            if guard.insert(id, resp_tx).is_some() {
+            if let Some(ref reason) = guard.closed {
+                return Err(DraftRenderError::Protocol {
+                    method: method.to_owned(),
+                    detail: reason.clone(),
+                });
+            }
+            if guard
+                .entries
+                .insert(
+                    id,
+                    PendingEntry {
+                        method: method.to_owned(),
+                        responder: resp_tx,
+                    },
+                )
+                .is_some()
+            {
                 return Err(DraftRenderError::Protocol {
                     method: method.to_owned(),
                     detail: String::from("duplicate CDP request id"),
@@ -167,13 +215,13 @@ impl CdpClient {
             }
         }
 
-        if self.tx.send(encoded).is_err() {
+        if self.tx.send(frame).is_err() {
             if let Ok(mut guard) = self.pending.lock() {
-                drop(guard.remove(&id));
+                drop(guard.entries.remove(&id));
             }
             return Err(DraftRenderError::Protocol {
                 method: method.to_owned(),
-                detail: String::from("CDP WebSocket channel closed"),
+                detail: String::from("CDP pipe channel closed"),
             });
         }
 
@@ -185,7 +233,7 @@ impl CdpClient {
             }),
             Err(_) => {
                 if let Ok(mut guard) = self.pending.lock() {
-                    drop(guard.remove(&id));
+                    drop(guard.entries.remove(&id));
                 }
                 Err(DraftRenderError::Protocol {
                     method: method.to_owned(),
@@ -256,11 +304,81 @@ impl CdpClient {
 
     pub fn abort_io(&self) {
         self.io_task.abort();
+        fail_all_pending_and_sessions(
+            &self.pending,
+            &self.sessions,
+            &self.disconnect_tx,
+            "CDP transport aborted",
+        );
     }
 }
 
-impl Drop for CdpClient {
-    fn drop(&mut self) {
-        self.io_task.abort();
+fn dispatch_incoming_frame(
+    frame: &[u8],
+    pending: &Mutex<PendingState>,
+    sessions: &Mutex<SessionMap>,
+) {
+    let Ok(val) = serde_json::from_slice::<Value>(frame) else {
+        return;
+    };
+    if let Some(id) = val.get("id").and_then(Value::as_u64) {
+        let entry = pending
+            .lock()
+            .ok()
+            .and_then(|mut state| state.entries.remove(&id));
+        if let Some(PendingEntry { method, responder }) = entry {
+            let outcome = if let Some(err) = val.get("error") {
+                Err(DraftRenderError::Protocol {
+                    method,
+                    detail: err.to_string(),
+                })
+            } else {
+                Ok(val.get("result").cloned().unwrap_or(Value::Null))
+            };
+            drop(responder.send(outcome));
+        }
+    } else if let Some(method) = val.get("method").and_then(Value::as_str) {
+        let params = val.get("params").cloned().unwrap_or(Value::Null);
+        if let Some(sid) = val.get("sessionId").and_then(Value::as_str) {
+            let sender = sessions.lock().ok().and_then(|map| map.get(sid).cloned());
+            if let Some(session_tx) = sender
+                && session_tx
+                    .send(CdpEvent {
+                        session_id: sid.to_owned(),
+                        method: method.to_owned(),
+                        params,
+                    })
+                    .is_err()
+                && let Ok(mut map) = sessions.lock()
+            {
+                drop(map.remove(sid));
+            }
+        }
     }
+}
+
+fn fail_all_pending_and_sessions(
+    pending: &Mutex<PendingState>,
+    sessions: &Mutex<SessionMap>,
+    disconnect_tx: &watch::Sender<Option<String>>,
+    reason: &str,
+) {
+    let drained: Vec<PendingEntry> = if let Ok(mut state) = pending.lock() {
+        if state.closed.is_none() {
+            state.closed = Some(reason.to_owned());
+        }
+        state.entries.drain().map(|(_, entry)| entry).collect()
+    } else {
+        Vec::new()
+    };
+    for PendingEntry { method, responder } in drained {
+        drop(responder.send(Err(DraftRenderError::Protocol {
+            method,
+            detail: reason.to_owned(),
+        })));
+    }
+    if let Ok(mut map) = sessions.lock() {
+        map.clear();
+    }
+    drop(disconnect_tx.send_replace(Some(reason.to_owned())));
 }

@@ -16,7 +16,7 @@ use tokio::task;
 
 use crate::attachment_media::sniff_draft_header;
 use crate::board_drafts_api::{OpenDraftFileError, open_draft_file};
-use crate::draft_renderer::DraftHtmlRenderer;
+use crate::draft_renderer::{DraftHtmlRenderer, DraftRenderError, MAX_HTML_DRAFT_BYTES};
 
 use super::draft_render::{
     ParsedRenderOptions, can_read_raw_html_draft, parse_render_options, render_html_draft_result,
@@ -94,6 +94,7 @@ enum ReadDraftError {
     Io(io::Error),
     InvalidMaxBytes,
     HtmlPaginationNotAllowed,
+    HtmlOversized { size_bytes: u64 },
     RenderOptionsCombinedWithPagination,
     RenderOptionsRequireHtmlDraft,
 }
@@ -322,6 +323,9 @@ fn map_read_draft_error(err: ReadDraftError) -> ToolCallError {
         }
         ReadDraftError::InvalidMaxBytes => ToolCallError::InvalidDraftMaxBytes,
         ReadDraftError::HtmlPaginationNotAllowed => ToolCallError::HtmlDraftPaginationNotAllowed,
+        ReadDraftError::HtmlOversized { size_bytes } => {
+            ToolCallError::DraftRender(DraftRenderError::HtmlOversized { size_bytes })
+        }
         ReadDraftError::RenderOptionsCombinedWithPagination => {
             ToolCallError::RenderOptionsCombinedWithPagination
         }
@@ -376,7 +380,7 @@ fn read_draft_payload(
     let has_text_pagination = options.offset_bytes.is_some() || options.max_bytes.is_some();
     if media_type == "text/html" {
         if let Some(loaded) =
-            maybe_load_html_for_render(&mut opened.file, options, has_text_pagination)?
+            maybe_load_html_for_render(&mut opened.file, size_bytes, options, has_text_pagination)?
         {
             return Ok(loaded);
         }
@@ -439,6 +443,7 @@ fn read_draft_payload(
 
 fn maybe_load_html_for_render(
     file: &mut std::fs::File,
+    size_bytes: u64,
     options: &ReadDraftOptions,
     has_text_pagination: bool,
 ) -> Result<Option<LoadedDraft>, ReadDraftError> {
@@ -454,8 +459,14 @@ fn maybe_load_html_for_render(
         return Ok(None);
     }
 
+    if size_bytes > MAX_HTML_DRAFT_BYTES {
+        return Err(ReadDraftError::HtmlOversized { size_bytes });
+    }
+
     let mut html_bytes = Vec::new();
     let bytes_read = file
+        .by_ref()
+        .take(MAX_HTML_DRAFT_BYTES + 1)
         .read_to_end(&mut html_bytes)
         .map_err(ReadDraftError::Io)?;
     let actual_size = u64::try_from(bytes_read).map_err(|_| {
@@ -464,6 +475,11 @@ fn maybe_load_html_for_render(
             "HTML draft byte count exceeds u64",
         ))
     })?;
+    if actual_size > MAX_HTML_DRAFT_BYTES {
+        return Err(ReadDraftError::HtmlOversized {
+            size_bytes: actual_size,
+        });
+    }
     Ok(Some(LoadedDraft::HtmlForRender {
         size_bytes: actual_size,
         html_bytes,

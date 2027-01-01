@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::HashSet;
+use std::error::Error;
 use std::sync::{Arc, Mutex};
 
 use axum::http::Uri;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
 
 use super::cdp::{CdpClient, CdpEvent};
-use super::types::DraftRenderError;
+use super::types::{AbortOnDrop, DraftRenderError};
 
 #[must_use]
 pub fn is_allowed_render_url(raw: &str, allowed_port: u16) -> bool {
@@ -32,16 +32,40 @@ pub fn spawn_network_guard_loop(
     allowed_port: u16,
     child_sessions: Arc<Mutex<HashSet<String>>>,
     load_tx: watch::Sender<u64>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        while let Some(ev) = events_rx.recv().await {
+    guard_err_tx: watch::Sender<Option<String>>,
+) -> AbortOnDrop {
+    let mut disconnect_rx = client.subscribe_disconnect();
+    let handle = tokio::spawn(async move {
+        loop {
+            if disconnect_rx.borrow().is_some() {
+                break;
+            }
+            let ev = tokio::select! {
+                biased;
+                changed = disconnect_rx.changed() => {
+                    if changed.is_err() || disconnect_rx.borrow().is_some() {
+                        break;
+                    }
+                    continue;
+                }
+                maybe_ev = events_rx.recv() => {
+                    let Some(ev) = maybe_ev else {
+                        break;
+                    };
+                    ev
+                }
+            };
             match ev.method.as_str() {
                 "Page.loadEventFired" => {
                     load_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
                 }
+                "Page.javascriptDialogOpening" => {
+                    handle_javascript_dialog(&client, &ev).await;
+                }
                 "Fetch.requestPaused" => handle_fetch_paused(&client, &ev, allowed_port).await,
                 "Target.attachedToTarget" => {
-                    handle_attached_child(&client, &events_tx, &child_sessions, &ev).await;
+                    handle_attached_child(&client, &events_tx, &child_sessions, &guard_err_tx, &ev)
+                        .await;
                 }
                 "Target.detachedFromTarget" => {
                     if let Some(child_sid) = ev.params.get("sessionId").and_then(Value::as_str) {
@@ -59,7 +83,25 @@ pub fn spawn_network_guard_loop(
                 _ => {}
             }
         }
-    })
+    });
+    AbortOnDrop::new(handle)
+}
+
+async fn handle_javascript_dialog(client: &CdpClient, ev: &CdpEvent) {
+    if let Err(err) = client
+        .call_unit(
+            Some(&ev.session_id),
+            "Page.handleJavaScriptDialog",
+            json!({ "accept": false }),
+        )
+        .await
+    {
+        tracing::warn!(
+            session_id = ev.session_id.as_str(),
+            error = &err as &dyn Error,
+            "failed to dismiss JavaScript dialog during draft render"
+        );
+    }
 }
 
 async fn handle_fetch_paused(client: &CdpClient, ev: &CdpEvent, allowed_port: u16) {
@@ -89,28 +131,56 @@ async fn handle_attached_child(
     client: &CdpClient,
     events_tx: &mpsc::UnboundedSender<CdpEvent>,
     child_sessions: &Mutex<HashSet<String>>,
+    guard_err_tx: &watch::Sender<Option<String>>,
     ev: &CdpEvent,
 ) {
     let Some(child_sid) = ev.params.get("sessionId").and_then(Value::as_str) else {
         return;
     };
-    if client
-        .register_session_sender(child_sid, events_tx.clone())
-        .is_ok()
-        && let Ok(mut set) = child_sessions.lock()
+    let child_target_id = ev
+        .params
+        .get("targetInfo")
+        .and_then(|info| info.get("targetId"))
+        .and_then(Value::as_str);
+
+    if let Err(err) = client.register_session_sender(child_sid, events_tx.clone()) {
+        tracing::warn!(
+            child_sid,
+            error = &err as &dyn Error,
+            "failed to register child CDP session; closing target"
+        );
+        close_and_detach_child(client, child_sid, child_target_id, child_sessions).await;
+        drop(guard_err_tx.send_replace(Some(format!(
+            "failed to register child target session {child_sid}: {err}"
+        ))));
+        return;
+    }
+    if let Ok(mut set) = child_sessions.lock()
         && !set.insert(child_sid.to_owned())
     {
         tracing::debug!(child_sid, "duplicate CDP child session tracked");
     }
-    drop(
-        client
-            .call_unit(
-                Some(child_sid),
-                "Fetch.enable",
-                json!({ "patterns": [{ "urlPattern": "*", "requestStage": "Request" }] }),
-            )
-            .await,
-    );
+
+    if let Err(err) = client
+        .call_unit(
+            Some(child_sid),
+            "Fetch.enable",
+            json!({ "patterns": [{ "urlPattern": "*", "requestStage": "Request" }] }),
+        )
+        .await
+    {
+        tracing::warn!(
+            child_sid,
+            error = &err as &dyn Error,
+            "failed to arm Fetch guard on child target; closing target"
+        );
+        close_and_detach_child(client, child_sid, child_target_id, child_sessions).await;
+        drop(guard_err_tx.send_replace(Some(format!(
+            "failed to arm Fetch guard on child target {child_sid}: {err}"
+        ))));
+        return;
+    }
+
     if ev
         .params
         .get("waitingForDebugger")
@@ -127,6 +197,36 @@ async fn handle_attached_child(
                 .await,
         );
     }
+}
+
+async fn close_and_detach_child(
+    client: &CdpClient,
+    child_sid: &str,
+    child_target_id: Option<&str>,
+    child_sessions: &Mutex<HashSet<String>>,
+) {
+    client.unregister_session(child_sid);
+    if let Ok(mut set) = child_sessions.lock()
+        && !set.remove(child_sid)
+    {
+        tracing::debug!(child_sid, "child CDP session was not tracked during close");
+    }
+    if let Some(target_id) = child_target_id {
+        drop(
+            client
+                .call_unit(None, "Target.closeTarget", json!({ "targetId": target_id }))
+                .await,
+        );
+    }
+    drop(
+        client
+            .call_unit(
+                None,
+                "Target.detachFromTarget",
+                json!({ "sessionId": child_sid }),
+            )
+            .await,
+    );
 }
 
 pub async fn create_isolated_target(

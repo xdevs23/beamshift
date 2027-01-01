@@ -9,7 +9,7 @@ use beamshift_core::project::ProjectId;
 use beamshift_core::subagent::{SubagentAttenuation, SubagentId};
 use serde_json::{Value, json};
 
-use crate::draft_renderer::DraftHtmlRenderer;
+use crate::draft_renderer::{DraftHtmlRenderer, MAX_HTML_DRAFT_BYTES};
 
 use super::{BoardTool, list_tools};
 use fixture::{
@@ -293,5 +293,91 @@ async fn board_get_draft_validates_render_enums_states_and_non_html_options()
         single_desktop.content.get(1),
         &stub_png(1920, 960, "desktop:light:active"),
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn board_get_draft_blocks_nul_and_comment_smuggled_html_while_preserving_svg()
+-> Result<(), Box<dyn Error>> {
+    let fx = RenderTestFixture::new("beamshift-html-sniff-hardening")?;
+    let coding = coding_principal(&fx.project_id);
+
+    let mut nul_smuggle = b"<html><body>Secret HTML</body></html>".to_vec();
+    nul_smuggle.resize(128, b' ');
+    nul_smuggle.push(0);
+    nul_smuggle.extend_from_slice(b"tail");
+    let nul_id = fx.write_draft(fx.task_id, "drafts/nul-smuggle.txt", &nul_smuggle)?;
+
+    let stub = Arc::new(StubDraftRenderer::new(&[]));
+    let nul_res = fx
+        .call_get_draft(
+            &coding,
+            Arc::clone(&stub) as Arc<dyn DraftHtmlRenderer>,
+            json!({ "draft_id": nul_id.as_i64(), "offset_bytes": 0, "max_bytes": 32 }),
+        )
+        .await?;
+    assert_eq!(nul_res.is_error, None);
+    let nul_text = first_text(&nul_res)?;
+    assert!(!nul_text.contains("Secret HTML"));
+    let nul_json: Value = serde_json::from_str(nul_text)?;
+    assert_eq!(
+        nul_json.get("reason").and_then(Value::as_str),
+        Some("binary_not_inlineable")
+    );
+
+    let mut comment_smuggle = b"<!-- ".to_vec();
+    comment_smuggle.extend(std::iter::repeat_n(b'x', 600));
+    comment_smuggle.extend_from_slice(b" -->\n<section>Secret Fragment</section>");
+    let comment_id = fx.write_draft(fx.task_id, "drafts/comment-smuggle.txt", &comment_smuggle)?;
+    let comment_res = fx
+        .call_get_draft(
+            &coding,
+            Arc::clone(&stub) as Arc<dyn DraftHtmlRenderer>,
+            json!({ "draft_id": comment_id.as_i64() }),
+        )
+        .await?;
+    assert_eq!(comment_res.is_error, None);
+    let comment_meta: RenderedDraftPayload = serde_json::from_str(first_text(&comment_res)?)?;
+    assert!(comment_meta.rendered);
+    assert_eq!(comment_meta.media_type, "text/html");
+
+    let svg_bytes =
+        b"<?xml version=\"1.0\"?>\n<!DOCTYPE svg>\n<svg><style>rect{fill:red}</style></svg>";
+    let svg_id = fx.write_draft(fx.task_id, "drafts/icon.svg", svg_bytes)?;
+    let svg_res = fx
+        .call_get_draft(
+            &coding,
+            Arc::clone(&stub) as Arc<dyn DraftHtmlRenderer>,
+            json!({ "draft_id": svg_id.as_i64() }),
+        )
+        .await?;
+    assert_eq!(svg_res.is_error, None);
+    let svg_payload: RawTextDraftPayload = serde_json::from_str(first_text(&svg_res)?)?;
+    assert_eq!(svg_payload.media_type, "image/svg+xml");
+    assert_eq!(svg_payload.content, std::str::from_utf8(svg_bytes)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn board_get_draft_rejects_oversized_html_draft_before_rendering()
+-> Result<(), Box<dyn Error>> {
+    let fx = RenderTestFixture::new("beamshift-oversized-html")?;
+    let coding = coding_principal(&fx.project_id);
+    let oversized_len = usize::try_from(MAX_HTML_DRAFT_BYTES)? + 1;
+    let mut oversized_html = b"<!doctype html><html><body>".to_vec();
+    oversized_html.resize(oversized_len, b'a');
+    let huge_id = fx.write_draft(fx.task_id, "drafts/huge.html", &oversized_html)?;
+
+    let stub = Arc::new(StubDraftRenderer::new(&[]));
+    let res = fx
+        .call_get_draft(
+            &coding,
+            Arc::clone(&stub) as Arc<dyn DraftHtmlRenderer>,
+            json!({ "draft_id": huge_id.as_i64() }),
+        )
+        .await?;
+    assert_eq!(res.is_error, Some(true));
+    assert!(first_text(&res)?.contains("exceeds the"));
+    assert!(stub.calls().is_empty());
     Ok(())
 }

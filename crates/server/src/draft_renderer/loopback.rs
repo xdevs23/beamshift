@@ -15,6 +15,8 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+use crate::assets::find_allowed_font;
+
 use super::types::{DraftRenderError, encode_hex};
 
 const DRAFT_RENDER_CSP: &str = "\
@@ -29,16 +31,6 @@ object-src 'none'; \
 media-src data:; \
 base-uri 'none'; \
 form-action 'none'";
-
-const ALLOWED_SHIPPED_FONTS: &[&str] = &[
-    "MonaSans.woff2",
-    "Figtree-latin.woff2",
-    "Figtree-latin-ext.woff2",
-    "IosevkaTermNerdFontMono-Regular.woff2",
-    "IosevkaTermNerdFontMono-Medium.woff2",
-    "IosevkaTermNerdFontMono-SemiBold.woff2",
-    "IosevkaTermNerdFontMono-Bold.woff2",
-];
 
 struct LoopbackDraftState {
     token: String,
@@ -169,11 +161,7 @@ async fn serve_shipped_font(
     State(state): State<Arc<LoopbackDraftState>>,
     Path(file_name): Path<String>,
 ) -> Response {
-    let Some(allowed_name) = ALLOWED_SHIPPED_FONTS
-        .iter()
-        .copied()
-        .find(|candidate| *candidate == file_name)
-    else {
+    let Some(allowed_name) = find_allowed_font(&file_name) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let Some(fonts_dir) = state.fonts_dir.as_ref() else {

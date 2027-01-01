@@ -1396,7 +1396,8 @@ async fn board_get_draft_treats_later_page_invalid_utf8_and_nul_as_binary()
     .await?;
     assert_eq!(second_page_meta.reason, "binary_not_inlineable");
 
-    let mut nul_page2_bytes = vec![b'a'; 70];
+    let nul_offset = beamshift_contracts::DRAFT_SNIFF_HEADER_BYTES + 6;
+    let mut nul_page2_bytes = vec![b'a'; nul_offset];
     nul_page2_bytes.extend_from_slice(b"\x00binary-tail");
     let nul_page2_id = create_local_draft(
         &fx,
@@ -1414,13 +1415,16 @@ async fn board_get_draft_treats_later_page_invalid_utf8_and_nul_as_binary()
         json!({
             "draft_id": nul_page2_id.as_i64(),
             "offset_bytes": 0,
-            "max_bytes": 70
+            "max_bytes": nul_offset
         }),
     )
     .await?;
-    assert_eq!(nul_page1.content.len(), 70);
+    assert_eq!(nul_page1.content.len(), nul_offset);
     assert!(nul_page1.truncated);
-    assert_eq!(nul_page1.next_offset_bytes, Some(70));
+    assert_eq!(
+        nul_page1.next_offset_bytes,
+        Some(u64::try_from(nul_offset).unwrap_or(0))
+    );
 
     let nul_page2_meta: DraftBinaryMetaPayload = call_ok_json(
         &fx.store,
@@ -1429,7 +1433,7 @@ async fn board_get_draft_treats_later_page_invalid_utf8_and_nul_as_binary()
         BoardTool::GetDraft,
         json!({
             "draft_id": nul_page2_id.as_i64(),
-            "offset_bytes": 70,
+            "offset_bytes": nul_offset,
             "max_bytes": 32
         }),
     )

@@ -4,7 +4,45 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
+use super::types::DraftRenderError;
+
 pub const DRAFT_STATES_SCRIPT_ID: &str = "beamshift-draft-states";
+
+pub fn normalize_requested_state(state: Option<&str>) -> Result<Option<String>, DraftRenderError> {
+    match state {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Err(DraftRenderError::BlankState)
+            } else {
+                Ok(Some(trimmed.to_owned()))
+            }
+        }
+        None => Ok(None),
+    }
+}
+
+pub fn runtime_states_js_expression() -> Result<String, DraftRenderError> {
+    let script_id =
+        serde_json::to_string(DRAFT_STATES_SCRIPT_ID).map_err(DraftRenderError::Json)?;
+    Ok(format!(
+        r"(() => {{
+            const out = [];
+            const pushFrom = (raw) => {{
+                const arr = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.states) ? raw.states : []);
+                for (const item of arr) {{
+                    if (typeof item === 'string' && item.trim()) out.push(item.trim());
+                }}
+            }};
+            const el = document.getElementById({script_id});
+            if (el && el.textContent) {{ try {{ pushFrom(JSON.parse(el.textContent)); }} catch (_) {{}} }}
+            const hook = window.__beamshiftDraft;
+            if (hook && typeof hook.getStates === 'function') {{ try {{ pushFrom(hook.getStates()); }} catch (_) {{}} }}
+            else if (hook && Array.isArray(hook.states)) {{ pushFrom(hook.states); }}
+            return out;
+        }})()"
+    ))
+}
 
 #[must_use]
 pub fn parse_declared_states_from_html(html_bytes: &[u8]) -> Vec<String> {

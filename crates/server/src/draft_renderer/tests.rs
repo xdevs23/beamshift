@@ -5,18 +5,20 @@ use std::fs;
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use beamshift_contracts::MAX_INLINE_IMAGE_BYTES;
+use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use uuid::Uuid;
 
-use super::cache::DraftRenderCache;
+use super::cache::{DraftRenderCache, MAX_CACHED_DRAFT_DIRS};
 use super::chromium::resolve_chromium_binary;
-use super::guard::is_allowed_render_url;
 use super::loopback::LoopbackDraftServer;
 use super::states::{merge_state_lists, parse_declared_states_from_html};
 use super::{
     ChromiumDraftRenderer, DraftHtmlRenderer, DraftRenderError, DraftRenderLayout,
-    DraftRenderRequest, DraftRenderTheme, RenderedDraftImage, parse_png_dimensions, sha256_hex,
+    DraftRenderRequest, DraftRenderTheme, MAX_HTML_DRAFT_BYTES, RenderedDraftImage,
+    parse_png_dimensions, sha256_hex,
 };
 
 struct TempDirGuard {
@@ -142,38 +144,8 @@ fn html_state_parser_reads_declared_json_states_and_deduplicates() {
 }
 
 #[test]
-fn render_url_allowlist_blocks_all_non_loopback_and_wrong_port_requests() {
-    assert!(is_allowed_render_url("about:blank", 41234));
-    assert!(is_allowed_render_url("about:srcdoc", 41234));
-    assert!(is_allowed_render_url("data:image/png;base64,AAAA", 41234));
-    assert!(is_allowed_render_url(
-        "http://127.0.0.1:41234/token/draft.html",
-        41234
-    ));
-    assert!(is_allowed_render_url(
-        "blob:http://127.0.0.1:41234/abc",
-        41234
-    ));
-
-    for blocked in [
-        "https://example.com/script.js",
-        "http://127.0.0.1:41235/token/draft.html",
-        "http://localhost:41234/token/draft.html",
-        "https://127.0.0.1:41234/token/draft.html",
-        "file:///etc/passwd",
-        "ws://127.0.0.1:41234/ws",
-        "blob:https://example.com/abc",
-    ] {
-        assert!(
-            !is_allowed_render_url(blocked, 41234),
-            "should block {blocked}"
-        );
-    }
-}
-
-#[test]
-fn disk_cache_round_trips_images_and_states_and_ignores_corrupt_pngs() -> Result<(), Box<dyn Error>>
-{
+fn disk_cache_round_trips_keyed_states_and_rejects_oversized_or_corrupt_pngs()
+-> Result<(), Box<dyn Error>> {
     let dir = TempDirGuard::new("beamshift-draft-cache")?;
     let cache = DraftRenderCache::new(&dir.path);
     let content_sha = sha256_hex(b"<!doctype html><h1>Cached</h1>");
@@ -198,6 +170,8 @@ fn disk_cache_round_trips_images_and_states_and_ignores_corrupt_pngs() -> Result
     cache.write_image(&content_sha, &desktop_img)?;
     cache.write_states(
         &content_sha,
+        DraftRenderLayout::Desktop,
+        DraftRenderTheme::Dark,
         &[String::from("empty"), String::from("active")],
     )?;
 
@@ -218,8 +192,41 @@ fn disk_cache_round_trips_images_and_states_and_ignores_corrupt_pngs() -> Result
         None
     );
     assert_eq!(
-        cache.read_states(&content_sha)?,
+        cache.read_states(
+            &content_sha,
+            DraftRenderLayout::Desktop,
+            DraftRenderTheme::Dark,
+        )?,
         Some(vec![String::from("empty"), String::from("active")])
+    );
+    assert_eq!(
+        cache.read_states(
+            &content_sha,
+            DraftRenderLayout::Mobile,
+            DraftRenderTheme::Dark,
+        )?,
+        None
+    );
+
+    let oversized_len = usize::try_from(MAX_INLINE_IMAGE_BYTES)? + 1;
+    let oversized_img = RenderedDraftImage {
+        layout: DraftRenderLayout::Mobile,
+        theme: DraftRenderTheme::Dark,
+        state: None,
+        width: 390,
+        height: 844,
+        png_bytes: synthetic_png(390, 844, &vec![0xAB; oversized_len]),
+    };
+    assert!(cache.write_image(&content_sha, &oversized_img).is_err());
+    assert!(
+        !cache
+            .image_path(
+                &content_sha,
+                DraftRenderLayout::Mobile,
+                DraftRenderTheme::Dark,
+                None,
+            )
+            .exists()
     );
 
     let corrupt_path = cache.image_path(
@@ -238,6 +245,52 @@ fn disk_cache_round_trips_images_and_states_and_ignores_corrupt_pngs() -> Result
         )?,
         None
     );
+    Ok(())
+}
+
+#[test]
+fn disk_cache_evicts_oldest_directories_past_limit() -> Result<(), Box<dyn Error>> {
+    let evict_dir = TempDirGuard::new("beamshift-draft-cache-evict")?;
+    let evict_cache = DraftRenderCache::new(&evict_dir.path);
+    let total_entries = MAX_CACHED_DRAFT_DIRS + 4;
+    for idx in 0..total_entries {
+        let sha = format!("entry-{idx:04}");
+        let entry_dir = evict_cache.content_dir(&sha);
+        fs::create_dir_all(&entry_dir)?;
+        let ts = Timespec {
+            tv_sec: 1_700_000_000 + i64::try_from(idx)?,
+            tv_nsec: 0,
+        };
+        utimensat(
+            CWD,
+            &entry_dir,
+            &Timestamps {
+                last_access: ts,
+                last_modification: ts,
+            },
+            AtFlags::empty(),
+        )?;
+    }
+
+    let newest_sha = String::from("entry-newest");
+    let newest_img = RenderedDraftImage {
+        layout: DraftRenderLayout::Desktop,
+        theme: DraftRenderTheme::Dark,
+        state: None,
+        width: 1920,
+        height: 960,
+        png_bytes: synthetic_png(1920, 960, b"newest"),
+    };
+    evict_cache.write_image(&newest_sha, &newest_img)?;
+
+    let remaining_dirs: Vec<String> = fs::read_dir(evict_dir.path.join("draft-renders"))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(remaining_dirs.len(), MAX_CACHED_DRAFT_DIRS);
+    assert!(evict_cache.content_dir(&newest_sha).exists());
+    assert!(!evict_cache.content_dir("entry-0000").exists());
+    assert!(!evict_cache.content_dir("entry-0001").exists());
     Ok(())
 }
 
@@ -277,7 +330,7 @@ async fn loopback_server_enforces_token_csp_and_font_allowlist() -> Result<(), B
 }
 
 #[tokio::test]
-async fn renderer_serves_cache_hits_and_rejects_unknown_cached_states_without_chromium()
+async fn renderer_serves_cache_hits_rejects_oversized_html_and_unknown_states_without_chromium()
 -> Result<(), Box<dyn Error>> {
     let dir = TempDirGuard::new("beamshift-draft-renderer-cache")?;
     let html = b"<!doctype html><h1>Cached Screen</h1>";
@@ -302,7 +355,18 @@ async fn renderer_serves_cache_hits_and_rejects_unknown_cached_states_without_ch
     };
     cache.write_image(&sha, &desktop)?;
     cache.write_image(&sha, &mobile)?;
-    cache.write_states(&sha, &[String::from("empty"), String::from("active")])?;
+    cache.write_states(
+        &sha,
+        DraftRenderLayout::Desktop,
+        DraftRenderTheme::Dark,
+        &[String::from("empty"), String::from("active")],
+    )?;
+    cache.write_states(
+        &sha,
+        DraftRenderLayout::Mobile,
+        DraftRenderTheme::Dark,
+        &[String::from("empty"), String::from("active")],
+    )?;
 
     let renderer = ChromiumDraftRenderer::new(&dir.path, None);
     let batch = renderer
@@ -339,6 +403,20 @@ async fn renderer_serves_cache_hits_and_rejects_unknown_cached_states_without_ch
         })
         .await;
     assert!(matches!(blank, Err(DraftRenderError::BlankState)));
+
+    let oversized_html = vec![b'a'; usize::try_from(MAX_HTML_DRAFT_BYTES)? + 1];
+    let oversized_res = renderer
+        .render_html(DraftRenderRequest {
+            html_bytes: &oversized_html,
+            layouts: vec![DraftRenderLayout::Desktop],
+            theme: DraftRenderTheme::Dark,
+            state: None,
+        })
+        .await;
+    assert!(matches!(
+        oversized_res,
+        Err(DraftRenderError::HtmlOversized { size_bytes }) if size_bytes == MAX_HTML_DRAFT_BYTES + 1
+    ));
     Ok(())
 }
 

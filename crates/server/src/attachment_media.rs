@@ -45,9 +45,8 @@ fn sniff_file_header<const N: usize>(
         return Err(io::Error::other("failed to rewind file after sniffing"));
     }
     let slice = &header[..filled];
-    let nul_probe = &slice[..slice.len().min(SNIFF_HEADER_BYTES)];
     Ok(SniffedFileHeader {
         media_type: classify(file_name, slice),
-        header_has_nul: nul_probe.contains(&0),
+        header_has_nul: slice.contains(&0),
     })
 }

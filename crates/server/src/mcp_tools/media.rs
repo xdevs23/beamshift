@@ -5,9 +5,9 @@ use std::io::{self, Read, Seek, SeekFrom};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use beamshift_contracts::is_safe_inline_image;
+use beamshift_contracts::{MAX_INLINE_IMAGE_BYTES, is_safe_inline_image};
 
-pub(super) const MAX_MCP_IMAGE_RAW_BYTES: u64 = 11 * 1024 * 1024;
+pub(super) const MAX_MCP_IMAGE_RAW_BYTES: u64 = MAX_INLINE_IMAGE_BYTES;
 pub(super) const MAX_MCP_TEXT_BYTES: usize = 256 * 1024;
 
 const MAX_MCP_IMAGE_READ_CAP: u64 = MAX_MCP_IMAGE_RAW_BYTES + 1;

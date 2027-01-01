@@ -36,6 +36,14 @@ const ALLOWED_FONTS: &[&str] = &[
     "IosevkaTermNerdFontMono-Bold.woff2",
 ];
 
+#[must_use]
+pub(crate) fn find_allowed_font(file_name: &str) -> Option<&'static str> {
+    ALLOWED_FONTS
+        .iter()
+        .copied()
+        .find(|candidate| *candidate == file_name)
+}
+
 #[derive(Clone, Copy)]
 struct EncodedVariant {
     body: &'static [u8],
@@ -215,11 +223,7 @@ pub async fn font(
 }
 
 async fn serve_font(cache: &FontAssetCache, file_name: &str, headers: &HeaderMap) -> Response {
-    let Some(allowed_name) = ALLOWED_FONTS
-        .iter()
-        .copied()
-        .find(|candidate| *candidate == file_name)
-    else {
+    let Some(allowed_name) = find_allowed_font(file_name) else {
         return StatusCode::NOT_FOUND.into_response();
     };
 

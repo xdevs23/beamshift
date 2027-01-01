@@ -5,32 +5,37 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use beamshift_contracts::MAX_INLINE_IMAGE_BYTES;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::cdp::CdpClient;
 use super::guard::{close_target_and_context, create_isolated_target, spawn_network_guard_loop};
-use super::states::{DRAFT_STATES_SCRIPT_ID, extract_states_from_json, merge_state_lists};
+use super::scripts::{
+    MOBILE_VIEWPORT_FALLBACK_SCRIPT, WEBRTC_LOCKDOWN_AND_CHROME_SCRIPT, apply_state_js_expression,
+    ready_and_measure_js_expression,
+};
+use super::states::{extract_states_from_json, merge_state_lists, runtime_states_js_expression};
 use super::types::{
-    DraftRenderError, DraftRenderLayout, DraftRenderTheme, RenderedDraftBatch, RenderedDraftImage,
-    parse_png_dimensions,
+    DraftRenderError, DraftRenderLayout, DraftRenderTheme, RenderedDraftImage, parse_png_dimensions,
 };
 
-const HIDE_DRAFT_CHROME_INIT_SCRIPT: &str = r"(function() {
-  const apply = () => {
-    const parent = document.head || document.documentElement;
-    if (!parent || document.getElementById('__beamshift-draft-capture-style')) return;
-    const style = document.createElement('style');
-    style.id = '__beamshift-draft-capture-style';
-    style.textContent = '[data-draft-chrome] { display: none !important; visibility: hidden !important; } *, *::before, *::after { caret-color: transparent !important; }';
-    parent.appendChild(style);
-  };
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', apply, { once: true });
-  } else {
-    apply();
-  }
-})();";
+pub(super) const MAX_CAPTURE_HEIGHT_PX: u32 = 8_000;
+
+#[must_use]
+pub(super) fn clamp_capture_height(measured: f64, viewport_h: u32) -> f64 {
+    let min_h = f64::from(viewport_h.min(MAX_CAPTURE_HEIGHT_PX));
+    let max_h = f64::from(MAX_CAPTURE_HEIGHT_PX);
+    if !measured.is_finite() {
+        return min_h;
+    }
+    measured.ceil().clamp(min_h, max_h)
+}
+
+pub(super) struct LayoutRenderOutcome {
+    pub(super) image: RenderedDraftImage,
+    pub(super) available_states: Vec<String>,
+}
 
 pub async fn render_layouts(
     client: &Arc<CdpClient>,
@@ -40,9 +45,8 @@ pub async fn render_layouts(
     theme: DraftRenderTheme,
     state: Option<&str>,
     static_states: &[String],
-) -> Result<RenderedDraftBatch, DraftRenderError> {
-    let mut renders = Vec::with_capacity(layouts.len());
-    let mut discovered_states = static_states.to_vec();
+) -> Result<Vec<LayoutRenderOutcome>, DraftRenderError> {
+    let mut outcomes = Vec::with_capacity(layouts.len());
 
     for &layout in layouts {
         let (image, states) = render_single_layout(
@@ -52,17 +56,33 @@ pub async fn render_layouts(
             layout,
             theme,
             state,
-            &discovered_states,
+            static_states,
         )
         .await?;
-        discovered_states = merge_state_lists(discovered_states, states);
-        renders.push(image);
+        outcomes.push(LayoutRenderOutcome {
+            image,
+            available_states: states,
+        });
     }
 
-    Ok(RenderedDraftBatch {
-        renders,
-        available_states: discovered_states,
-    })
+    Ok(outcomes)
+}
+
+struct SessionUnregisterGuard {
+    client: Arc<CdpClient>,
+    session_id: String,
+    child_sessions: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Drop for SessionUnregisterGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.child_sessions.lock() {
+            for child_sid in set.drain() {
+                self.client.unregister_session(&child_sid);
+            }
+        }
+        self.client.unregister_session(&self.session_id);
+    }
 }
 
 async fn render_single_layout(
@@ -87,7 +107,13 @@ async fn render_single_layout(
     };
 
     let child_sessions = Arc::new(Mutex::new(HashSet::<String>::new()));
+    let unregister_guard = SessionUnregisterGuard {
+        client: Arc::clone(client),
+        session_id: session_id.clone(),
+        child_sessions: Arc::clone(&child_sessions),
+    };
     let (load_tx, load_rx) = watch::channel(0_u64);
+    let (guard_err_tx, guard_err_rx) = watch::channel(None);
     let event_task = spawn_network_guard_loop(
         Arc::clone(client),
         events_tx,
@@ -95,6 +121,7 @@ async fn render_single_layout(
         allowed_port,
         Arc::clone(&child_sessions),
         load_tx,
+        guard_err_tx,
     );
 
     let outcome = drive_layout_capture(
@@ -108,17 +135,13 @@ async fn render_single_layout(
             state,
             static_states,
             load_rx,
+            guard_err_rx,
         },
     )
     .await;
 
     event_task.abort();
-    if let Ok(mut set) = child_sessions.lock() {
-        for child_sid in set.drain() {
-            client.unregister_session(&child_sid);
-        }
-    }
-    client.unregister_session(&session_id);
+    drop(unregister_guard);
     close_target_and_context(client, &target_id, &browser_context_id).await;
 
     outcome
@@ -133,6 +156,7 @@ struct LayoutCaptureParams<'a> {
     state: Option<&'a str>,
     static_states: &'a [String],
     load_rx: watch::Receiver<u64>,
+    guard_err_rx: watch::Receiver<Option<String>>,
 }
 
 async fn drive_layout_capture(
@@ -150,6 +174,7 @@ async fn drive_layout_capture(
     .await?;
 
     let mut load_rx = params.load_rx;
+    let mut guard_err_rx = params.guard_err_rx;
     let load_before = *load_rx.borrow_and_update();
     let nav_resp = client
         .call(
@@ -166,14 +191,7 @@ async fn drive_layout_capture(
             detail: err_text.to_owned(),
         });
     }
-    while *load_rx.borrow_and_update() <= load_before {
-        if load_rx.changed().await.is_err() {
-            return Err(DraftRenderError::Protocol {
-                method: String::from("Page.navigate"),
-                detail: String::from("event channel closed before loadEventFired"),
-            });
-        }
-    }
+    wait_for_load_or_guard_error(&mut load_rx, &mut guard_err_rx, load_before).await?;
 
     let runtime_states = discover_runtime_states(client, params.session_id).await?;
     let available_states = merge_state_lists(params.static_states.to_vec(), runtime_states);
@@ -188,8 +206,15 @@ async fn drive_layout_capture(
         apply_draft_state(client, params.session_id, wanted_state).await?;
     }
 
-    let capture_height =
-        wait_ready_and_measure_height(client, params.session_id, viewport_h).await?;
+    check_guard_error(&guard_err_rx)?;
+    let capture_height = wait_ready_and_measure_height(
+        client,
+        params.session_id,
+        viewport_h,
+        params.layout.is_mobile(),
+    )
+    .await?;
+    check_guard_error(&guard_err_rx)?;
 
     let shot = client
         .call(
@@ -215,6 +240,13 @@ async fn drive_layout_capture(
     let png_bytes = BASE64_STANDARD
         .decode(b64)
         .map_err(|_| DraftRenderError::InvalidPng)?;
+    let png_len = u64::try_from(png_bytes.len()).map_err(|_| DraftRenderError::InvalidPng)?;
+    if png_len > MAX_INLINE_IMAGE_BYTES {
+        return Err(DraftRenderError::ImageOversized {
+            layout: params.layout,
+            size_bytes: png_len,
+        });
+    }
     let (width, height) = parse_png_dimensions(&png_bytes).ok_or(DraftRenderError::InvalidPng)?;
 
     Ok((
@@ -228,6 +260,46 @@ async fn drive_layout_capture(
         },
         available_states,
     ))
+}
+
+fn check_guard_error(
+    guard_err_rx: &watch::Receiver<Option<String>>,
+) -> Result<(), DraftRenderError> {
+    if let Some(detail) = guard_err_rx.borrow().clone() {
+        return Err(DraftRenderError::Protocol {
+            method: String::from("Target.attachedToTarget"),
+            detail,
+        });
+    }
+    Ok(())
+}
+
+async fn wait_for_load_or_guard_error(
+    load_rx: &mut watch::Receiver<u64>,
+    guard_err_rx: &mut watch::Receiver<Option<String>>,
+    load_before: u64,
+) -> Result<(), DraftRenderError> {
+    while *load_rx.borrow_and_update() <= load_before {
+        check_guard_error(guard_err_rx)?;
+        tokio::select! {
+            biased;
+            guard_changed = guard_err_rx.changed() => {
+                if guard_changed.is_ok() {
+                    check_guard_error(guard_err_rx)?;
+                }
+            }
+            load_changed = load_rx.changed() => {
+                if load_changed.is_err() {
+                    check_guard_error(guard_err_rx)?;
+                    return Err(DraftRenderError::Protocol {
+                        method: String::from("Page.navigate"),
+                        detail: String::from("event channel closed before loadEventFired"),
+                    });
+                }
+            }
+        }
+    }
+    check_guard_error(guard_err_rx)
 }
 
 async fn configure_capture_session(
@@ -311,10 +383,21 @@ async fn configure_capture_session(
             .call(
                 Some(session_id),
                 "Page.addScriptToEvaluateOnNewDocument",
-                json!({ "source": HIDE_DRAFT_CHROME_INIT_SCRIPT }),
+                json!({ "source": WEBRTC_LOCKDOWN_AND_CHROME_SCRIPT }),
             )
             .await?,
     );
+    if layout.is_mobile() {
+        drop(
+            client
+                .call(
+                    Some(session_id),
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({ "source": MOBILE_VIEWPORT_FALLBACK_SCRIPT }),
+                )
+                .await?,
+        );
+    }
     Ok(())
 }
 
@@ -322,25 +405,7 @@ async fn discover_runtime_states(
     client: &CdpClient,
     session_id: &str,
 ) -> Result<Vec<String>, DraftRenderError> {
-    let script_id =
-        serde_json::to_string(DRAFT_STATES_SCRIPT_ID).map_err(DraftRenderError::Json)?;
-    let expr = format!(
-        r"(() => {{
-            const out = [];
-            const pushFrom = (raw) => {{
-                const arr = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.states) ? raw.states : []);
-                for (const item of arr) {{
-                    if (typeof item === 'string' && item.trim()) out.push(item.trim());
-                }}
-            }};
-            const el = document.getElementById({script_id});
-            if (el && el.textContent) {{ try {{ pushFrom(JSON.parse(el.textContent)); }} catch (_) {{}} }}
-            const hook = window.__beamshiftDraft;
-            if (hook && typeof hook.getStates === 'function') {{ try {{ pushFrom(hook.getStates()); }} catch (_) {{}} }}
-            else if (hook && Array.isArray(hook.states)) {{ pushFrom(hook.states); }}
-            return out;
-        }})()"
-    );
+    let expr = runtime_states_js_expression()?;
     let value = eval_json(client, session_id, &expr).await?;
     Ok(extract_states_from_json(&value))
 }
@@ -350,20 +415,7 @@ async fn apply_draft_state(
     session_id: &str,
     state_name: &str,
 ) -> Result<(), DraftRenderError> {
-    let encoded = serde_json::to_string(state_name).map_err(DraftRenderError::Json)?;
-    let expr = format!(
-        r"(async () => {{
-            const targetState = {encoded};
-            const hook = window.__beamshiftDraft;
-            if (hook && typeof hook.setState === 'function') {{
-                await hook.setState(targetState);
-            }} else {{
-                document.documentElement.setAttribute('data-draft-state', targetState);
-                window.dispatchEvent(new CustomEvent('beamshift:draft-state', {{ detail: {{ state: targetState }} }}));
-            }}
-            return true;
-        }})()"
-    );
+    let expr = apply_state_js_expression(state_name)?;
     let resp = client
         .call(
             Some(session_id),
@@ -384,29 +436,24 @@ async fn wait_ready_and_measure_height(
     client: &CdpClient,
     session_id: &str,
     viewport_h: u32,
+    is_mobile: bool,
 ) -> Result<f64, DraftRenderError> {
-    let expr = format!(
-        r"(async () => {{
-            const parent = document.head || document.documentElement;
-            if (parent && !document.getElementById('__beamshift-draft-capture-style')) {{
-                const style = document.createElement('style');
-                style.id = '__beamshift-draft-capture-style';
-                style.textContent = '[data-draft-chrome] {{ display: none !important; visibility: hidden !important; }} *, *::before, *::after {{ caret-color: transparent !important; }}';
-                parent.appendChild(style);
-            }}
-            if (document.fonts && document.fonts.ready) await document.fonts.ready;
-            await Promise.all(Array.from(document.querySelectorAll('img')).map((img) => img.complete ? Promise.resolve() : new Promise((r) => {{
-                img.addEventListener('load', () => r(), {{ once: true }});
-                img.addEventListener('error', () => r(), {{ once: true }});
-            }})));
-            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-            const h = Math.max({viewport_h}, document.documentElement ? document.documentElement.scrollHeight : 0, document.body ? document.body.scrollHeight : 0);
-            return Math.ceil(h);
-        }})()"
-    );
+    let expr = ready_and_measure_js_expression(viewport_h, is_mobile);
     let val = eval_json(client, session_id, &expr).await?;
-    let measured = val.as_f64().unwrap_or_else(|| f64::from(viewport_h));
-    Ok(measured.max(f64::from(viewport_h)))
+    let mut measured = val.as_f64().unwrap_or_else(|| f64::from(viewport_h));
+    if let Ok(metrics) = client
+        .call(Some(session_id), "Page.getLayoutMetrics", json!({}))
+        .await
+        && let Some(content_h) = metrics
+            .get("cssContentSize")
+            .or_else(|| metrics.get("contentSize"))
+            .and_then(|size| size.get("height"))
+            .and_then(Value::as_f64)
+        && content_h.is_finite()
+    {
+        measured = measured.max(content_h);
+    }
+    Ok(clamp_capture_height(measured, viewport_h))
 }
 
 async fn eval_json(

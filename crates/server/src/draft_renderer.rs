@@ -3,32 +3,40 @@
 mod cache;
 mod capture;
 mod cdp;
+#[cfg(test)]
+mod cdp_guard_tests;
 mod chromium;
 mod guard;
 mod loopback;
+mod scripts;
 mod states;
 #[cfg(test)]
 mod tests;
 mod types;
 
 use std::collections::HashMap;
+use std::error::Error;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use beamshift_contracts::MAX_INLINE_IMAGE_BYTES;
 use tokio::sync::Semaphore;
 use tokio::task;
+use tokio::time::Instant;
 
 use cache::DraftRenderCache;
-use capture::render_layouts;
+use capture::{LayoutRenderOutcome, render_layouts};
 use chromium::{ChromiumInstance, resolve_chromium_binary};
 use loopback::LoopbackDraftServer;
+pub use states::normalize_requested_state;
 use states::{merge_state_lists, parse_declared_states_from_html};
 pub use types::{
     DraftRenderError, DraftRenderLayout, DraftRenderLayoutParseError, DraftRenderRequest,
-    DraftRenderTheme, DraftRenderThemeParseError, RenderedDraftBatch, sha256_hex,
+    DraftRenderTheme, DraftRenderThemeParseError, MAX_HTML_DRAFT_BYTES, RenderedDraftBatch,
+    sha256_hex,
 };
 #[cfg(test)]
 pub use types::{RenderedDraftImage, parse_png_dimensions};
@@ -51,6 +59,11 @@ pub struct ChromiumDraftRenderer {
     timeout: Duration,
 }
 
+struct LoadedCacheSnapshot {
+    states_by_layout: HashMap<DraftRenderLayout, Vec<String>>,
+    images: HashMap<DraftRenderLayout, types::RenderedDraftImage>,
+}
+
 impl ChromiumDraftRenderer {
     #[must_use]
     pub fn new(data_dir: &Path, fonts_dir: Option<PathBuf>) -> Self {
@@ -67,11 +80,22 @@ impl ChromiumDraftRenderer {
         &self,
         request: DraftRenderRequest<'_>,
     ) -> Result<RenderedDraftBatch, DraftRenderError> {
+        let html_len = u64::try_from(request.html_bytes.len()).map_err(|_| {
+            DraftRenderError::HtmlOversized {
+                size_bytes: u64::MAX,
+            }
+        })?;
+        if html_len > MAX_HTML_DRAFT_BYTES {
+            return Err(DraftRenderError::HtmlOversized {
+                size_bytes: html_len,
+            });
+        }
+
         let normalized_state = normalize_requested_state(request.state)?;
         let content_sha256 = sha256_hex(request.html_bytes);
         let static_states = parse_declared_states_from_html(request.html_bytes);
 
-        let (cached_states, mut cached_images) = self
+        let mut cached = self
             .load_cached_entries(
                 &content_sha256,
                 &request.layouts,
@@ -80,35 +104,39 @@ impl ChromiumDraftRenderer {
             )
             .await?;
 
-        if let Some(ref states) = cached_states
+        let all_states_cached = request
+            .layouts
+            .iter()
+            .all(|layout| cached.states_by_layout.contains_key(layout));
+        let cached_merged_states =
+            collect_ordered_states(&request.layouts, &cached.states_by_layout);
+
+        if all_states_cached
             && let Some(ref wanted) = normalized_state
-            && !states.iter().any(|candidate| candidate == wanted)
+            && !cached_merged_states
+                .iter()
+                .any(|candidate| candidate == wanted)
         {
             return Err(DraftRenderError::UnknownState {
                 requested: wanted.clone(),
-                available: states.clone(),
+                available: cached_merged_states,
             });
         }
 
-        let mut missing_layouts: Vec<DraftRenderLayout> = request
+        let missing_layouts: Vec<DraftRenderLayout> = request
             .layouts
             .iter()
             .copied()
-            .filter(|layout| !cached_images.contains_key(layout))
+            .filter(|layout| {
+                !cached.images.contains_key(layout) || !cached.states_by_layout.contains_key(layout)
+            })
             .collect();
-        if missing_layouts.is_empty()
-            && let Some(states) = cached_states
-        {
+        if missing_layouts.is_empty() {
             return Ok(assemble_ordered_batch(
                 &request.layouts,
-                &mut cached_images,
-                states,
+                &mut cached.images,
+                cached_merged_states,
             ));
-        }
-        if missing_layouts.is_empty()
-            && let Some(&first_layout) = request.layouts.first()
-        {
-            missing_layouts.push(first_layout);
         }
 
         let fresh = self
@@ -122,17 +150,20 @@ impl ChromiumDraftRenderer {
             )
             .await?;
 
-        let merged_states =
-            merge_state_lists(cached_states.unwrap_or_default(), fresh.available_states);
-        self.store_cached_entries(&content_sha256, &fresh.renders, &merged_states)
-            .await?;
+        let entries = merge_and_validate_fresh_outcomes(fresh, &mut cached)?;
 
-        for image in fresh.renders {
-            drop(cached_images.insert(image.layout, image));
-        }
+        self.store_cached_entries(
+            &content_sha256,
+            request.theme,
+            &entries.images,
+            &entries.states_by_layout,
+        )
+        .await?;
+
+        let merged_states = collect_ordered_states(&request.layouts, &cached.states_by_layout);
         Ok(assemble_ordered_batch(
             &request.layouts,
-            &mut cached_images,
+            &mut cached.images,
             merged_states,
         ))
     }
@@ -143,26 +174,26 @@ impl ChromiumDraftRenderer {
         layouts: &[DraftRenderLayout],
         theme: DraftRenderTheme,
         state: Option<&str>,
-    ) -> Result<
-        (
-            Option<Vec<String>>,
-            HashMap<DraftRenderLayout, types::RenderedDraftImage>,
-        ),
-        DraftRenderError,
-    > {
+    ) -> Result<LoadedCacheSnapshot, DraftRenderError> {
         let cache = self.cache.clone();
         let sha = content_sha256.to_owned();
         let layouts = layouts.to_vec();
         let state = state.map(ToOwned::to_owned);
         task::spawn_blocking(move || {
-            let states = cache.read_states(&sha)?;
+            let mut states_by_layout = HashMap::with_capacity(layouts.len());
             let mut images = HashMap::with_capacity(layouts.len());
             for layout in layouts {
+                if let Some(states) = cache.read_states(&sha, layout, theme)? {
+                    drop(states_by_layout.insert(layout, states));
+                }
                 if let Some(image) = cache.read_image(&sha, layout, theme, state.as_deref())? {
                     drop(images.insert(layout, image));
                 }
             }
-            Ok::<_, std::io::Error>((states, images))
+            Ok::<_, std::io::Error>(LoadedCacheSnapshot {
+                states_by_layout,
+                images,
+            })
         })
         .await
         .map_err(|err| DraftRenderError::CacheIo(std::io::Error::other(err)))?
@@ -177,7 +208,7 @@ impl ChromiumDraftRenderer {
         theme: DraftRenderTheme,
         state: Option<&str>,
         static_states: &[String],
-    ) -> Result<RenderedDraftBatch, DraftRenderError> {
+    ) -> Result<Vec<LayoutRenderOutcome>, DraftRenderError> {
         let chromium_bin = resolve_chromium_binary(self.chromium_bin.as_deref())
             .ok_or(DraftRenderError::ChromiumNotFound)?;
         let permit = self
@@ -189,12 +220,49 @@ impl ChromiumDraftRenderer {
         let html_owned = html_bytes.to_vec();
         let fonts_dir = self.fonts_dir.clone();
         let timeout_secs = self.timeout.as_secs();
-        let render_result = tokio::time::timeout(self.timeout, async {
-            let server = LoopbackDraftServer::start(html_owned, fonts_dir).await?;
-            let draft_url = server.draft_url();
-            let allowed_port = server.port();
-            let browser = ChromiumInstance::launch(&chromium_bin).await?;
-            let outcome = render_layouts(
+        let deadline = Instant::now() + self.timeout;
+
+        let server = match tokio::time::timeout_at(
+            deadline,
+            LoopbackDraftServer::start(html_owned, fonts_dir),
+        )
+        .await
+        {
+            Ok(Ok(server)) => server,
+            Ok(Err(err)) => {
+                drop(permit);
+                return Err(err);
+            }
+            Err(_) => {
+                drop(permit);
+                return Err(DraftRenderError::TimedOut { timeout_secs });
+            }
+        };
+
+        let draft_url = server.draft_url();
+        let allowed_port = server.port();
+        let browser = match tokio::time::timeout_at(
+            deadline,
+            ChromiumInstance::launch(&chromium_bin),
+        )
+        .await
+        {
+            Ok(Ok(browser)) => browser,
+            Ok(Err(err)) => {
+                server.shutdown().await;
+                drop(permit);
+                return Err(err);
+            }
+            Err(_) => {
+                server.shutdown().await;
+                drop(permit);
+                return Err(DraftRenderError::TimedOut { timeout_secs });
+            }
+        };
+
+        let render_result = tokio::time::timeout_at(
+            deadline,
+            render_layouts(
                 browser.client(),
                 &draft_url,
                 allowed_port,
@@ -202,27 +270,31 @@ impl ChromiumDraftRenderer {
                 theme,
                 state,
                 static_states,
-            )
-            .await;
-            browser.shutdown().await;
-            server.shutdown().await;
-            outcome
-        })
+            ),
+        )
         .await;
+
+        browser.shutdown().await;
+        server.shutdown().await;
         drop(permit);
 
         match render_result {
-            Ok(Ok(batch)) => Ok(batch),
+            Ok(Ok(outcomes)) => Ok(outcomes),
             Ok(Err(DraftRenderError::UnknownState {
                 requested,
                 available,
             })) => {
-                let cache = self.cache.clone();
-                let sha = content_sha256.to_owned();
-                let states_to_store = available.clone();
-                drop(
-                    task::spawn_blocking(move || cache.write_states(&sha, &states_to_store)).await,
-                );
+                if let Some(&first_layout) = missing_layouts.first() {
+                    let cache = self.cache.clone();
+                    let sha = content_sha256.to_owned();
+                    let states_to_store = available.clone();
+                    drop(
+                        task::spawn_blocking(move || {
+                            cache.write_states(&sha, first_layout, theme, &states_to_store)
+                        })
+                        .await,
+                    );
+                }
                 Err(DraftRenderError::UnknownState {
                     requested,
                     available,
@@ -236,18 +308,21 @@ impl ChromiumDraftRenderer {
     async fn store_cached_entries(
         &self,
         content_sha256: &str,
+        theme: DraftRenderTheme,
         images: &[types::RenderedDraftImage],
-        states: &[String],
+        states_by_layout: &[(DraftRenderLayout, Vec<String>)],
     ) -> Result<(), DraftRenderError> {
         let cache = self.cache.clone();
         let sha = content_sha256.to_owned();
         let images_to_store = images.to_vec();
-        let states_to_store = states.to_vec();
+        let states_to_store = states_by_layout.to_vec();
         task::spawn_blocking(move || {
             for image in &images_to_store {
                 cache.write_image(&sha, image)?;
             }
-            cache.write_states(&sha, &states_to_store)?;
+            for (layout, states) in &states_to_store {
+                cache.write_states(&sha, *layout, theme, states)?;
+            }
             Ok::<_, std::io::Error>(())
         })
         .await
@@ -256,18 +331,64 @@ impl ChromiumDraftRenderer {
     }
 }
 
-fn normalize_requested_state(state: Option<&str>) -> Result<Option<String>, DraftRenderError> {
-    match state {
-        Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                Err(DraftRenderError::BlankState)
-            } else {
-                Ok(Some(trimmed.to_owned()))
-            }
+struct FreshCacheEntries {
+    images: Vec<types::RenderedDraftImage>,
+    states_by_layout: Vec<(DraftRenderLayout, Vec<String>)>,
+}
+
+fn merge_and_validate_fresh_outcomes(
+    fresh: Vec<LayoutRenderOutcome>,
+    cached: &mut LoadedCacheSnapshot,
+) -> Result<FreshCacheEntries, DraftRenderError> {
+    for outcome in &fresh {
+        let png_len = u64::try_from(outcome.image.png_bytes.len())
+            .map_err(|_| DraftRenderError::InvalidPng)?;
+        if png_len > MAX_INLINE_IMAGE_BYTES {
+            return Err(DraftRenderError::ImageOversized {
+                layout: outcome.image.layout,
+                size_bytes: png_len,
+            });
         }
-        None => Ok(None),
     }
+
+    let mut states_by_layout = Vec::with_capacity(fresh.len());
+    let mut images = Vec::with_capacity(fresh.len());
+    for outcome in fresh {
+        let layout = outcome.image.layout;
+        let merged_for_layout = merge_state_lists(
+            cached
+                .states_by_layout
+                .get(&layout)
+                .cloned()
+                .unwrap_or_default(),
+            outcome.available_states,
+        );
+        drop(
+            cached
+                .states_by_layout
+                .insert(layout, merged_for_layout.clone()),
+        );
+        states_by_layout.push((layout, merged_for_layout));
+        images.push(outcome.image.clone());
+        drop(cached.images.insert(layout, outcome.image));
+    }
+    Ok(FreshCacheEntries {
+        images,
+        states_by_layout,
+    })
+}
+
+fn collect_ordered_states(
+    layouts: &[DraftRenderLayout],
+    states_by_layout: &HashMap<DraftRenderLayout, Vec<String>>,
+) -> Vec<String> {
+    let mut merged = Vec::new();
+    for layout in layouts {
+        if let Some(states) = states_by_layout.get(layout) {
+            merged = merge_state_lists(merged, states.clone());
+        }
+    }
+    merged
 }
 
 fn assemble_ordered_batch(
@@ -291,6 +412,17 @@ impl DraftHtmlRenderer for ChromiumDraftRenderer {
         request: DraftRenderRequest<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<RenderedDraftBatch, DraftRenderError>> + Send + 'a>>
     {
-        Box::pin(self.render_html_inner(request))
+        Box::pin(async move {
+            let result = self.render_html_inner(request).await;
+            if let Err(ref err) = result
+                && !matches!(
+                    err,
+                    DraftRenderError::UnknownState { .. } | DraftRenderError::BlankState
+                )
+            {
+                tracing::warn!(error = err as &dyn Error, "HTML draft renderer failed");
+            }
+            result
+        })
     }
 }

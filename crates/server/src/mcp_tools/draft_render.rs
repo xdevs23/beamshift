@@ -10,7 +10,8 @@ use beamshift_core::mcp_auth::{McpPrincipal, McpRole, McpSubject};
 use serde::Serialize;
 
 use crate::draft_renderer::{
-    DraftHtmlRenderer, DraftRenderError, DraftRenderLayout, DraftRenderRequest, DraftRenderTheme,
+    DraftHtmlRenderer, DraftRenderLayout, DraftRenderRequest, DraftRenderTheme,
+    normalize_requested_state,
 };
 
 use super::ToolCallError;
@@ -51,16 +52,8 @@ pub(super) fn parse_render_options(
         .map(DraftRenderTheme::from_str)
         .transpose()
         .map_err(ToolCallError::InvalidDraftTheme)?;
-    let state = match args.state.as_deref() {
-        Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return Err(ToolCallError::DraftRender(DraftRenderError::BlankState));
-            }
-            Some(trimmed.to_owned())
-        }
-        None => None,
-    };
+    let state =
+        normalize_requested_state(args.state.as_deref()).map_err(ToolCallError::DraftRender)?;
     Ok(ParsedRenderOptions {
         layout,
         theme,

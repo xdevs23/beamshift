@@ -695,6 +695,7 @@ mod tests {
                 voice: Arc::new(VoiceRuntime::new(&dir.path)),
                 session_sockets: Arc::new(ActiveSessionSockets::new()),
                 fonts: crate::assets::FontAssetCache::new(None),
+                draft_renderer: crate::mcp_tools::test_draft_renderer(&dir.path),
                 favicon_cache: Arc::new(crate::favicon_api::FaviconCache::new()?),
                 host_tls: Arc::new(crate::tls::TailscaleTlsState::new(change_bus)),
                 tls_enabled: false,

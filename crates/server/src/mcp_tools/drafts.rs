@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use beamshift_contracts::is_model_inline_image;
+use beamshift_contracts::{is_html_draft_file_name, is_model_inline_image, is_safe_inline_image};
 use beamshift_core::board::{BoardStore, MilestoneId, ProjectBoard, TaskId};
 use beamshift_core::board_draft::{BoardDraft, DraftId, DraftStatus, DraftTarget};
 use beamshift_core::mcp_auth::{McpPermission, McpPrincipal};
@@ -16,7 +16,11 @@ use tokio::task;
 
 use crate::attachment_media::sniff_draft_header;
 use crate::board_drafts_api::{OpenDraftFileError, open_draft_file};
+use crate::draft_renderer::DraftHtmlRenderer;
 
+use super::draft_render::{
+    ParsedRenderOptions, can_read_raw_html_draft, parse_render_options, render_html_draft_result,
+};
 use super::media::{
     LoadedInlineImage, MAX_MCP_TEXT_BYTES, ReadTextPageError, TextPageRead,
     is_text_candidate_media_type, read_inline_image, read_utf8_text_page,
@@ -78,12 +82,27 @@ enum LoadedDraft {
         size_bytes: u64,
         reason: &'static str,
     },
+    HtmlForRender {
+        size_bytes: u64,
+        html_bytes: Vec<u8>,
+    },
 }
 
 enum ReadDraftError {
     Open(OpenDraftFileError),
     TextPage(ReadTextPageError),
     Io(io::Error),
+    InvalidMaxBytes,
+    HtmlPaginationNotAllowed,
+    RenderOptionsCombinedWithPagination,
+    RenderOptionsRequireHtmlDraft,
+}
+
+struct ReadDraftOptions {
+    allow_raw_html: bool,
+    has_render_options: bool,
+    offset_bytes: Option<u64>,
+    max_bytes: Option<usize>,
 }
 
 pub(super) async fn handle_list_drafts(
@@ -171,60 +190,46 @@ pub(super) fn visible_task_drafts(
 pub(super) async fn handle_get_draft(
     store: &Arc<SqliteStore>,
     data_dir: &Path,
+    draft_renderer: &Arc<dyn DraftHtmlRenderer>,
     principal: &McpPrincipal,
     arguments: Option<Value>,
 ) -> Result<CallToolResult, ToolCallError> {
     require_permission(principal, McpPermission::BoardDraftsRead)?;
     let args: GetDraftArgs = parse_args(arguments)?;
-    let offset_bytes = args.offset_bytes.unwrap_or(0);
-    let max_bytes = match args.max_bytes {
-        Some(requested) if (1..=MAX_MCP_TEXT_BYTES).contains(&requested) => requested,
-        Some(_) => return Err(ToolCallError::InvalidDraftMaxBytes),
-        None => MAX_MCP_TEXT_BYTES,
+    let render_options = parse_render_options(&args)?;
+
+    let draft = resolve_authorized_draft(store, principal, DraftId::new(args.draft_id)).await?;
+    let read_options = ReadDraftOptions {
+        allow_raw_html: can_read_raw_html_draft(principal),
+        has_render_options: render_options.is_requested(),
+        offset_bytes: args.offset_bytes,
+        max_bytes: args.max_bytes,
     };
-
-    let draft_id = DraftId::new(args.draft_id);
-    let draft = resolve_authorized_draft(store, principal, draft_id).await?;
-
     let store = Arc::clone(store);
     let data_dir = data_dir.to_path_buf();
     let draft_for_io = draft.clone();
     let loaded = task::spawn_blocking(move || {
-        read_draft_payload(
-            store.as_ref(),
-            &data_dir,
-            &draft_for_io,
-            offset_bytes,
-            max_bytes,
-        )
+        read_draft_payload(store.as_ref(), &data_dir, &draft_for_io, &read_options)
     })
     .await
     .map_err(ToolCallError::StorageJoin)?
-    .map_err(|err| match err {
-        ReadDraftError::Open(open_err) => ToolCallError::OpenDraftFile(open_err),
-        ReadDraftError::TextPage(ReadTextPageError::OffsetOutOfRange {
-            offset_bytes,
-            size_bytes,
-        }) => ToolCallError::DraftOffsetOutOfRange {
-            offset_bytes,
-            size_bytes,
-        },
-        ReadDraftError::TextPage(ReadTextPageError::OffsetNotCharBoundary { offset_bytes }) => {
-            ToolCallError::DraftOffsetNotCharBoundary { offset_bytes }
-        }
-        ReadDraftError::TextPage(ReadTextPageError::MaxBytesTooSmall {
-            max_bytes,
-            offset_bytes,
-        }) => ToolCallError::DraftMaxBytesTooSmall {
-            max_bytes,
-            offset_bytes,
-        },
-        ReadDraftError::TextPage(ReadTextPageError::Io(io_err)) | ReadDraftError::Io(io_err) => {
-            ToolCallError::DraftReadIo(io_err)
-        }
-    })?;
+    .map_err(map_read_draft_error)?;
 
-    let draft_output = DraftOutput::from(&draft);
+    encode_loaded_draft(
+        draft_renderer,
+        DraftOutput::from(&draft),
+        loaded,
+        &render_options,
+    )
+    .await
+}
+
+async fn encode_loaded_draft(
+    draft_renderer: &Arc<dyn DraftHtmlRenderer>,
+    draft_output: DraftOutput,
+    loaded: LoadedDraft,
+    render_options: &ParsedRenderOptions,
+) -> Result<CallToolResult, ToolCallError> {
     match loaded {
         LoadedDraft::Image {
             media_type,
@@ -274,6 +279,55 @@ pub(super) async fn handle_get_draft(
             size_bytes,
             reason,
         }),
+        LoadedDraft::HtmlForRender {
+            size_bytes,
+            html_bytes,
+        } => {
+            render_html_draft_result(
+                draft_renderer,
+                draft_output,
+                size_bytes,
+                &html_bytes,
+                render_options.layout,
+                render_options.theme,
+                render_options.state.as_deref(),
+            )
+            .await
+        }
+    }
+}
+
+fn map_read_draft_error(err: ReadDraftError) -> ToolCallError {
+    match err {
+        ReadDraftError::Open(open_err) => ToolCallError::OpenDraftFile(open_err),
+        ReadDraftError::TextPage(ReadTextPageError::OffsetOutOfRange {
+            offset_bytes,
+            size_bytes,
+        }) => ToolCallError::DraftOffsetOutOfRange {
+            offset_bytes,
+            size_bytes,
+        },
+        ReadDraftError::TextPage(ReadTextPageError::OffsetNotCharBoundary { offset_bytes }) => {
+            ToolCallError::DraftOffsetNotCharBoundary { offset_bytes }
+        }
+        ReadDraftError::TextPage(ReadTextPageError::MaxBytesTooSmall {
+            max_bytes,
+            offset_bytes,
+        }) => ToolCallError::DraftMaxBytesTooSmall {
+            max_bytes,
+            offset_bytes,
+        },
+        ReadDraftError::TextPage(ReadTextPageError::Io(io_err)) | ReadDraftError::Io(io_err) => {
+            ToolCallError::DraftReadIo(io_err)
+        }
+        ReadDraftError::InvalidMaxBytes => ToolCallError::InvalidDraftMaxBytes,
+        ReadDraftError::HtmlPaginationNotAllowed => ToolCallError::HtmlDraftPaginationNotAllowed,
+        ReadDraftError::RenderOptionsCombinedWithPagination => {
+            ToolCallError::RenderOptionsCombinedWithPagination
+        }
+        ReadDraftError::RenderOptionsRequireHtmlDraft => {
+            ToolCallError::RenderOptionsRequireHtmlDraft
+        }
     }
 }
 
@@ -299,8 +353,7 @@ fn read_draft_payload(
     store: &SqliteStore,
     data_dir: &Path,
     draft: &BoardDraft,
-    offset_bytes: u64,
-    max_bytes: usize,
+    options: &ReadDraftOptions,
 ) -> Result<LoadedDraft, ReadDraftError> {
     let mut opened = open_draft_file(store, data_dir, draft).map_err(ReadDraftError::Open)?;
     let size_bytes = opened.metadata.len();
@@ -310,7 +363,33 @@ fn read_draft_payload(
         .and_then(|name| name.to_str())
         .unwrap_or("");
     let sniffed = sniff_draft_header(&mut opened.file, file_name).map_err(ReadDraftError::Io)?;
-    let media_type = sniffed.media_type;
+    let mut media_type = sniffed.media_type;
+    if media_type != "text/html"
+        && !sniffed.header_has_nul
+        && !is_safe_inline_image(media_type)
+        && !media_type.eq_ignore_ascii_case("application/pdf")
+        && is_html_draft_file_name(&draft.file_path)
+    {
+        media_type = "text/html";
+    }
+
+    let has_text_pagination = options.offset_bytes.is_some() || options.max_bytes.is_some();
+    if media_type == "text/html" {
+        if let Some(loaded) =
+            maybe_load_html_for_render(&mut opened.file, options, has_text_pagination)?
+        {
+            return Ok(loaded);
+        }
+    } else if options.has_render_options {
+        return Err(ReadDraftError::RenderOptionsRequireHtmlDraft);
+    }
+
+    let offset_bytes = options.offset_bytes.unwrap_or(0);
+    let max_bytes = match options.max_bytes {
+        Some(requested) if (1..=MAX_MCP_TEXT_BYTES).contains(&requested) => requested,
+        Some(_) => return Err(ReadDraftError::InvalidMaxBytes),
+        None => MAX_MCP_TEXT_BYTES,
+    };
 
     if is_model_inline_image(media_type) {
         return match read_inline_image(&mut opened.file, size_bytes).map_err(ReadDraftError::Io)? {
@@ -356,4 +435,37 @@ fn read_draft_payload(
         size_bytes,
         reason: "binary_not_inlineable",
     })
+}
+
+fn maybe_load_html_for_render(
+    file: &mut std::fs::File,
+    options: &ReadDraftOptions,
+    has_text_pagination: bool,
+) -> Result<Option<LoadedDraft>, ReadDraftError> {
+    if !options.allow_raw_html {
+        if has_text_pagination {
+            return Err(ReadDraftError::HtmlPaginationNotAllowed);
+        }
+    } else if options.has_render_options {
+        if has_text_pagination {
+            return Err(ReadDraftError::RenderOptionsCombinedWithPagination);
+        }
+    } else {
+        return Ok(None);
+    }
+
+    let mut html_bytes = Vec::new();
+    let bytes_read = file
+        .read_to_end(&mut html_bytes)
+        .map_err(ReadDraftError::Io)?;
+    let actual_size = u64::try_from(bytes_read).map_err(|_| {
+        ReadDraftError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HTML draft byte count exceeds u64",
+        ))
+    })?;
+    Ok(Some(LoadedDraft::HtmlForRender {
+        size_bytes: actual_size,
+        html_bytes,
+    }))
 }

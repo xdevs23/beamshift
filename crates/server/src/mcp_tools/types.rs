@@ -21,6 +21,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use crate::board_events_api::{MAX_CHANGES_LIMIT, board_event_to_wire, changes_status_to_wire};
+use crate::draft_renderer::{DraftRenderLayout, DraftRenderTheme};
 
 use super::media::MAX_MCP_TEXT_BYTES;
 
@@ -158,6 +159,9 @@ pub(crate) struct GetDraftArgs {
     pub draft_id: i64,
     pub offset_bytes: Option<u64>,
     pub max_bytes: Option<usize>,
+    pub layout: Option<String>,
+    pub theme: Option<String>,
+    pub state: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -889,7 +893,16 @@ pub(crate) fn schema_get_draft() -> Value {
         "properties": {
             "draft_id": { "type": "integer" },
             "offset_bytes": { "type": "integer", "minimum": 0 },
-            "max_bytes": { "type": "integer", "minimum": 1, "maximum": MAX_MCP_TEXT_BYTES }
+            "max_bytes": { "type": "integer", "minimum": 1, "maximum": MAX_MCP_TEXT_BYTES },
+            "layout": {
+                "type": "string",
+                "enum": DraftRenderLayout::ALL_NAMES
+            },
+            "theme": {
+                "type": "string",
+                "enum": DraftRenderTheme::ALL_NAMES
+            },
+            "state": { "type": "string" }
         },
         "required": ["draft_id"],
         "additionalProperties": false

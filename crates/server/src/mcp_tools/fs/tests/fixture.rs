@@ -148,6 +148,7 @@ impl FsMcpFixture {
             schedule_notify: &self.schedule_notify,
             subagents: &self.runtime.subagents,
             claim_runtime: test_claim_runtime(&self.store),
+            draft_renderer: crate::mcp_tools::test_draft_renderer(&self.dir.0),
         };
         let ToolInvocation::Result(res) =
             call_tool(&ctx, principal, tool.as_str(), Some(args)).await

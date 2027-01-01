@@ -292,6 +292,7 @@ async fn invoke_tool(
         schedule_notify: &schedule_notify,
         subagents: &runtime.subagents,
         claim_runtime: super::test_claim_runtime(store),
+        draft_renderer: super::test_draft_renderer(data_dir),
     };
     let outcome = match call_tool(&ctx, actor, tool.as_str(), Some(arguments)).await {
         ToolInvocation::Result(result) => Ok(result),
@@ -678,9 +679,11 @@ async fn draft_read_tools_require_board_drafts_read_permission() -> Result<(), D
             McpPermission::BoardDraftsRead
         ))
     ));
+    let renderer = super::test_draft_renderer(&fx.dir.path);
     let direct_get = handle_get_draft(
         &fx.store,
         &fx.dir.path,
+        &renderer,
         &stripped,
         Some(json!({ "draft_id": draft_id.as_i64() })),
     )
@@ -1495,7 +1498,7 @@ async fn board_get_draft_enforces_cross_project_and_orchestrated_scope_isolation
 
     let scoped_parent =
         principal(&fx.project_id, McpRole::OrchestratedAgent).with_scoped_task(fx.orch_parent);
-    for allowed_id in [seeded.parent, seeded.sub, seeded.alpha_milestone] {
+    for allowed_id in [seeded.sub, seeded.alpha_milestone] {
         let payload: DraftTextPayload = call_ok_json(
             &fx.store,
             &fx.dir.path,
@@ -1506,6 +1509,18 @@ async fn board_get_draft_enforces_cross_project_and_orchestrated_scope_isolation
         .await?;
         assert_eq!(payload.id, allowed_id.as_i64());
     }
+    let parent_html_pagination = call_err_text(
+        &fx.store,
+        &fx.dir.path,
+        &scoped_parent,
+        BoardTool::GetDraft,
+        json!({ "draft_id": seeded.parent.as_i64(), "offset_bytes": 0 }),
+    )
+    .await?;
+    assert!(
+        parent_html_pagination
+            .contains("offset_bytes and max_bytes are not allowed for HTML drafts")
+    );
     for blocked_id in [seeded.other_orch, seeded.manual, seeded.beta_milestone] {
         let blocked = call_err_text(
             &fx.store,

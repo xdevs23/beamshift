@@ -9456,6 +9456,7 @@ mod session_routes_tests {
             voice: Arc::new(VoiceRuntime::new(data_dir)),
             session_sockets: Arc::new(crate::session_sockets::ActiveSessionSockets::new()),
             fonts: FontAssetCache::new(None),
+            draft_renderer: crate::mcp_tools::test_draft_renderer(data_dir),
             favicon_cache: Arc::new(
                 crate::favicon_api::FaviconCache::new().map_err(SessionRouteTestError::Favicon)?,
             ),

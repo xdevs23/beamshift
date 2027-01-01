@@ -158,6 +158,7 @@ async fn invoke_with_probe(
         schedule_notify: &schedule_notify,
         subagents: &runtime.subagents,
         claim_runtime: ClaimRuntime::with_probe(Arc::clone(store), probe, None, None),
+        draft_renderer: super::test_draft_renderer(data_dir),
     };
     let invocation = call_tool(&ctx, actor, tool.as_str(), Some(args)).await;
     runtime.shutdown().await;

@@ -33,6 +33,7 @@ mod clock;
 mod code_review;
 mod daemon_events;
 mod dashboard;
+mod draft_renderer;
 mod draft_storage;
 mod drafts_api;
 mod error;
@@ -1612,6 +1613,10 @@ fn build_server_context(
     ));
     let manager_tasks = inputs.manager_runtime.tasks;
     let vm_bridge_listener = inputs.brokers.listener;
+    let draft_renderer = Arc::new(draft_renderer::ChromiumDraftRenderer::new(
+        &inputs.data_dir,
+        inputs.fonts_dir.clone(),
+    ));
     let context = Arc::new(ServerContext {
         voice: Arc::new(VoiceRuntime::new(&inputs.data_dir)),
         data_dir: inputs.data_dir,
@@ -1647,6 +1652,7 @@ fn build_server_context(
         opening_tabs: inputs.connected.opening_tabs,
         session_sockets: Arc::new(ActiveSessionSockets::new()),
         fonts: FontAssetCache::new(inputs.fonts_dir),
+        draft_renderer,
         favicon_cache,
         tls_enabled: inputs.tls_enabled,
         boot_id: inputs.boot_id,

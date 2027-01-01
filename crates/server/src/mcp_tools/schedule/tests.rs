@@ -201,6 +201,7 @@ impl ScheduleFixture {
             schedule_notify: &self.schedule_notify,
             subagents: &self.subagent_runtime.subagents,
             claim_runtime: crate::mcp_tools::test_claim_runtime(&self.store),
+            draft_renderer: crate::mcp_tools::test_draft_renderer(&self.dir.path),
         }
     }
 

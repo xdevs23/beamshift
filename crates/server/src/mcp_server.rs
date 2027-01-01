@@ -48,7 +48,7 @@ Role permissions:
 
 Change polling & drafts:
 - Use `board_get_changes` with `after_cursor` (from `board_get_overview.latest_cursor` or a prior `next_cursor`) to poll updates (`status`: `bootstrap`, `up_to_date`, `changes_available`, `filtered_empty`) and claim revocations.
-- Use `board_list_drafts` and `board_get_draft` (`offset_bytes`/`max_bytes` paginate text drafts) to inspect task or milestone drafts.";
+- Use `board_list_drafts` and `board_get_draft` (`offset_bytes`/`max_bytes` paginate text drafts; HTML design drafts return rendered PNG images with optional `layout`, `theme`, and declared `state`) to inspect task or milestone drafts.";
 
 const JSONRPC_PARSE_ERROR: i32 = -32700;
 const JSONRPC_INVALID_REQUEST: i32 = -32600;
@@ -228,6 +228,7 @@ pub async fn handle_post(
                 schedule_notify: &context.schedule_notify,
                 subagents: &context.subagents,
                 claim_runtime: ClaimRuntime::from_context(&context),
+                draft_renderer: Arc::clone(&context.draft_renderer),
             };
             match mcp_tools::call_tool(&tool_ctx, &principal, &params.name, params.arguments).await
             {

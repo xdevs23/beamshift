@@ -46,6 +46,7 @@ use crate::board_snippets_api;
 use crate::bus::ChangeHub;
 use crate::clipboard::{self, ClipboardBroker};
 use crate::dashboard::{self, DashboardHub};
+use crate::draft_renderer::DraftHtmlRenderer;
 use crate::drafts_api;
 use crate::favicon_api::{self, FaviconCache};
 use crate::file_share::{self, FileShareBroker};
@@ -125,6 +126,7 @@ pub struct ServerContext {
     pub voice: Arc<VoiceRuntime>,
     pub session_sockets: Arc<ActiveSessionSockets>,
     pub fonts: FontAssetCache,
+    pub draft_renderer: Arc<dyn DraftHtmlRenderer>,
     pub favicon_cache: Arc<FaviconCache>,
     pub host_tls: Arc<TailscaleTlsState>,
     pub tls_enabled: bool,

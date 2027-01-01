@@ -66,6 +66,7 @@ async fn call_tool_with_test_ctx(
         schedule_notify: &schedule_notify,
         subagents: &runtime.subagents,
         claim_runtime: super::test_claim_runtime(store),
+        draft_renderer: super::test_draft_renderer(data_dir),
     };
     let result = call_tool(&ctx, actor, name, arguments).await;
     runtime.shutdown().await;

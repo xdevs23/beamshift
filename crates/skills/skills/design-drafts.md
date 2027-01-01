@@ -16,4 +16,6 @@ signal_terms = ["design draft", "design drafts", "visual draft", "visual drafts"
 - Use one realistic data sample across all shown states, including long values that test truncation and wrapping.
 - When multiple directions are requested, make each direction a genuinely distinct structural concept rather than minor color or spacing tweaks; omit open questions from the draft itself.
 - Draw interactive and responsive states faithfully (empty, loading, active, error, mobile fullscreen with top-left `×`/`←`) and verify zero overflow, zero clipping, and zero colliding labels at target dimensions.
+- Mark any preview-only toolbar or state-switcher chrome with `data-draft-chrome` so it is automatically hidden when drafts are rendered to images for coding agents.
+- Declare named interactive states in `<script type="application/json" id="beamshift-draft-states">` (JSON array of state names) and expose `window.__beamshiftDraft = { getStates(), setState(name) }` so rendered captures work cleanly across desktop, mobile, dark/light (`prefers-color-scheme`), and named states.
 - When refining a rejected direction, address every quoted rejection directly rather than patching around an unworkable shape.

@@ -7,6 +7,9 @@ mod claims;
 mod code_review;
 #[cfg(test)]
 mod draft_read_tests;
+mod draft_render;
+#[cfg(test)]
+mod draft_render_tests;
 mod drafts;
 mod fs;
 mod get_attachment;
@@ -70,6 +73,12 @@ use crate::board_events_api::{
     ChangesQuery, DEFAULT_CHANGES_LIMIT, MAX_CHANGES_LIMIT, query_board_changes_page,
 };
 use crate::bus::ChangeHub;
+#[cfg(test)]
+use crate::draft_renderer::ChromiumDraftRenderer;
+use crate::draft_renderer::{
+    DraftHtmlRenderer, DraftRenderError, DraftRenderLayout, DraftRenderLayoutParseError,
+    DraftRenderTheme, DraftRenderThemeParseError,
+};
 use crate::draft_storage::OpenManagedDraftError;
 use crate::subagent_manager::SubagentManager;
 #[cfg(test)]
@@ -100,6 +109,7 @@ pub struct McpToolContext<'a> {
     pub schedule_notify: &'a Notify,
     pub subagents: &'a Arc<SubagentManager>,
     pub claim_runtime: ClaimRuntime,
+    pub draft_renderer: Arc<dyn DraftHtmlRenderer>,
 }
 
 pub enum ToolInvocation {
@@ -287,7 +297,7 @@ impl BoardTool {
         BoardToolSpec {
             tool: Self::GetDraft,
             name: "board_get_draft",
-            description: "Read a board draft by its draft_id (returns inline image, paginated UTF-8 text, or metadata).",
+            description: "Read a board draft by its draft_id (HTML design drafts return rendered PNG images with optional layout, theme, and declared state; other drafts return inline image, paginated UTF-8 text, or metadata).",
             reply_only_description: None,
         },
         BoardToolSpec {
@@ -648,6 +658,8 @@ enum ToolCallError {
     InvalidEvidenceKind(TaskEvidenceKindParseError),
     InvalidDraftKind(DraftKindParseError),
     InvalidDraftStatus(DraftStatusParseError),
+    InvalidDraftLayout(DraftRenderLayoutParseError),
+    InvalidDraftTheme(DraftRenderThemeParseError),
     InvalidRelationKind(TaskRelationKindParseError),
     InvalidClaimIsolationMode(ClaimIsolationModeParseError),
     ClaimPath(Box<ClaimPathError>),
@@ -661,6 +673,14 @@ enum ToolCallError {
     },
     ConflictingDraftTargetFilters,
     InvalidDraftMaxBytes,
+    HtmlDraftPaginationNotAllowed,
+    RenderOptionsCombinedWithPagination,
+    RenderOptionsRequireHtmlDraft,
+    RenderedDraftImageOversized {
+        layout: &'static str,
+        size_bytes: u64,
+    },
+    DraftRender(DraftRenderError),
     DraftOffsetOutOfRange {
         offset_bytes: u64,
         size_bytes: u64,
@@ -745,6 +765,14 @@ impl ToolCallError {
             Self::DraftReadIo(err) => {
                 error!(%err, "failed to read board draft file");
             }
+            Self::DraftRender(err)
+                if !matches!(
+                    err,
+                    DraftRenderError::UnknownState { .. } | DraftRenderError::BlankState
+                ) =>
+            {
+                error!(%err, "failed to render HTML board draft");
+            }
             Self::AttachmentIo(err) => {
                 error!(%err, "failed to read board comment attachment");
             }
@@ -814,18 +842,6 @@ impl fmt::Display for ToolCallError {
                 formatter,
                 "{err}. Evidence kind must be one of: command, file, link, note."
             ),
-            Self::InvalidDraftKind(err) => format_allowed_values(
-                formatter,
-                err,
-                "Draft kind",
-                DraftKind::ALL.iter().map(|kind| kind.as_str()),
-            ),
-            Self::InvalidDraftStatus(err) => format_allowed_values(
-                formatter,
-                err,
-                "Draft status",
-                DraftStatus::ALL.iter().map(|status| status.as_str()),
-            ),
             Self::InvalidRelationKind(err) => format_allowed_values(
                 formatter,
                 err,
@@ -837,8 +853,17 @@ impl fmt::Display for ToolCallError {
             | Self::ClaimRevoked(_)
             | Self::TaskNotClaimed(_)
             | Self::TaskClaimedByAnotherSession { .. } => self.format_claim_error(formatter),
-            Self::ConflictingDraftTargetFilters
+            Self::InvalidDraftKind(_)
+            | Self::InvalidDraftStatus(_)
+            | Self::InvalidDraftLayout(_)
+            | Self::InvalidDraftTheme(_)
+            | Self::DraftRender(_)
+            | Self::ConflictingDraftTargetFilters
             | Self::InvalidDraftMaxBytes
+            | Self::HtmlDraftPaginationNotAllowed
+            | Self::RenderOptionsCombinedWithPagination
+            | Self::RenderOptionsRequireHtmlDraft
+            | Self::RenderedDraftImageOversized { .. }
             | Self::DraftOffsetOutOfRange { .. }
             | Self::DraftOffsetNotCharBoundary { .. }
             | Self::DraftMaxBytesTooSmall { .. } => self.format_draft_arg_error(formatter),
@@ -975,12 +1000,50 @@ impl ToolCallError {
 
     fn format_draft_arg_error(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidDraftKind(err) => format_allowed_values(
+                formatter,
+                err,
+                "Draft kind",
+                DraftKind::ALL.iter().map(|kind| kind.as_str()),
+            ),
+            Self::InvalidDraftStatus(err) => format_allowed_values(
+                formatter,
+                err,
+                "Draft status",
+                DraftStatus::ALL.iter().map(|status| status.as_str()),
+            ),
+            Self::InvalidDraftLayout(err) => format_allowed_values(
+                formatter,
+                err,
+                "Layout",
+                DraftRenderLayout::ALL.iter().map(|layout| layout.as_str()),
+            ),
+            Self::InvalidDraftTheme(err) => format_allowed_values(
+                formatter,
+                err,
+                "Theme",
+                DraftRenderTheme::ALL.iter().map(|theme| theme.as_str()),
+            ),
+            Self::DraftRender(err) => fmt::Display::fmt(err, formatter),
             Self::ConflictingDraftTargetFilters => {
                 formatter.write_str("Specify either task_id or milestone_id, not both.")
             }
             Self::InvalidDraftMaxBytes => write!(
                 formatter,
                 "Invalid tool arguments: max_bytes must be between 1 and {MAX_MCP_TEXT_BYTES}."
+            ),
+            Self::HtmlDraftPaginationNotAllowed => formatter.write_str(
+                "Invalid tool arguments: offset_bytes and max_bytes are not allowed for HTML drafts. HTML design drafts are returned as rendered PNG images; pass optional layout (desktop, mobile), theme (dark, light), or state instead.",
+            ),
+            Self::RenderOptionsCombinedWithPagination => formatter.write_str(
+                "Invalid tool arguments: offset_bytes and max_bytes cannot be combined with layout, theme, or state render options.",
+            ),
+            Self::RenderOptionsRequireHtmlDraft => formatter.write_str(
+                "Invalid tool arguments: layout, theme, and state are only supported for HTML drafts.",
+            ),
+            Self::RenderedDraftImageOversized { layout, size_bytes } => write!(
+                formatter,
+                "Rendered PNG for layout '{layout}' ({size_bytes} bytes) exceeds the inline image limit."
             ),
             Self::DraftOffsetOutOfRange {
                 offset_bytes,
@@ -1047,6 +1110,8 @@ impl Error for ToolCallError {
             Self::InvalidEvidenceKind(err) => Some(err),
             Self::InvalidDraftKind(err) => Some(err),
             Self::InvalidDraftStatus(err) => Some(err),
+            Self::InvalidDraftLayout(err) => Some(err),
+            Self::InvalidDraftTheme(err) => Some(err),
             Self::InvalidRelationKind(err) => Some(err),
             Self::InvalidClaimIsolationMode(err) => Some(err),
             Self::ClaimPath(err) => Some(err.as_ref()),
@@ -1059,6 +1124,7 @@ impl Error for ToolCallError {
             Self::DraftFile(err) => Some(err),
             Self::OpenDraftFile(err) => Some(err),
             Self::DraftReadIo(err) | Self::AttachmentIo(err) => Some(err),
+            Self::DraftRender(err) => Some(err),
             Self::Schedule(err) => Some(err),
             Self::Subagent(err) => Some(err),
             Self::CodeReview(err) => Some(err),
@@ -1071,6 +1137,10 @@ impl Error for ToolCallError {
             | Self::MissingPermission(_)
             | Self::ConflictingDraftTargetFilters
             | Self::InvalidDraftMaxBytes
+            | Self::HtmlDraftPaginationNotAllowed
+            | Self::RenderOptionsCombinedWithPagination
+            | Self::RenderOptionsRequireHtmlDraft
+            | Self::RenderedDraftImageOversized { .. }
             | Self::DraftOffsetOutOfRange { .. }
             | Self::DraftOffsetNotCharBoundary { .. }
             | Self::DraftMaxBytesTooSmall { .. }
@@ -1212,10 +1282,6 @@ async fn dispatch_board_tool(
             get_attachment::handle_get_attachment(ctx.store, ctx.data_dir, principal, arguments)
                 .await
         }
-        BoardTool::ListDrafts => drafts::handle_list_drafts(ctx.store, principal, arguments).await,
-        BoardTool::GetDraft => {
-            drafts::handle_get_draft(ctx.store, ctx.data_dir, principal, arguments).await
-        }
         BoardTool::CreateTask => handle_create_task(ctx.store, principal, arguments).await,
         BoardTool::UpdateTask => {
             handle_update_task_with_liveness(&ctx.claim_runtime, principal, arguments).await
@@ -1226,9 +1292,6 @@ async fn dispatch_board_tool(
         BoardTool::AddComment => handle_add_comment(ctx.store, principal, arguments).await,
         BoardTool::AddEvidence => handle_add_evidence(ctx.store, principal, arguments).await,
         BoardTool::CreateRequest => handle_create_request(ctx.store, principal, arguments).await,
-        BoardTool::AttachDraft => {
-            attach_draft::handle_attach_draft(ctx.store, ctx.data_dir, principal, arguments).await
-        }
         BoardTool::CreateMilestone => {
             handle_create_milestone(ctx.store, principal, arguments).await
         }
@@ -1249,7 +1312,10 @@ async fn dispatch_board_tool(
             }
             result
         }
-        BoardTool::ScheduleCreate
+        BoardTool::ListDrafts
+        | BoardTool::GetDraft
+        | BoardTool::AttachDraft
+        | BoardTool::ScheduleCreate
         | BoardTool::ScheduleList
         | BoardTool::ScheduleUpdate
         | BoardTool::ScheduleCancel
@@ -1306,6 +1372,20 @@ async fn dispatch_auxiliary_tool(
     arguments: Option<Value>,
 ) -> Result<CallToolResult, ToolCallError> {
     match tool {
+        BoardTool::ListDrafts => drafts::handle_list_drafts(ctx.store, principal, arguments).await,
+        BoardTool::GetDraft => {
+            drafts::handle_get_draft(
+                ctx.store,
+                ctx.data_dir,
+                &ctx.draft_renderer,
+                principal,
+                arguments,
+            )
+            .await
+        }
+        BoardTool::AttachDraft => {
+            attach_draft::handle_attach_draft(ctx.store, ctx.data_dir, principal, arguments).await
+        }
         BoardTool::ScheduleCreate => {
             schedule::handle_schedule_create(ctx, principal, arguments).await
         }
@@ -1360,6 +1440,11 @@ pub(crate) fn test_claim_runtime(store: &Arc<SqliteStore>) -> ClaimRuntime {
         None,
         None,
     )
+}
+
+#[cfg(test)]
+pub(crate) fn test_draft_renderer(data_dir: &Path) -> Arc<dyn DraftHtmlRenderer> {
+    Arc::new(ChromiumDraftRenderer::new(data_dir, None))
 }
 
 #[cfg(test)]

@@ -56,6 +56,7 @@ sha2.workspace = true
 time = { workspace = true, features = ["formatting"] }
 tokio = { workspace = true, features = ["fs", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { workspace = true, features = ["ring", "tls12", "logging"] }
+tokio-tungstenite = { workspace = true, features = ["connect", "handshake"] }
 tokio-util = { workspace = true, features = ["io", "rt"] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
@@ -68,7 +69,6 @@ sha2.workspace = true
 
 [dev-dependencies]
 beamshift-registry.workspace = true
-tokio-tungstenite = { workspace = true, features = ["connect", "handshake"] }
 
 [lints]
 workspace = true

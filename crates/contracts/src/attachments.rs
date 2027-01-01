@@ -14,6 +14,7 @@ pub const SAFE_INLINE_IMAGE_MEDIA_TYPES: [&str; 5] = [
 pub const MODEL_INLINE_IMAGE_MEDIA_TYPES: [&str; 4] =
     ["image/png", "image/jpeg", "image/webp", "image/gif"];
 pub const SNIFF_HEADER_BYTES: usize = 64;
+pub const DRAFT_SNIFF_HEADER_BYTES: usize = 512;
 
 const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 const JPEG_MAGIC: [u8; 3] = [0xFF, 0xD8, 0xFF];
@@ -55,7 +56,109 @@ pub fn sniff_attachment_media_type(file_name: &str, header: &[u8]) -> &'static s
 
 #[must_use]
 pub fn sniff_draft_media_type(file_name: &str, header: &[u8]) -> &'static str {
-    sniff_magic_media_type(header).unwrap_or_else(|| fallback_non_image_media_type(file_name, true))
+    if let Some(magic) = sniff_magic_media_type(header) {
+        return magic;
+    }
+    if looks_like_html_document(header) {
+        return "text/html";
+    }
+    fallback_non_image_media_type(file_name, true)
+}
+
+#[must_use]
+pub fn is_html_draft_file_name(file_name: &str) -> bool {
+    Path::new(file_name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("html")
+                || ext.eq_ignore_ascii_case("htm")
+                || ext.eq_ignore_ascii_case("xhtml")
+                || ext.eq_ignore_ascii_case("xht")
+        })
+}
+
+const HTML_OPENING_TAGS: [&[u8]; 9] = [
+    b"<html",
+    b"<head",
+    b"<body",
+    b"<title",
+    b"<style",
+    b"<script",
+    b"<meta",
+    b"<link",
+    b"<!doctype",
+];
+
+fn looks_like_html_document(header: &[u8]) -> bool {
+    if header.is_empty() || header.contains(&0) {
+        return false;
+    }
+    let mut rest = header.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(header);
+    loop {
+        let trimmed = trim_leading_ascii_ws(rest);
+        if let Some(after_comment_open) = trimmed.strip_prefix(b"<!--") {
+            let Some(end_idx) = find_subslice(after_comment_open, b"-->") else {
+                return false;
+            };
+            rest = &after_comment_open[end_idx + 3..];
+            continue;
+        }
+        rest = trimmed;
+        break;
+    }
+    if has_html_doctype_prefix(rest) {
+        return true;
+    }
+    HTML_OPENING_TAGS
+        .iter()
+        .any(|tag| has_html_tag_prefix(rest, tag))
+}
+
+fn trim_leading_ascii_ws(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, tail)) = bytes.split_first() {
+        if matches!(first, b' ' | b'\t' | b'\n' | b'\r' | 0x0C) {
+            bytes = tail;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn has_html_doctype_prefix(bytes: &[u8]) -> bool {
+    let Some(prefix) = bytes.get(..14) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case(b"<!doctype html") {
+        return false;
+    }
+    match bytes.get(14) {
+        None => true,
+        Some(&next) => matches!(next, b' ' | b'\t' | b'\n' | b'\r' | 0x0C | b'>'),
+    }
+}
+
+fn has_html_tag_prefix(bytes: &[u8], tag: &[u8]) -> bool {
+    let Some(prefix) = bytes.get(..tag.len()) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case(tag) {
+        return false;
+    }
+    match bytes.get(tag.len()) {
+        None => true,
+        Some(&next) => matches!(next, b' ' | b'\t' | b'\n' | b'\r' | 0x0C | b'>' | b'/'),
+    }
 }
 
 fn sniff_magic_media_type(header: &[u8]) -> Option<&'static str> {
@@ -138,7 +241,7 @@ fn fallback_non_image_media_type(file_name: &str, include_document_types: bool) 
     match ext.as_deref() {
         Some("pdf") => "application/pdf",
         Some("json") => "application/json",
-        Some("html" | "htm") if include_document_types => "text/html",
+        Some("html" | "htm" | "xhtml" | "xht") if include_document_types => "text/html",
         Some("svg") if include_document_types => "image/svg+xml",
         Some("md" | "markdown") if include_document_types => "text/markdown",
         Some(
@@ -153,8 +256,8 @@ fn fallback_non_image_media_type(file_name: &str, include_document_types: bool) 
 #[cfg(test)]
 mod tests {
     use super::{
-        is_model_inline_image, is_safe_inline_image, sniff_attachment_media_type,
-        sniff_draft_media_type,
+        is_html_draft_file_name, is_model_inline_image, is_safe_inline_image,
+        sniff_attachment_media_type, sniff_draft_media_type,
     };
 
     #[test]
@@ -338,5 +441,45 @@ mod tests {
             sniff_attachment_media_type("spec.md", b"# Spec"),
             "text/plain"
         );
+    }
+
+    #[test]
+    fn sniffs_html_content_regardless_of_extension_without_misclassifying_non_html() {
+        assert_eq!(
+            sniff_draft_media_type("disguised.txt", b"  <!DOCTYPE html>\n<html><body>Hi</body>"),
+            "text/html"
+        );
+        assert_eq!(
+            sniff_draft_media_type(
+                "bom-comment.md",
+                b"\xEF\xBB\xBF<!-- draft header -->\n<html lang=\"en\"><body>Hi</body></html>"
+            ),
+            "text/html"
+        );
+        assert_eq!(
+            sniff_draft_media_type("fragment.bin", b"<style>body{color:red}</style>"),
+            "text/html"
+        );
+        assert_eq!(
+            sniff_draft_media_type("page.xhtml", b"<div>Hello</div>"),
+            "text/html"
+        );
+        assert_eq!(
+            sniff_draft_media_type("icon.svg", b"<!-- icon -->\n<svg><style></style></svg>"),
+            "image/svg+xml"
+        );
+        assert_eq!(
+            sniff_draft_media_type("notes.txt", b"Plain text mentioning <html> in the middle"),
+            "text/plain"
+        );
+        assert_eq!(
+            sniff_draft_media_type("binary.txt", b"\x00<!doctype html>"),
+            "text/plain"
+        );
+        assert!(is_html_draft_file_name("drafts/screen.html"));
+        assert!(is_html_draft_file_name("SCREEN.HTM"));
+        assert!(is_html_draft_file_name("screen.xhtml"));
+        assert!(!is_html_draft_file_name("notes.md"));
+        assert!(!is_html_draft_file_name("mockup.png"));
     }
 }

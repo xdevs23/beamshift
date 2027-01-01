@@ -353,6 +353,7 @@ async fn invoke_via_dispatcher(
         schedule_notify: &schedule_notify,
         subagents: &runtime.subagents,
         claim_runtime: super::test_claim_runtime(&fx.store),
+        draft_renderer: super::test_draft_renderer(&fx.dir.path),
     };
     let invocation = call_tool(&ctx, actor, tool.as_str(), Some(args)).await;
     runtime.shutdown().await;
@@ -1018,6 +1019,7 @@ async fn mcp_add_and_delete_snippet_publish_board_change_for_project()
         schedule_notify: &schedule_notify,
         subagents: &runtime.subagents,
         claim_runtime: super::test_claim_runtime(&fx.store),
+        draft_renderer: super::test_draft_renderer(&fx.dir.path),
     };
     let expected = ChangeSignal::for_project(ChangeTopic::Board, fx.project_a.clone());
 

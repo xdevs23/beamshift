@@ -962,6 +962,9 @@ font.save(sys.argv[2])
               --prefix PATH : "${pkgs.lib.makeBinPath [ pkgs.git ]}" \
               --set-default BEAMSHIFT_FONTS_DIR "${beamshiftFonts}" \
               --set-default BEAMSHIFT_DAEMON_BIN "$out/bin/beamshift-daemon" \
+              ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+              --set-default BEAMSHIFT_CHROMIUM_BIN "${pkgs.chromium}/bin/chromium" \
+              ''} \
               ${if hasVmLib then ''
               --set-default BEAMSHIFT_AGENTIC_VM_FLAKE "${self}" \
               --set-default BEAMSHIFT_VM_FLAKE_ATTR "beamshift-vm" \

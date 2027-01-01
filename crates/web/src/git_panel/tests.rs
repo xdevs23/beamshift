@@ -400,11 +400,8 @@ fn sync_button_enablement_enforces_in_flight_upstream_and_remote_rules() {
         no_upstream_state.pull.disabled_reason,
         Some("No upstream branch configured")
     );
-    assert!(!no_upstream_state.push.enabled);
-    assert_eq!(
-        no_upstream_state.push.disabled_reason,
-        Some("No upstream branch configured")
-    );
+    assert!(no_upstream_state.push.enabled);
+    assert_eq!(no_upstream_state.push.disabled_reason, None);
 
     let mut no_remote = clean_git_status();
     if let GitRepoStatus::Repo(repo) = &mut no_remote.repo {
@@ -423,7 +420,7 @@ fn sync_button_enablement_enforces_in_flight_upstream_and_remote_rules() {
 }
 
 #[test]
-fn sync_button_enablement_enforces_detached_unborn_conflict_and_non_git_rules() {
+fn sync_button_enablement_enforces_detached_unborn_unknown_conflict_and_non_git_rules() {
     let mut detached = clean_git_status();
     if let GitRepoStatus::Repo(repo) = &mut detached.repo {
         repo.head = GitHeadState::Detached {
@@ -450,8 +447,23 @@ fn sync_button_enablement_enforces_detached_unborn_conflict_and_non_git_rules() 
     );
     assert!(!unborn_state.push.enabled);
 
+    let mut unknown = clean_git_status();
+    if let GitRepoStatus::Repo(repo) = &mut unknown.repo {
+        repo.head = GitHeadState::Unknown;
+    }
+    let unknown_state = compute_sync_controls(Some(&unknown), false, None);
+    assert!(unknown_state.fetch.enabled);
+    assert!(!unknown_state.pull.enabled);
+    assert!(!unknown_state.push.enabled);
+
     let mut conflicted = clean_git_status();
     if let GitRepoStatus::Repo(repo) = &mut conflicted.repo {
+        repo.head = GitHeadState::Branch {
+            name: String::from("feat/conflicted"),
+            upstream: None,
+            ahead: 0,
+            behind: 0,
+        };
         repo.conflicts.push(sample_file(
             "src/main.rs",
             GitFileGroupWire::Conflict,

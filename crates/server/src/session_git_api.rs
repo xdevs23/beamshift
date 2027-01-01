@@ -547,6 +547,9 @@ pub(crate) fn map_session_git_error(err: &SessionGitError) -> ApiError {
             ApiError::forbidden("git_dubious_ownership", err.to_string())
         }
         SessionGitError::NoRemote => ApiError::conflict("no_git_remote", err.to_string()),
+        SessionGitError::AmbiguousPushRemote { .. } => {
+            ApiError::conflict("ambiguous_git_remote", err.to_string())
+        }
         SessionGitError::NoUpstream { .. } => {
             ApiError::conflict("no_git_upstream", err.to_string())
         }

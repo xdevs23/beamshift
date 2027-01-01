@@ -7,17 +7,20 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use beamshift_contracts::{GitHeadState, GitSyncAction};
 use beamshift_core::project::ProjectId;
 use beamshift_core::worktree::WorktreeId;
 use uuid::Uuid;
 
 use super::{
     GitNetwork, GitOperation, GitRepoError, GitWorktreeEntry, create_worktree,
-    create_worktree_from_base, init_bare_repo, inspect_worktree, is_branch_checked_out,
-    list_local_branch_names, parse_worktree_list_porcelain, read_default_branch, recreate_worktree,
-    remove_worktree, resolve_local_git_common_dir, run_git_raw_with_timeout,
+    create_worktree_from_base, finalize_cloned_bare_repo, init_bare_repo, inspect_worktree,
+    is_branch_checked_out, list_local_branch_names, parse_worktree_list_porcelain,
+    read_default_branch, recreate_worktree, remove_worktree, resolve_local_git_common_dir,
+    run_git_raw_with_timeout,
 };
 use crate::git_hardening::ConfigInspectTarget;
+use crate::session_git;
 
 #[derive(Debug)]
 enum GitRepoTestError {
@@ -612,5 +615,199 @@ fn inspect_worktree_missing_dir_reports_not_dirty_and_base_branch_rejects_existi
         err,
         Err(GitRepoError::BranchAlreadyExists { ref branch }) if branch == "main"
     ));
+    Ok(())
+}
+
+fn clone_local_remote_bare(remote: &Path, bare_dest: &Path) -> Result<(), GitRepoTestError> {
+    if let Some(parent) = bare_dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let output = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .arg("clone")
+        .arg("--bare")
+        .arg("--")
+        .arg(format!("file://{}", remote.display()))
+        .arg(bare_dest)
+        .output()?;
+    if !output.status.success() {
+        return Err(GitRepoTestError::CommandFailed(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn bare_clone_initialization_mirrors_origin_refs_sets_default_upstream_and_reports_worktree_tracking()
+-> Result<(), GitRepoTestError> {
+    let dir = TempDir::new("beamshift-git-clone-init")?;
+    let remote = dir.path.join("remote-src");
+    fs::create_dir_all(&remote)?;
+
+    let run_in = |cwd: &Path, args: &[&str]| -> Result<(), GitRepoTestError> {
+        let out = Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .current_dir(cwd)
+            .args(args)
+            .output()?;
+        if !out.status.success() {
+            return Err(GitRepoTestError::CommandFailed(
+                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            ));
+        }
+        Ok(())
+    };
+
+    run_in(&remote, &["init", "-b", "develop"])?;
+    fs::write(remote.join("README.md"), "hello\n")?;
+    run_in(&remote, &["add", "README.md"])?;
+    run_in(
+        &remote,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "initial",
+        ],
+    )?;
+
+    run_in(&remote, &["checkout", "-b", "feat/release+1.0"])?;
+    fs::write(remote.join("feature.txt"), "feature\n")?;
+    run_in(&remote, &["add", "feature.txt"])?;
+    run_in(
+        &remote,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "feature commit",
+        ],
+    )?;
+    run_in(&remote, &["checkout", "develop"])?;
+
+    let remote_bare = dir.path.join("remote-bare.git");
+    clone_local_remote_bare(&remote, &remote_bare)?;
+
+    let data_dir = dir.path.join("data");
+    let project_id = ProjectId::new("proj-cloned");
+    let bare_path = data_dir
+        .join("repos")
+        .join(format!("{}.git", project_id.as_str()));
+    clone_local_remote_bare(&remote_bare, &bare_path)?;
+
+    let finalized = finalize_cloned_bare_repo(&bare_path)?;
+    assert_eq!(
+        run_git(&finalized, &["config", "--get", "remote.origin.fetch"])?,
+        "+refs/heads/*:refs/remotes/origin/*"
+    );
+    assert_eq!(
+        run_git(&finalized, &["rev-parse", "refs/remotes/origin/develop"])?,
+        run_git(&finalized, &["rev-parse", "refs/heads/develop"])?
+    );
+    assert_eq!(
+        run_git(
+            &finalized,
+            &["rev-parse", "refs/remotes/origin/feat/release+1.0"]
+        )?,
+        run_git(&finalized, &["rev-parse", "refs/heads/feat/release+1.0"])?
+    );
+    assert_eq!(
+        run_git(&finalized, &["symbolic-ref", "refs/remotes/origin/HEAD"])?,
+        "refs/remotes/origin/develop"
+    );
+    assert_eq!(
+        run_git(&finalized, &["config", "--get", "branch.develop.remote"])?,
+        "origin"
+    );
+    assert_eq!(
+        run_git(&finalized, &["config", "--get", "branch.develop.merge"])?,
+        "refs/heads/develop"
+    );
+
+    let wt_id = WorktreeId::new("wt-primary");
+    let default_branch = read_default_branch(&finalized)?;
+    assert_eq!(default_branch, "develop");
+    let worktree = create_worktree(&data_dir, &finalized, &project_id, &wt_id, &default_branch)?;
+
+    let status = session_git::read_status(&worktree.path, true)
+        .map_err(|err| GitRepoTestError::CommandFailed(err.to_string()))?;
+    let repo = status
+        .as_repo()
+        .ok_or_else(|| GitRepoTestError::CommandFailed(String::from("expected git repo")))?;
+    assert_eq!(
+        repo.head,
+        GitHeadState::Branch {
+            name: String::from("develop"),
+            upstream: Some(String::from("origin/develop")),
+            ahead: 0,
+            behind: 0,
+        }
+    );
+
+    fs::write(worktree.path.join("pushed.txt"), "from worktree\n")?;
+    run_in(&worktree.path, &["add", "pushed.txt"])?;
+    run_in(
+        &worktree.path,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "worktree commit",
+        ],
+    )?;
+    let push_res = session_git::run_sync(&worktree.path, GitSyncAction::Push, true, None)
+        .map_err(|err| GitRepoTestError::CommandFailed(err.to_string()))?;
+    assert_eq!(push_res.message, "Pushed 1 commit to origin/develop");
+    Ok(())
+}
+
+#[test]
+fn bare_clone_initialization_handles_empty_remote_and_cleans_up_on_config_failure()
+-> Result<(), GitRepoTestError> {
+    let dir = TempDir::new("beamshift-git-clone-empty")?;
+    let empty_remote = dir.path.join("empty-remote.git");
+    fs::create_dir_all(&empty_remote)?;
+    run_git_status(&empty_remote, &["init", "--bare", "--initial-branch=trunk"])?;
+
+    let bare_path = dir.path.join("repos").join("empty-clone.git");
+    clone_local_remote_bare(&empty_remote, &bare_path)?;
+
+    let finalized = finalize_cloned_bare_repo(&bare_path)?;
+    assert_eq!(
+        run_git(&finalized, &["config", "--get", "remote.origin.fetch"])?,
+        "+refs/heads/*:refs/remotes/origin/*"
+    );
+    assert_eq!(
+        run_git(&finalized, &["config", "--get", "branch.trunk.remote"])?,
+        "origin"
+    );
+    assert_eq!(
+        run_git(&finalized, &["config", "--get", "branch.trunk.merge"])?,
+        "refs/heads/trunk"
+    );
+    assert!(run_git(&finalized, &["symbolic-ref", "refs/remotes/origin/HEAD"]).is_err());
+
+    let broken_bare = dir.path.join("repos").join("broken-clone.git");
+    clone_local_remote_bare(&empty_remote, &broken_bare)?;
+    let cfg_path = broken_bare.join("config");
+    fs::remove_file(&cfg_path)?;
+    fs::create_dir_all(&cfg_path)?;
+
+    let err = finalize_cloned_bare_repo(&broken_bare);
+    assert!(matches!(err, Err(GitRepoError::UnsafeConfigFile { .. })));
+    assert!(!broken_bare.exists());
     Ok(())
 }

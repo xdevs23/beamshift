@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -128,6 +128,16 @@ pub(crate) fn run_hardened_git_command(
     run_hardened_git_command_window(target, profile, extra_overrides, 0, limits, configure)
 }
 
+struct GitExecRequest<'a> {
+    target: ConfigInspectTarget<'a>,
+    profile: HardeningProfile<'a>,
+    extra_overrides: &'a [(&'a str, &'a str)],
+    skip_stdout_bytes: usize,
+    bounds: GitOutputBounds,
+    wait: GitExecWait,
+    stdin_bytes: Option<Vec<u8>>,
+}
+
 pub(crate) fn run_hardened_git_command_cancellable(
     target: ConfigInspectTarget<'_>,
     profile: HardeningProfile<'_>,
@@ -136,7 +146,45 @@ pub(crate) fn run_hardened_git_command_cancellable(
     wait: GitExecWait,
     configure: impl FnOnce(&mut Command) -> &mut Command,
 ) -> Result<CapturedGitOutput, HardenedGitExecError> {
-    run_hardened_git_command_inner(target, profile, extra_overrides, 0, bounds, wait, configure)
+    run_hardened_git_command_inner(
+        GitExecRequest {
+            target,
+            profile,
+            extra_overrides,
+            skip_stdout_bytes: 0,
+            bounds,
+            wait,
+            stdin_bytes: None,
+        },
+        configure,
+    )
+}
+
+pub(crate) fn run_hardened_git_command_with_stdin(
+    target: ConfigInspectTarget<'_>,
+    profile: HardeningProfile<'_>,
+    extra_overrides: &[(&str, &str)],
+    limits: GitExecLimits,
+    stdin_bytes: Vec<u8>,
+    configure: impl FnOnce(&mut Command) -> &mut Command,
+) -> Result<CapturedGitOutput, HardenedGitExecError> {
+    let bounds = GitOutputBounds {
+        max_stdout_bytes: limits.max_stdout_bytes,
+        max_stderr_bytes: limits.max_stderr_bytes,
+        allow_stdout_truncation: limits.allow_stdout_truncation,
+    };
+    run_hardened_git_command_inner(
+        GitExecRequest {
+            target,
+            profile,
+            extra_overrides,
+            skip_stdout_bytes: 0,
+            bounds,
+            wait: GitExecWait::Timeout(limits.timeout),
+            stdin_bytes: Some(stdin_bytes),
+        },
+        configure,
+    )
 }
 
 pub(crate) fn run_hardened_git_command_window(
@@ -153,25 +201,32 @@ pub(crate) fn run_hardened_git_command_window(
         allow_stdout_truncation: limits.allow_stdout_truncation,
     };
     run_hardened_git_command_inner(
-        target,
-        profile,
-        extra_overrides,
-        skip_stdout_bytes,
-        bounds,
-        GitExecWait::Timeout(limits.timeout),
+        GitExecRequest {
+            target,
+            profile,
+            extra_overrides,
+            skip_stdout_bytes,
+            bounds,
+            wait: GitExecWait::Timeout(limits.timeout),
+            stdin_bytes: None,
+        },
         configure,
     )
 }
 
 fn run_hardened_git_command_inner(
-    target: ConfigInspectTarget<'_>,
-    profile: HardeningProfile<'_>,
-    extra_overrides: &[(&str, &str)],
-    skip_stdout_bytes: usize,
-    bounds: GitOutputBounds,
-    wait: GitExecWait,
+    request: GitExecRequest<'_>,
     configure: impl FnOnce(&mut Command) -> &mut Command,
 ) -> Result<CapturedGitOutput, HardenedGitExecError> {
+    let GitExecRequest {
+        target,
+        profile,
+        extra_overrides,
+        skip_stdout_bytes,
+        bounds,
+        wait,
+        stdin_bytes,
+    } = request;
     let inspect_timeout = match &wait {
         GitExecWait::Timeout(timeout) => (*timeout).min(CONFIG_INSPECT_TIMEOUT),
         GitExecWait::Cancellable(cancel) => {
@@ -217,7 +272,11 @@ fn run_hardened_git_command_inner(
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "0")
         .env_remove("GIT_CONFIG_PARAMETERS")
-        .stdin(Stdio::null());
+        .stdin(if stdin_bytes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
 
     let prepared = match profile {
         HardeningProfile::Offline => prepared
@@ -253,7 +312,7 @@ fn run_hardened_git_command_inner(
     );
 
     let prepared = configure(prepared);
-    run_command_with_wait_window(prepared, skip_stdout_bytes, bounds, wait)
+    run_command_with_wait_window(prepared, skip_stdout_bytes, bounds, wait, stdin_bytes)
 }
 
 fn inspect_neutralization_overrides(
@@ -760,6 +819,7 @@ pub(crate) fn run_command_with_timeout_raw(
             allow_stdout_truncation,
         },
         GitExecWait::Timeout(timeout),
+        None,
     )
 }
 
@@ -800,11 +860,54 @@ fn join_pipe_reader(handle: Option<thread::JoinHandle<()>>, label: &str) {
     }
 }
 
+fn spawn_stdin_writer(
+    child: &mut Child,
+    stdin_bytes: Option<Vec<u8>>,
+) -> Option<thread::JoinHandle<io::Result<()>>> {
+    let bytes = stdin_bytes?;
+    child
+        .stdin
+        .take()
+        .map(|mut stdin| thread::spawn(move || stdin.write_all(&bytes)))
+}
+
+fn join_stdin_writer(
+    handle: Option<thread::JoinHandle<io::Result<()>>>,
+    child_succeeded: bool,
+) -> Result<(), HardenedGitExecError> {
+    let Some(handle) = handle else {
+        return Ok(());
+    };
+    match handle.join() {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) if !child_succeeded && err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Ok(Err(err)) => {
+            if child_succeeded {
+                Err(HardenedGitExecError::ReadOutput(err))
+            } else {
+                warn!(%err, "git stdin writer failed while child exited with error");
+                Ok(())
+            }
+        }
+        Err(_) => {
+            warn!("git stdin writer thread panicked");
+            if child_succeeded {
+                Err(HardenedGitExecError::ReadOutput(io::Error::other(
+                    "git stdin writer thread panicked",
+                )))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
 fn run_command_with_wait_window(
     cmd: &mut Command,
     skip_stdout_bytes: usize,
     bounds: GitOutputBounds,
     wait: GitExecWait,
+    stdin_bytes: Option<Vec<u8>>,
 ) -> Result<CapturedGitOutput, HardenedGitExecError> {
     let wait_deadline = WaitDeadline::from_wait(wait);
     wait_deadline.check_ready()?;
@@ -816,6 +919,8 @@ fn run_command_with_wait_window(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(HardenedGitExecError::Spawn)?;
+
+    let stdin_handle = spawn_stdin_writer(&mut child, stdin_bytes);
 
     let (rx, stdout_handle, stderr_handle) = spawn_pipe_readers(
         &mut child,
@@ -895,6 +1000,7 @@ fn run_command_with_wait_window(
     let status = wait_child_with_wait(&mut child, &wait_deadline)?;
     join_pipe_reader(stdout_handle, "stdout");
     join_pipe_reader(stderr_handle, "stderr");
+    join_stdin_writer(stdin_handle, status.success())?;
 
     let (stdout_bytes, stdout_skipped_bytes) =
         stdout_capture.map_or((Vec::new(), 0), |item| (item.bytes, item.skipped_bytes));

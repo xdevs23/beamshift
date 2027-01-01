@@ -81,6 +81,9 @@ pub enum SessionGitError {
     NotAGitRepo,
     DubiousOwnership,
     NoRemote,
+    AmbiguousPushRemote {
+        remotes: Vec<String>,
+    },
     NoUpstream {
         action: GitSyncAction,
     },
@@ -130,6 +133,13 @@ impl fmt::Display for SessionGitError {
             ),
             Self::NoRemote => {
                 formatter.write_str("No Git remote is configured for this repository.")
+            }
+            Self::AmbiguousPushRemote { remotes } => {
+                let list = remotes.join(", ");
+                write!(
+                    formatter,
+                    "Cannot push without an upstream branch because multiple Git remotes are configured ({list}). Set an upstream branch or add an origin remote first."
+                )
             }
             Self::NoUpstream { action } => match action {
                 GitSyncAction::Pull => {
@@ -222,6 +232,7 @@ impl Error for SessionGitError {
             Self::NotAGitRepo
             | Self::DubiousOwnership
             | Self::NoRemote
+            | Self::AmbiguousPushRemote { .. }
             | Self::NoUpstream { .. }
             | Self::DetachedHead { .. }
             | Self::UnbornHead
@@ -490,28 +501,43 @@ pub(crate) fn run_sync(
                 cmd.args(["pull", "--ff-only"])
             })?
         }
-        GitSyncAction::Push => {
-            let branch_name = match &before.head {
-                GitHeadState::Detached { .. } => {
-                    return Err(SessionGitError::DetachedHead { action });
-                }
-                GitHeadState::Unborn { .. } => {
-                    return Err(SessionGitError::UnbornHead);
-                }
-                GitHeadState::Branch { upstream: None, .. } | GitHeadState::Unknown => {
+        GitSyncAction::Push => match &before.head {
+            GitHeadState::Detached { .. } => {
+                return Err(SessionGitError::DetachedHead { action });
+            }
+            GitHeadState::Unborn { .. } => {
+                return Err(SessionGitError::UnbornHead);
+            }
+            GitHeadState::Unknown => {
+                return Err(SessionGitError::NoUpstream { action });
+            }
+            GitHeadState::Branch {
+                name,
+                upstream: Some(_),
+                ..
+            } => {
+                let (remote, refspec) = resolve_push_target(repo_dir, name)?;
+                run_git_network_checked(repo_dir, SessionGitOperation::Push, prompt_ctx, |cmd| {
+                    cmd.args(["push", "--"]).arg(&remote).arg(&refspec)
+                })?
+            }
+            GitHeadState::Branch {
+                name,
+                upstream: None,
+                ..
+            } => {
+                if name.is_empty() {
                     return Err(SessionGitError::NoUpstream { action });
                 }
-                GitHeadState::Branch {
-                    name,
-                    upstream: Some(_),
-                    ..
-                } => name.as_str(),
-            };
-            let (remote, refspec) = resolve_push_target(repo_dir, branch_name)?;
-            run_git_network_checked(repo_dir, SessionGitOperation::Push, prompt_ctx, |cmd| {
-                cmd.args(["push", "--"]).arg(&remote).arg(&refspec)
-            })?
-        }
+                let remote = resolve_push_remote_without_upstream(repo_dir)?;
+                let refspec = format!("refs/heads/{name}:refs/heads/{name}");
+                run_git_network_checked(repo_dir, SessionGitOperation::Push, prompt_ctx, |cmd| {
+                    cmd.args(["push", "--set-upstream", "--"])
+                        .arg(&remote)
+                        .arg(&refspec)
+                })?
+            }
+        },
     };
 
     let after_oid = match action {
@@ -620,17 +646,21 @@ fn format_push_summary(
     after: Option<&GitRepoSnapshot>,
     output: &CappedGitOutput,
 ) -> (String, Option<String>) {
-    let upstream = after
-        .and_then(|snapshot| snapshot.head.upstream())
-        .or_else(|| before.head.upstream());
+    let had_upstream_before = before.head.upstream().is_some();
+    let after_upstream = after.and_then(|snapshot| snapshot.head.upstream());
+    let upstream = after_upstream.or_else(|| before.head.upstream());
+    let configured_upstream = !had_upstream_before && after_upstream.is_some();
     let after_ahead = after.map_or(0, |snapshot| snapshot.head.ahead());
     let pushed = before.head.ahead().saturating_sub(after_ahead);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     if pushed == 0 && stderr.contains("Everything up-to-date") {
-        let detail = match upstream {
-            Some(up) => format!("No local commits ahead of {up}."),
-            None => String::from("Remote branch is already up to date."),
+        let detail = match (configured_upstream, upstream) {
+            (true, Some(up)) => {
+                format!("Branch is already up to date. Upstream set to {up}.")
+            }
+            (false, Some(up)) => format!("No local commits ahead of {up}."),
+            (_, None) => String::from("Remote branch is already up to date."),
         };
         return (String::from("Everything up to date"), Some(detail));
     }
@@ -641,13 +671,22 @@ fn format_push_summary(
             Some(up) => format!("Pushed {pushed} commit{plural} to {up}"),
             None => format!("Pushed {pushed} commit{plural} to remote"),
         }
+    } else if configured_upstream {
+        match upstream {
+            Some(up) => format!("Pushed branch to {up}"),
+            None => String::from("Pushed branch to remote"),
+        }
     } else {
         match upstream {
             Some(up) => format!("Pushed commits to {up}"),
             None => String::from("Pushed commits to remote"),
         }
     };
-    (title, Some(String::from("Remote branch updated cleanly.")))
+    let detail = match (configured_upstream, upstream) {
+        (true, Some(up)) => format!("Remote branch updated and upstream set to {up}."),
+        _ => String::from("Remote branch updated cleanly."),
+    };
+    (title, Some(detail))
 }
 
 fn read_head_oid(repo_dir: &Path) -> Result<Option<String>, SessionGitError> {
@@ -774,7 +813,19 @@ fn is_git_worktree_root(repo_dir: &Path) -> Result<bool, SessionGitError> {
     Ok(resolved_top == resolved_repo)
 }
 
-fn repo_has_remote(repo_dir: &Path) -> Result<bool, SessionGitError> {
+fn resolve_push_remote_without_upstream(repo_dir: &Path) -> Result<String, SessionGitError> {
+    let remotes = list_repo_remotes(repo_dir)?;
+    if remotes.iter().any(|name| name == "origin") {
+        return Ok(String::from("origin"));
+    }
+    match remotes.as_slice() {
+        [] => Err(SessionGitError::NoRemote),
+        [only] => Ok(only.clone()),
+        _ => Err(SessionGitError::AmbiguousPushRemote { remotes }),
+    }
+}
+
+fn list_repo_remotes(repo_dir: &Path) -> Result<Vec<String>, SessionGitError> {
     let output = run_git_readonly_checked(
         repo_dir,
         SessionGitOperation::Remote,
@@ -782,7 +833,19 @@ fn repo_has_remote(repo_dir: &Path) -> Result<bool, SessionGitError> {
         |cmd| cmd.arg("remote"),
     )?;
     let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(stdout.lines().any(|line| !line.trim().is_empty()))
+    let mut remotes: Vec<String> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    remotes.sort();
+    remotes.dedup();
+    Ok(remotes)
+}
+
+fn repo_has_remote(repo_dir: &Path) -> Result<bool, SessionGitError> {
+    Ok(!list_repo_remotes(repo_dir)?.is_empty())
 }
 
 fn read_numstat(

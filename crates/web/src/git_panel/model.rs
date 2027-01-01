@@ -604,30 +604,39 @@ pub fn compute_sync_controls(
         return SyncControlsState::all_disabled("No Git remote is configured");
     }
 
-    let has_upstream = repo.head.upstream().is_some();
-    let is_detached = matches!(repo.head, GitHeadState::Detached { .. });
-    let is_unborn = matches!(repo.head, GitHeadState::Unborn { .. });
+    let has_conflicts = !repo.conflicts.is_empty();
 
-    let pull = if is_detached {
-        SyncActionAvailability::disabled("Cannot pull on a detached HEAD")
-    } else if !repo.conflicts.is_empty() {
-        SyncActionAvailability::disabled("Resolve merge conflicts before pulling")
-    } else if !has_upstream {
-        SyncActionAvailability::disabled("No upstream branch configured")
-    } else {
-        SyncActionAvailability::enabled()
+    let pull = match &repo.head {
+        GitHeadState::Detached { .. } => {
+            SyncActionAvailability::disabled("Cannot pull on a detached HEAD")
+        }
+        _ if has_conflicts => {
+            SyncActionAvailability::disabled("Resolve merge conflicts before pulling")
+        }
+        GitHeadState::Branch {
+            upstream: Some(_), ..
+        } => SyncActionAvailability::enabled(),
+        GitHeadState::Branch { upstream: None, .. }
+        | GitHeadState::Unborn { .. }
+        | GitHeadState::Unknown => {
+            SyncActionAvailability::disabled("No upstream branch configured")
+        }
     };
 
-    let push = if is_detached {
-        SyncActionAvailability::disabled("Cannot push from a detached HEAD")
-    } else if is_unborn {
-        SyncActionAvailability::disabled("Create an initial commit before pushing")
-    } else if !repo.conflicts.is_empty() {
-        SyncActionAvailability::disabled("Resolve merge conflicts before pushing")
-    } else if !has_upstream {
-        SyncActionAvailability::disabled("No upstream branch configured")
-    } else {
-        SyncActionAvailability::enabled()
+    let push = match &repo.head {
+        GitHeadState::Detached { .. } => {
+            SyncActionAvailability::disabled("Cannot push from a detached HEAD")
+        }
+        GitHeadState::Unborn { .. } => {
+            SyncActionAvailability::disabled("Create an initial commit before pushing")
+        }
+        _ if has_conflicts => {
+            SyncActionAvailability::disabled("Resolve merge conflicts before pushing")
+        }
+        GitHeadState::Branch { name, .. } if !name.is_empty() => SyncActionAvailability::enabled(),
+        GitHeadState::Branch { .. } | GitHeadState::Unknown => {
+            SyncActionAvailability::disabled("Cannot push without an active branch")
+        }
     };
 
     SyncControlsState {

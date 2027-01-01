@@ -624,11 +624,11 @@ fn setup_synced_clone_pair() -> Result<SyncedClonePair, TestError> {
     run_git(&clone_a.path, &["add", "app.txt"])?;
     run_git(&clone_a.path, &["commit", "-m", "v1"])?;
 
-    let no_upstream_push = run_sync(&clone_a.path, GitSyncAction::Push, false, None);
+    let no_upstream_pull = run_sync(&clone_a.path, GitSyncAction::Pull, false, None);
     assert!(matches!(
-        no_upstream_push,
+        no_upstream_pull,
         Err(SessionGitError::NoUpstream {
-            action: GitSyncAction::Push
+            action: GitSyncAction::Pull
         })
     ));
 
@@ -1298,5 +1298,151 @@ fn readonly_inspection_blocks_filter_driver_and_textconv_rce() -> Result<(), Tes
         !marker.exists(),
         "filter/textconv executed during read_file_diff"
     );
+    Ok(())
+}
+
+#[test]
+fn push_without_upstream_sets_upstream_on_origin_for_new_and_existing_branches()
+-> Result<(), TestError> {
+    let bare = TempDir::new("beamshift-session-git-push-upstream-bare")?;
+    let work = TempDir::new("beamshift-session-git-push-upstream-work")?;
+
+    run_git(&bare.path, &["init", "--bare", "-b", "main"])?;
+    let bare_url = bare.path.to_string_lossy().into_owned();
+
+    init_repo(&work.path, "main")?;
+    run_git(&work.path, &["remote", "add", "origin", &bare_url])?;
+    fs::write(work.path.join("init.txt"), "v1\n")?;
+    run_git(&work.path, &["add", "init.txt"])?;
+    run_git(&work.path, &["commit", "-m", "v1"])?;
+
+    let pull_err = run_sync(&work.path, GitSyncAction::Pull, false, None);
+    assert!(matches!(
+        pull_err,
+        Err(SessionGitError::NoUpstream {
+            action: GitSyncAction::Pull
+        })
+    ));
+
+    let push_res = run_sync(&work.path, GitSyncAction::Push, false, None)?;
+    assert_eq!(push_res.action, GitSyncActionWire::Push);
+    assert_eq!(push_res.message, "Pushed branch to origin/main");
+    assert_eq!(
+        push_res.detail.as_deref(),
+        Some("Remote branch updated and upstream set to origin/main.")
+    );
+    let after_repo = push_res
+        .status
+        .as_repo()
+        .ok_or(TestError::Assertion("expected repo snapshot"))?;
+    assert_eq!(after_repo.head.upstream(), Some("origin/main"));
+    assert_eq!(after_repo.head.ahead(), 0);
+    assert_eq!(after_repo.head.behind(), 0);
+
+    run_git(&work.path, &["branch", "--unset-upstream"])?;
+    let retroactive_push = run_sync(&work.path, GitSyncAction::Push, false, None)?;
+    assert_eq!(retroactive_push.message, "Everything up to date");
+    assert_eq!(
+        retroactive_push.detail.as_deref(),
+        Some("Branch is already up to date. Upstream set to origin/main.")
+    );
+    assert_eq!(
+        retroactive_push
+            .status
+            .as_repo()
+            .ok_or(TestError::Assertion("expected repo snapshot"))?
+            .head
+            .upstream(),
+        Some("origin/main")
+    );
+
+    run_git(&work.path, &["checkout", "-b", "feat/new-branch"])?;
+    fs::write(work.path.join("feat.txt"), "feat\n")?;
+    run_git(&work.path, &["add", "feat.txt"])?;
+    run_git(&work.path, &["commit", "-m", "feat"])?;
+
+    let feat_push = run_sync(&work.path, GitSyncAction::Push, false, None)?;
+    assert_eq!(feat_push.message, "Pushed branch to origin/feat/new-branch");
+    assert_eq!(
+        feat_push
+            .status
+            .as_repo()
+            .ok_or(TestError::Assertion("expected repo snapshot"))?
+            .head
+            .upstream(),
+        Some("origin/feat/new-branch")
+    );
+    Ok(())
+}
+
+#[test]
+fn push_without_upstream_handles_single_and_ambiguous_non_origin_remotes_and_edge_heads()
+-> Result<(), TestError> {
+    let bare_one = TempDir::new("beamshift-session-git-single-remote-bare")?;
+    let bare_two = TempDir::new("beamshift-session-git-second-remote-bare")?;
+    let work = TempDir::new("beamshift-session-git-non-origin-work")?;
+
+    run_git(&bare_one.path, &["init", "--bare", "-b", "main"])?;
+    run_git(&bare_two.path, &["init", "--bare", "-b", "main"])?;
+    let url_one = bare_one.path.to_string_lossy().into_owned();
+    let url_two = bare_two.path.to_string_lossy().into_owned();
+
+    init_repo(&work.path, "main")?;
+
+    let no_remote_push = run_sync(&work.path, GitSyncAction::Push, false, None);
+    assert!(matches!(no_remote_push, Err(SessionGitError::NoRemote)));
+
+    run_git(&work.path, &["remote", "add", "upstream-remote", &url_one])?;
+
+    let unborn_push = run_sync(&work.path, GitSyncAction::Push, false, None);
+    assert!(matches!(unborn_push, Err(SessionGitError::UnbornHead)));
+
+    fs::write(work.path.join("a.txt"), "hello\n")?;
+    run_git(&work.path, &["add", "a.txt"])?;
+    run_git(&work.path, &["commit", "-m", "init"])?;
+
+    let single_push = run_sync(&work.path, GitSyncAction::Push, false, None)?;
+    assert_eq!(single_push.message, "Pushed branch to upstream-remote/main");
+    assert_eq!(
+        single_push
+            .status
+            .as_repo()
+            .ok_or(TestError::Assertion("expected repo snapshot"))?
+            .head
+            .upstream(),
+        Some("upstream-remote/main")
+    );
+
+    run_git(&work.path, &["remote", "add", "mirror-remote", &url_two])?;
+    run_git(&work.path, &["checkout", "-b", "feat/ambiguous"])?;
+
+    let ambiguous_err = run_sync(&work.path, GitSyncAction::Push, false, None);
+    assert!(matches!(
+        ambiguous_err,
+        Err(SessionGitError::AmbiguousPushRemote { ref remotes })
+            if remotes == &vec![String::from("mirror-remote"), String::from("upstream-remote")]
+    ));
+    if let Err(err) = ambiguous_err {
+        let mapped = map_session_git_error(&err);
+        assert_eq!(mapped.status_code(), StatusCode::CONFLICT);
+        assert_eq!(mapped.error_code(), "ambiguous_git_remote");
+    }
+
+    let pull_err = run_sync(&work.path, GitSyncAction::Pull, false, None);
+    assert!(matches!(
+        pull_err,
+        Err(SessionGitError::NoUpstream {
+            action: GitSyncAction::Pull
+        })
+    ));
+
+    run_git(&work.path, &["checkout", "--detach", "HEAD"])?;
+    let detached_push = run_sync(&work.path, GitSyncAction::Push, false, None);
+    assert!(matches!(
+        detached_push,
+        Err(SessionGitError::DetachedHead {
+            action: GitSyncAction::Push
+        })
+    ));
     Ok(())
 }

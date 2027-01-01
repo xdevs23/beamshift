@@ -18,7 +18,7 @@ use crate::git_hardening::{
     CapturedGitOutput, ConfigInspectTarget, GitExecLimits, GitExecWait, GitOutputBounds,
     HardenedGitExecError, HardeningProfile, MAX_REPO_STDOUT_BYTES, MAX_STDERR_BYTES,
     NETWORK_GIT_TIMEOUT, OFFLINE_GIT_TIMEOUT, run_hardened_git_command,
-    run_hardened_git_command_cancellable,
+    run_hardened_git_command_cancellable, run_hardened_git_command_with_stdin,
 };
 use crate::git_prompt::GitPromptExecContext;
 use crate::private_files::{self, PreviousAccess};
@@ -477,30 +477,155 @@ pub(crate) fn clone_bare_repo(
     let repos_dir = prepare_private_subdir(data_dir, REPOS_DIR_NAME)?;
     let bare_path = repos_dir.join(format!("{}.git", project_id.as_str()));
 
-    let clone_outcome = run_git_clone_checked(&remote, &bare_path, prompt_ctx);
-    if let Err(err) = clone_outcome {
+    if let Err(err) = run_git_clone_checked(&remote, &bare_path, prompt_ctx) {
         cleanup_dir_best_effort(&bare_path);
         return Err(err);
     }
 
-    let config_outcome = run_git_checked(
+    finalize_cloned_bare_repo(&bare_path)
+}
+
+fn finalize_cloned_bare_repo(bare_path: &Path) -> Result<PathBuf, GitRepoError> {
+    if let Err(err) = configure_cloned_bare_repo(bare_path) {
+        cleanup_dir_best_effort(bare_path);
+        return Err(err);
+    }
+    Ok(resolve_or_keep(bare_path.to_path_buf()))
+}
+
+fn configure_cloned_bare_repo(bare_path: &Path) -> Result<(), GitRepoError> {
+    run_git_checked(
         GitOperation::Config,
-        ConfigInspectTarget::GitDir(&bare_path),
+        ConfigInspectTarget::GitDir(bare_path),
         GitNetwork::Offline,
         |cmd| {
-            cmd.arg("--git-dir").arg(&bare_path).args([
+            cmd.arg("--git-dir").arg(bare_path).args([
                 "config",
+                "--",
                 "remote.origin.fetch",
                 "+refs/heads/*:refs/remotes/origin/*",
             ])
         },
-    );
-    if let Err(err) = config_outcome {
-        cleanup_dir_best_effort(&bare_path);
-        return Err(err);
+    )?;
+
+    let mirrored_branches = mirror_heads_to_origin_remotes(bare_path)?;
+    let default_branch = read_default_branch(bare_path)?;
+
+    if mirrored_branches
+        .iter()
+        .any(|branch| branch.as_slice() == default_branch.as_bytes())
+    {
+        let target_ref = format!("refs/remotes/origin/{default_branch}");
+        run_git_checked(
+            GitOperation::SymbolicRef,
+            ConfigInspectTarget::GitDir(bare_path),
+            GitNetwork::Offline,
+            |cmd| {
+                cmd.arg("--git-dir").arg(bare_path).args([
+                    "symbolic-ref",
+                    "refs/remotes/origin/HEAD",
+                    &target_ref,
+                ])
+            },
+        )?;
     }
 
-    Ok(resolve_or_keep(bare_path))
+    let remote_key = format!("branch.{default_branch}.remote");
+    let merge_key = format!("branch.{default_branch}.merge");
+    let merge_ref = format!("refs/heads/{default_branch}");
+    run_git_checked(
+        GitOperation::Config,
+        ConfigInspectTarget::GitDir(bare_path),
+        GitNetwork::Offline,
+        |cmd| {
+            cmd.arg("--git-dir")
+                .arg(bare_path)
+                .args(["config", "--", &remote_key, "origin"])
+        },
+    )?;
+    run_git_checked(
+        GitOperation::Config,
+        ConfigInspectTarget::GitDir(bare_path),
+        GitNetwork::Offline,
+        |cmd| {
+            cmd.arg("--git-dir")
+                .arg(bare_path)
+                .args(["config", "--", &merge_key, &merge_ref])
+        },
+    )
+}
+
+fn mirror_heads_to_origin_remotes(bare_path: &Path) -> Result<Vec<Vec<u8>>, GitRepoError> {
+    let output = run_git_output_checked(
+        GitOperation::ForEachRef,
+        ConfigInspectTarget::GitDir(bare_path),
+        GitNetwork::Offline,
+        |cmd| {
+            cmd.arg("--git-dir").arg(bare_path).args([
+                "for-each-ref",
+                "--format=%(objectname)%00%(refname:lstrip=2)",
+                "refs/heads",
+            ])
+        },
+    )?;
+
+    let mut mirrored = Vec::new();
+    let mut stdin_payload = Vec::new();
+    for line in output.stdout.split(|&byte| byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let Some(nul_pos) = line.iter().position(|&byte| byte == 0) else {
+            return Err(GitRepoError::GitCommandFailed {
+                operation: GitOperation::ForEachRef,
+                status: output.status.code(),
+                stderr: String::from("malformed for-each-ref record while mirroring remote refs"),
+            });
+        };
+        let oid = &line[..nul_pos];
+        let branch = &line[nul_pos + 1..];
+        let oid_valid = !oid.is_empty() && oid.iter().all(u8::is_ascii_hexdigit);
+        let branch_valid = !branch.is_empty()
+            && !branch
+                .iter()
+                .any(|&byte| byte == 0 || byte == b'\r' || byte == b'\n');
+        if !oid_valid || !branch_valid {
+            return Err(GitRepoError::GitCommandFailed {
+                operation: GitOperation::ForEachRef,
+                status: output.status.code(),
+                stderr: String::from("invalid ref entry returned while mirroring remote refs"),
+            });
+        }
+        if branch == b"HEAD" {
+            continue;
+        }
+        stdin_payload.extend_from_slice(b"update refs/remotes/origin/");
+        stdin_payload.extend_from_slice(branch);
+        stdin_payload.push(0);
+        stdin_payload.extend_from_slice(oid);
+        stdin_payload.push(0);
+        stdin_payload.push(0);
+        mirrored.push(branch.to_vec());
+    }
+
+    if !stdin_payload.is_empty() {
+        run_git_with_stdin_checked(
+            GitOperation::UpdateRef,
+            ConfigInspectTarget::GitDir(bare_path),
+            GitNetwork::Offline,
+            stdin_payload,
+            |cmd| {
+                cmd.arg("--git-dir").arg(bare_path).args([
+                    "update-ref",
+                    "--no-deref",
+                    "--stdin",
+                    "-z",
+                ])
+            },
+        )?;
+    }
+
+    Ok(mirrored)
 }
 
 fn run_git_clone_checked(
@@ -1671,6 +1796,55 @@ fn run_git_checked(
     let output = run_git_output_checked(operation, target, network, configure)?;
     drop(output);
     Ok(())
+}
+
+fn run_git_with_stdin_checked(
+    operation: GitOperation,
+    target: ConfigInspectTarget<'_>,
+    network: GitNetwork,
+    stdin_bytes: Vec<u8>,
+    configure: impl FnOnce(&mut Command) -> &mut Command,
+) -> Result<(), GitRepoError> {
+    let (profile, timeout) = match network {
+        GitNetwork::Offline => (HardeningProfile::Offline, OFFLINE_GIT_TIMEOUT),
+        GitNetwork::CloneRemote => (
+            HardeningProfile::Network {
+                allow_protocols: "https:ssh",
+                inherit_global_config: false,
+            },
+            NETWORK_GIT_TIMEOUT,
+        ),
+    };
+    let output = run_hardened_git_command_with_stdin(
+        target,
+        profile,
+        &[],
+        GitExecLimits {
+            max_stdout_bytes: MAX_REPO_STDOUT_BYTES,
+            max_stderr_bytes: MAX_STDERR_BYTES,
+            allow_stdout_truncation: false,
+            timeout,
+        },
+        stdin_bytes,
+        move |cmd| {
+            let prepared = match network {
+                GitNetwork::Offline => cmd,
+                GitNetwork::CloneRemote => cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes"),
+            };
+            configure(prepared)
+        },
+    )
+    .map_err(|err| map_hardened_exec_error(operation, err))?;
+
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    Err(GitRepoError::GitCommandFailed {
+        operation,
+        status: output.status.code(),
+        stderr,
+    })
 }
 
 fn cleanup_dir_best_effort(path: &Path) {

@@ -45,6 +45,9 @@ pub enum ServerError {
     SignalHandler {
         source: io::Error,
     },
+    CurrentExe {
+        source: io::Error,
+    },
 }
 
 impl fmt::Display for ServerError {
@@ -93,6 +96,9 @@ impl fmt::Display for ServerError {
             Self::SignalHandler { .. } => {
                 write!(formatter, "failed to install shutdown signal handler")
             }
+            Self::CurrentExe { .. } => {
+                write!(formatter, "failed to locate current beamshift executable")
+            }
         }
     }
 }
@@ -115,7 +121,9 @@ impl Error for ServerError {
             Self::ControlSocket(source) => Some(source),
             Self::DaemonLaunch(source) => Some(source),
             Self::Handoff(source) => Some(source),
-            Self::Bind { source, .. } | Self::SignalHandler { source } => Some(source),
+            Self::Bind { source, .. }
+            | Self::SignalHandler { source }
+            | Self::CurrentExe { source } => Some(source),
         }
     }
 }

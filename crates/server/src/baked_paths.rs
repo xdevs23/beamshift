@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::env;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use beamshift_harness::HARNESS_MANIFEST_ENV;
@@ -10,62 +11,43 @@ mod generated {
 }
 
 #[must_use]
-pub const fn baked_vm_flake() -> Option<&'static str> {
-    generated::VM_FLAKE
-}
-
-#[must_use]
-pub const fn baked_vm_flake_attr() -> Option<&'static str> {
-    generated::VM_FLAKE_ATTR
-}
-
-#[must_use]
-pub fn baked_vm_attach() -> Option<&'static Path> {
-    generated::VM_ATTACH.map(Path::new)
-}
-
-#[must_use]
-pub fn baked_vm_manager() -> Option<&'static Path> {
-    generated::VM_MANAGER.map(Path::new)
-}
-
-#[must_use]
-pub fn baked_git_bin() -> Option<&'static Path> {
-    generated::GIT_BIN.map(Path::new)
-}
-
-#[must_use]
-pub fn baked_fonts_dir() -> Option<&'static Path> {
-    generated::FONTS_DIR.map(Path::new)
-}
-
-#[must_use]
-pub fn baked_harness_manifest() -> Option<&'static Path> {
-    generated::HARNESS_MANIFEST.map(Path::new)
-}
-
-#[must_use]
 pub fn baked_chromium_bin() -> Option<&'static Path> {
     generated::CHROMIUM_BIN.map(Path::new)
 }
 
 #[must_use]
-pub const fn all_baked_paths() -> [Option<&'static str>; 8] {
-    [
-        generated::VM_FLAKE,
-        generated::VM_FLAKE_ATTR,
-        generated::VM_ATTACH,
-        generated::VM_MANAGER,
-        generated::GIT_BIN,
-        generated::FONTS_DIR,
-        generated::HARNESS_MANIFEST,
-        generated::CHROMIUM_BIN,
-    ]
+pub fn git_bin() -> &'static Path {
+    Path::new(generated::GIT_BIN.unwrap_or("git"))
 }
 
 #[must_use]
-pub fn git_bin() -> &'static Path {
-    Path::new(generated::GIT_BIN.unwrap_or("git"))
+pub fn path_env_with_baked_git() -> Option<OsString> {
+    prepend_dir_to_path_env(
+        generated::GIT_BIN.and_then(|bin| Path::new(bin).parent()),
+        env::var_os("PATH").as_deref(),
+    )
+}
+
+fn prepend_dir_to_path_env(
+    dir: Option<&Path>,
+    current_path: Option<&std::ffi::OsStr>,
+) -> Option<OsString> {
+    let dir = dir?;
+    if dir.as_os_str().is_empty() {
+        return None;
+    }
+    let existing: Vec<PathBuf> = current_path
+        .map(env::split_paths)
+        .into_iter()
+        .flatten()
+        .collect();
+    if existing.iter().any(|entry| entry == dir) {
+        return None;
+    }
+    let mut updated = Vec::with_capacity(existing.len() + 1);
+    updated.push(dir.to_path_buf());
+    updated.extend(existing);
+    env::join_paths(updated).ok()
 }
 
 #[must_use]
@@ -156,12 +138,15 @@ fn env_path(name: &str) -> Option<PathBuf> {
 mod tests {
     use std::env;
     use std::error::Error;
+    use std::ffi::OsStr;
     use std::fs;
     use std::path::{Path, PathBuf};
 
     use uuid::Uuid;
 
-    use super::{all_baked_paths, git_bin, resolve_existing_dir, resolve_path, resolve_string};
+    use super::{
+        git_bin, prepend_dir_to_path_env, resolve_existing_dir, resolve_path, resolve_string,
+    };
 
     #[test]
     fn precedence_prefers_cli_then_env_then_baked() {
@@ -234,25 +219,38 @@ mod tests {
     #[test]
     fn git_bin_falls_back_to_git_or_uses_baked_path() {
         let resolved = git_bin();
-        if let Some(baked) = super::baked_git_bin() {
-            assert_eq!(resolved, baked);
+        if let Some(baked) = super::generated::GIT_BIN {
+            assert_eq!(resolved, Path::new(baked));
         } else {
             assert_eq!(resolved, Path::new("git"));
         }
     }
 
     #[test]
-    fn non_empty_baked_paths_appear_verbatim_in_binary_rodata() -> Result<(), Box<dyn Error>> {
-        let exe_bytes = fs::read(env::current_exe()?)?;
-        for baked in all_baked_paths().into_iter().flatten() {
-            let needle = baked.as_bytes();
-            assert!(
-                exe_bytes
-                    .windows(needle.len())
-                    .any(|window| window == needle),
-                "expected baked literal {baked:?} in compiled binary .rodata"
-            );
-        }
-        Ok(())
+    fn prepend_dir_to_path_env_prepends_once_and_preserves_existing_entries() {
+        let git_dir = Path::new("/nix/store/abc-git/bin");
+        let combined = prepend_dir_to_path_env(Some(git_dir), Some(OsStr::new("/usr/bin:/bin")));
+        let expected = env::join_paths([
+            PathBuf::from("/nix/store/abc-git/bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+        ])
+        .ok();
+        assert_eq!(combined, expected);
+        assert_eq!(
+            prepend_dir_to_path_env(
+                Some(git_dir),
+                Some(OsStr::new("/nix/store/abc-git/bin:/bin"))
+            ),
+            None
+        );
+        assert_eq!(
+            prepend_dir_to_path_env(Some(git_dir), None),
+            env::join_paths([PathBuf::from("/nix/store/abc-git/bin")]).ok()
+        );
+        assert_eq!(
+            prepend_dir_to_path_env(None, Some(OsStr::new("/bin"))),
+            None
+        );
     }
 }

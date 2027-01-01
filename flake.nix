@@ -905,6 +905,32 @@ font.save(sys.argv[2])
             install -Dm 644 ${lucide-src}/LICENSE "$out/share/licenses/lucide/LICENSE"
             runHook postInstall
           '';
+          doInstallCheck = true;
+          installCheckPhase = ''
+            runHook preInstallCheck
+            if head -c 2 "$out/bin/beamshift" | grep -q '^#!'; then
+              echo "beamshift must be a native binary, not a shell wrapper" >&2
+              exit 1
+            fi
+            for var in \
+              BEAMSHIFT_BAKED_VM_FLAKE \
+              BEAMSHIFT_BAKED_VM_FLAKE_ATTR \
+              BEAMSHIFT_BAKED_VM_ATTACH \
+              BEAMSHIFT_BAKED_VM_MANAGER \
+              BEAMSHIFT_BAKED_GIT_BIN \
+              BEAMSHIFT_BAKED_FONTS_DIR \
+              BEAMSHIFT_BAKED_HARNESS_MANIFEST \
+              BEAMSHIFT_BAKED_CHROMIUM_BIN; do
+              val="''${!var-}"
+              if [ -n "$val" ]; then
+                grep -aFq -- "$val" "$out/bin/beamshift" || {
+                  echo "missing baked path $var=$val in $out/bin/beamshift" >&2
+                  exit 1
+                }
+              fi
+            done
+            runHook postInstallCheck
+          '';
           meta.mainProgram = "beamshift";
         } // bakedEnv);
 
@@ -1920,7 +1946,13 @@ font.save(sys.argv[2])
           '';
           beamshift-web = beamshiftWebFor pkgs;
           beamshift-guest = guest;
-          beamshift-agentd = guest;
+          beamshift-agentd = pkgs.runCommand "beamshift-agentd"
+            {
+              meta.mainProgram = "beamshift-agentd";
+            } ''
+            mkdir -p "$out/bin"
+            ln -s "${guest}/bin/beamshift-agentd" "$out/bin/beamshift-agentd"
+          '';
         } // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           visual-harness = visualHarnessFor system pkgs;
         } // nixpkgs.lib.optionalAttrs (builtins.hasAttr system agentic-vm.lib.perSystem) (

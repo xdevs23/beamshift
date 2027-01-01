@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::env;
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 
-use beamshift_daemon_protocol::client::INTERNAL_DAEMON_ARG;
+use beamshift_daemon_protocol::client::DaemonCommand;
 
 use crate::git_prompt;
 
+pub(crate) const INTERNAL_DAEMON_ARG: &str = "--internal-daemon";
 const CTL_BIN_NAME: &str = "beamshift-ctl";
 const DAEMON_BIN_NAME: &str = "beamshift-daemon";
 const CTL_SUBCOMMAND: &str = "ctl";
@@ -17,6 +20,17 @@ pub(crate) enum HostDispatch {
     Ctl(Vec<OsString>),
     Daemon(Vec<OsString>),
     Server,
+}
+
+pub(crate) fn resolve_daemon_command(explicit: Option<PathBuf>) -> io::Result<DaemonCommand> {
+    if let Some(program) = explicit {
+        return Ok(DaemonCommand::from(program));
+    }
+    let program = env::current_exe()?;
+    Ok(DaemonCommand::with_args(
+        program,
+        vec![OsString::from(INTERNAL_DAEMON_ARG)],
+    ))
 }
 
 #[must_use]
@@ -65,12 +79,9 @@ mod tests {
     use std::env;
     use std::error::Error;
     use std::ffi::OsString;
-    use std::fs;
+    use std::path::PathBuf;
 
-    use beamshift_daemon_protocol::client::INTERNAL_DAEMON_ARG;
-    use beamshift_server::baked_paths;
-
-    use super::{HostDispatch, classify_invocation};
+    use super::{HostDispatch, INTERNAL_DAEMON_ARG, classify_invocation, resolve_daemon_command};
 
     fn os_args(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
@@ -127,18 +138,16 @@ mod tests {
     }
 
     #[test]
-    fn baked_paths_present_in_beamshift_binary_rodata() -> Result<(), Box<dyn Error>> {
-        let exe_bytes = fs::read(env::current_exe()?)?;
-        for baked in baked_paths::all_baked_paths().into_iter().flatten() {
-            let needle = baked.as_bytes();
-            assert!(
-                exe_bytes
-                    .windows(needle.len())
-                    .any(|window| window == needle),
-                "expected baked path {baked:?} in beamshift binary .rodata"
-            );
-        }
-        assert!(!baked_paths::git_bin().as_os_str().is_empty());
+    fn resolve_daemon_command_defaults_to_current_exe_internal_daemon() -> Result<(), Box<dyn Error>>
+    {
+        let default_cmd = resolve_daemon_command(None)?;
+        assert_eq!(default_cmd.program, env::current_exe()?);
+        assert_eq!(default_cmd.args, vec![OsString::from(INTERNAL_DAEMON_ARG)]);
+
+        let explicit = PathBuf::from("/custom/beamshift-daemon");
+        let explicit_cmd = resolve_daemon_command(Some(explicit.clone()))?;
+        assert_eq!(explicit_cmd.program, explicit);
+        assert!(explicit_cmd.args.is_empty());
         Ok(())
     }
 }

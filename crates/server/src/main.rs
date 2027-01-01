@@ -128,7 +128,7 @@ use beamshift_core::change::{ChangeBus, ChangeSignal, ChangeTopic};
 use beamshift_core::manager_catalog::ManagerCatalogStore;
 use beamshift_core::store::{Database, StoreStatus};
 use beamshift_core::terminal::TabId;
-use beamshift_daemon_protocol::client::{DaemonClient, DaemonCommand, resolve_daemon_command};
+use beamshift_daemon_protocol::client::{DaemonClient, DaemonCommand};
 use beamshift_daemon_protocol::protocol::VmToolchainWire;
 use beamshift_daemon_protocol::run_dir::default_data_dir;
 use beamshift_guest_wire::{CLIPBOARD_API_PREFIX, MCP_API_PATH};
@@ -263,6 +263,12 @@ impl Args {
 }
 
 fn main() -> ExitCode {
+    if let Some(updated_path) = baked_paths::path_env_with_baked_git() {
+        // SAFETY: Runs on the main thread at process entry before spawning any threads or async runtime.
+        unsafe {
+            env::set_var("PATH", updated_path);
+        }
+    }
     let raw_args: Vec<OsString> = env::args_os().collect();
     match dispatch::classify_invocation(&raw_args) {
         dispatch::HostDispatch::GitAskpass => return git_prompt::run_askpass_cli(),
@@ -680,13 +686,15 @@ struct RuntimePaths {
     fonts_dir: Option<PathBuf>,
 }
 
-fn resolve_runtime_paths(args: &Args) -> RuntimePaths {
-    RuntimePaths {
+fn resolve_runtime_paths(args: &Args) -> Result<RuntimePaths, ServerError> {
+    let daemon_cmd = dispatch::resolve_daemon_command(args.daemon_bin.clone())
+        .map_err(|source| ServerError::CurrentExe { source })?;
+    Ok(RuntimePaths {
         toolchain: resolve_toolchain(args),
-        daemon_cmd: resolve_daemon_command(args.daemon_bin.clone()),
+        daemon_cmd,
         data_dir: args.data_dir.clone().unwrap_or_else(default_data_dir),
         fonts_dir: baked_paths::resolve_fonts_dir(args.fonts_dir.clone()),
-    }
+    })
 }
 
 async fn run(args: Args, launch_mode: LaunchMode) -> Result<(), ServerError> {
@@ -700,7 +708,7 @@ async fn run(args: Args, launch_mode: LaunchMode) -> Result<(), ServerError> {
     }
 
     let exe_hash_task = task::spawn_blocking(current_executable_sha256);
-    let paths = resolve_runtime_paths(&args);
+    let paths = resolve_runtime_paths(&args)?;
     let run_dir = ServerRunDirectory::new(&paths.data_dir);
     let bind_addr = args.effective_bind_addr();
     let server_lock = ServerLock::acquire(&run_dir).map_err(ServerError::ControlSocket)?;
@@ -771,7 +779,7 @@ async fn run_handoff_child(args: Args, handoff_socket: PathBuf) -> Result<(), Se
         .await
         .map_err(ServerError::Handoff)?;
     let hello = receive_handoff_hello(&mut session).await?;
-    let paths = resolve_runtime_paths(&args);
+    let paths = resolve_runtime_paths(&args)?;
     let run_dir = ServerRunDirectory::new(&paths.data_dir);
     let tailscale_socket = tls::resolve_tailscale_socket(args.tailscale_socket.as_deref());
 

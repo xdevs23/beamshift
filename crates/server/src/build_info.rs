@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const WEB_ASSETS_HASH: &str = env!("BEAMSHIFT_WEB_ASSETS_HASH");
 pub const SERVER_BUILD_HASH: &str = env!("BEAMSHIFT_SERVER_BUILD_HASH");
-pub const DAEMON_BUILD_HASH: &str = env!("BEAMSHIFT_DAEMON_BUILD_HASH");
+pub const DAEMON_BUILD_HASH: &str = beamshift_daemon::DAEMON_BUILD_HASH;
 pub const AGENTD_BUILD_HASH: &str = env!("BEAMSHIFT_AGENTD_BUILD_HASH");
 
 pub const RUNTIME_ENV_KEYS: &[&str] = &[

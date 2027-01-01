@@ -92,15 +92,10 @@ fn main() -> ExitCode {
         GuestTool::Agentd => run_agentd(rest),
         GuestTool::VmFilesd => shim_cli::run_vm_filesd(),
         GuestTool::McpStdio => shim_cli::run_mcp_stdio_cli(),
-        GuestTool::BoardNotify => shim_cli::run_board_notify(lossy_strings(rest)),
-        GuestTool::WlCopy => shim_cli::run_wl_copy(lossy_strings(rest)),
-        GuestTool::WlPaste => shim_cli::run_wl_paste(lossy_strings(rest)),
+        GuestTool::BoardNotify => shim_cli::run_board_notify(rest),
+        GuestTool::WlCopy => shim_cli::run_wl_copy(rest),
+        GuestTool::WlPaste => shim_cli::run_wl_paste(rest),
     }
-}
-
-fn lossy_strings(args: &[OsString]) -> impl Iterator<Item = String> + '_ {
-    args.iter()
-        .map(|value| value.to_string_lossy().into_owned())
 }
 
 fn run_agentd(rest: &[OsString]) -> ExitCode {

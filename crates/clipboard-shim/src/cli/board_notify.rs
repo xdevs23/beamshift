@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::error::Error;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
@@ -48,29 +49,38 @@ impl fmt::Display for CliArgError {
 impl Error for CliArgError {}
 
 fn parse_dir_flag(
-    mut args: impl Iterator<Item = String>,
+    mut args: std::slice::Iter<'_, OsString>,
     subcommand: &'static str,
     expected_flag: &'static str,
 ) -> Result<PathBuf, CliArgError> {
     let mut dir = default_board_events_dir();
     while let Some(flag) = args.next() {
-        if flag == expected_flag {
+        if flag == OsStr::new(expected_flag) {
             let value = args
                 .next()
                 .ok_or(CliArgError::MissingFlagValue(expected_flag))?;
             dir = PathBuf::from(value);
         } else {
-            return Err(CliArgError::UnknownArgument { subcommand, flag });
+            return Err(CliArgError::UnknownArgument {
+                subcommand,
+                flag: flag.to_string_lossy().into_owned(),
+            });
         }
     }
     Ok(dir)
 }
 
-fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command, CliArgError> {
+fn parse_args(raw_args: &[OsString]) -> Result<Command, CliArgError> {
+    let mut args = raw_args.iter();
     let Some(subcommand) = args.next() else {
         return Err(CliArgError::MissingSubcommand);
     };
-    match subcommand.as_str() {
+    let Some(sub_str) = subcommand.to_str() else {
+        return Err(CliArgError::UnknownSubcommand(
+            subcommand.to_string_lossy().into_owned(),
+        ));
+    };
+    match sub_str {
         "daemon" => Ok(Command::Daemon {
             out_dir: parse_dir_flag(args, "daemon", "--out-dir")?,
         }),
@@ -85,7 +95,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command, CliArgE
 }
 
 #[must_use]
-pub fn run_board_notify(args: impl Iterator<Item = String>) -> ExitCode {
+pub fn run_board_notify(args: &[OsString]) -> ExitCode {
     match parse_args(args) {
         Ok(Command::Daemon { out_dir }) => match run_board_notify_daemon(&out_dir) {
             Ok(()) => ExitCode::SUCCESS,

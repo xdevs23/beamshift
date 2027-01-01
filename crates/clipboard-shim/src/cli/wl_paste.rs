@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::ffi::OsString;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
@@ -22,7 +23,7 @@ struct PasteArgs {
 }
 
 #[must_use]
-pub fn run_wl_paste(args: impl Iterator<Item = String>) -> ExitCode {
+pub fn run_wl_paste(args: &[OsString]) -> ExitCode {
     let args = match parse_args(args) {
         Ok(parsed) => parsed,
         Err(msg) => {
@@ -103,7 +104,15 @@ pub fn run_wl_paste(args: impl Iterator<Item = String>) -> ExitCode {
     }
 }
 
-fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<PasteArgs, String> {
+fn parse_args(raw_args: &[OsString]) -> Result<PasteArgs, String> {
+    let mut decoded = Vec::with_capacity(raw_args.len());
+    for raw in raw_args {
+        let arg = raw
+            .to_str()
+            .ok_or_else(|| String::from("arguments must be valid UTF-8"))?;
+        decoded.push(arg);
+    }
+    let mut iter = decoded.into_iter();
     let mut parsed = PasteArgs {
         action: PasteAction::Read,
         mime_type: None,
@@ -120,14 +129,14 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<PasteArgs, Strin
             parsed.mime_type = Some(val.to_owned());
             continue;
         }
-        match arg.as_str() {
+        match arg {
             "-l" | "--list-types" => parsed.action = PasteAction::ListTypes,
             "-n" | "--no-newline" => parsed.no_newline = true,
             "-t" | "--type" => {
                 let value = iter
                     .next()
                     .ok_or_else(|| String::from("option --type requires a MIME type"))?;
-                parsed.mime_type = Some(value);
+                parsed.mime_type = Some(value.to_owned());
             }
             "-p" | "--primary" => {}
             "-v" | "--version" => parsed.action = PasteAction::Version,

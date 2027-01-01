@@ -6,7 +6,6 @@ mod spawn;
 mod tab_stream;
 
 use std::borrow::Borrow;
-use std::env;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -35,8 +34,6 @@ use crate::protocol::{
 };
 use crate::run_dir::RunDirectory;
 
-pub const INTERNAL_DAEMON_ARG: &str = "--internal-daemon";
-const DAEMON_BINARY_NAME: &str = "beamshift-daemon";
 const QUICK_EXCHANGE_LIMIT: Duration = Duration::from_secs(5);
 const EXTERNAL_TOOL_REPLY_LIMIT: Duration = Duration::from_secs(30);
 
@@ -493,17 +490,6 @@ impl DaemonClient {
     }
 }
 
-#[must_use]
-pub fn resolve_daemon_command(explicit: Option<PathBuf>) -> DaemonCommand {
-    if let Some(program) = explicit {
-        return DaemonCommand::from(program);
-    }
-    match env::current_exe() {
-        Ok(program) => DaemonCommand::with_args(program, vec![OsString::from(INTERNAL_DAEMON_ARG)]),
-        Err(_) => DaemonCommand::from(PathBuf::from(DAEMON_BINARY_NAME)),
-    }
-}
-
 fn reply_limit(request: &RpcRequest) -> Duration {
     match request {
         RpcRequest::OpenTab { .. } | RpcRequest::StopVm { .. } => EXTERNAL_TOOL_REPLY_LIMIT,
@@ -658,23 +644,6 @@ mod tests {
         );
 
         server_task.await?;
-        Ok(())
-    }
-
-    #[test]
-    fn resolve_daemon_command_defaults_to_current_exe_internal_daemon() -> Result<(), Box<dyn Error>>
-    {
-        let default_cmd = super::resolve_daemon_command(None);
-        assert_eq!(default_cmd.program, std::env::current_exe()?);
-        assert_eq!(
-            default_cmd.args,
-            vec![std::ffi::OsString::from(super::INTERNAL_DAEMON_ARG)]
-        );
-
-        let explicit = PathBuf::from("/custom/beamshift-daemon");
-        let explicit_cmd = super::resolve_daemon_command(Some(explicit.clone()));
-        assert_eq!(explicit_cmd.program, explicit);
-        assert!(explicit_cmd.args.is_empty());
         Ok(())
     }
 }

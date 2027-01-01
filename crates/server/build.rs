@@ -380,7 +380,6 @@ fn write_baked_paths_module(out_dir: &Path) -> Result<(), WebAssetsBuildError> {
 fn main() -> Result<(), WebAssetsBuildError> {
     println!("cargo:rerun-if-env-changed=BEAMSHIFT_WEB_DIST");
     println!("cargo:rerun-if-env-changed=BEAMSHIFT_SERVER_BUILD_HASH");
-    println!("cargo:rerun-if-env-changed=BEAMSHIFT_DAEMON_BUILD_HASH");
     println!("cargo:rerun-if-env-changed=BEAMSHIFT_AGENTD_BUILD_HASH");
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -449,10 +448,6 @@ fn main() -> Result<(), WebAssetsBuildError> {
         "BEAMSHIFT_SERVER_BUILD_HASH",
         &format!("dev-server-{version}-{profile}-{target}-{web_assets_hash}"),
     );
-    let daemon_build_hash = resolve_component_hash(
-        "BEAMSHIFT_DAEMON_BUILD_HASH",
-        &format!("dev-daemon-{version}-{profile}-{target}"),
-    );
     let agentd_build_hash = resolve_component_hash(
         "BEAMSHIFT_AGENTD_BUILD_HASH",
         &format!("dev-agentd-{version}-{profile}-{target}"),
@@ -460,7 +455,6 @@ fn main() -> Result<(), WebAssetsBuildError> {
 
     println!("cargo:rustc-env=BEAMSHIFT_WEB_ASSETS_HASH={web_assets_hash}");
     println!("cargo:rustc-env=BEAMSHIFT_SERVER_BUILD_HASH={server_build_hash}");
-    println!("cargo:rustc-env=BEAMSHIFT_DAEMON_BUILD_HASH={daemon_build_hash}");
     println!("cargo:rustc-env=BEAMSHIFT_AGENTD_BUILD_HASH={agentd_build_hash}");
 
     let mut generated = String::new();

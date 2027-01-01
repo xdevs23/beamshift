@@ -3,8 +3,10 @@
 
 use std::env;
 use std::error::Error;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::process::Command;
@@ -75,5 +77,13 @@ fn guest_multicall_dispatches_via_explicit_subcommand_and_symlinks() -> Result<(
     let stderr = String::from_utf8_lossy(&unknown.stderr);
     assert!(stderr.contains("beamshift-guest"));
     assert!(stderr.contains("wl-copy"));
+
+    let invalid_utf8 = OsString::from_vec(vec![0xff, 0xfe]);
+    let bad_copy = Command::new(GUEST_BIN)
+        .arg("wl-copy")
+        .arg(&invalid_utf8)
+        .output()?;
+    assert_eq!(bad_copy.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_copy.stderr).contains("UTF-8"));
     Ok(())
 }

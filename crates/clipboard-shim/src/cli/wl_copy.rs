@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::ffi::OsString;
 use std::io::{self, Cursor, Write};
 use std::process::ExitCode;
 
@@ -23,7 +24,7 @@ struct CopyArgs {
 }
 
 #[must_use]
-pub fn run_wl_copy(args: impl Iterator<Item = String>) -> ExitCode {
+pub fn run_wl_copy(args: &[OsString]) -> ExitCode {
     let args = match parse_args(args) {
         Ok(parsed) => parsed,
         Err(msg) => {
@@ -96,7 +97,15 @@ pub fn run_wl_copy(args: impl Iterator<Item = String>) -> ExitCode {
     }
 }
 
-fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CopyArgs, String> {
+fn parse_args(raw_args: &[OsString]) -> Result<CopyArgs, String> {
+    let mut decoded = Vec::with_capacity(raw_args.len());
+    for raw in raw_args {
+        let arg = raw
+            .to_str()
+            .ok_or_else(|| String::from("arguments must be valid UTF-8"))?;
+        decoded.push(arg);
+    }
+    let mut iter = decoded.into_iter();
     let mut parsed = CopyArgs {
         action: CopyAction::Copy,
         mime_type: String::from("text/plain; charset=utf-8"),
@@ -106,7 +115,7 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CopyArgs, String
     let mut positional_only = false;
     while let Some(arg) = iter.next() {
         if positional_only {
-            parsed.positional.push(arg);
+            parsed.positional.push(arg.to_owned());
             continue;
         }
         if arg == "--" {
@@ -117,12 +126,12 @@ fn parse_args(mut iter: impl Iterator<Item = String>) -> Result<CopyArgs, String
             val.clone_into(&mut parsed.mime_type);
             continue;
         }
-        match arg.as_str() {
+        match arg {
             "-t" | "--type" => {
                 let value = iter
                     .next()
                     .ok_or_else(|| String::from("option --type requires a MIME type"))?;
-                parsed.mime_type = value;
+                value.clone_into(&mut parsed.mime_type);
             }
             "-n" | "--trim-newline" => parsed.trim_newline = true,
             "-c" | "--clear" => parsed.action = CopyAction::Clear,

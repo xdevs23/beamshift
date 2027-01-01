@@ -287,7 +287,7 @@ fn DraftContext(
                         <dd class="min-w-0">
                             <button
                                 type="button"
-                                class=format!("{TEXT_LINK} text-left text-[12.5px] break-words")
+                                class=format!("{TEXT_LINK} inline-flex items-center max-md:min-h-11 [@media(pointer:coarse)]:min-h-11 text-left text-[12.5px] break-words")
                                 on:click=move |_| ctx.open_draft(newer_id)
                             >
                                 {label}

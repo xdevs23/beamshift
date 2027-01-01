@@ -14,6 +14,7 @@ use crate::board_draft_index::status_tone;
 use crate::board_draft_modal::focus_element;
 use crate::board_fields::{SaveError, SaveFailure, SaveState};
 use crate::board_state::BoardCtx;
+use crate::clipboard;
 use crate::icons::{IconCheck, IconClose};
 use crate::styles::{BTN, BTN_DANGER, BTN_PRIMARY, FIELD};
 
@@ -136,8 +137,17 @@ pub fn DraftDecisionFooter(ctx: BoardCtx, draft: Memo<Option<BoardDraftRecord>>)
             {move || {
                 let allowed = can_decide.get();
                 match (flow.step.get(), status.get(), allowed) {
-                    (_, DraftStatusWire::Superseded, _) => {
-                        view! { <SupersededSummary ctx=flow.ctx superseded_by=superseded_by /> }.into_any()
+                    (step, DraftStatusWire::Superseded, _) => {
+                        let unsaved_feedback =
+                            (step == FooterStep::Rejecting).then_some(flow.feedback);
+                        view! {
+                            <SupersededSummary
+                                ctx=flow.ctx
+                                superseded_by=superseded_by
+                                unsaved_feedback=unsaved_feedback
+                            />
+                        }
+                        .into_any()
                     }
                     (FooterStep::Rejecting, _, true) => view! { <RejectionForm flow=flow /> }.into_any(),
                     (FooterStep::Choosing, current, true) => {
@@ -168,12 +178,65 @@ pub fn DraftDecisionFooter(ctx: BoardCtx, draft: Memo<Option<BoardDraftRecord>>)
 }
 
 #[component]
-fn SupersededSummary(ctx: BoardCtx, superseded_by: Memo<Option<i64>>) -> impl IntoView {
+fn SupersededSummary(
+    ctx: BoardCtx,
+    superseded_by: Memo<Option<i64>>,
+    unsaved_feedback: Option<RwSignal<String>>,
+) -> impl IntoView {
     let tone = status_tone(DraftStatusWire::Superseded);
+    let copied = RwSignal::new(false);
+    let preserved_note = Memo::new(move |_| {
+        unsaved_feedback.and_then(|signal| {
+            let text = signal.get();
+            (!text.trim().is_empty()).then_some(text)
+        })
+    });
     view! {
         <div class=format!("flex items-center gap-2 min-h-10 px-3 rounded-[10px] text-[13.5px] font-semibold {tone}") role="status">
             <span>{decided_heading(DraftStatusWire::Superseded)}</span>
         </div>
+        {move || preserved_note.get().map(|note| {
+            let note_for_copy = note.clone();
+            view! {
+                <div class="flex flex-col gap-1.5">
+                    <p class="text-[12.5px] text-text-muted">
+                        "A newer revision arrived while you were writing feedback. Copy your note below to reuse it."
+                    </p>
+                    <textarea
+                        readonly=true
+                        aria-label="Unsaved rejection feedback"
+                        class=format!("block w-full min-h-[72px] max-h-[24dvh] px-[11px] py-2 rounded-[9px] resize-none overflow-y-auto {FIELD}")
+                        rows="3"
+                        prop:value=note
+                    ></textarea>
+                    <button
+                        type="button"
+                        class=format!("{BTN} self-start max-md:min-h-11")
+                        on:click=move |_| {
+                            let Some(window) = web_sys::window() else {
+                                return;
+                            };
+                            let text = note_for_copy.clone();
+                            spawn_local(async move {
+                                match clipboard::write_text_to_clipboard(&window, &text).await {
+                                    Ok(()) => {
+                                        if !copied.is_disposed() {
+                                            copied.set(true);
+                                        }
+                                        ctx.show_toast.run(("Feedback copied".to_owned(), false));
+                                    }
+                                    Err(err) => {
+                                        ctx.show_toast.run((format!("Could not copy feedback: {err}"), true));
+                                    }
+                                }
+                            });
+                        }
+                    >
+                        {move || if copied.get() { "Copied feedback" } else { "Copy feedback" }}
+                    </button>
+                </div>
+            }
+        })}
         {move || match superseded_by.get() {
             Some(newer_id) => view! {
                 <div class="grid grid-cols-2 gap-2">

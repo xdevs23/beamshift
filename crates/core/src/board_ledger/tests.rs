@@ -2310,5 +2310,8 @@ fn decided_drafts_keep_effective_decision_and_record_superseded_by_lineage()
             .map(|d| (d.status, d.stored_status, d.superseded_by)),
         Some((DraftStatus::Waiting, StoredDraftStatus::Waiting, None))
     );
+    for id in [DraftId::new(1), DraftId::new(2), DraftId::new(3), latest_id] {
+        assert_eq!(fold.visible_draft(id), by_id.get(&id).cloned());
+    }
     Ok(())
 }

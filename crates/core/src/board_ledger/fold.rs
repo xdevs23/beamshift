@@ -1554,15 +1554,31 @@ impl BoardFold {
         }
     }
 
+    fn visible_draft_parts(&self, raw: &RawDraftState) -> Option<(DraftTarget, DraftKind)> {
+        if raw.deleted {
+            return None;
+        }
+        let target = raw.target?;
+        if !self.is_draft_target_visible(target) {
+            return None;
+        }
+        let kind = raw.kind?;
+        Some((target, kind))
+    }
+
+    fn superseded_by_from_latest(id: DraftId, latest: Option<DraftId>) -> Option<DraftId> {
+        latest.filter(|&latest_id| latest_id > id)
+    }
+
     fn latest_draft_for_slug(&self, target: DraftTarget, slug: &DraftSlug) -> Option<DraftId> {
         self.drafts
             .iter()
             .rev()
             .find(|(_, candidate)| {
-                !candidate.deleted
-                    && candidate.kind.is_some()
-                    && candidate.target == Some(target)
-                    && candidate.slug.as_ref() == Some(slug)
+                self.visible_draft_parts(candidate)
+                    .is_some_and(|(candidate_target, _)| {
+                        candidate_target == target && candidate.slug.as_ref() == Some(slug)
+                    })
             })
             .map(|(&id, _)| id)
     }
@@ -1599,19 +1615,12 @@ impl BoardFold {
     #[must_use]
     pub fn visible_draft(&self, id: DraftId) -> Option<BoardDraft> {
         let raw = self.drafts.get(&id)?;
-        if raw.deleted {
-            return None;
-        }
-        let target = raw.target?;
-        if !self.is_draft_target_visible(target) {
-            return None;
-        }
-        let kind = raw.kind?;
-        let superseded_by = raw
+        let (target, kind) = self.visible_draft_parts(raw)?;
+        let latest = raw
             .slug
             .as_ref()
-            .and_then(|slug| self.latest_draft_for_slug(target, slug))
-            .filter(|&latest_id| latest_id > raw.id);
+            .and_then(|slug| self.latest_draft_for_slug(target, slug));
+        let superseded_by = Self::superseded_by_from_latest(raw.id, latest);
         Some(self.project_draft(raw, target, kind, superseded_by))
     }
 
@@ -1619,15 +1628,9 @@ impl BoardFold {
     pub fn visible_drafts(&self) -> Vec<BoardDraft> {
         let mut latest_by_slug: HashMap<(DraftTarget, &DraftSlug), DraftId> = HashMap::new();
         for (&id, raw) in &self.drafts {
-            if raw.deleted || raw.kind.is_none() {
-                continue;
-            }
-            let Some(target) = raw.target else {
+            let Some((target, _)) = self.visible_draft_parts(raw) else {
                 continue;
             };
-            if !self.is_draft_target_visible(target) {
-                continue;
-            }
             if let Some(slug) = raw.slug.as_ref() {
                 latest_by_slug.extend([((target, slug), id)]);
             }
@@ -1636,19 +1639,12 @@ impl BoardFold {
             .values()
             .rev()
             .filter_map(|raw| {
-                if raw.deleted {
-                    return None;
-                }
-                let target = raw.target?;
-                if !self.is_draft_target_visible(target) {
-                    return None;
-                }
-                let kind = raw.kind?;
-                let superseded_by = raw
+                let (target, kind) = self.visible_draft_parts(raw)?;
+                let latest = raw
                     .slug
                     .as_ref()
-                    .and_then(|slug| latest_by_slug.get(&(target, slug)).copied())
-                    .filter(|&latest_id| latest_id > raw.id);
+                    .and_then(|slug| latest_by_slug.get(&(target, slug)).copied());
+                let superseded_by = Self::superseded_by_from_latest(raw.id, latest);
                 Some(self.project_draft(raw, target, kind, superseded_by))
             })
             .collect()
@@ -1656,20 +1652,18 @@ impl BoardFold {
 
     #[must_use]
     pub fn draft_pending_rejection_entry_id(&self, id: DraftId) -> Option<BoardRowId> {
-        self.visible_draft(id).and_then(|_| {
-            self.drafts
-                .get(&id)
-                .and_then(|raw| raw.pending_rejection_entry_id)
-        })
+        let raw = self.drafts.get(&id)?;
+        let entry_id = raw.pending_rejection_entry_id?;
+        self.visible_draft_parts(raw).map(|_| entry_id)
     }
 
     #[must_use]
     pub fn pending_draft_rejection_conversations(&self) -> Vec<ConversationId> {
         let mut conversations = BTreeSet::new();
-        for (&id, raw) in &self.drafts {
-            if self.visible_draft(id).is_some()
-                && raw.pending_rejection_entry_id.is_some()
+        for raw in self.drafts.values() {
+            if raw.pending_rejection_entry_id.is_some()
                 && let Some(conv_id) = raw.last_touched_conversation_id
+                && self.visible_draft_parts(raw).is_some()
             {
                 conversations.extend([conv_id]);
             }

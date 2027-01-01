@@ -233,11 +233,7 @@ fn DraftRowItem(
     };
     let slug = draft.slug.clone();
     let author = (!draft.author.is_empty()).then(|| draft.author.clone());
-    let row_tone = if quiet {
-        "opacity-75 hover:opacity-100 transition-opacity"
-    } else {
-        ""
-    };
+    let has_meta_line = slug.is_some() || author.is_some();
     let title_tone = if quiet {
         "text-text-muted"
     } else {
@@ -245,7 +241,7 @@ fn DraftRowItem(
     };
 
     view! {
-        <li class=format!("group flex items-center gap-2.5 min-h-[52px] pl-1 pr-0.5 py-1 rounded-[9px] {row_tone}")>
+        <li class="group flex items-center gap-2.5 min-h-[52px] pl-1 pr-0.5 py-1.5 rounded-[9px]">
             <span class="w-8 h-8 grid place-items-center flex-none rounded-lg bg-surface-hi text-text-muted shadow-[inset_0_0_0_1px_var(--border)]" aria-hidden="true">
                 <DraftKindIcon kind=draft.kind class="!w-[15px] !h-[15px]" />
             </span>
@@ -254,20 +250,27 @@ fn DraftRowItem(
                     {subtask_key.map(|key| view! { <span class="font-mono text-[12px] text-text-muted flex-none">{key}</span> })}
                     <span class=format!("min-w-0 overflow-hidden text-ellipsis whitespace-nowrap text-[13.5px] font-medium {title_tone}") title=draft.title.clone()>{draft.title.clone()}</span>
                 </p>
-                <p class="flex items-center gap-1.5 min-w-0 text-[12px] text-text-muted whitespace-nowrap">
-                    {slug.map(|slug| {
-                        let slug_title = format!("Slug: {slug}");
-                        view! {
-                            <span class="flex-none max-w-[35%] overflow-hidden text-ellipsis font-mono text-[11.5px] text-text-muted" title=slug_title>{slug}</span>
-                            <span class="flex-none" aria-hidden="true">"·"</span>
-                        }
-                    })}
-                    {author.map(|author| view! {
-                        <span class="flex-none max-w-[35%] overflow-hidden text-ellipsis">{author}</span>
-                        <span class="flex-none" aria-hidden="true">"·"</span>
-                    })}
-                    <span class="min-w-0 overflow-hidden text-ellipsis font-mono text-[11.5px]" title=draft.file_path.clone()>{draft.file_path.clone()}</span>
-                </p>
+                {has_meta_line.then(|| {
+                    let has_both = slug.is_some() && author.is_some();
+                    view! {
+                        <p class="flex items-center gap-1.5 min-w-0 text-[12px] text-text-muted whitespace-nowrap">
+                            {slug.map(|slug| {
+                                let slug_title = format!("Slug: {slug}");
+                                view! {
+                                    <span class="min-w-0 overflow-hidden text-ellipsis font-mono text-[11.5px]" title=slug_title>{slug}</span>
+                                }
+                            })}
+                            {has_both.then(|| view! { <span class="flex-none" aria-hidden="true">"·"</span> })}
+                            {author.map(|author| {
+                                let author_title = author.clone();
+                                view! {
+                                    <span class="min-w-0 overflow-hidden text-ellipsis" title=author_title>{author}</span>
+                                }
+                            })}
+                        </p>
+                    }
+                })}
+                <p class="min-w-0 overflow-hidden text-ellipsis whitespace-nowrap font-mono text-[11.5px] text-text-muted" title=draft.file_path.clone()>{draft.file_path.clone()}</p>
             </div>
             <DraftStatusButton
                 status=draft.status

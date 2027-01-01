@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::HashMap;
+use std::error::Error;
 use std::sync::Arc;
 
 use axum::Json;
@@ -156,7 +157,11 @@ impl BoardApiError {
                 Self::conflict(conflict.code(), conflict.to_string())
             }
             other => {
-                error!(%other, "board storage operation failed");
+                error!(
+                    error = %other,
+                    cause = other.source().map(tracing::field::display),
+                    "board storage operation failed"
+                );
                 Self::internal("Failed to persist board change.")
             }
         }

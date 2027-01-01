@@ -289,7 +289,11 @@ impl ApiError {
                 Self::not_found("project_not_found", "Project not found.")
             }
             other => {
-                error!(%other, "database operation failed");
+                error!(
+                    error = %other,
+                    cause = other.source().map(tracing::field::display),
+                    "database operation failed"
+                );
                 Self::internal("failed to persist change")
             }
         }

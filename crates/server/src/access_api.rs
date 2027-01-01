@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -625,7 +626,11 @@ fn map_store_error(err: &StoreError) -> ApiError {
             ApiError::not_found("project_not_found", "Project not found.")
         }
         other => {
-            error!(%other, "access storage operation failed");
+            error!(
+                error = %other,
+                cause = other.source().map(tracing::field::display),
+                "access storage operation failed"
+            );
             ApiError::internal("Failed to complete access operation.")
         }
     }

@@ -79,7 +79,9 @@ impl SqliteWriter {
     {
         let (reply, response) = mpsc::sync_channel(1);
         self.submit(Box::new(move |connection| {
-            if reply.send(work(connection)).is_err() {
+            let result = work(connection);
+            log_sqlite_failure(&result);
+            if reply.send(result).is_err() {
                 debug!("caller of a blocking SQLite job stopped waiting");
             }
         }))?;
@@ -93,7 +95,9 @@ impl SqliteWriter {
     {
         let (reply, response) = oneshot::channel();
         self.submit(Box::new(move |connection| {
-            if reply.send(work(connection)).is_err() {
+            let result = work(connection);
+            log_sqlite_failure(&result);
+            if reply.send(result).is_err() {
                 debug!("caller of an async SQLite job stopped waiting");
             }
         }))?;
@@ -116,6 +120,23 @@ impl Drop for SqliteWriter {
             && thread.join().is_err()
         {
             error!("SQLite writer thread ended with a panic");
+        }
+    }
+}
+
+fn log_sqlite_failure<T>(result: &Result<T, StoreError>) {
+    if let Err(err) = result {
+        match err {
+            StoreError::Query { operation, source } => {
+                error!(operation, sqlite_error = %source, "SQLite query failed");
+            }
+            StoreError::BeginTransaction { source } => {
+                error!(sqlite_error = %source, "SQLite begin transaction failed");
+            }
+            StoreError::CommitTransaction { source } => {
+                error!(sqlite_error = %source, "SQLite commit transaction failed");
+            }
+            _ => {}
         }
     }
 }

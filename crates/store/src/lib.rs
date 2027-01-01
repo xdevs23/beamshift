@@ -25,6 +25,8 @@ mod imported_terminal_sessions;
 mod ledger;
 mod manager_catalog;
 mod manager_sessions;
+#[cfg(test)]
+mod migration_immutability_tests;
 mod migrations;
 mod model_aliases;
 mod model_curation;
@@ -115,11 +117,31 @@ impl SqliteStore {
             })?;
 
         configure_connection(&connection)?;
-        apply_migrations(
+        if let Err(err) = apply_migrations(
             &mut connection,
             migrations::MIGRATIONS,
             &permission_registry,
-        )?;
+        ) {
+            match &err {
+                StoreError::Migration {
+                    version,
+                    name,
+                    source,
+                } => {
+                    tracing::error!(
+                        version,
+                        name,
+                        sqlite_error = %source,
+                        "SQLite migration failed"
+                    );
+                }
+                StoreError::Query { operation, source } => {
+                    tracing::error!(operation, sqlite_error = %source, "SQLite query failed");
+                }
+                _ => {}
+            }
+            return Err(err);
+        }
         access::sync_access_registry(&mut connection, &permission_registry)?;
 
         let change_log = ChangeLog::new();

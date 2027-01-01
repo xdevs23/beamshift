@@ -528,6 +528,7 @@
         pkgs.rustfmt
         pkgs.gcc
         pkgs.lld
+        pkgs.python3
         pkgs.wasm-bindgen-cli
         pkgs.tailwindcss_4
       ];
@@ -1596,6 +1597,33 @@ font.save(sys.argv[2])
           mkdir -p "$out"
         '';
 
+      migrationImmutabilityCheckFor = pkgs:
+        let
+          fs = pkgs.lib.fileset;
+          migrationCheckSrc = fs.toSource {
+            root = ./.;
+            fileset = fs.unions [
+              ./.githooks/pre-commit
+              ./scripts/migration_parser.py
+              ./scripts/check_migration_immutability.py
+              ./scripts/test_migration_immutability.py
+              ./crates/store/src/migrations.rs
+            ];
+          };
+        in
+        pkgs.runCommand "beamshift-check-migration-immutability" {
+          nativeBuildInputs = [
+            pkgs.git
+            pkgs.python3
+          ];
+        } ''
+          export PYTHONDONTWRITEBYTECODE=1
+          python3 ${migrationCheckSrc}/scripts/check_migration_immutability.py \
+            --file ${migrationCheckSrc}/crates/store/src/migrations.rs
+          python3 ${migrationCheckSrc}/scripts/test_migration_immutability.py -v
+          mkdir -p "$out"
+        '';
+
       beamshiftClippyWebCheckFor = pkgs:
         let
           deps = beamshiftCheckWebDepsFor pkgs;
@@ -2000,6 +2028,7 @@ font.save(sys.argv[2])
           test = beamshiftTestCheckFor pkgs;
           noHandDrawnSvgIcons = noHandDrawnSvgIconsCheckFor pkgs;
           cssHygiene = cssHygieneCheckFor pkgs;
+          migrationImmutability = migrationImmutabilityCheckFor pkgs;
           visualHarness = visualHarnessCheckFor pkgs;
         in
         {
@@ -2008,6 +2037,7 @@ font.save(sys.argv[2])
           clippy-workspace = clippyWorkspace;
           no-hand-drawn-svg-icons = noHandDrawnSvgIcons;
           css-hygiene = cssHygiene;
+          migration-immutability = migrationImmutability;
           visual-harness = visualHarness;
           default = pkgs.runCommand "beamshift-check" { } ''
             mkdir -p "$out"
@@ -2017,6 +2047,7 @@ font.save(sys.argv[2])
             ln -s "${test}" "$out/test"
             ln -s "${noHandDrawnSvgIcons}" "$out/no-hand-drawn-svg-icons"
             ln -s "${cssHygiene}" "$out/css-hygiene"
+            ln -s "${migrationImmutability}" "$out/migration-immutability"
             ln -s "${visualHarness}" "$out/visual-harness"
           '';
         });
@@ -2038,6 +2069,17 @@ font.save(sys.argv[2])
             BEAMSHIFT_FONTS_DIR = "${beamshiftFontsFor pkgs}";
             BEAMSHIFT_AGENTIC_VM_FLAKE = "${agentic-vm}";
             SHERPA_ONNX_LIB_DIR = "${sherpaOnnxLibDirFor pkgs}/lib";
+            shellHook = ''
+              if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+                _repo_root="$(git rev-parse --show-toplevel)"
+                if [ -d "$_repo_root/.githooks" ]; then
+                  _current_hooks="$(git config --get core.hooksPath 2>/dev/null || true)"
+                  if [ -z "$_current_hooks" ]; then
+                    git config core.hooksPath .githooks 2>/dev/null || true
+                  fi
+                fi
+              fi
+            '';
           } // vmEnv);
         });
     };

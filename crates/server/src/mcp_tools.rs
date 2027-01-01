@@ -781,7 +781,11 @@ impl ToolCallError {
                 error!(%err, "failed to inspect Git checkout before moving task to in_review");
             }
             Self::Store(err) if is_unexpected_store_error(err) => {
-                error!(%err, "MCP board storage operation failed");
+                error!(
+                    error = %err,
+                    cause = err.source().map(tracing::field::display),
+                    "MCP board storage operation failed"
+                );
             }
             _ => {}
         }

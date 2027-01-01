@@ -233,7 +233,11 @@ where
             HostCommandApiError::Storage
         })?
         .map_err(|err| {
-            error!(%err, "host command storage operation failed");
+            error!(
+                error = %err,
+                cause = err.source().map(tracing::field::display),
+                "host command storage operation failed"
+            );
             HostCommandApiError::Storage
         })
 }

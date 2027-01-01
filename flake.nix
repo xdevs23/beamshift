@@ -1652,6 +1652,34 @@ font.save(sys.argv[2])
           mkdir -p "$out"
         '';
 
+      rustFileSizeCheckFor = pkgs:
+        let
+          fs = pkgs.lib.fileset;
+          rustCrates = fs.intersection
+            (cratesWithoutWebDistFor pkgs)
+            (fs.fileFilter (file: file.hasExt "rs" || file.type == "symlink") ./crates);
+          rustFileSizeCheckSrc = fs.toSource {
+            root = ./.;
+            fileset = fs.unions [
+              rustCrates
+              ./scripts/check_rust_file_sizes.py
+              ./scripts/test_rust_file_sizes.py
+              ./scripts/rust_file_size_exemptions.json
+            ];
+          };
+        in
+        pkgs.runCommand "beamshift-check-rust-file-sizes" {
+          nativeBuildInputs = [ pkgs.python3 ];
+        } ''
+          export PYTHONDONTWRITEBYTECODE=1
+          cd "${rustFileSizeCheckSrc}"
+          ${pkgs.python3}/bin/python3 -BsE scripts/check_rust_file_sizes.py \
+            --root . \
+            --exemptions scripts/rust_file_size_exemptions.json
+          ${pkgs.python3}/bin/python3 -BsE scripts/test_rust_file_sizes.py -v
+          mkdir -p "$out"
+        '';
+
       beamshiftClippyWebCheckFor = pkgs:
         let
           deps = beamshiftCheckWebDepsFor pkgs;
@@ -2057,6 +2085,7 @@ font.save(sys.argv[2])
           noHandDrawnSvgIcons = noHandDrawnSvgIconsCheckFor pkgs;
           cssHygiene = cssHygieneCheckFor pkgs;
           migrationImmutability = migrationImmutabilityCheckFor pkgs;
+          rustFileSizes = rustFileSizeCheckFor pkgs;
           visualHarness = visualHarnessCheckFor pkgs;
         in
         {
@@ -2066,6 +2095,7 @@ font.save(sys.argv[2])
           no-hand-drawn-svg-icons = noHandDrawnSvgIcons;
           css-hygiene = cssHygiene;
           migration-immutability = migrationImmutability;
+          rust-file-sizes = rustFileSizes;
           visual-harness = visualHarness;
           default = pkgs.runCommand "beamshift-check" { } ''
             mkdir -p "$out"
@@ -2076,6 +2106,7 @@ font.save(sys.argv[2])
             ln -s "${noHandDrawnSvgIcons}" "$out/no-hand-drawn-svg-icons"
             ln -s "${cssHygiene}" "$out/css-hygiene"
             ln -s "${migrationImmutability}" "$out/migration-immutability"
+            ln -s "${rustFileSizes}" "$out/rust-file-sizes"
             ln -s "${visualHarness}" "$out/visual-harness"
           '';
         });

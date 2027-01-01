@@ -90,6 +90,23 @@ pub fn validate_project_directory(
     data_dir: &Path,
     active_managed_paths: &[PathBuf],
 ) -> Result<String, FsBrowseError> {
+    validate_project_directory_inner(raw_path, data_dir, active_managed_paths, true)
+}
+
+pub fn validate_local_project_update_directory(
+    raw_path: &str,
+    data_dir: &Path,
+    active_managed_paths: &[PathBuf],
+) -> Result<String, FsBrowseError> {
+    validate_project_directory_inner(raw_path, data_dir, active_managed_paths, false)
+}
+
+fn validate_project_directory_inner(
+    raw_path: &str,
+    data_dir: &Path,
+    active_managed_paths: &[PathBuf],
+    allow_bare_repo_adoption: bool,
+) -> Result<String, FsBrowseError> {
     if path_has_control_chars(Path::new(raw_path)) {
         return Err(FsBrowseError::InvalidPath);
     }
@@ -112,7 +129,11 @@ pub fn validate_project_directory(
             .iter()
             .any(|managed_dir| root.contains_or_overlaps(managed_dir));
     if overlaps_managed {
-        let adoptable_kept = is_adoptable_kept_managed_dir(root.as_path(), data_dir);
+        let adoptable_kept = if allow_bare_repo_adoption {
+            is_adoptable_kept_managed_dir(root.as_path(), data_dir)
+        } else {
+            is_adoptable_kept_worktree_dir(root.as_path(), data_dir)
+        };
         let overlaps_active = active_managed_paths
             .iter()
             .any(|active| root.contains_or_overlaps(active));

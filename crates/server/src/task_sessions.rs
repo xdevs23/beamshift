@@ -526,12 +526,13 @@ pub async fn cleanup_idle_task_checkouts_after_delete(
     context: &ServerContext,
     project_id: &ProjectId,
     checkouts: Vec<TaskCheckout>,
+    delete_files: bool,
     _lifecycle_guard: &tokio::sync::MutexGuard<'_, ()>,
 ) {
     if checkouts.is_empty() {
         return;
     }
-    let live_tabs = match context.daemon.list_tabs(Some(project_id)).await {
+    let live_tabs = match context.daemon.list_tabs(None).await {
         Ok(tabs) => tabs,
         Err(err) => {
             warn!(
@@ -551,9 +552,7 @@ pub async fn cleanup_idle_task_checkouts_after_delete(
         let Ok(Some(project)) = store.get_project(&pid) else {
             return;
         };
-        let Some(backend) = git_repos::resolve_project_worktree_backend(&project) else {
-            return;
-        };
+        let backend = git_repos::resolve_project_worktree_backend(&project);
         for tc in checkouts {
             if active_coding_worktrees.contains(&tc.worktree_id) {
                 continue;
@@ -564,28 +563,35 @@ pub async fn cleanup_idle_task_checkouts_after_delete(
             if worktree_has_active_tab_or_vm(&wt.path, &live_tabs, &store).unwrap_or(true) {
                 continue;
             }
-            let removed = match git_repos::remove_backend_worktree(
-                &data_dir,
-                &backend,
-                &project.id,
-                &wt.id,
-                Path::new(&wt.path),
-                false,
-            ) {
-                Ok(()) => true,
-                Err(GitRepoError::WorktreeMissing { .. }) => {
-                    if let ProjectWorktreeBackend::SingleGit(git_repo) = &backend {
-                        git_repos::prune_worktrees_best_effort(git_repo);
+            let should_unlink = if delete_files {
+                let Some(backend) = backend.as_ref() else {
+                    continue;
+                };
+                match git_repos::remove_backend_worktree(
+                    &data_dir,
+                    backend,
+                    &project.id,
+                    &wt.id,
+                    Path::new(&wt.path),
+                    false,
+                ) {
+                    Ok(()) => true,
+                    Err(GitRepoError::WorktreeMissing { .. }) => {
+                        if let ProjectWorktreeBackend::SingleGit(git_repo) = backend {
+                            git_repos::prune_worktrees_best_effort(git_repo);
+                        }
+                        true
                     }
-                    true
+                    Err(_) => false,
                 }
-                Err(_) => false,
+            } else {
+                true
             };
-            if removed && let Err(db_err) = store.delete_worktree(&wt.id) {
+            if should_unlink && let Err(db_err) = store.delete_worktree(&wt.id) {
                 warn!(
                     worktree_id = %wt.id,
                     %db_err,
-                    "failed to delete worktree row after pruning deleted task checkout"
+                    "failed to delete worktree row after unlinking deleted task checkout"
                 );
             }
         }

@@ -127,7 +127,7 @@ pub async fn create_worktree(
     let live_tabs = if needs_live_check {
         context
             .daemon
-            .list_tabs(Some(&pid))
+            .list_tabs(None)
             .await
             .map_err(|err| ApiError::from_daemon(&err))?
     } else {
@@ -158,6 +158,7 @@ pub async fn create_worktree(
                 repo_paths: &payload.repo_paths,
                 is_primary: false,
                 on_conflict: payload.on_conflict,
+                force: payload.force,
                 live_tabs: &live_tabs,
                 active_coding_worktrees: &active_coding_worktrees,
             },
@@ -206,7 +207,7 @@ pub async fn delete_worktree(
     let lifecycle_guard = context.project_lifecycle_lock.lock().await;
     let live_tabs = context
         .daemon
-        .list_tabs(Some(&pid))
+        .list_tabs(None)
         .await
         .map_err(|err| ApiError::from_daemon(&err))?;
     let active_coding_worktrees = context.manager_vms.active_coding_worktree_ids().await;
@@ -513,6 +514,7 @@ fn resolve_or_create_for_session_blocking_with_policy(
                 repo_paths: &[],
                 is_primary: false,
                 on_conflict: None,
+                force: false,
                 live_tabs: &[],
                 active_coding_worktrees: &empty_coding,
             },
@@ -557,6 +559,7 @@ fn resolve_or_create_for_session_blocking_with_policy(
             repo_paths: &[],
             is_primary,
             on_conflict: None,
+            force: false,
             live_tabs: &[],
             active_coding_worktrees: &empty_coding,
         },
@@ -1019,6 +1022,7 @@ struct CreateWorktreeSpec<'a> {
     repo_paths: &'a [String],
     is_primary: bool,
     on_conflict: Option<PathConflictActionWire>,
+    force: bool,
     live_tabs: &'a [TabMeta],
     active_coding_worktrees: &'a HashSet<WorktreeId>,
 }
@@ -1036,6 +1040,7 @@ fn create_worktree_blocking(
         repo_paths,
         is_primary,
         on_conflict,
+        force,
         live_tabs,
         active_coding_worktrees,
     } = spec;
@@ -1065,6 +1070,7 @@ fn create_worktree_blocking(
         id_key,
         repo_paths,
         on_conflict,
+        force,
         live_tabs,
         active_coding_worktrees,
     })?;
@@ -1081,41 +1087,126 @@ fn create_worktree_blocking(
     };
     let created_fresh_on_disk = !matches!(on_conflict, Some(PathConflictActionWire::Reuse));
     match store.create_worktree(&input) {
-        Ok(worktree) => Ok(CreatedWorktreeRecord {
-            worktree,
-            branch_created: resolved.branch_created,
-            moved_aside_path: resolved.moved_aside_path,
-        }),
-        Err(err) => {
-            if created_fresh_on_disk {
-                if let Err(cleanup_err) = remove_backend_worktree(
-                    data_dir,
-                    backend,
-                    &project.id,
-                    &input.id,
-                    &resolved.path,
-                    true,
-                ) {
-                    warn!(
-                        path = %resolved.path.display(),
-                        %cleanup_err,
-                        "failed to remove git worktree after database insert failure"
-                    );
-                }
-                if let ProjectWorktreeBackend::SingleGit(bare_repo) = backend
-                    && resolved.branch_created
-                    && let Some(branch_name) = input.branch.as_deref()
-                    && let Err(cleanup_err) = git_repos::delete_branch(bare_repo, branch_name)
-                {
-                    warn!(
-                        branch = branch_name,
-                        %cleanup_err,
-                        "failed to delete git branch after database insert failure"
-                    );
-                }
+        Ok(worktree) => {
+            if let Some(staging_dir) = resolved.convert_staging_dir
+                && let Err(cleanup_err) = fs::remove_dir_all(&staging_dir)
+            {
+                warn!(
+                    staging = %staging_dir.display(),
+                    %cleanup_err,
+                    "failed to remove conversion staging directory after worktree creation"
+                );
             }
+            Ok(CreatedWorktreeRecord {
+                worktree,
+                branch_created: resolved.branch_created,
+                moved_aside_path: resolved.moved_aside_path,
+            })
+        }
+        Err(err) => {
+            rollback_worktree_after_db_failure(&WorktreeDbRollback {
+                data_dir,
+                backend,
+                project_id: &project.id,
+                worktree_id: &input.id,
+                branch_name: input.branch.as_deref(),
+                wt_path: &resolved.path,
+                branch_created: resolved.branch_created,
+                created_fresh_on_disk,
+                convert_staging_dir: resolved.convert_staging_dir.as_deref(),
+            });
             Err(ApiError::from_store(err))
         }
+    }
+}
+
+struct WorktreeDbRollback<'a> {
+    data_dir: &'a Path,
+    backend: &'a ProjectWorktreeBackend,
+    project_id: &'a ProjectId,
+    worktree_id: &'a WorktreeId,
+    branch_name: Option<&'a str>,
+    wt_path: &'a Path,
+    branch_created: bool,
+    created_fresh_on_disk: bool,
+    convert_staging_dir: Option<&'a Path>,
+}
+
+fn rollback_worktree_after_db_failure(ctx: &WorktreeDbRollback<'_>) {
+    let Some(staging_dir) = ctx.convert_staging_dir else {
+        if !ctx.created_fresh_on_disk {
+            return;
+        }
+        if let Err(cleanup_err) = remove_backend_worktree(
+            ctx.data_dir,
+            ctx.backend,
+            ctx.project_id,
+            ctx.worktree_id,
+            ctx.wt_path,
+            true,
+        ) {
+            warn!(
+                path = %ctx.wt_path.display(),
+                %cleanup_err,
+                "failed to remove git worktree after database insert failure"
+            );
+        }
+        delete_branch_after_db_failure(ctx.backend, ctx.branch_created, ctx.branch_name);
+        return;
+    };
+
+    let removed = match remove_backend_worktree(
+        ctx.data_dir,
+        ctx.backend,
+        ctx.project_id,
+        ctx.worktree_id,
+        ctx.wt_path,
+        true,
+    ) {
+        Ok(()) => true,
+        Err(cleanup_err) => {
+            warn!(
+                path = %ctx.wt_path.display(),
+                %cleanup_err,
+                "failed to remove converted worktree after database insert failure"
+            );
+            matches!(fs::symlink_metadata(ctx.wt_path), Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound)
+        }
+    };
+    delete_branch_after_db_failure(ctx.backend, ctx.branch_created, ctx.branch_name);
+    if removed {
+        if let Err(restore_err) = fs::rename(staging_dir, ctx.wt_path) {
+            warn!(
+                staging = %staging_dir.display(),
+                target = %ctx.wt_path.display(),
+                %restore_err,
+                "failed to restore original directory from staging after database insert failure"
+            );
+        }
+    } else {
+        warn!(
+            staging = %staging_dir.display(),
+            target = %ctx.wt_path.display(),
+            "keeping conversion staging directory intact because new worktree could not be removed"
+        );
+    }
+}
+
+fn delete_branch_after_db_failure(
+    backend: &ProjectWorktreeBackend,
+    branch_created: bool,
+    branch_name: Option<&str>,
+) {
+    if let ProjectWorktreeBackend::SingleGit(bare_repo) = backend
+        && branch_created
+        && let Some(branch) = branch_name
+        && let Err(cleanup_err) = git_repos::delete_branch(bare_repo, branch)
+    {
+        warn!(
+            branch,
+            %cleanup_err,
+            "failed to delete git branch after database insert failure"
+        );
     }
 }
 

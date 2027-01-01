@@ -32,6 +32,8 @@ pub struct PathConflictDetails {
     pub allowed_actions: Vec<PathConflictActionWire>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+    #[serde(default)]
+    pub is_dirty: bool,
 }
 
 #[cfg(test)]
@@ -51,6 +53,7 @@ mod tests {
                 PathConflictActionWire::Delete,
             ],
             hint: Some(String::from("Existing worktree folder found on disk.")),
+            is_dirty: true,
         };
         let err = ApiErrorResponse {
             code: String::from("path_already_exists"),

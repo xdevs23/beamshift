@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod convert;
+mod replace;
 
 use std::collections::HashSet;
 use std::fs;
@@ -9,13 +10,14 @@ use std::path::{Path, PathBuf};
 
 use beamshift_confined_fs::{ConfinedRoot, resolve_or_keep};
 use beamshift_contracts::{PathConflictActionWire, PathConflictDetails, PathConflictKindWire};
-use beamshift_core::project::{Project, ProjectId};
+use beamshift_core::project::{Project, ProjectId, ProjectStore};
 use beamshift_core::terminal::TabMeta;
-use beamshift_core::worktree::{WorktreeId, WorktreeStore};
+use beamshift_core::worktree::{ProjectWorktree, WorktreeId, WorktreeStore};
 use beamshift_store::SqliteStore;
 use sha2::{Digest, Sha256};
 
 use self::convert::convert_existing_dir_to_worktree;
+use self::replace::{delete_and_create_worktree, move_aside_and_create_worktree};
 
 use crate::api::ApiError;
 use crate::git_repos::{self, CreatedWorktree, GitRepoError, ProjectWorktreeBackend};
@@ -32,6 +34,7 @@ pub(crate) struct ResolvedWorktreeCreate {
     pub(crate) branch: String,
     pub(crate) branch_created: bool,
     pub(crate) moved_aside_path: Option<String>,
+    pub(crate) convert_staging_dir: Option<PathBuf>,
 }
 
 pub(crate) struct WorktreeCreateTarget<'a> {
@@ -43,12 +46,21 @@ pub(crate) struct WorktreeCreateTarget<'a> {
     pub(crate) id_key: &'a str,
     pub(crate) repo_paths: &'a [String],
     pub(crate) on_conflict: Option<PathConflictActionWire>,
+    pub(crate) force: bool,
     pub(crate) live_tabs: &'a [TabMeta],
     pub(crate) active_coding_worktrees: &'a HashSet<WorktreeId>,
 }
 
 #[must_use]
 pub(crate) fn deterministic_worktree_id(project_id: &ProjectId, key: &str) -> WorktreeId {
+    deterministic_worktree_id_with_salt(project_id, key, None)
+}
+
+fn deterministic_worktree_id_with_salt(
+    project_id: &ProjectId,
+    key: &str,
+    salt: Option<u32>,
+) -> WorktreeId {
     let mut slug = String::new();
     let mut prev_dash = false;
     for ch in key.chars() {
@@ -75,12 +87,34 @@ pub(crate) fn deterministic_worktree_id(project_id: &ProjectId, key: &str) -> Wo
     hasher.update(project_id.as_str().as_bytes());
     hasher.update([0_u8]);
     hasher.update(key.as_bytes());
+    if let Some(nonce) = salt {
+        hasher.update([0_u8]);
+        hasher.update(nonce.to_be_bytes());
+    }
     let digest = hasher.finalize();
     let hex_suffix = format!(
         "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         digest[0], digest[1], digest[2], digest[3], digest[4], digest[5]
     );
     WorktreeId::new(format!("wt-{slug_part}-{hex_suffix}"))
+}
+
+pub(crate) fn resolve_non_colliding_worktree_id(
+    project_id: &ProjectId,
+    id_key: &str,
+    tracked_worktrees: &[ProjectWorktree],
+) -> WorktreeId {
+    let base = deterministic_worktree_id(project_id, id_key);
+    if !tracked_worktrees.iter().any(|wt| wt.id == base) {
+        return base;
+    }
+    for salt in 1_u32.. {
+        let candidate = deterministic_worktree_id_with_salt(project_id, id_key, Some(salt));
+        if !tracked_worktrees.iter().any(|wt| wt.id == candidate) {
+            return candidate;
+        }
+    }
+    base
 }
 
 pub(crate) fn prepare_or_create_worktree(
@@ -90,12 +124,14 @@ pub(crate) fn prepare_or_create_worktree(
         git_repos::prepare_project_worktrees_dir(target.data_dir, &target.project.id)
             .map_err(|err| map_git_repo_error(&err))?;
 
-    let deterministic_id = deterministic_worktree_id(&target.project.id, target.id_key);
     let tracked_worktrees = target
         .store
         .list_worktrees(&target.project.id)
         .map_err(ApiError::from_store)?;
-    if tracked_worktrees.iter().any(|wt| wt.id == deterministic_id) {
+    if tracked_worktrees
+        .iter()
+        .any(|wt| wt.branch.as_deref() == Some(target.branch))
+    {
         return Err(ApiError::conflict(
             "branch_already_checked_out",
             format!(
@@ -105,9 +141,11 @@ pub(crate) fn prepare_or_create_worktree(
         ));
     }
 
-    let deterministic_path = project_wt_dir.join(deterministic_id.as_str());
-    let (worktree_id, wt_path) = match fs::symlink_metadata(&deterministic_path) {
-        Ok(_) => (deterministic_id, deterministic_path),
+    let candidate_id =
+        resolve_non_colliding_worktree_id(&target.project.id, target.id_key, &tracked_worktrees);
+    let candidate_path = project_wt_dir.join(candidate_id.as_str());
+    let (worktree_id, wt_path) = match fs::symlink_metadata(&candidate_path) {
+        Ok(_) => (candidate_id, candidate_path),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             if let ProjectWorktreeBackend::SingleGit(bare_repo) = target.backend
                 && let Some((legacy_id, legacy_path)) =
@@ -126,22 +164,23 @@ pub(crate) fn prepare_or_create_worktree(
                     target.data_dir,
                     target.backend,
                     &target.project.id,
-                    &deterministic_id,
+                    &candidate_id,
                     target.branch,
                     target.repo_paths,
                 )?;
                 return Ok(ResolvedWorktreeCreate {
-                    worktree_id: deterministic_id,
+                    worktree_id: candidate_id,
                     path: created.path,
                     branch: target.branch.to_owned(),
                     branch_created: created.branch_created,
                     moved_aside_path: None,
+                    convert_staging_dir: None,
                 });
             }
         }
         Err(source) => {
             return Err(map_git_repo_error(&GitRepoError::PrepareDirectory {
-                path: deterministic_path,
+                path: candidate_path,
                 source,
             }));
         }
@@ -157,6 +196,7 @@ fn resolve_existing_worktree_conflict(
     wt_path: &Path,
 ) -> Result<ResolvedWorktreeCreate, ApiError> {
     let canonical_wt = verify_confined_conflict_dir(project_wt_dir, &worktree_id, wt_path)?;
+    ensure_conflict_dir_not_project_root(target, &canonical_wt)?;
     let details = classify_existing_worktree_dir(target.backend, &worktree_id, &canonical_wt)?;
 
     let Some(action) = target.on_conflict else {
@@ -188,7 +228,7 @@ fn resolve_existing_worktree_conflict(
         }
         PathConflictActionWire::MoveAside => {
             ensure_conflict_dir_idle(target, &worktree_id, &canonical_wt)?;
-            move_aside_and_create_worktree(target, project_wt_dir, &worktree_id)
+            move_aside_and_create_worktree(target, project_wt_dir, &worktree_id, &canonical_wt)
         }
         PathConflictActionWire::Delete => {
             ensure_conflict_dir_idle(target, &worktree_id, &canonical_wt)?;
@@ -199,6 +239,26 @@ fn resolve_existing_worktree_conflict(
             "Unsupported conflict resolution action.",
         )),
     }
+}
+
+fn ensure_conflict_dir_not_project_root(
+    target: &WorktreeCreateTarget<'_>,
+    canonical_wt: &Path,
+) -> Result<(), ApiError> {
+    let project_roots: Vec<PathBuf> = target
+        .store
+        .list_projects()
+        .map_err(ApiError::from_store)?
+        .into_iter()
+        .map(|project| PathBuf::from(project.root_path))
+        .collect();
+    if git_repos::path_overlaps_any(canonical_wt, &project_roots) {
+        return Err(ApiError::conflict(
+            "path_in_use_by_project",
+            "This folder is currently used by a registered project.",
+        ));
+    }
+    Ok(())
 }
 
 fn verify_confined_conflict_dir(
@@ -262,6 +322,7 @@ fn classify_existing_worktree_dir(
             hint: Some(String::from(
                 "An empty folder already exists at this worktree location.",
             )),
+            is_dirty: false,
         });
     }
 
@@ -279,6 +340,13 @@ fn classify_existing_worktree_dir(
         }
     };
     if is_matching_managed {
+        let is_dirty =
+            git_repos::inspect_backend_worktree(backend, worktree_id, canonical_wt).dirty;
+        let hint = if is_dirty {
+            "A kept worktree checkout with uncommitted changes already exists on disk."
+        } else {
+            "A kept worktree checkout for this project already exists on disk."
+        };
         return Ok(PathConflictDetails {
             existing_path,
             kind: PathConflictKindWire::ManagedWorktree,
@@ -287,9 +355,25 @@ fn classify_existing_worktree_dir(
                 PathConflictActionWire::MoveAside,
                 PathConflictActionWire::Delete,
             ],
+            hint: Some(String::from(hint)),
+            is_dirty,
+        });
+    }
+
+    if matches!(backend, ProjectWorktreeBackend::RepoManifest(_))
+        && fs::symlink_metadata(canonical_wt.join(".repo")).is_ok()
+    {
+        return Ok(PathConflictDetails {
+            existing_path,
+            kind: PathConflictKindWire::NonEmptyDirectory,
+            allowed_actions: vec![
+                PathConflictActionWire::MoveAside,
+                PathConflictActionWire::Delete,
+            ],
             hint: Some(String::from(
-                "A kept worktree checkout for this project already exists on disk.",
+                "An existing .repo checkout occupies this folder.",
             )),
+            is_dirty: false,
         });
     }
 
@@ -304,6 +388,7 @@ fn classify_existing_worktree_dir(
             hint: Some(String::from(
                 "An existing Git repository occupies this folder.",
             )),
+            is_dirty: false,
         });
     }
 
@@ -318,6 +403,7 @@ fn classify_existing_worktree_dir(
         hint: Some(String::from(
             "A non-empty folder exists here. Convert preserves its files inside the new worktree.",
         )),
+        is_dirty: false,
     })
 }
 
@@ -362,89 +448,7 @@ fn reuse_existing_worktree(
         branch,
         branch_created: false,
         moved_aside_path: None,
-    })
-}
-
-fn move_aside_and_create_worktree(
-    target: &WorktreeCreateTarget<'_>,
-    project_wt_dir: &Path,
-    existing_id: &WorktreeId,
-) -> Result<ResolvedWorktreeCreate, ApiError> {
-    let backup_path = git_repos::move_aside_confined_dir(project_wt_dir, existing_id.as_str())
-        .map_err(|err| map_git_repo_error(&err))?;
-    if let ProjectWorktreeBackend::SingleGit(bare_repo) = target.backend {
-        git_repos::prune_worktrees_best_effort(bare_repo);
-    }
-    let backup_str =
-        git_repos::path_to_utf8(&backup_path).map_err(|err| map_git_repo_error(&err))?;
-    let fresh_id = deterministic_worktree_id(&target.project.id, target.id_key);
-    let created = create_fresh_worktree(
-        target.data_dir,
-        target.backend,
-        &target.project.id,
-        &fresh_id,
-        target.branch,
-        target.repo_paths,
-    )?;
-    Ok(ResolvedWorktreeCreate {
-        worktree_id: fresh_id,
-        path: created.path,
-        branch: target.branch.to_owned(),
-        branch_created: created.branch_created,
-        moved_aside_path: Some(backup_str),
-    })
-}
-
-fn delete_and_create_worktree(
-    target: &WorktreeCreateTarget<'_>,
-    details: &PathConflictDetails,
-    existing_id: &WorktreeId,
-    canonical_wt: &Path,
-) -> Result<ResolvedWorktreeCreate, ApiError> {
-    if details.kind == PathConflictKindWire::ManagedWorktree {
-        git_repos::remove_backend_worktree(
-            target.data_dir,
-            target.backend,
-            &target.project.id,
-            existing_id,
-            canonical_wt,
-            true,
-        )
-        .map_err(|err| map_git_repo_error(&err))?;
-    } else {
-        let trusted = git_repos::resolve_trusted_worktree_path(
-            target.data_dir,
-            &target.project.id,
-            existing_id,
-            canonical_wt,
-        )
-        .map_err(|err| map_git_repo_error(&err))?;
-        fs::remove_dir_all(&trusted).map_err(|source| {
-            map_git_repo_error(&GitRepoError::PrepareDirectory {
-                path: trusted,
-                source,
-            })
-        })?;
-        if let ProjectWorktreeBackend::SingleGit(bare_repo) = target.backend {
-            git_repos::prune_worktrees_best_effort(bare_repo);
-        }
-    }
-
-    let fresh_id = deterministic_worktree_id(&target.project.id, target.id_key);
-    let created = create_fresh_worktree(
-        target.data_dir,
-        target.backend,
-        &target.project.id,
-        &fresh_id,
-        target.branch,
-        target.repo_paths,
-    )?;
-    Ok(ResolvedWorktreeCreate {
-        worktree_id: fresh_id,
-        path: created.path,
-        branch: target.branch.to_owned(),
-        branch_created: created.branch_created,
-        moved_aside_path: None,
+        convert_staging_dir: None,
     })
 }
 

@@ -757,7 +757,7 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
                                             <button
                                                 node_ref=confirm_delete_ref
                                                 type="button"
-                                                class="min-h-[26px] max-md:min-h-11 px-2 rounded-[7px] bg-dock-hover hover:bg-dock-active text-text-strong shadow-[inset_0_0_0_1px_var(--dock-border-strong)] text-[11.8px] font-semibold whitespace-nowrap transition-colors duration-[120ms] cursor-pointer disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus"
+                                                class="min-h-[26px] max-md:min-h-11 [@media(pointer:coarse)]:min-h-11 px-2 rounded-[7px] bg-dock-hover hover:bg-dock-active text-text-strong shadow-[inset_0_0_0_1px_var(--dock-border-strong)] text-[11.8px] font-semibold whitespace-nowrap transition-colors duration-[120ms] cursor-pointer disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus"
                                                 aria-label=format!("Delete chat #{conv_id} and keep files")
                                                 disabled=move || props.any_busy.get()
                                                 on:click=move |event: MouseEvent| {
@@ -769,7 +769,7 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
                                             </button>
                                             <button
                                                 type="button"
-                                                class="min-h-[26px] max-md:min-h-11 px-2 rounded-[7px] bg-danger text-on-tile text-[11.8px] font-semibold whitespace-nowrap hover:opacity-90 transition-opacity duration-[120ms] cursor-pointer disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus"
+                                                class="min-h-[26px] max-md:min-h-11 [@media(pointer:coarse)]:min-h-11 px-2 rounded-[7px] bg-danger text-on-tile text-[11.8px] font-semibold whitespace-nowrap hover:opacity-90 transition-opacity duration-[120ms] cursor-pointer disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus"
                                                 aria-label=format!("Delete chat #{conv_id} and delete files")
                                                 disabled=move || props.any_busy.get()
                                                 on:click=move |event: MouseEvent| {
@@ -787,7 +787,7 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
                                         <button
                                             node_ref=confirm_delete_ref
                                             type="button"
-                                            class="min-h-[26px] max-md:min-h-11 px-2 rounded-[7px] bg-danger text-on-tile text-[11.8px] font-semibold whitespace-nowrap hover:opacity-90 transition-opacity duration-[120ms] cursor-pointer disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus"
+                                            class="min-h-[26px] max-md:min-h-11 [@media(pointer:coarse)]:min-h-11 px-2 rounded-[7px] bg-danger text-on-tile text-[11.8px] font-semibold whitespace-nowrap hover:opacity-90 transition-opacity duration-[120ms] cursor-pointer disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus"
                                             aria-label=format!("Confirm delete chat #{conv_id}")
                                             disabled=move || props.any_busy.get()
                                             on:click=move |event: MouseEvent| {
@@ -803,7 +803,7 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
                             }}
                             <button
                                 type="button"
-                                class="min-h-[26px] max-md:min-h-11 px-2 rounded-[7px] bg-dock-hover hover:bg-dock-active text-text shadow-[inset_0_0_0_1px_var(--dock-border-strong)] text-[11.8px] font-semibold whitespace-nowrap transition-colors duration-[120ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
+                                class="min-h-[26px] max-md:min-h-11 [@media(pointer:coarse)]:min-h-11 px-2 rounded-[7px] bg-dock-hover hover:bg-dock-active text-text shadow-[inset_0_0_0_1px_var(--dock-border-strong)] text-[11.8px] font-semibold whitespace-nowrap transition-colors duration-[120ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
                                 aria-label="Cancel delete"
                                 on:click=move |event: MouseEvent| {
                                     event.stop_propagation();

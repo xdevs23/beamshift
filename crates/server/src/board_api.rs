@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use beamshift_contracts::{
@@ -30,6 +30,7 @@ use beamshift_core::server_draft::{DraftScopeKind, ServerDraftStore};
 use beamshift_core::task_checkout::TaskCheckoutStore;
 use beamshift_core::task_claim::ClaimRevocationReason;
 use beamshift_store::{BoardTransitionError, ForceReleaseTaskClaimInput, SqliteStore, StoreError};
+use serde::Deserialize;
 use tokio::task;
 use tracing::{error, warn};
 
@@ -640,11 +641,18 @@ fn prepare_task_patch(payload: &UpdateTaskRequest) -> Result<TaskPatch, BoardApi
     })
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct DeleteTaskQuery {
+    pub delete_files: Option<u8>,
+}
+
 pub async fn delete_task(
     session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(id): Path<i64>,
+    Query(query): Query<DeleteTaskQuery>,
 ) -> Result<StatusCode, BoardApiError> {
+    let delete_files = query.delete_files.unwrap_or(0) != 0;
     let task_id = TaskId::new(id);
     let owner_project_id = require_board_entity_project(
         &context.store,
@@ -694,6 +702,7 @@ pub async fn delete_task(
         &context,
         &owner_project_id,
         deleted_checkouts,
+        delete_files,
         &lifecycle_guard,
     )
     .await;

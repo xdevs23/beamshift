@@ -2521,6 +2521,7 @@ fn spawn_new_chat_worktree_create(
                 branch,
                 repo_paths: Vec::new(),
                 on_conflict: None,
+                force: false,
             },
         )
         .await;

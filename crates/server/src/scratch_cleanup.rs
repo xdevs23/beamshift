@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::HashSet;
+use std::error::Error;
+use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -23,6 +25,43 @@ use crate::vms;
 pub struct ScratchCleanup {
     store: Arc<SqliteStore>,
     project_roots_lock: Mutex<()>,
+}
+
+#[derive(Debug)]
+pub enum ExplicitScratchDeleteError {
+    VmStillRunning,
+    ProtectedByProject,
+    ForeignFolder,
+    Store(StoreError),
+    Io(io::Error),
+}
+
+impl fmt::Display for ExplicitScratchDeleteError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::VmStillRunning => {
+                formatter.write_str("a VM is still running in this scratch folder")
+            }
+            Self::ProtectedByProject => {
+                formatter.write_str("a registered project uses this scratch folder")
+            }
+            Self::ForeignFolder => {
+                formatter.write_str("folder is no longer a Beamshift scratch session folder")
+            }
+            Self::Store(_) => formatter.write_str("failed to read registered projects"),
+            Self::Io(_) => formatter.write_str("failed to remove scratch folder"),
+        }
+    }
+}
+
+impl Error for ExplicitScratchDeleteError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Store(err) => Some(err),
+            Self::Io(err) => Some(err),
+            Self::VmStillRunning | Self::ProtectedByProject | Self::ForeignFolder => None,
+        }
+    }
 }
 
 impl ScratchCleanup {
@@ -67,31 +106,33 @@ impl ScratchCleanup {
         }
     }
 
-    pub fn delete_scratch_dir_explicit(&self, dir: &Path) -> Option<ScratchSummary> {
-        match self.with_current_project_roots(|project_roots| {
-            let running_vm_paths = active_vm_paths(project_roots);
-            if path_matches_any(dir, &running_vm_paths) {
-                warn!(
-                    path = %dir.display(),
-                    "kept scratch session folder because a VM is still running in it"
-                );
-                None
-            } else {
+    pub fn delete_scratch_dir_explicit(
+        &self,
+        dir: &Path,
+    ) -> Result<Option<ScratchSummary>, ExplicitScratchDeleteError> {
+        let removed = self
+            .with_current_project_roots(|project_roots| {
+                let running_vm_paths = active_vm_paths(project_roots);
+                if path_matches_any(dir, &running_vm_paths) {
+                    warn!(
+                        path = %dir.display(),
+                        "kept scratch session folder because a VM is still running in it"
+                    );
+                    return Err(ExplicitScratchDeleteError::VmStillRunning);
+                }
                 delete_scratch_dir_confirmed(dir, project_roots)
-            }
-        }) {
-            Ok(removed) => removed
-                .as_ref()
-                .and_then(scratch::summarize_scratch_session),
-            Err(err) => {
+            })
+            .map_err(|err| {
                 error!(
                     %err,
                     path = %dir.display(),
                     "kept scratch folder because projects could not be read"
                 );
-                None
-            }
-        }
+                ExplicitScratchDeleteError::Store(err)
+            })??;
+        Ok(removed
+            .as_ref()
+            .and_then(scratch::summarize_scratch_session))
     }
 
     fn with_current_project_roots<R>(
@@ -288,22 +329,30 @@ fn discard_empty_scratch_dir(dir: &Path, project_roots: &ProjectRoots) -> Option
 fn delete_scratch_dir_confirmed(
     dir: &Path,
     project_roots: &ProjectRoots,
-) -> Option<ScratchSession> {
+) -> Result<Option<ScratchSession>, ExplicitScratchDeleteError> {
     let session = scratch::identify_scratch_dir(dir, project_roots);
     match scratch::remove_scratch_dir(dir, project_roots) {
-        Ok(ScratchRemoval::Removed) => return session,
-        Ok(ScratchRemoval::Missing | ScratchRemoval::KeptNonEmptyFolder) => {}
-        Ok(ScratchRemoval::KeptProjectFolder) => warn!(
-            path = %dir.display(),
-            "kept scratch session folder that holds a registered project"
-        ),
-        Ok(ScratchRemoval::KeptForeignFolder) => warn!(
-            path = %dir.display(),
-            "kept folder that is no longer a scratch session folder"
-        ),
-        Err(err) => warn!(path = %dir.display(), %err, "failed to remove scratch session folder"),
+        Ok(ScratchRemoval::Removed) => Ok(session),
+        Ok(ScratchRemoval::Missing) => Ok(None),
+        Ok(ScratchRemoval::KeptProjectFolder) => {
+            warn!(
+                path = %dir.display(),
+                "kept scratch session folder that holds a registered project"
+            );
+            Err(ExplicitScratchDeleteError::ProtectedByProject)
+        }
+        Ok(ScratchRemoval::KeptForeignFolder | ScratchRemoval::KeptNonEmptyFolder) => {
+            warn!(
+                path = %dir.display(),
+                "kept folder that is no longer a scratch session folder"
+            );
+            Err(ExplicitScratchDeleteError::ForeignFolder)
+        }
+        Err(err) => {
+            warn!(path = %dir.display(), %err, "failed to remove scratch session folder");
+            Err(ExplicitScratchDeleteError::Io(err))
+        }
     }
-    None
 }
 
 fn active_vm_paths(project_roots: &ProjectRoots) -> HashSet<PathBuf> {
@@ -317,152 +366,4 @@ fn active_vm_paths(project_roots: &ProjectRoots) -> HashSet<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::HashSet;
-    use std::fs;
-    use std::path::PathBuf;
-
-    use beamshift_core::ledger::LedgerStore;
-    use beamshift_store::SqliteStore;
-    use uuid::Uuid;
-
-    use super::{create_unique_scratch_session, sweep_inactive_scratch_dirs};
-    use crate::scratch;
-
-    struct CleanupDir(PathBuf);
-
-    impl Drop for CleanupDir {
-        fn drop(&mut self) {
-            if let Err(err) = fs::remove_dir_all(&self.0)
-                && err.kind() != std::io::ErrorKind::NotFound
-            {
-                eprintln!("failed to remove test dir {}: {err}", self.0.display());
-            }
-        }
-    }
-
-    #[test]
-    fn sweep_protects_existing_scratch_conversations_and_tracked_dirs()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let data_dir = std::env::temp_dir().join(format!("bs-sweep-protect-{}", Uuid::new_v4()));
-        fs::create_dir_all(&data_dir)?;
-        let _data_guard = CleanupDir(data_dir.clone());
-        let store = SqliteStore::open(&data_dir)?;
-
-        let db_scratch = create_unique_scratch_session(&store)
-            .map_err(|err| format!("failed to create db scratch dir: {err:?}"))?;
-        let _db_guard = CleanupDir(db_scratch.dir.clone());
-        let db_dir_str = db_scratch.dir.to_str().ok_or("non-utf8 path")?;
-        let (_conv, _) = store.create_scratch_conversation(&db_scratch.name, db_dir_str, &[])?;
-
-        let extra_kept = scratch::create_scratch_session_with_check(|_| false)?;
-        let _extra_guard = CleanupDir(extra_kept.dir.clone());
-
-        let orphan = scratch::create_scratch_session_with_check(|_| false)?;
-        let _orphan_guard = CleanupDir(orphan.dir.clone());
-
-        let extra_set = HashSet::from([extra_kept.dir.clone()]);
-        sweep_inactive_scratch_dirs(&store, &data_dir, &extra_set, |_| false);
-
-        assert!(db_scratch.dir.is_dir());
-        assert!(extra_kept.dir.is_dir());
-        assert!(!orphan.dir.exists());
-        Ok(())
-    }
-
-    #[test]
-    fn sweep_fails_closed_on_store_error_or_booting_record_io_error()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let data_dir = std::env::temp_dir().join(format!("bs-sweep-failclosed-{}", Uuid::new_v4()));
-        fs::create_dir_all(&data_dir)?;
-        let _data_guard = CleanupDir(data_dir.clone());
-        let store = SqliteStore::open(&data_dir)?;
-
-        let victim = scratch::create_scratch_session_with_check(|_| false)?;
-        let _victim_guard = CleanupDir(victim.dir.clone());
-
-        let booting_records_blocker = data_dir.join("manager-booting-vms");
-        fs::write(&booting_records_blocker, "not a directory")?;
-        sweep_inactive_scratch_dirs(&store, &data_dir, &HashSet::new(), |_| false);
-        assert!(victim.dir.is_dir());
-        fs::remove_file(&booting_records_blocker)?;
-
-        store.transact(|tx| {
-            tx.execute_batch("DROP TABLE scratch_conversations;")
-                .map_err(|source| beamshift_store::StoreError::Query {
-                    operation: "drop scratch_conversations for fail-closed test",
-                    source,
-                })
-        })?;
-
-        sweep_inactive_scratch_dirs(&store, &data_dir, &HashSet::new(), |_| false);
-        assert!(victim.dir.is_dir());
-        Ok(())
-    }
-
-    #[test]
-    fn non_empty_scratch_dirs_survive_tab_exit_vm_stop_and_sweep_until_explicit_delete()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use std::sync::Arc;
-
-        use beamshift_core::terminal::{TabExitHook, TabId, TabKind, TabMeta, TabOwner, TabState};
-
-        use super::ScratchCleanup;
-
-        let data_dir =
-            std::env::temp_dir().join(format!("bs-scratch-nondestructive-{}", Uuid::new_v4()));
-        fs::create_dir_all(&data_dir)?;
-        let _data_guard = CleanupDir(data_dir.clone());
-        let store = Arc::new(SqliteStore::open(&data_dir)?);
-        let cleanup = ScratchCleanup::new(Arc::clone(&store));
-
-        let populated = scratch::create_scratch_session_with_check(|_| false)?;
-        let _populated_guard = CleanupDir(populated.dir.clone());
-        fs::write(populated.dir.join("artifact.txt"), "important output")?;
-
-        let empty = scratch::create_scratch_session_with_check(|_| false)?;
-        let _empty_guard = CleanupDir(empty.dir.clone());
-
-        let meta = TabMeta {
-            id: TabId::new("tab-scratch-1"),
-            owner: TabOwner::Scratch(populated.clone()),
-            kind: TabKind::Vm,
-            label: String::from("shell"),
-            entrypoint: None,
-            vm_id: None,
-            workdir: Some(populated.dir.to_string_lossy().into_owned()),
-            title: None,
-            state: TabState::Exited { code: 0 },
-            created_at: 0,
-        };
-        cleanup.tab_exited(&meta);
-        assert!(populated.dir.join("artifact.txt").is_file());
-
-        assert!(cleanup.discard_stopped_vm_dir(&populated.dir).is_none());
-        assert!(populated.dir.join("artifact.txt").is_file());
-
-        assert!(cleanup.discard_stopped_vm_dir(&empty.dir).is_some());
-        assert!(!empty.dir.exists());
-
-        let populated_for_sweep = scratch::create_scratch_session_with_check(|_| false)?;
-        let _sweep_guard = CleanupDir(populated_for_sweep.dir.clone());
-        fs::write(populated_for_sweep.dir.join("keep.txt"), "preserved")?;
-
-        let empty_for_sweep = scratch::create_scratch_session_with_check(|_| false)?;
-        let _empty_sweep_guard = CleanupDir(empty_for_sweep.dir.clone());
-
-        sweep_inactive_scratch_dirs(&store, &data_dir, &HashSet::new(), |dir| {
-            dir != populated_for_sweep.dir && dir != empty_for_sweep.dir
-        });
-        assert!(populated_for_sweep.dir.join("keep.txt").is_file());
-        assert!(!empty_for_sweep.dir.exists());
-
-        assert!(
-            cleanup
-                .delete_scratch_dir_explicit(&populated.dir)
-                .is_some()
-        );
-        assert!(!populated.dir.exists());
-        Ok(())
-    }
-}
+mod tests;

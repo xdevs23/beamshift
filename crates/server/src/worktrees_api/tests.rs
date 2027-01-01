@@ -427,6 +427,26 @@ fn create_branch_worktree(
     branch: &str,
     on_conflict: Option<PathConflictActionWire>,
 ) -> Result<super::CreatedWorktreeRecord, ApiError> {
+    create_branch_worktree_with_force(
+        data_dir,
+        store,
+        project,
+        backend,
+        branch,
+        on_conflict,
+        false,
+    )
+}
+
+fn create_branch_worktree_with_force(
+    data_dir: &Path,
+    store: &SqliteStore,
+    project: &Project,
+    backend: &crate::git_repos::ProjectWorktreeBackend,
+    branch: &str,
+    on_conflict: Option<PathConflictActionWire>,
+    force: bool,
+) -> Result<super::CreatedWorktreeRecord, ApiError> {
     let empty_coding = std::collections::HashSet::new();
     create_worktree_blocking(
         data_dir,
@@ -439,6 +459,7 @@ fn create_branch_worktree(
             repo_paths: &[],
             is_primary: false,
             on_conflict,
+            force,
             live_tabs: &[],
             active_coding_worktrees: &empty_coding,
         },
@@ -468,6 +489,7 @@ fn rollback_paths_preserve_preexisting_branch_and_avoid_orphaning_rows()
         repo_paths: &[],
         is_primary: true,
         on_conflict: None,
+        force: false,
         live_tabs: &[],
         active_coding_worktrees: &empty_coding,
     };
@@ -882,5 +904,545 @@ fn worktree_path_conflict_move_aside_delete_and_symlink_safety() -> Result<(), W
     ))?;
     assert_eq!(sym_err.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
     assert!(outside.path.join("sentinel.txt").is_file());
+    Ok(())
+}
+
+#[test]
+fn reuse_refuses_symlinked_gitdir_without_writing_through_symlink()
+-> Result<(), WorktreeApiTestError> {
+    let dir = TempDir::new("beamshift-wt-reuse-symlink")?;
+    let (store, project) = setup_managed_project(&dir, "main", true)?;
+    let bare = Path::new(&project.root_path);
+    let backend = crate::git_repos::ProjectWorktreeBackend::SingleGit(bare.to_path_buf());
+    let empty_coding = std::collections::HashSet::new();
+
+    let created = create_branch_worktree(
+        &dir.path,
+        &store,
+        &project,
+        &backend,
+        "feat/reuse-sym",
+        None,
+    )?;
+    delete_worktree_blocking(
+        &dir.path,
+        &store,
+        &project.id,
+        &created.worktree.id,
+        &[],
+        &empty_coding,
+        DeleteWorktreeOptions {
+            delete_files: false,
+            force: false,
+        },
+    )?;
+
+    let victim = dir.path.join("victim.txt");
+    fs::write(&victim, "original-secret\n")?;
+    let admin_gitdir = bare
+        .join("worktrees")
+        .join(created.worktree.id.as_str())
+        .join("gitdir");
+    fs::remove_file(&admin_gitdir)?;
+    std::os::unix::fs::symlink(&victim, &admin_gitdir)?;
+
+    let err = create_branch_worktree(
+        &dir.path,
+        &store,
+        &project,
+        &backend,
+        "feat/reuse-sym",
+        Some(PathConflictActionWire::Reuse),
+    )
+    .err()
+    .ok_or(WorktreeApiTestError::ExpectedFailure(
+        "expected symlinked gitdir to fail closed",
+    ))?;
+    assert_eq!(err.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(fs::read_to_string(&victim)?, "original-secret\n");
+    Ok(())
+}
+
+#[test]
+fn convert_preserves_all_symlinks_and_rolls_back_on_db_insert_failure()
+-> Result<(), WorktreeApiTestError> {
+    let dir = TempDir::new("beamshift-wt-convert-sym-rollback")?;
+    let (store, project) = setup_managed_project(&dir, "main", true)?;
+    let bare = Path::new(&project.root_path);
+    let backend = crate::git_repos::ProjectWorktreeBackend::SingleGit(bare.to_path_buf());
+    let project_wt_dir = git_repos::prepare_project_worktrees_dir(&dir.path, &project.id)?;
+
+    let outside_target = dir.path.join("external-lib");
+    fs::write(&outside_target, "external")?;
+
+    let conv_id =
+        crate::worktree_conflicts::deterministic_worktree_id(&project.id, "feat/conv-symlinks");
+    let conv_dir = project_wt_dir.join(conv_id.as_str());
+    fs::create_dir_all(&conv_dir)?;
+    fs::write(conv_dir.join("user.txt"), "keep me\n")?;
+    std::os::unix::fs::symlink(&outside_target, conv_dir.join("abs-link"))?;
+    std::os::unix::fs::symlink("../escaping-target", conv_dir.join("rel-link"))?;
+
+    let converted = create_branch_worktree(
+        &dir.path,
+        &store,
+        &project,
+        &backend,
+        "feat/conv-symlinks",
+        Some(PathConflictActionWire::Convert),
+    )?;
+    let converted_path = Path::new(&converted.worktree.path);
+    assert_eq!(
+        fs::read_to_string(converted_path.join("user.txt"))?,
+        "keep me\n"
+    );
+    assert_eq!(
+        fs::read_link(converted_path.join("abs-link"))?,
+        outside_target
+    );
+    assert_eq!(
+        fs::read_link(converted_path.join("rel-link"))?,
+        PathBuf::from("../escaping-target")
+    );
+
+    let rollback_id =
+        crate::worktree_conflicts::deterministic_worktree_id(&project.id, "feat/conv-db-fail");
+    let rollback_dir = project_wt_dir.join(rollback_id.as_str());
+    fs::create_dir_all(&rollback_dir)?;
+    fs::write(
+        rollback_dir.join("precious.txt"),
+        "must survive db failure\n",
+    )?;
+    let empty_coding = std::collections::HashSet::new();
+    let db_fail_err = create_worktree_blocking(
+        &dir.path,
+        &store,
+        &project,
+        &backend,
+        super::CreateWorktreeSpec {
+            raw_name: None,
+            raw_branch: Some("feat/conv-db-fail"),
+            repo_paths: &[],
+            is_primary: true,
+            on_conflict: Some(PathConflictActionWire::Convert),
+            force: false,
+            live_tabs: &[],
+            active_coding_worktrees: &empty_coding,
+        },
+    )
+    .err()
+    .ok_or(WorktreeApiTestError::ExpectedFailure(
+        "expected duplicate primary insert failure during convert",
+    ))?;
+    assert_eq!(db_fail_err.error_code(), "primary_worktree_already_exists");
+    assert_eq!(
+        fs::read_to_string(rollback_dir.join("precious.txt"))?,
+        "must survive db failure\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn move_aside_produces_independent_backup_and_delete_requires_force_when_dirty()
+-> Result<(), WorktreeApiTestError> {
+    let dir = TempDir::new("beamshift-wt-move-dirty")?;
+    let (store, project) = setup_managed_project(&dir, "main", true)?;
+    let bare = Path::new(&project.root_path);
+    let backend = crate::git_repos::ProjectWorktreeBackend::SingleGit(bare.to_path_buf());
+    let empty_coding = std::collections::HashSet::new();
+
+    let first =
+        create_branch_worktree(&dir.path, &store, &project, &backend, "feat/dirty-wt", None)?;
+    let first_path = PathBuf::from(&first.worktree.path);
+    fs::write(first_path.join("wip.txt"), "dirty work\n")?;
+    delete_worktree_blocking(
+        &dir.path,
+        &store,
+        &project.id,
+        &first.worktree.id,
+        &[],
+        &empty_coding,
+        DeleteWorktreeOptions {
+            delete_files: false,
+            force: false,
+        },
+    )?;
+
+    let conflict_err =
+        create_branch_worktree(&dir.path, &store, &project, &backend, "feat/dirty-wt", None)
+            .err()
+            .ok_or(WorktreeApiTestError::ExpectedFailure(
+                "expected conflict on dirty kept worktree",
+            ))?;
+    let (_, conflict_body) = conflict_err.into_error_response();
+    let Some(ApiErrorDetails::PathConflict(details)) = conflict_body.details else {
+        return Err(WorktreeApiTestError::ExpectedFailure(
+            "expected PathConflict details",
+        ));
+    };
+    assert!(details.is_dirty);
+
+    let no_force_del = create_branch_worktree_with_force(
+        &dir.path,
+        &store,
+        &project,
+        &backend,
+        "feat/dirty-wt",
+        Some(PathConflictActionWire::Delete),
+        false,
+    )
+    .err()
+    .ok_or(WorktreeApiTestError::ExpectedFailure(
+        "expected dirty worktree delete conflict without force",
+    ))?;
+    assert_eq!(no_force_del.status_code(), StatusCode::CONFLICT);
+    assert_eq!(no_force_del.error_code(), "worktree_dirty");
+    assert!(first_path.join("wip.txt").is_file());
+
+    let moved = create_branch_worktree(
+        &dir.path,
+        &store,
+        &project,
+        &backend,
+        "feat/dirty-wt",
+        Some(PathConflictActionWire::MoveAside),
+    )?;
+    assert_ne!(moved.worktree.id, first.worktree.id);
+    let backup = moved
+        .moved_aside_path
+        .as_deref()
+        .ok_or(WorktreeApiTestError::ExpectedFailure(
+            "expected moved_aside_path",
+        ))?;
+    let backup_dot_git = fs::read_to_string(Path::new(backup).join(".git"))?;
+    let new_dot_git = fs::read_to_string(Path::new(&moved.worktree.path).join(".git"))?;
+    assert_ne!(backup_dot_git.trim(), new_dot_git.trim());
+    assert_eq!(
+        fs::read_to_string(Path::new(backup).join("wip.txt"))?,
+        "dirty work\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn force_delete_replaces_dirty_worktree_and_conflict_refuses_registered_project_path()
+-> Result<(), WorktreeApiTestError> {
+    let dir = TempDir::new("beamshift-wt-force-and-proj")?;
+    let (store, project) = setup_managed_project(&dir, "main", true)?;
+    let bare = Path::new(&project.root_path);
+    let backend = crate::git_repos::ProjectWorktreeBackend::SingleGit(bare.to_path_buf());
+    let empty_coding = std::collections::HashSet::new();
+
+    let second = create_branch_worktree(
+        &dir.path,
+        &store,
+        &project,
+        &backend,
+        "feat/force-del",
+        None,
+    )?;
+    let second_path = PathBuf::from(&second.worktree.path);
+    fs::write(second_path.join("wip2.txt"), "discardable\n")?;
+    delete_worktree_blocking(
+        &dir.path,
+        &store,
+        &project.id,
+        &second.worktree.id,
+        &[],
+        &empty_coding,
+        DeleteWorktreeOptions {
+            delete_files: false,
+            force: false,
+        },
+    )?;
+
+    let forced = create_branch_worktree_with_force(
+        &dir.path,
+        &store,
+        &project,
+        &backend,
+        "feat/force-del",
+        Some(PathConflictActionWire::Delete),
+        true,
+    )?;
+    assert!(!Path::new(&forced.worktree.path).join("wip2.txt").exists());
+
+    let adopted_branch = "feat/adopted-conflict";
+    let adopted_id =
+        crate::worktree_conflicts::deterministic_worktree_id(&project.id, adopted_branch);
+    let adopted_dir =
+        git_repos::prepare_project_worktrees_dir(&dir.path, &project.id)?.join(adopted_id.as_str());
+    fs::create_dir_all(&adopted_dir)?;
+    let other_proj = store.create_project(&NewProject {
+        id: ProjectId::new("proj-conflict-owner"),
+        name: String::from("Other Owner"),
+        root_path: adopted_dir.to_string_lossy().into_owned(),
+        source_kind: ProjectSourceKind::Local,
+        remote_url: None,
+    })?;
+    assert_eq!(other_proj.id.as_str(), "proj-conflict-owner");
+    let project_use_err = create_branch_worktree(
+        &dir.path,
+        &store,
+        &project,
+        &backend,
+        adopted_branch,
+        Some(PathConflictActionWire::Delete),
+    )
+    .err()
+    .ok_or(WorktreeApiTestError::ExpectedFailure(
+        "expected path_in_use_by_project refusal",
+    ))?;
+    assert_eq!(project_use_err.status_code(), StatusCode::CONFLICT);
+    assert_eq!(project_use_err.error_code(), "path_in_use_by_project");
+    assert!(adopted_dir.is_dir());
+    Ok(())
+}
+
+fn setup_repo_manifest_project(
+    dir: &TempDir,
+    store: &SqliteStore,
+    project_id: &str,
+) -> Result<(Project, crate::git_repos::ProjectWorktreeBackend), WorktreeApiTestError> {
+    let repo_root = dir.path.join(format!("manifest-{project_id}"));
+    fs::create_dir_all(repo_root.join(".repo/manifests"))?;
+    fs::create_dir_all(repo_root.join(".repo/projects"))?;
+    fs::create_dir_all(repo_root.join("app"))?;
+
+    let init_app = std::process::Command::new("git")
+        .args(["init", "-b", "main"])
+        .arg(repo_root.join("app"))
+        .output()?;
+    assert!(init_app.status.success());
+    fs::write(repo_root.join("app/hello.txt"), "hello repo\n")?;
+    let add_app = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root.join("app"))
+        .args(["add", "."])
+        .output()?;
+    assert!(add_app.status.success());
+    let commit_app = std::process::Command::new("git")
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .arg("-C")
+        .arg(repo_root.join("app"))
+        .args(["commit", "-m", "init"])
+        .output()?;
+    assert!(commit_app.status.success());
+
+    fs::write(
+        repo_root.join(".repo/manifest.xml"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+  <remote name="origin" fetch="https://example.invalid/" />
+  <default remote="origin" revision="main" />
+  <project name="app" path="app" />
+</manifest>
+"#,
+    )?;
+    let project = store.create_project(&NewProject {
+        id: ProjectId::new(project_id),
+        name: String::from("Repo WS"),
+        root_path: repo_root.to_string_lossy().into_owned(),
+        source_kind: ProjectSourceKind::Local,
+        remote_url: None,
+    })?;
+    Ok((
+        project,
+        crate::git_repos::ProjectWorktreeBackend::RepoManifest(repo_root),
+    ))
+}
+
+#[test]
+fn repo_manifest_move_aside_and_convert_guards_work_cleanly() -> Result<(), WorktreeApiTestError> {
+    let dir = TempDir::new("beamshift-wt-repo-conflicts")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let (project, backend) = setup_repo_manifest_project(&dir, &store, "proj-repo-ws")?;
+    let empty_coding = std::collections::HashSet::new();
+
+    let first = create_branch_worktree(&dir.path, &store, &project, &backend, "feat/repo-a", None)?;
+    let first_path = PathBuf::from(&first.worktree.path);
+    fs::write(first_path.join("app/kept.txt"), "kept repo change\n")?;
+    delete_worktree_blocking(
+        &dir.path,
+        &store,
+        &project.id,
+        &first.worktree.id,
+        &[],
+        &empty_coding,
+        DeleteWorktreeOptions {
+            delete_files: false,
+            force: false,
+        },
+    )?;
+
+    let moved = create_branch_worktree(
+        &dir.path,
+        &store,
+        &project,
+        &backend,
+        "feat/repo-a",
+        Some(PathConflictActionWire::MoveAside),
+    )?;
+    assert_ne!(moved.worktree.id, first.worktree.id);
+    let backup = moved
+        .moved_aside_path
+        .as_deref()
+        .ok_or(WorktreeApiTestError::ExpectedFailure(
+            "expected moved_aside_path for .repo worktree",
+        ))?;
+    assert_eq!(
+        fs::read_to_string(Path::new(backup).join("app/kept.txt"))?,
+        "kept repo change\n"
+    );
+    assert!(
+        Path::new(&moved.worktree.path)
+            .join("app/hello.txt")
+            .is_file()
+    );
+
+    let foreign_repo_id =
+        crate::worktree_conflicts::deterministic_worktree_id(&project.id, "feat/foreign-repo");
+    let foreign_dir = git_repos::prepare_project_worktrees_dir(&dir.path, &project.id)?
+        .join(foreign_repo_id.as_str());
+    fs::create_dir_all(foreign_dir.join(".repo"))?;
+    let foreign_err = create_branch_worktree(
+        &dir.path,
+        &store,
+        &project,
+        &backend,
+        "feat/foreign-repo",
+        None,
+    )
+    .err()
+    .ok_or(WorktreeApiTestError::ExpectedFailure(
+        "expected conflict on foreign .repo dir",
+    ))?;
+    let (_, foreign_body) = foreign_err.into_error_response();
+    let Some(ApiErrorDetails::PathConflict(foreign_details)) = foreign_body.details else {
+        return Err(WorktreeApiTestError::ExpectedFailure(
+            "expected PathConflict details",
+        ));
+    };
+    assert!(
+        !foreign_details
+            .allowed_actions
+            .contains(&PathConflictActionWire::Convert)
+    );
+    Ok(())
+}
+
+#[test]
+fn convert_rolls_back_on_merge_failure_and_id_collision_disambiguates()
+-> Result<(), WorktreeApiTestError> {
+    let dir = TempDir::new("beamshift-wt-convert-rollback")?;
+    let (store, project) = setup_managed_project(&dir, "main", true)?;
+    let bare = Path::new(&project.root_path);
+    let backend = crate::git_repos::ProjectWorktreeBackend::SingleGit(bare.to_path_buf());
+    let project_wt_dir = git_repos::prepare_project_worktrees_dir(&dir.path, &project.id)?;
+
+    let conv_id =
+        crate::worktree_conflicts::deterministic_worktree_id(&project.id, "feat/merge-fail");
+    let conv_dir = project_wt_dir.join(conv_id.as_str());
+    fs::create_dir_all(&conv_dir)?;
+    fs::write(conv_dir.join("keep.txt"), "must survive merge failure\n")?;
+    let [b0, b1, b2, b3, ..] = *uuid::Uuid::new_v4().as_bytes();
+    let short_sock = std::env::temp_dir().join(format!("bs-s-{b0:02x}{b1:02x}{b2:02x}{b3:02x}"));
+    let listener = std::os::unix::net::UnixListener::bind(&short_sock)?;
+    fs::rename(&short_sock, conv_dir.join("unreadable.sock"))?;
+
+    let merge_err = create_branch_worktree(
+        &dir.path,
+        &store,
+        &project,
+        &backend,
+        "feat/merge-fail",
+        Some(PathConflictActionWire::Convert),
+    )
+    .err()
+    .ok_or(WorktreeApiTestError::ExpectedFailure(
+        "expected convert merge to fail on unix socket entry",
+    ))?;
+    drop(listener);
+    assert_eq!(merge_err.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        fs::read_to_string(conv_dir.join("keep.txt"))?,
+        "must survive merge failure\n"
+    );
+    assert!(!branch_ref_exists(bare, "feat/merge-fail")?);
+
+    let colliding_branch = "feat/id-collision";
+    let base_id =
+        crate::worktree_conflicts::deterministic_worktree_id(&project.id, colliding_branch);
+    let synthetic_tracked = vec![beamshift_core::worktree::ProjectWorktree {
+        id: base_id.clone(),
+        project_id: project.id.clone(),
+        name: String::from("other"),
+        branch: Some(String::from("feat/other-branch")),
+        path: String::from("/tmp/other"),
+        is_primary: false,
+        created_at: 0,
+        updated_at: 0,
+    }];
+    let disambiguated = crate::worktree_conflicts::resolve_non_colliding_worktree_id(
+        &project.id,
+        colliding_branch,
+        &synthetic_tracked,
+    );
+    assert_ne!(disambiguated, base_id);
+    Ok(())
+}
+
+#[test]
+fn move_aside_rolls_back_rename_when_creation_fails() -> Result<(), WorktreeApiTestError> {
+    let dir = TempDir::new("beamshift-wt-move-rollback")?;
+    let store = SqliteStore::open(&dir.path)?;
+    let broken_repo_root = dir.path.join("broken-manifest-ws");
+    fs::create_dir_all(broken_repo_root.join(".repo/manifests"))?;
+    fs::create_dir_all(broken_repo_root.join("badapp/.git"))?;
+    fs::write(
+        broken_repo_root.join(".repo/manifest.xml"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+  <remote name="origin" fetch="https://example.invalid/" />
+  <default remote="origin" revision="main" />
+  <project name="badapp" path="badapp" />
+</manifest>
+"#,
+    )?;
+    let broken_proj = store.create_project(&NewProject {
+        id: ProjectId::new("proj-broken-move"),
+        name: String::from("Broken Repo"),
+        root_path: broken_repo_root.to_string_lossy().into_owned(),
+        source_kind: ProjectSourceKind::Local,
+        remote_url: None,
+    })?;
+    let broken_backend = crate::git_repos::ProjectWorktreeBackend::RepoManifest(broken_repo_root);
+    let broken_wt_dir = git_repos::prepare_project_worktrees_dir(&dir.path, &broken_proj.id)?;
+    let move_id =
+        crate::worktree_conflicts::deterministic_worktree_id(&broken_proj.id, "feat/move-fail");
+    let move_dir = broken_wt_dir.join(move_id.as_str());
+    fs::create_dir_all(&move_dir)?;
+    fs::write(move_dir.join("original.txt"), "restored on rollback\n")?;
+
+    let move_err = create_branch_worktree(
+        &dir.path,
+        &store,
+        &broken_proj,
+        &broken_backend,
+        "feat/move-fail",
+        Some(PathConflictActionWire::MoveAside),
+    )
+    .err()
+    .ok_or(WorktreeApiTestError::ExpectedFailure(
+        "expected move aside to fail when broken subrepo worktree add fails",
+    ))?;
+    assert_eq!(move_err.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        fs::read_to_string(move_dir.join("original.txt"))?,
+        "restored on rollback\n"
+    );
     Ok(())
 }

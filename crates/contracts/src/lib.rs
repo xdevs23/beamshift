@@ -329,14 +329,10 @@ pub enum CreateProjectRequest {
         name: String,
         #[serde(default)]
         default_branch: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        on_conflict: Option<PathConflictActionWire>,
     },
     CloneGit {
         name: String,
         remote_url: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        on_conflict: Option<PathConflictActionWire>,
     },
 }
 
@@ -383,6 +379,8 @@ pub struct CreateWorktreeRequest {
     pub repo_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_conflict: Option<PathConflictActionWire>,
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

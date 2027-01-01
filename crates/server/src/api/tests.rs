@@ -14,7 +14,7 @@ use axum::http::StatusCode;
 use beamshift_confined_fs::resolve_or_keep;
 use beamshift_contracts::{
     CreateProjectRequest, HarnessId, InvalidHarnessId, OpenScratchTabRequest, OpenTabRequest,
-    ProjectSourceKindWire,
+    ProjectSourceKindWire, UpdateProjectRequest,
 };
 use beamshift_core::access::AccessStore;
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
@@ -45,7 +45,7 @@ use uuid::Uuid;
 use super::{
     ApiError, DeleteProjectQuery, VmCatalogQuery, create_init_git_project_with_id_blocking,
     create_project, delete_project, list_projects, list_vms, open_scratch_tab, open_tab,
-    persist_managed_project, persist_managed_project_with_worktree_id, stop_vm,
+    persist_managed_project, persist_managed_project_with_worktree_id, stop_vm, update_project,
 };
 
 fn create_init_git_project_blocking(
@@ -60,7 +60,6 @@ fn create_init_git_project_blocking(
         ProjectId::new(Uuid::new_v4().to_string()),
         valid_name,
         default_branch,
-        None,
     )
 }
 use crate::agentd_bridge::{AgentdBridgeError, AgentdBroker};
@@ -1427,7 +1426,6 @@ async fn delete_managed_project_keeps_files_by_default_and_allows_readopting_kep
         Json(CreateProjectRequest::InitGit {
             name: String::from("Managed Kept"),
             default_branch: Some(String::from("main")),
-            on_conflict: None,
         }),
     )
     .await?;
@@ -1523,6 +1521,252 @@ async fn delete_managed_project_keeps_files_by_default_and_allows_readopting_kep
     if let Err(err) = fs::remove_dir_all(&scratch_session.dir) {
         eprintln!("failed to clean test scratch dir: {err}");
     }
+
+    fixture.shutdown_context().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn delete_project_preserves_adopted_project_rooted_in_kept_worktree_and_refuses_untracked_kept_without_force()
+-> Result<(), ApiTestError> {
+    let (fixture, defer_signal) = StopVmRouteFixture::new("bs-protect-adopted-wt").await?;
+    drop(defer_signal);
+    let owner = crate::auth_test_support::owner_session(&fixture.context.store)?;
+
+    let (_, Json(proj_a)) = create_project(
+        owner.clone(),
+        State(Arc::clone(&fixture.context)),
+        Json(CreateProjectRequest::InitGit {
+            name: String::from("Project A"),
+            default_branch: Some(String::from("main")),
+        }),
+    )
+    .await?;
+    let pid_a = ProjectId::new(proj_a.id.clone());
+
+    let wt_id = WorktreeId::new("wt-adopted-b");
+    let wt_created = git_repos::create_worktree(
+        &fixture.context.data_dir,
+        Path::new(&proj_a.root_path),
+        &pid_a,
+        &wt_id,
+        "feat/adopted",
+    )?;
+    let adopted_file = wt_created.path.join("precious.txt");
+    fs::write(&adopted_file, "belongs to project B\n")?;
+
+    let (_, Json(proj_b)) = create_project(
+        owner.clone(),
+        State(Arc::clone(&fixture.context)),
+        Json(CreateProjectRequest::Local {
+            name: String::from("Project B"),
+            root_path: wt_created.path.to_string_lossy().into_owned(),
+            on_conflict: None,
+        }),
+    )
+    .await?;
+    assert_eq!(proj_b.source_kind, ProjectSourceKindWire::Local);
+
+    let backup_dir = fixture
+        .context
+        .data_dir
+        .join("worktrees")
+        .join(&proj_a.id)
+        .join("wt-old.kept-1234-abcd");
+    fs::create_dir_all(&backup_dir)?;
+    fs::write(backup_dir.join("backup.txt"), "kept backup\n")?;
+
+    let kept_refusal = delete_project(
+        owner.clone(),
+        State(Arc::clone(&fixture.context)),
+        AxumPath(proj_a.id.clone()),
+        Query(DeleteProjectQuery {
+            delete_files: Some(1),
+            force: None,
+        }),
+    )
+    .await
+    .err()
+    .ok_or_else(|| ApiTestError::GitCommandFailed {
+        stderr: String::from("expected refusal when untracked backup exists under worktrees/<pid>"),
+    })?;
+    assert_eq!(kept_refusal.status_code(), StatusCode::CONFLICT);
+    assert_eq!(kept_refusal.error_code(), "project_has_dirty_worktrees");
+
+    let status = delete_project(
+        owner,
+        State(Arc::clone(&fixture.context)),
+        AxumPath(proj_a.id.clone()),
+        Query(DeleteProjectQuery {
+            delete_files: Some(1),
+            force: Some(1),
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(adopted_file.is_file());
+    assert_eq!(fs::read_to_string(&adopted_file)?, "belongs to project B\n");
+    assert!(!backup_dir.exists());
+
+    fixture.shutdown_context().await;
+    Ok(())
+}
+
+fn init_test_local_git_repo(repo_dir: &Path) -> Result<(), ApiTestError> {
+    for args in [&["init", "-b", "main"][..], &["add", "."][..]] {
+        let out = if args[0] == "init" {
+            Command::new("git").args(args).arg(repo_dir).output()?
+        } else {
+            fs::write(repo_dir.join("README.md"), "hello\n")?;
+            Command::new("git")
+                .arg("-C")
+                .arg(repo_dir)
+                .args(args)
+                .output()?
+        };
+        assert!(out.status.success());
+    }
+    let commit_out = Command::new("git")
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["commit", "-m", "initial"])
+        .output()?;
+    assert!(commit_out.status.success());
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_project_refuses_rerooting_onto_own_tracked_worktree_or_bare_repo()
+-> Result<(), ApiTestError> {
+    let (fixture, defer_signal) = StopVmRouteFixture::new("bs-update-proj-safety").await?;
+    drop(defer_signal);
+    let owner = crate::auth_test_support::owner_session(&fixture.context.store)?;
+
+    let user_repo = TempDir::new("bs-local-reroot")?;
+    init_test_local_git_repo(&user_repo.path)?;
+
+    let (_, Json(local_proj)) = create_project(
+        owner.clone(),
+        State(Arc::clone(&fixture.context)),
+        Json(CreateProjectRequest::Local {
+            name: String::from("Local Reroot"),
+            root_path: user_repo.path.to_string_lossy().into_owned(),
+            on_conflict: None,
+        }),
+    )
+    .await?;
+
+    let wt_id = WorktreeId::new("wt-own-tracked");
+    let wt_created = git_repos::create_worktree(
+        &fixture.context.data_dir,
+        &user_repo.path.join(".git"),
+        &ProjectId::new(local_proj.id.clone()),
+        &wt_id,
+        "feat/own",
+    )?;
+    let wt_row = fixture.context.store.create_worktree(&NewProjectWorktree {
+        id: wt_id,
+        project_id: ProjectId::new(local_proj.id.clone()),
+        name: String::from("feat/own"),
+        branch: Some(String::from("feat/own")),
+        path: wt_created.path.to_string_lossy().into_owned(),
+        is_primary: false,
+    })?;
+    assert!(!wt_row.is_primary);
+
+    let reroot_wt_err = update_project(
+        owner.clone(),
+        State(Arc::clone(&fixture.context)),
+        AxumPath(local_proj.id.clone()),
+        Json(UpdateProjectRequest {
+            name: String::from("Local Reroot"),
+            root_path: Some(wt_created.path.to_string_lossy().into_owned()),
+        }),
+    )
+    .await
+    .err()
+    .ok_or_else(|| ApiTestError::GitCommandFailed {
+        stderr: String::from("expected update_project to refuse own tracked worktree"),
+    })?;
+    assert_eq!(reroot_wt_err.error_code(), "managed_storage_overlap");
+
+    let (_, Json(managed)) = create_project(
+        owner.clone(),
+        State(Arc::clone(&fixture.context)),
+        Json(CreateProjectRequest::InitGit {
+            name: String::from("Temp Managed"),
+            default_branch: Some(String::from("main")),
+        }),
+    )
+    .await?;
+    let keep_managed = delete_project(
+        owner.clone(),
+        State(Arc::clone(&fixture.context)),
+        AxumPath(managed.id.clone()),
+        Query(DeleteProjectQuery::default()),
+    )
+    .await?;
+    assert_eq!(keep_managed, StatusCode::NO_CONTENT);
+
+    let reroot_bare_err = update_project(
+        owner,
+        State(Arc::clone(&fixture.context)),
+        AxumPath(local_proj.id.clone()),
+        Json(UpdateProjectRequest {
+            name: String::from("Local Reroot"),
+            root_path: Some(managed.root_path.clone()),
+        }),
+    )
+    .await
+    .err()
+    .ok_or_else(|| ApiTestError::GitCommandFailed {
+        stderr: String::from("expected update_project to refuse bare managed repo"),
+    })?;
+    assert_eq!(reroot_bare_err.error_code(), "managed_storage_overlap");
+
+    fixture.shutdown_context().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_project_convert_checks_duplicate_root_path_before_git_init()
+-> Result<(), ApiTestError> {
+    let (fixture, defer_signal) = StopVmRouteFixture::new("bs-dup-convert-check").await?;
+    drop(defer_signal);
+    let owner = crate::auth_test_support::owner_session(&fixture.context.store)?;
+
+    let plain_dir = TempDir::new("bs-dup-convert")?;
+    let (_, Json(first_local)) = create_project(
+        owner.clone(),
+        State(Arc::clone(&fixture.context)),
+        Json(CreateProjectRequest::Local {
+            name: String::from("Plain First"),
+            root_path: plain_dir.path.to_string_lossy().into_owned(),
+            on_conflict: None,
+        }),
+    )
+    .await?;
+    assert_eq!(first_local.source_kind, ProjectSourceKindWire::Local);
+    let dup_err = create_project(
+        owner,
+        State(Arc::clone(&fixture.context)),
+        Json(CreateProjectRequest::Local {
+            name: String::from("Plain Second"),
+            root_path: plain_dir.path.to_string_lossy().into_owned(),
+            on_conflict: Some(beamshift_contracts::PathConflictActionWire::Convert),
+        }),
+    )
+    .await
+    .err()
+    .ok_or_else(|| ApiTestError::GitCommandFailed {
+        stderr: String::from("expected duplicate root path refusal before git init"),
+    })?;
+    assert_eq!(dup_err.error_code(), "duplicate_root_path");
+    assert!(!plain_dir.path.join(".git").exists());
 
     fixture.shutdown_context().await;
     Ok(())

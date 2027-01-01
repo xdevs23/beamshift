@@ -93,6 +93,58 @@ fn validate_worktree_metadata(mut meta: RepoWorktreeMetadata) -> Option<RepoWork
     Some(meta)
 }
 
+pub(crate) fn prune_repo_worktree_links(primary_root: &Path, moved_wt_path: &Path) {
+    let Ok(canonical_primary) = fs::canonicalize(primary_root) else {
+        return;
+    };
+    let Some(meta) = read_repo_worktree_metadata(moved_wt_path) else {
+        return;
+    };
+    for rel_path in &meta.materialized_repos {
+        if let Some(repo_git_dir) =
+            resolve_confined_repo_project_git_dir(&canonical_primary, rel_path)
+        {
+            crate::git_repos::prune_worktrees_best_effort(&repo_git_dir);
+        }
+    }
+}
+
+pub(crate) fn prevalidate_repo_worktree_request(
+    primary_root: &Path,
+    branch: &str,
+    requested_repos: &[String],
+) -> Result<(), GitRepoError> {
+    drop(validate_branch_name(branch)?);
+    let canonical_primary =
+        fs::canonicalize(primary_root).map_err(|source| GitRepoError::PrepareDirectory {
+            path: primary_root.to_path_buf(),
+            source,
+        })?;
+    let topology = inspect_workspace_topology_sync(&canonical_primary);
+    let manifest_repos = match topology.as_ref() {
+        WorkspaceVcsTopology::RepoManifest {
+            repos,
+            parse_error: None,
+            ..
+        } => repos.as_slice(),
+        _ => {
+            return Err(GitRepoError::InvalidIdentifier {
+                kind: "repo manifest workspace",
+            });
+        }
+    };
+    let selected =
+        resolve_requested_manifest_repos(&canonical_primary, manifest_repos, requested_repos)?;
+    for entry in &selected {
+        if resolve_confined_repo_project_git_dir(&canonical_primary, &entry.rel_path).is_none() {
+            return Err(GitRepoError::InvalidIdentifier {
+                kind: "repository checkout",
+            });
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn create_repo_worktree(
     data_dir: &Path,
     primary_root: &Path,
@@ -429,6 +481,7 @@ pub(crate) fn remove_local_repo_project_worktrees(
     data_dir: &Path,
     project_id: &ProjectId,
     primary_root: &Path,
+    protected_roots: &[PathBuf],
 ) {
     if validate_single_segment(project_id.as_str(), "project identifier").is_err() {
         warn!(
@@ -451,23 +504,46 @@ pub(crate) fn remove_local_repo_project_worktrees(
     if let Ok(entries) = fs::read_dir(&expected_wt_dir) {
         for entry in entries.flatten() {
             let wt_path = entry.path();
+            if crate::git_repos::path_overlaps_any(&wt_path, protected_roots) {
+                continue;
+            }
             let Some(wt_name) = entry.file_name().into_string().ok() else {
                 continue;
             };
             let wt_id = WorktreeId::new(wt_name);
-            if let Err(err) =
-                remove_repo_worktree(data_dir, primary_root, project_id, &wt_id, &wt_path, true)
-            {
-                warn!(
-                    path = %wt_path.display(),
-                    %err,
-                    "failed to remove .repo worktree during project deletion"
-                );
+            match fs::symlink_metadata(&wt_path) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
+                    if let Err(err) = remove_repo_worktree(
+                        data_dir,
+                        primary_root,
+                        project_id,
+                        &wt_id,
+                        &wt_path,
+                        true,
+                    ) {
+                        warn!(
+                            path = %wt_path.display(),
+                            %err,
+                            "failed to remove .repo worktree during project deletion"
+                        );
+                    }
+                }
+                Ok(_) => {
+                    if let Err(err) = fs::remove_file(&wt_path) {
+                        warn!(
+                            path = %wt_path.display(),
+                            %err,
+                            "failed to remove file in .repo worktrees directory during project deletion"
+                        );
+                    }
+                }
+                Err(_) => {}
             }
         }
     }
-    if expected_wt_dir.exists()
-        && let Err(err) = fs::remove_dir_all(&expected_wt_dir)
+    if let Err(err) = fs::remove_dir(&expected_wt_dir)
+        && err.kind() != io::ErrorKind::DirectoryNotEmpty
+        && err.kind() != io::ErrorKind::NotFound
     {
         warn!(
             path = %expected_wt_dir.display(),

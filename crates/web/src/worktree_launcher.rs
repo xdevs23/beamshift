@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    CreateWorktreeRequest, PathConflictActionWire, ProjectWorktreeRecord, RunningVmSummary,
-    TabStateWire, TabSummary, VmCatalogResponse,
+    CreateWorktreeRequest, HarnessId, PathConflictActionWire, ProjectWorktreeRecord,
+    RunningVmSummary, TabStateWire, TabSummary, VmCatalogResponse,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -24,8 +24,9 @@ use crate::styles::{
     BTN, FIELD, POP_SHEET, SEGMENT_GROUP, SEGMENT_OPTION, STAGE_CARD, STAGE_ICON_BOX,
 };
 use crate::worktree_dialogs::{
-    WorktreeConflictPrompt, WorktreeConflictState, WorktreeDeleteConfirmAction,
-    WorktreeDeletePrompt, WorktreeDeletePromptState, WorktreeDeleteTarget,
+    DeleteBusyAction, WorktreeConflictPrompt, WorktreeConflictResolution, WorktreeConflictState,
+    WorktreeDeleteConfirmAction, WorktreeDeletePrompt, WorktreeDeletePromptState,
+    WorktreeDeleteTarget,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -415,6 +416,21 @@ fn WorktreeLauncherBody(ctx: WorktreeLauncherCtx) -> impl IntoView {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingWorktreeLaunch {
+    CreateOnly,
+    LaunchVm {
+        project_id: String,
+        entrypoint: Option<String>,
+        harness: Option<HarnessId>,
+        label: String,
+    },
+    LocalShell {
+        project_id: String,
+        label: String,
+    },
+}
+
 #[component]
 fn NewWorktreePane(
     ctx: WorktreeLauncherCtx,
@@ -423,9 +439,15 @@ fn NewWorktreePane(
     on_created: Callback<(String, String)>,
 ) -> impl IntoView {
     let conflict = RwSignal::new(Option::<WorktreeConflictState>::None);
+    let pending_launch = RwSignal::new(PendingWorktreeLaunch::CreateOnly);
 
     let submit_create = Callback::new(
-        move |(branch, on_conflict): (Option<String>, Option<PathConflictActionWire>)| {
+        move |(branch, on_conflict, force, launch): (
+            Option<String>,
+            Option<PathConflictActionWire>,
+            bool,
+            PendingWorktreeLaunch,
+        )| {
             if creating_wt.get_untracked() {
                 return;
             }
@@ -434,6 +456,7 @@ fn NewWorktreePane(
             };
             creating_wt.set(true);
             let branch_for_retry = branch.clone();
+            let launch_for_retry = launch.clone();
             spawn_local(async move {
                 let result = api::create_project_worktree(
                     &project_id,
@@ -442,6 +465,7 @@ fn NewWorktreePane(
                         branch,
                         repo_paths: Vec::new(),
                         on_conflict,
+                        force,
                     },
                 )
                 .await;
@@ -453,36 +477,90 @@ fn NewWorktreePane(
                     Ok(created) => {
                         if ui_alive {
                             conflict.set(None);
+                            pending_launch.set(PendingWorktreeLaunch::CreateOnly);
                         }
                         let label = worktree_branch_label(&created).to_owned();
                         let moved_aside = created.moved_aside_path.clone();
                         ctx.on_worktrees_changed.run(());
-                        if ui_alive {
-                            on_created.run((project_id, created.id));
+                        match launch {
+                            PendingWorktreeLaunch::CreateOnly => {
+                                if ui_alive {
+                                    on_created.run((project_id, created.id));
+                                }
+                                let toast = match (on_conflict, moved_aside) {
+                                    (Some(PathConflictActionWire::MoveAside), Some(backup)) => {
+                                        format!(
+                                            "Created worktree {label}. Previous folder moved to {backup}"
+                                        )
+                                    }
+                                    (Some(PathConflictActionWire::Reuse), _) => {
+                                        format!("Reused worktree {label}")
+                                    }
+                                    (Some(PathConflictActionWire::Convert), _) => {
+                                        format!("Converted folder into worktree {label}")
+                                    }
+                                    (Some(PathConflictActionWire::Delete), _) => {
+                                        format!("Replaced worktree {label}")
+                                    }
+                                    _ => format!("Created worktree {label}"),
+                                };
+                                ctx.show_toast.run((toast, false));
+                            }
+                            PendingWorktreeLaunch::LaunchVm {
+                                project_id: launch_pid,
+                                entrypoint,
+                                harness,
+                                label: launch_label,
+                            } => {
+                                if ui_alive
+                                    && ctx.project_id.try_get_untracked().flatten().as_deref()
+                                        == Some(launch_pid.as_str())
+                                {
+                                    branch_draft.set(String::new());
+                                }
+                                if let Some(backup) = moved_aside {
+                                    ctx.show_toast
+                                        .run((format!("Previous folder moved to {backup}"), false));
+                                }
+                                ctx.open_tab.run(OpenTabAction::Launch {
+                                    project_id: launch_pid,
+                                    entrypoint,
+                                    harness,
+                                    label: launch_label,
+                                    worktree_id: Some(created.id),
+                                    branch: None,
+                                    create_worktree: false,
+                                });
+                            }
+                            PendingWorktreeLaunch::LocalShell {
+                                project_id: launch_pid,
+                                label: shell_label,
+                            } => {
+                                if ui_alive
+                                    && ctx.project_id.try_get_untracked().flatten().as_deref()
+                                        == Some(launch_pid.as_str())
+                                {
+                                    branch_draft.set(String::new());
+                                }
+                                if let Some(backup) = moved_aside {
+                                    ctx.show_toast
+                                        .run((format!("Previous folder moved to {backup}"), false));
+                                }
+                                ctx.open_tab.run(OpenTabAction::Local {
+                                    project_id: launch_pid,
+                                    label: shell_label,
+                                    worktree_id: Some(created.id),
+                                    branch: None,
+                                    create_worktree: false,
+                                });
+                            }
                         }
-                        let toast = match (on_conflict, moved_aside) {
-                            (Some(PathConflictActionWire::MoveAside), Some(backup)) => {
-                                format!(
-                                    "Created worktree {label}. Previous folder moved to {backup}"
-                                )
-                            }
-                            (Some(PathConflictActionWire::Reuse), _) => {
-                                format!("Reused worktree {label}")
-                            }
-                            (Some(PathConflictActionWire::Convert), _) => {
-                                format!("Converted folder into worktree {label}")
-                            }
-                            (Some(PathConflictActionWire::Delete), _) => {
-                                format!("Replaced worktree {label}")
-                            }
-                            _ => format!("Created worktree {label}"),
-                        };
-                        ctx.show_toast.run((toast, false));
                     }
                     Err(err) => {
                         if let Some(details) = err.path_conflict_details().cloned()
                             && ui_alive
                         {
+                            pending_launch.set(launch_for_retry);
                             conflict.set(Some(WorktreeConflictState {
                                 branch: branch_for_retry,
                                 details,
@@ -501,12 +579,13 @@ fn NewWorktreePane(
         let trimmed = raw_branch.trim();
         let branch = (!trimmed.is_empty()).then(|| trimmed.to_owned());
         conflict.set(None);
-        submit_create.run((branch, None));
+        submit_create.run((branch, None, false, PendingWorktreeLaunch::CreateOnly));
     };
 
-    let resolve_conflict = Callback::new(move |action: PathConflictActionWire| {
+    let resolve_conflict = Callback::new(move |resolution: WorktreeConflictResolution| {
         let branch = conflict.with_untracked(|slot| slot.as_ref().and_then(|c| c.branch.clone()));
-        submit_create.run((branch, Some(action)));
+        let launch = pending_launch.get_untracked();
+        submit_create.run((branch, Some(resolution.action), resolution.force, launch));
     });
 
     let draft_branch_arg = move || {
@@ -546,7 +625,10 @@ fn NewWorktreePane(
                             spellcheck="false"
                             disabled=move || creating_wt.get()
                             prop:value=move || branch_draft.get()
-                            on:input=move |event| branch_draft.set(event_target_value(&event))
+                            on:input=move |event| {
+                                branch_draft.set(event_target_value(&event));
+                                conflict.set(None);
+                            }
                         />
                     </div>
                     <button
@@ -620,24 +702,18 @@ fn NewWorktreePane(
                                                 consent_ctx.request_unlock(
                                                     locked.clone(),
                                                     Some(Callback::new(move |()| {
-                                                        if ctx
-                                                            .project_id
-                                                            .try_get_untracked()
-                                                            .flatten()
-                                                            .as_deref()
-                                                            == Some(pid.as_str())
-                                                        {
-                                                            branch_draft.set(String::new());
-                                                        }
-                                                        ctx.open_tab.run(OpenTabAction::Launch {
-                                                            project_id: pid.clone(),
-                                                            entrypoint: ep_opt.clone(),
-                                                            harness: harness.clone(),
-                                                            label: label.clone(),
-                                                            worktree_id: None,
-                                                            branch: branch.clone(),
-                                                            create_worktree: true,
-                                                        });
+                                                        conflict.set(None);
+                                                        submit_create.run((
+                                                            branch.clone(),
+                                                            None,
+                                                            false,
+                                                            PendingWorktreeLaunch::LaunchVm {
+                                                                project_id: pid.clone(),
+                                                                entrypoint: ep_opt.clone(),
+                                                                harness: harness.clone(),
+                                                                label: label.clone(),
+                                                            },
+                                                        ));
                                                     })),
                                                 );
                                             }
@@ -678,16 +754,18 @@ fn NewWorktreePane(
                                                     return;
                                                 };
                                                 let branch = draft_branch_arg();
-                                                branch_draft.set(String::new());
-                                                ctx.open_tab.run(OpenTabAction::Launch {
-                                                    project_id: pid,
-                                                    entrypoint: ep_opt.clone(),
-                                                    harness: harness.clone(),
-                                                    label: label.clone(),
-                                                    worktree_id: None,
+                                                conflict.set(None);
+                                                submit_create.run((
                                                     branch,
-                                                    create_worktree: true,
-                                                });
+                                                    None,
+                                                    false,
+                                                    PendingWorktreeLaunch::LaunchVm {
+                                                        project_id: pid,
+                                                        entrypoint: ep_opt.clone(),
+                                                        harness: harness.clone(),
+                                                        label: label.clone(),
+                                                    },
+                                                ));
                                             }
                                         >
                                             <span class="flex-1 min-w-0 inline-flex items-center gap-1.5">
@@ -734,14 +812,16 @@ fn NewWorktreePane(
                                             return;
                                         };
                                         let branch = draft_branch_arg();
-                                        branch_draft.set(String::new());
-                                        ctx.open_tab.run(OpenTabAction::Local {
-                                            project_id: pid,
-                                            label: shell_label.clone(),
-                                            worktree_id: None,
+                                        conflict.set(None);
+                                        submit_create.run((
                                             branch,
-                                            create_worktree: true,
-                                        });
+                                            None,
+                                            false,
+                                            PendingWorktreeLaunch::LocalShell {
+                                                project_id: pid,
+                                                label: shell_label.clone(),
+                                            },
+                                        ));
                                     }
                                 >
                                     <span class="flex-1 min-w-0 text-[13.5px] font-medium text-text-strong truncate">
@@ -768,6 +848,7 @@ fn ExistingWorktreesPane(
     deleting_wt_id: RwSignal<Option<String>>,
     now_secs: ReadSignal<u64>,
 ) -> impl IntoView {
+    let delete_busy_action = RwSignal::new(Option::<DeleteBusyAction>::None);
     let delete_worktree = Callback::new(move |action: WorktreeDeleteConfirmAction| {
         if deleting_wt_id.get_untracked().is_some() {
             return;
@@ -777,7 +858,13 @@ fn ExistingWorktreesPane(
         };
         let wt_id = action.worktree_id.clone();
         let branch_label = action.branch_label.clone();
+        let busy_kind = match (action.delete_files, action.force) {
+            (false, _) => DeleteBusyAction::Keep,
+            (true, false) => DeleteBusyAction::Delete,
+            (true, true) => DeleteBusyAction::ForceDelete,
+        };
         deleting_wt_id.set(Some(wt_id.clone()));
+        delete_busy_action.set(Some(busy_kind));
         spawn_local(async move {
             let result = api::delete_project_worktree(
                 &project_id,
@@ -789,6 +876,7 @@ fn ExistingWorktreesPane(
             let ui_alive = !deleting_wt_id.is_disposed();
             if ui_alive {
                 deleting_wt_id.set(None);
+                delete_busy_action.set(None);
             }
             match result {
                 Ok(()) => {
@@ -825,7 +913,7 @@ fn ExistingWorktreesPane(
         });
     });
 
-    let is_deleting = Memo::new(move |_| deleting_wt_id.with(Option::is_some));
+    let busy_action_memo = Memo::new(move |_| delete_busy_action.get());
 
     let worktree_ids = Memo::new(move |_| {
         ctx.worktrees
@@ -903,7 +991,7 @@ fn ExistingWorktreesPane(
 
             <WorktreeDeletePrompt
                 state=delete_prompt
-                deleting=is_deleting
+                busy_action=busy_action_memo
                 on_confirm=delete_worktree
             />
 

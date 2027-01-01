@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
-use std::path::{Component, Path};
+use std::path::{Path, PathBuf};
 
 use beamshift_core::worktree::WorktreeId;
 use tracing::warn;
@@ -10,7 +11,8 @@ use uuid::Uuid;
 
 use super::{ResolvedWorktreeCreate, WorktreeCreateTarget, create_fresh_worktree};
 use crate::api::ApiError;
-use crate::git_repos::{GitRepoError, ProjectWorktreeBackend};
+use crate::git_repos::{self, GitRepoError, ProjectWorktreeBackend};
+use crate::workspace_vcs::repo_worktrees;
 use crate::worktrees_api::map_git_repo_error;
 
 pub(super) fn convert_existing_dir_to_worktree(
@@ -37,43 +39,42 @@ pub(super) fn convert_existing_dir_to_worktree(
     ) {
         Ok(created) => created,
         Err(err) => {
-            if let Err(restore_err) = fs::rename(&staging_dir, canonical_wt) {
-                warn!(
-                    staging = %staging_dir.display(),
-                    target = %canonical_wt.display(),
-                    %restore_err,
-                    "failed to restore staging folder after worktree convert failure"
-                );
-            }
+            restore_staging_dir_best_effort(&staging_dir, canonical_wt);
             return Err(err);
         }
     };
 
     let skip_dot_repo = matches!(target.backend, ProjectWorktreeBackend::RepoManifest(_));
-    if let Err(err) = merge_staged_entries_preserving_files(
+    let protected_repo_git_paths = if skip_dot_repo {
+        collect_fresh_repo_git_paths(&created.path)
+    } else {
+        HashSet::new()
+    };
+    if let Err(err) = copy_staged_entries_preserving_files(
         &staging_dir,
         &staging_dir,
         &created.path,
         skip_dot_repo,
+        &protected_repo_git_paths,
     ) {
         warn!(
             staging = %staging_dir.display(),
             target = %created.path.display(),
             %err,
-            "failed to restore preserved files into converted worktree"
+            "failed to copy preserved files into converted worktree; rolling back"
+        );
+        rollback_partial_converted_worktree(
+            target,
+            &worktree_id,
+            &created.path,
+            created.branch_created,
+            &staging_dir,
+            canonical_wt,
         );
         return Err(map_git_repo_error(&GitRepoError::PrepareDirectory {
             path: created.path,
             source: err,
         }));
-    }
-
-    if let Err(err) = fs::remove_dir_all(&staging_dir) {
-        warn!(
-            staging = %staging_dir.display(),
-            %err,
-            "failed to remove empty conversion staging directory"
-        );
     }
 
     Ok(ResolvedWorktreeCreate {
@@ -82,14 +83,84 @@ pub(super) fn convert_existing_dir_to_worktree(
         branch: target.branch.to_owned(),
         branch_created: created.branch_created,
         moved_aside_path: None,
+        convert_staging_dir: Some(staging_dir),
     })
 }
 
-fn merge_staged_entries_preserving_files(
+fn collect_fresh_repo_git_paths(worktree_root: &Path) -> HashSet<PathBuf> {
+    let Some(meta) = repo_worktrees::read_repo_worktree_metadata(worktree_root) else {
+        return HashSet::new();
+    };
+    meta.materialized_repos
+        .into_iter()
+        .map(|rel_path| worktree_root.join(rel_path).join(".git"))
+        .collect()
+}
+
+fn rollback_partial_converted_worktree(
+    target: &WorktreeCreateTarget<'_>,
+    worktree_id: &WorktreeId,
+    created_path: &Path,
+    branch_created: bool,
+    staging_dir: &Path,
+    original_path: &Path,
+) {
+    let removed = match git_repos::remove_backend_worktree(
+        target.data_dir,
+        target.backend,
+        &target.project.id,
+        worktree_id,
+        created_path,
+        true,
+    ) {
+        Ok(()) => true,
+        Err(err) => {
+            warn!(
+                path = %created_path.display(),
+                %err,
+                "failed to remove partial converted worktree during rollback"
+            );
+            matches!(fs::symlink_metadata(created_path), Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound)
+        }
+    };
+    if branch_created
+        && let ProjectWorktreeBackend::SingleGit(bare_repo) = target.backend
+        && let Err(err) = git_repos::delete_branch(bare_repo, target.branch)
+    {
+        warn!(
+            branch = target.branch,
+            %err,
+            "failed to delete newly created branch during convert rollback"
+        );
+    }
+    if removed {
+        restore_staging_dir_best_effort(staging_dir, original_path);
+    } else {
+        warn!(
+            staging = %staging_dir.display(),
+            target = %original_path.display(),
+            "keeping staging folder intact because partial worktree could not be removed"
+        );
+    }
+}
+
+fn restore_staging_dir_best_effort(staging_dir: &Path, original_path: &Path) {
+    if let Err(restore_err) = fs::rename(staging_dir, original_path) {
+        warn!(
+            staging = %staging_dir.display(),
+            target = %original_path.display(),
+            %restore_err,
+            "failed to restore staging folder after worktree convert failure"
+        );
+    }
+}
+
+fn copy_staged_entries_preserving_files(
     staging_root: &Path,
     src_dir: &Path,
     dst_dir: &Path,
     skip_dot_repo: bool,
+    protected_repo_git_paths: &HashSet<PathBuf>,
 ) -> io::Result<()> {
     for entry_res in fs::read_dir(src_dir)? {
         let entry = entry_res?;
@@ -99,12 +170,12 @@ fn merge_staged_entries_preserving_files(
         }
         let src_path = src_dir.join(&name);
         let dst_path = dst_dir.join(&name);
+        if protected_repo_git_paths.contains(&dst_path) {
+            continue;
+        }
         let meta = fs::symlink_metadata(&src_path)?;
         if meta.file_type().is_symlink() {
             let link_target = fs::read_link(&src_path)?;
-            if !relative_symlink_stays_inside(staging_root, &src_path, &link_target) {
-                continue;
-            }
             if fs::symlink_metadata(&dst_path).is_ok() {
                 remove_existing_destination(&dst_path)?;
             }
@@ -121,17 +192,23 @@ fn merge_staged_entries_preserving_files(
                 }
                 Err(err) => return Err(err),
             }
-            merge_staged_entries_preserving_files(
+            copy_staged_entries_preserving_files(
                 staging_root,
                 &src_path,
                 &dst_path,
                 skip_dot_repo,
+                protected_repo_git_paths,
             )?;
         } else {
             if fs::symlink_metadata(&dst_path).is_ok() {
                 remove_existing_destination(&dst_path)?;
             }
-            fs::rename(&src_path, &dst_path)?;
+            if fs::copy(&src_path, &dst_path)? == 0 && meta.len() > 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "incomplete file copy during worktree convert",
+                ));
+            }
         }
     }
     Ok(())
@@ -144,31 +221,4 @@ fn remove_existing_destination(path: &Path) -> io::Result<()> {
     } else {
         fs::remove_file(path)
     }
-}
-
-fn relative_symlink_stays_inside(root: &Path, link_path: &Path, target: &Path) -> bool {
-    if target.is_absolute() {
-        return false;
-    }
-    let Some(link_parent) = link_path.parent() else {
-        return false;
-    };
-    let Ok(rel_parent) = link_parent.strip_prefix(root) else {
-        return false;
-    };
-    let mut depth: usize = 0;
-    for component in rel_parent.components().chain(target.components()) {
-        match component {
-            Component::CurDir => {}
-            Component::Normal(_) => depth = depth.saturating_add(1),
-            Component::ParentDir => {
-                let Some(next) = depth.checked_sub(1) else {
-                    return false;
-                };
-                depth = next;
-            }
-            Component::RootDir | Component::Prefix(_) => return false,
-        }
-    }
-    true
 }

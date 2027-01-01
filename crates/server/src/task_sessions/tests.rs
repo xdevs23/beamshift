@@ -1862,7 +1862,7 @@ async fn delete_task_blocks_live_claim_and_cleans_up_idle_checkout_and_base_bran
     )
     .await?;
     assert_eq!(del_ok_status, StatusCode::NO_CONTENT);
-    assert!(!Path::new(&started.checkout.path).exists());
+    assert!(Path::new(&started.checkout.path).is_dir());
     let conv_after = fixture
         .context
         .store
@@ -1870,8 +1870,50 @@ async fn delete_task_blocks_live_claim_and_cleans_up_idle_checkout_and_base_bran
         .ok_or("conversation should remain after task deletion")?;
     assert!(conv_after.checkout_pruned);
 
+    assert_delete_task_with_delete_files_removes_checkout(&fixture, &project, server.addr, &cookie)
+        .await?;
+
     server.shutdown().await?;
     fixture.shutdown_context().await;
+    Ok(())
+}
+
+async fn assert_delete_task_with_delete_files_removes_checkout(
+    fixture: &StopVmRouteFixture,
+    project: &Project,
+    addr: std::net::SocketAddr,
+    cookie: &str,
+) -> Result<(), Box<dyn Error>> {
+    let task_id = create_ready_task(
+        &fixture.context.store,
+        &project.id,
+        "Delete Files Task",
+        None,
+    )?;
+    let started = start_or_resume_task_session(
+        &fixture.context,
+        &project.id,
+        task_id,
+        StartTaskSessionRequest::default(),
+        None,
+        BoardEventActor::user(),
+    )
+    .await
+    .map_err(|err| map_api_err(&err))?;
+    fixture
+        .context
+        .manager_runner
+        .forget_conversation(ConversationId::new(started.conversation.id));
+    let (status, _) = send_authed_json(
+        addr,
+        "DELETE",
+        &format!("/api/tasks/{}?delete_files=1", task_id.as_i64()),
+        cookie,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(!Path::new(&started.checkout.path).exists());
     Ok(())
 }
 

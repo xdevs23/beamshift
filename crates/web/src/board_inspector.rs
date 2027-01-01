@@ -471,6 +471,13 @@ fn format_task_launch_lock_tooltip(
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PruneBusyAction {
+    Keep,
+    Delete,
+    ForceDelete,
+}
+
 #[component]
 fn AgentSessionForTaskCard(
     sidepane: SidepaneCtx,
@@ -493,15 +500,29 @@ fn AgentSessionForTaskCard(
     });
 
     let starting = RwSignal::new(false);
-    let pruning = RwSignal::new(false);
+    let pruning_action = RwSignal::new(Option::<PruneBusyAction>::None);
     let prune_confirm_open = RwSignal::new(false);
     let prune_confirm_force = RwSignal::new(false);
+    let prune_confirm_ref = NodeRef::<leptos::html::Div>::new();
     let releasing = RwSignal::new(false);
     let action_error = RwSignal::new(None::<String>);
 
+    let focus_prune = Effect::new(move |prev: Option<bool>| {
+        let open = prune_confirm_open.get() || prune_confirm_force.get();
+        if open && !prev.unwrap_or(false) {
+            request_animation_frame(move || {
+                if let Some(el) = prune_confirm_ref.try_get_untracked().flatten() {
+                    drop(el.focus());
+                }
+            });
+        }
+        open
+    });
+    on_cleanup(move || focus_prune.stop());
+
     let pid_start = project_id.clone();
     let on_start_or_resume = Callback::new(move |()| {
-        if starting.get_untracked() || pruning.get_untracked() {
+        if starting.get_untracked() || pruning_action.with_untracked(Option::is_some) {
             return;
         }
         let pid = pid_start.clone();
@@ -548,30 +569,35 @@ fn AgentSessionForTaskCard(
 
     let pid_prune = project_id.clone();
     let on_prune = Callback::new(move |(delete_files, force): (bool, bool)| {
-        if pruning.get_untracked() || starting.get_untracked() {
+        if pruning_action.with_untracked(Option::is_some) || starting.get_untracked() {
             return;
         }
         let pid = pid_prune.clone();
-        pruning.set(true);
+        let busy_kind = match (delete_files, force) {
+            (false, _) => PruneBusyAction::Keep,
+            (true, false) => PruneBusyAction::Delete,
+            (true, true) => PruneBusyAction::ForceDelete,
+        };
+        pruning_action.set(Some(busy_kind));
         action_error.set(None);
         spawn_local(async move {
             match api::prune_task_checkout(&pid, task_id, delete_files, force).await {
                 Ok(()) => {
                     sidepane.board_cache.clear_task_checkout(&pid, task_id);
-                    if !pruning.is_disposed() {
-                        pruning.set(false);
+                    if !pruning_action.is_disposed() {
+                        pruning_action.set(None);
                         prune_confirm_open.set(false);
                         prune_confirm_force.set(false);
                     }
                     let msg = if delete_files {
                         String::from("Deleted task checkout files")
                     } else {
-                        String::from("Removed task checkout. Files kept on disk.")
+                        String::from("Unlinked task checkout. Files kept on disk.")
                     };
                     sidepane.show_toast.run((msg, false));
                 }
-                Err(err) if !pruning.is_disposed() => {
-                    pruning.set(false);
+                Err(err) if !pruning_action.is_disposed() => {
+                    pruning_action.set(None);
                     if delete_files && !force && err.is_server_code(409, "worktree_dirty") {
                         prune_confirm_force.set(true);
                     }
@@ -814,7 +840,9 @@ fn AgentSessionForTaskCard(
                     let is_dirty = checkout.dirty;
                     let has_dead_claim = dead_claim.is_some();
                     let prior_label = dead_claim.as_ref().map(|c| c.owner_label.clone());
-                    let busy = move || starting.get() || pruning.get() || releasing.get();
+                    let busy = move || {
+                        starting.get() || pruning_action.with(Option::is_some) || releasing.get()
+                    };
                     Some(
                         view! {
                             <section
@@ -873,50 +901,95 @@ fn AgentSessionForTaskCard(
                                         {move || {
                                             if prune_confirm_force.get() {
                                                 view! {
-                                                    <div class="inline-flex flex-wrap items-center gap-1.5">
+                                                    <div
+                                                        node_ref=prune_confirm_ref
+                                                        tabindex="-1"
+                                                        role="group"
+                                                        aria-label="Confirm force delete checkout"
+                                                        class="inline-flex flex-wrap items-center gap-1.5 focus:outline-none focus-visible:outline-2 focus-visible:outline-focus"
+                                                        on:keydown=move |event: leptos::ev::KeyboardEvent| {
+                                                            if event.key() == "Escape"
+                                                                && pruning_action.with_untracked(Option::is_none)
+                                                            {
+                                                                event.stop_propagation();
+                                                                event.prevent_default();
+                                                                prune_confirm_force.set(false);
+                                                                prune_confirm_open.set(false);
+                                                                action_error.set(None);
+                                                            }
+                                                        }
+                                                    >
                                                         <button
                                                             type="button"
-                                                            class=format!("{BTN_DANGER} !min-h-7 max-md:!min-h-11 !px-2.5 !text-[12px] !gap-1")
+                                                            class=format!("{BTN_DANGER} !min-h-7 max-md:!min-h-11 [@media(pointer:coarse)]:!min-h-11 !px-2.5 !text-[12px] !gap-1")
                                                             disabled=busy
                                                             on:click=move |_| on_prune.run((true, true))
                                                         >
                                                             <IconTrash class="!w-3 !h-3 flex-none" />
-                                                            <span>{move || if pruning.get() { "Deleting…" } else { "Force delete files" }}</span>
+                                                            <span>{move || if pruning_action.get() == Some(PruneBusyAction::ForceDelete) { "Deleting…" } else { "Force delete files" }}</span>
                                                         </button>
                                                         <button
                                                             type="button"
-                                                            class=format!("{GHOST_DANGER_ACTION} max-md:!min-h-11")
+                                                            class=format!("{BTN} !min-h-7 max-md:!min-h-11 [@media(pointer:coarse)]:!min-h-11 !px-2.5 !text-[12px]")
                                                             disabled=busy
                                                             on:click=move |_| on_prune.run((false, false))
                                                         >
-                                                            <span>"Keep files instead"</span>
+                                                            <span>{move || if pruning_action.get() == Some(PruneBusyAction::Keep) { "Unlinking…" } else { "Unlink (keep files)" }}</span>
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            class=format!("{BTN} !min-h-7 max-md:!min-h-11 [@media(pointer:coarse)]:!min-h-11 !px-2.5 !text-[12px]")
+                                                            disabled=busy
+                                                            on:click=move |_| {
+                                                                prune_confirm_force.set(false);
+                                                                prune_confirm_open.set(false);
+                                                                action_error.set(None);
+                                                            }
+                                                        >
+                                                            <span>"Cancel"</span>
                                                         </button>
                                                     </div>
                                                 }
                                                 .into_any()
                                             } else if prune_confirm_open.get() {
                                                 view! {
-                                                    <div class="inline-flex flex-wrap items-center gap-1.5">
+                                                    <div
+                                                        node_ref=prune_confirm_ref
+                                                        tabindex="-1"
+                                                        role="group"
+                                                        aria-label="Remove checkout options"
+                                                        class="inline-flex flex-wrap items-center gap-1.5 focus:outline-none focus-visible:outline-2 focus-visible:outline-focus"
+                                                        on:keydown=move |event: leptos::ev::KeyboardEvent| {
+                                                            if event.key() == "Escape"
+                                                                && pruning_action.with_untracked(Option::is_none)
+                                                            {
+                                                                event.stop_propagation();
+                                                                event.prevent_default();
+                                                                prune_confirm_open.set(false);
+                                                                action_error.set(None);
+                                                            }
+                                                        }
+                                                    >
                                                         <button
                                                             type="button"
-                                                            class=format!("{BTN_PRIMARY} !min-h-7 max-md:!min-h-11 !px-2.5 !text-[12px]")
+                                                            class=format!("{BTN} !min-h-7 max-md:!min-h-11 [@media(pointer:coarse)]:!min-h-11 !px-2.5 !text-[12px]")
                                                             disabled=busy
                                                             on:click=move |_| on_prune.run((false, false))
                                                         >
-                                                            <span>{move || if pruning.get() { "Removing…" } else { "Keep files" }}</span>
+                                                            <span>{move || if pruning_action.get() == Some(PruneBusyAction::Keep) { "Unlinking…" } else { "Unlink (keep files)" }}</span>
                                                         </button>
                                                         <button
                                                             type="button"
-                                                            class=format!("{BTN_DANGER} !min-h-7 max-md:!min-h-11 !px-2.5 !text-[12px] !gap-1")
+                                                            class=format!("{BTN_DANGER} !min-h-7 max-md:!min-h-11 [@media(pointer:coarse)]:!min-h-11 !px-2.5 !text-[12px] !gap-1")
                                                             disabled=busy
                                                             on:click=move |_| on_prune.run((true, false))
                                                         >
                                                             <IconTrash class="!w-3 !h-3 flex-none" />
-                                                            <span>{move || if pruning.get() { "Deleting…" } else { "Delete files" }}</span>
+                                                            <span>{move || if pruning_action.get() == Some(PruneBusyAction::Delete) { "Deleting…" } else { "Delete files" }}</span>
                                                         </button>
                                                         <button
                                                             type="button"
-                                                            class=format!("{GHOST_DANGER_ACTION} max-md:!min-h-11")
+                                                            class=format!("{BTN} !min-h-7 max-md:!min-h-11 [@media(pointer:coarse)]:!min-h-11 !px-2.5 !text-[12px]")
                                                             disabled=busy
                                                             on:click=move |_| {
                                                                 prune_confirm_open.set(false);
@@ -932,7 +1005,7 @@ fn AgentSessionForTaskCard(
                                                 view! {
                                                     <button
                                                         type="button"
-                                                        class=GHOST_DANGER_ACTION
+                                                        class=format!("{GHOST_DANGER_ACTION} [@media(pointer:coarse)]:!min-h-11")
                                                         disabled=busy
                                                         on:click=move |_| {
                                                             action_error.set(None);

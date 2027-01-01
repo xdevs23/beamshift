@@ -102,7 +102,6 @@ impl ProjectCreateDraft {
         Ok(CreateProjectRequest::InitGit {
             name,
             default_branch,
-            on_conflict: None,
         })
     }
 
@@ -115,11 +114,7 @@ impl ProjectCreateDraft {
         if name.is_empty() {
             return Err("Enter a project name.");
         }
-        Ok(CreateProjectRequest::CloneGit {
-            name,
-            remote_url,
-            on_conflict: None,
-        })
+        Ok(CreateProjectRequest::CloneGit { name, remote_url })
     }
 
     pub fn build_local_request(&self) -> Result<CreateProjectRequest, &'static str> {
@@ -186,7 +181,6 @@ mod tests {
             Ok(CreateProjectRequest::InitGit {
                 name: String::from("alpha"),
                 default_branch: Some(String::from("trunk")),
-                on_conflict: None,
             })
         );
 
@@ -199,7 +193,6 @@ mod tests {
             Ok(CreateProjectRequest::CloneGit {
                 name: String::from("app"),
                 remote_url: String::from("git@example.com:team/app.git"),
-                on_conflict: None,
             })
         );
 

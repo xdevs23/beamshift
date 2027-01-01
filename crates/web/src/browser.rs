@@ -45,8 +45,38 @@ pub(super) enum DeleteConfirmState {
     Idle,
     Confirm {
         delete_files: bool,
+        busy: Option<ProjectDeleteBusy>,
     },
-    ConfirmForce,
+    ConfirmForce {
+        busy: Option<ProjectDeleteBusy>,
+    },
+}
+
+impl DeleteConfirmState {
+    pub(super) const fn busy(self) -> Option<ProjectDeleteBusy> {
+        match self {
+            Self::Idle => None,
+            Self::Confirm { busy, .. } | Self::ConfirmForce { busy } => busy,
+        }
+    }
+
+    pub(super) const fn with_busy(self, next: Option<ProjectDeleteBusy>) -> Self {
+        match self {
+            Self::Idle => Self::Idle,
+            Self::Confirm { delete_files, .. } => Self::Confirm {
+                delete_files,
+                busy: next,
+            },
+            Self::ConfirmForce { .. } => Self::ConfirmForce { busy: next },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProjectDeleteBusy {
+    Keep,
+    Delete,
+    ForceDelete,
 }
 
 #[derive(Clone, Copy)]
@@ -151,6 +181,8 @@ impl BrowserState {
     fn invalidate_submit(self) {
         self.submit_seq.update(|seq| *seq = seq.wrapping_add(1));
         self.submitting.set(false);
+        self.delete_confirm
+            .update(|state| *state = state.with_busy(None));
     }
 
     fn discard_new_folder_draft(self) {
@@ -1059,6 +1091,13 @@ fn delete_editing_project(
         .get_untracked()
         .map_or_else(|| String::from("project"), |project| project.name);
     let attempt_id = st.begin_submit();
+    let busy_kind = match (action.delete_files, action.force) {
+        (false, _) => ProjectDeleteBusy::Keep,
+        (true, false) => ProjectDeleteBusy::Delete,
+        (true, true) => ProjectDeleteBusy::ForceDelete,
+    };
+    st.delete_confirm
+        .update(|state| *state = state.with_busy(Some(busy_kind)));
 
     spawn_local(async move {
         let result = api::delete_project(&id, action.delete_files, action.force).await;
@@ -1090,7 +1129,8 @@ fn delete_editing_project(
                     && !action.force
                     && err.is_server_code(409, "project_has_dirty_worktrees")
                 {
-                    st.delete_confirm.set(DeleteConfirmState::ConfirmForce);
+                    st.delete_confirm
+                        .set(DeleteConfirmState::ConfirmForce { busy: None });
                 } else {
                     st.delete_confirm.set(DeleteConfirmState::Idle);
                 }

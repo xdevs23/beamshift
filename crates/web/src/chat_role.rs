@@ -121,7 +121,7 @@ impl ChatSurfaceRole {
                 "Run headless coding agents on this project and switch to a terminal anytime."
             }
             Self::ScratchSession => {
-                "Run an ephemeral headless agent in a temporary folder cleared when the VM stops."
+                "Run a headless agent in a scratch folder whose files are kept on disk."
             }
         }
     }

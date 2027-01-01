@@ -1051,10 +1051,69 @@ pub fn delete_branch(bare_repo: &Path, branch: &str) -> Result<(), GitRepoError>
     )
 }
 
+pub(crate) fn path_overlaps_any(candidate: &Path, protected: &[PathBuf]) -> bool {
+    if protected.is_empty() {
+        return false;
+    }
+    let canon_candidate = resolve_or_keep(candidate.to_path_buf());
+    protected.iter().any(|other| {
+        let canon_other = resolve_or_keep(other.clone());
+        canon_candidate.starts_with(&canon_other) || canon_other.starts_with(&canon_candidate)
+    })
+}
+
+fn remove_confined_dir_preserving_protected(dir: &Path, protected_roots: &[PathBuf], label: &str) {
+    if path_overlaps_any(dir, protected_roots) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let entry_path = entry.path();
+            if path_overlaps_any(&entry_path, protected_roots) {
+                continue;
+            }
+            let remove_result = match fs::symlink_metadata(&entry_path) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
+                    fs::remove_dir_all(&entry_path)
+                }
+                Ok(_) => fs::remove_file(&entry_path),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err),
+            };
+            if let Err(err) = remove_result {
+                warn!(
+                    path = %entry_path.display(),
+                    %err,
+                    "failed to remove {label} entry"
+                );
+            }
+        }
+        if let Err(err) = fs::remove_dir(dir)
+            && err.kind() != io::ErrorKind::DirectoryNotEmpty
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            warn!(
+                path = %dir.display(),
+                %err,
+                "failed to remove empty {label} directory"
+            );
+        }
+        return;
+    }
+    if let Err(err) = fs::remove_dir_all(dir) {
+        warn!(
+            path = %dir.display(),
+            %err,
+            "failed to remove {label} directory"
+        );
+    }
+}
+
 pub fn remove_local_project_worktrees(
     data_dir: &Path,
     project_id: &ProjectId,
     git_repo: Option<&Path>,
+    protected_roots: &[PathBuf],
 ) {
     if validate_single_segment(project_id.as_str(), "project identifier").is_err() {
         warn!(
@@ -1070,12 +1129,11 @@ pub fn remove_local_project_worktrees(
         if wt_root
             .resolve_dir_nofollow(Path::new(project_id.as_str()))
             .is_ok_and(|resolved| resolved == expected_wt_dir)
-            && let Err(err) = fs::remove_dir_all(&expected_wt_dir)
         {
-            warn!(
-                path = %expected_wt_dir.display(),
-                %err,
-                "failed to remove local project worktrees directory"
+            remove_confined_dir_preserving_protected(
+                &expected_wt_dir,
+                protected_roots,
+                "local project worktrees",
             );
         }
     }
@@ -1084,7 +1142,12 @@ pub fn remove_local_project_worktrees(
     }
 }
 
-pub fn remove_managed_project_dirs(data_dir: &Path, project_id: &ProjectId, stored_root: &Path) {
+pub fn remove_managed_project_dirs(
+    data_dir: &Path,
+    project_id: &ProjectId,
+    stored_root: &Path,
+    protected_roots: &[PathBuf],
+) {
     if validate_single_segment(project_id.as_str(), "project identifier").is_err() {
         warn!(
             %project_id,
@@ -1099,12 +1162,11 @@ pub fn remove_managed_project_dirs(data_dir: &Path, project_id: &ProjectId, stor
         if wt_root
             .resolve_dir_nofollow(Path::new(project_id.as_str()))
             .is_ok_and(|resolved| resolved == expected_wt_dir)
-            && let Err(err) = fs::remove_dir_all(&expected_wt_dir)
         {
-            warn!(
-                path = %expected_wt_dir.display(),
-                %err,
-                "failed to remove managed project worktrees directory"
+            remove_confined_dir_preserving_protected(
+                &expected_wt_dir,
+                protected_roots,
+                "managed project worktrees",
             );
         }
     }
@@ -1151,6 +1213,13 @@ pub fn remove_managed_project_dirs(data_dir: &Path, project_id: &ProjectId, stor
             stored = %canonical_stored_root.display(),
             expected = %expected_repo.display(),
             "refused to remove bare repository outside managed repos directory"
+        );
+        return;
+    }
+    if path_overlaps_any(&canonical_stored_root, protected_roots) {
+        warn!(
+            path = %canonical_stored_root.display(),
+            "kept managed bare repository because another registered project references it"
         );
         return;
     }
@@ -1367,6 +1436,15 @@ fn list_local_branch_names(bare_repo: &Path) -> Result<Vec<String>, GitRepoError
 }
 
 fn is_branch_checked_out(bare_repo: &Path, branch: &str) -> Result<bool, GitRepoError> {
+    is_branch_checked_out_elsewhere(bare_repo, branch, None)
+}
+
+pub(crate) fn is_branch_checked_out_elsewhere(
+    bare_repo: &Path,
+    branch: &str,
+    ignore_path: Option<&Path>,
+) -> Result<bool, GitRepoError> {
+    let ignored_canon = ignore_path.map(|path| resolve_or_keep(path.to_path_buf()));
     let output = run_git_output_checked(
         GitOperation::WorktreeList,
         ConfigInspectTarget::GitDir(bare_repo),
@@ -1381,10 +1459,19 @@ fn is_branch_checked_out(bare_repo: &Path, branch: &str) -> Result<bool, GitRepo
     Ok(parse_worktree_list_porcelain(&stdout)
         .into_iter()
         .any(|entry| {
-            !entry.bare
-                && !entry.prunable
-                && entry.branch.as_deref() == Some(branch)
-                && (entry.path.exists() || entry.locked)
+            if entry.bare
+                || entry.prunable
+                || entry.branch.as_deref() != Some(branch)
+                || !(entry.path.exists() || entry.locked)
+            {
+                return false;
+            }
+            if let Some(ignored) = ignored_canon.as_deref()
+                && resolve_or_keep(entry.path.clone()) == ignored
+            {
+                return false;
+            }
+            true
         }))
 }
 
@@ -1611,10 +1698,6 @@ pub(crate) fn prune_worktrees_best_effort(bare_repo: &Path) {
     }
 }
 
-pub(crate) fn prepare_managed_repos_dir(data_dir: &Path) -> Result<PathBuf, GitRepoError> {
-    prepare_private_subdir(data_dir, REPOS_DIR_NAME)
-}
-
 pub(crate) fn prepare_project_worktrees_dir(
     data_dir: &Path,
     project_id: &ProjectId,
@@ -1714,6 +1797,104 @@ pub(crate) fn is_linked_worktree_of_repo(
     fs::canonicalize(&target).is_ok_and(|canonical| canonical == expected_admin)
 }
 
+fn read_regular_file_nofollow(path: &Path) -> Result<Option<String>, GitRepoError> {
+    use std::io::Read;
+
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(GitRepoError::UntrustedWorktreePath {
+                    path: path.to_path_buf(),
+                });
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(GitRepoError::PrepareDirectory {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    }
+    let fd = match rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(rustix::io::Errno::LOOP) => {
+            return Err(GitRepoError::UntrustedWorktreePath {
+                path: path.to_path_buf(),
+            });
+        }
+        Err(err) => {
+            return Err(GitRepoError::PrepareDirectory {
+                path: path.to_path_buf(),
+                source: io::Error::from(err),
+            });
+        }
+    };
+    let mut file = fs::File::from(fd);
+    let mut buf = String::new();
+    let bytes_read =
+        file.read_to_string(&mut buf)
+            .map_err(|source| GitRepoError::PrepareDirectory {
+                path: path.to_path_buf(),
+                source,
+            })?;
+    debug_assert_eq!(bytes_read, buf.len());
+    Ok(Some(buf))
+}
+
+fn write_regular_file_nofollow(path: &Path, content: &str) -> Result<(), GitRepoError> {
+    use std::io::Write;
+
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            return Err(GitRepoError::UntrustedWorktreePath {
+                path: path.to_path_buf(),
+            });
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(GitRepoError::PrepareDirectory {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    }
+    let fd = match rustix::fs::open(
+        path,
+        rustix::fs::OFlags::WRONLY
+            | rustix::fs::OFlags::CREATE
+            | rustix::fs::OFlags::TRUNC
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::LOOP) => {
+            return Err(GitRepoError::UntrustedWorktreePath {
+                path: path.to_path_buf(),
+            });
+        }
+        Err(err) => {
+            return Err(GitRepoError::PrepareDirectory {
+                path: path.to_path_buf(),
+                source: io::Error::from(err),
+            });
+        }
+    };
+    let mut file = fs::File::from(fd);
+    file.write_all(content.as_bytes())
+        .map_err(|source| GitRepoError::PrepareDirectory {
+            path: path.to_path_buf(),
+            source,
+        })
+}
+
 pub(crate) fn repair_reused_worktree_linkage(
     bare_repo: &Path,
     worktree_id: &WorktreeId,
@@ -1732,16 +1913,16 @@ pub(crate) fn repair_reused_worktree_linkage(
             source,
         })?;
     let expected_dot_git = canonical_wt.join(".git");
+    if read_regular_file_nofollow(&expected_dot_git)?.is_none() {
+        return Err(GitRepoError::UntrustedWorktreePath {
+            path: expected_dot_git,
+        });
+    }
     let expected_text = format!("{}\n", path_to_utf8(&expected_dot_git)?);
-    let current_matches =
-        fs::read_to_string(&gitdir_file).is_ok_and(|text| text.trim() == expected_text.trim());
+    let current_matches = read_regular_file_nofollow(&gitdir_file)?
+        .is_some_and(|text| text.trim() == expected_text.trim());
     if !current_matches {
-        fs::write(&gitdir_file, expected_text).map_err(|source| {
-            GitRepoError::PrepareDirectory {
-                path: gitdir_file,
-                source,
-            }
-        })?;
+        write_regular_file_nofollow(&gitdir_file, &expected_text)?;
     }
     Ok(read_worktree_branch(&wt_git_dir))
 }

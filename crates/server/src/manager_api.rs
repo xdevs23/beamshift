@@ -153,6 +153,9 @@ pub enum ManagerApiError {
     AttachmentMaterialize,
     AttachmentCopyFailed,
     ScratchCopyFailed,
+    ScratchDirInUse,
+    ScratchDirProtected,
+    ScratchDeleteFailed,
     InvalidForkTarget {
         block_id: i64,
     },
@@ -366,6 +369,11 @@ impl ManagerApiError {
                 (StatusCode::INTERNAL_SERVER_ERROR, "attachment_copy_failed")
             }
             Self::ScratchCopyFailed => (StatusCode::INTERNAL_SERVER_ERROR, "scratch_copy_failed"),
+            Self::ScratchDirInUse => (StatusCode::CONFLICT, "scratch_dir_in_use"),
+            Self::ScratchDirProtected => (StatusCode::CONFLICT, "scratch_dir_protected"),
+            Self::ScratchDeleteFailed => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "scratch_delete_failed")
+            }
             Self::InvalidForkTarget { .. } => (StatusCode::BAD_REQUEST, "invalid_fork_target"),
             Self::HarnessConsentRequired { .. } => {
                 (StatusCode::FORBIDDEN, "harness_consent_required")
@@ -468,6 +476,15 @@ impl ManagerApiError {
             Self::ScratchCopyFailed => {
                 String::from("Failed to copy scratch folder contents to the forked conversation.")
             }
+            Self::ScratchDirInUse => {
+                String::from("Stop running VMs in this scratch folder before deleting its files.")
+            }
+            Self::ScratchDirProtected => String::from(
+                "This scratch folder is protected by a registered project and cannot be deleted.",
+            ),
+            Self::ScratchDeleteFailed => String::from(
+                "Failed to remove scratch folder from disk. Retry or delete while keeping files.",
+            ),
             _ => return None,
         })
     }
@@ -550,6 +567,9 @@ impl ManagerApiError {
             | Self::AttachmentMaterialize
             | Self::AttachmentCopyFailed
             | Self::ScratchCopyFailed
+            | Self::ScratchDirInUse
+            | Self::ScratchDirProtected
+            | Self::ScratchDeleteFailed
             | Self::InvalidDraftTarget
             | Self::InvalidDraftRevision
             | Self::InvalidSlashCommand
@@ -3654,9 +3674,14 @@ async fn discard_scratch_dir_on_rollback(
     context_label: &'static str,
 ) {
     let cleanup = Arc::clone(scratch_cleanup);
-    if let Err(join_err) = task::spawn_blocking(move || cleanup.discard_stopped_vm_dir(&dir)).await
-    {
-        warn!(%join_err, context = context_label, "scratch folder rollback task failed");
+    match task::spawn_blocking(move || cleanup.delete_scratch_dir_explicit(&dir)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            warn!(%err, context = context_label, "failed to remove rolled-back scratch folder");
+        }
+        Err(join_err) => {
+            warn!(%join_err, context = context_label, "scratch folder rollback task failed");
+        }
     }
 }
 
@@ -4260,6 +4285,31 @@ pub struct DeleteScratchConversationQuery {
     pub delete_files: Option<u8>,
 }
 
+async fn delete_scratch_dir_before_commit(
+    scratch_cleanup: &Arc<crate::scratch_cleanup::ScratchCleanup>,
+    dir: PathBuf,
+) -> Result<(), ManagerApiError> {
+    let cleanup_for_delete = Arc::clone(scratch_cleanup);
+    let remove_outcome =
+        task::spawn_blocking(move || cleanup_for_delete.delete_scratch_dir_explicit(&dir))
+            .await
+            .map_err(|_| ManagerApiError::ScratchDeleteFailed)?;
+    match remove_outcome {
+        Ok(_) => Ok(()),
+        Err(crate::scratch_cleanup::ExplicitScratchDeleteError::VmStillRunning) => {
+            Err(ManagerApiError::ScratchDirInUse)
+        }
+        Err(
+            crate::scratch_cleanup::ExplicitScratchDeleteError::ProtectedByProject
+            | crate::scratch_cleanup::ExplicitScratchDeleteError::ForeignFolder,
+        ) => Err(ManagerApiError::ScratchDirProtected),
+        Err(
+            crate::scratch_cleanup::ExplicitScratchDeleteError::Store(_)
+            | crate::scratch_cleanup::ExplicitScratchDeleteError::Io(_),
+        ) => Err(ManagerApiError::ScratchDeleteFailed),
+    }
+}
+
 pub async fn delete_scratch_conversation(
     session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
@@ -4294,6 +4344,9 @@ pub async fn delete_scratch_conversation(
                     id: conv_id.as_i64(),
                 });
             }
+            if delete_files && let Some(dir) = scratch_dir.clone() {
+                delete_scratch_dir_before_commit(&scratch_cleanup, dir).await?;
+            }
             let deleted = run_storage(&store, move |store| {
                 store
                     .delete_scratch_conversation(conv_id)
@@ -4313,15 +4366,11 @@ pub async fn delete_scratch_conversation(
                         "failed to remove scratch conversation directories after deletion"
                     );
                 }
-                if let Some(dir) = scratch_dir
-                    && let Err(join_err) = task::spawn_blocking(move || {
-                        if delete_files {
-                            scratch_cleanup.delete_scratch_dir_explicit(&dir)
-                        } else {
-                            scratch_cleanup.discard_stopped_vm_dir(&dir)
-                        }
-                    })
-                    .await
+                if !delete_files
+                    && let Some(dir) = scratch_dir
+                    && let Err(join_err) =
+                        task::spawn_blocking(move || scratch_cleanup.discard_stopped_vm_dir(&dir))
+                            .await
                 {
                     warn!(
                         conversation_id = conv_id.as_i64(),

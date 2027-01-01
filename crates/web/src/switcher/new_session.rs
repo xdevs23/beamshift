@@ -30,7 +30,7 @@ const BACK_BUTTON: &str = "flex-none h-[30px] max-md:h-10 pl-[7px] pr-[9px] roun
 
 const COMPACT_ROW: &str = "flex-none w-full min-h-[34px] max-md:min-h-10 pl-2 pr-2.5 rounded-lg flex items-center gap-[9px] text-left hover:bg-hover focus-visible:bg-hover focus-visible:outline-none transition-colors cursor-pointer";
 
-const SCRATCH_FOLDER_NOTE: &str = "Temporary folder · cleared when VM stops";
+const SCRATCH_FOLDER_NOTE: &str = "Temporary folder · files kept on disk";
 
 #[component]
 pub fn ChooseProjectPane(ctx: SwitcherCtx) -> impl IntoView {

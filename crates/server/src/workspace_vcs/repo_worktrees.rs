@@ -24,7 +24,7 @@ use super::repo_worktrees_git::{
     rollback_materialized_repos, setup_repo_worktree_layout, validate_single_segment,
     write_worktree_local_manifest, write_worktree_metadata_json,
 };
-use super::{WorkspaceVcsTopology, inspect_workspace_topology_sync};
+use super::{WorkspaceRepoEntry, WorkspaceVcsTopology, inspect_workspace_topology_sync};
 
 const WORKTREES_DIR_NAME: &str = "worktrees";
 

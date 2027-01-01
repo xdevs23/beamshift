@@ -14,8 +14,8 @@ use leptos::prelude::*;
 
 use crate::dom_events::update_rim_pointer;
 use crate::icons::{
-    IconBot, IconChevronDown, IconCode, IconFeather, IconLock, IconMessageSquare, IconPenTool,
-    IconShield, IconZap,
+    IconBot, IconChevronDown, IconCode, IconCpu, IconFeather, IconLock, IconMessageSquare,
+    IconPenTool, IconShield, IconZap,
 };
 use crate::settings::SettingsPopover;
 use crate::styles::RimTone;
@@ -174,6 +174,7 @@ fn role_icon(role: ModelRoleWire) -> AnyView {
     match role {
         ModelRoleWire::SessionOrchestrator => view! { <IconBot class="!w-4 !h-4" /> }.into_any(),
         ModelRoleWire::Implementer => view! { <IconCode class="!w-4 !h-4" /> }.into_any(),
+        ModelRoleWire::LowLevelEngineering => view! { <IconCpu class="!w-4 !h-4" /> }.into_any(),
         ModelRoleWire::CodeReviewer => view! { <IconShield class="!w-4 !h-4" /> }.into_any(),
         ModelRoleWire::Security => view! { <IconLock class="!w-4 !h-4" /> }.into_any(),
         ModelRoleWire::Designer => view! { <IconPenTool class="!w-4 !h-4" /> }.into_any(),

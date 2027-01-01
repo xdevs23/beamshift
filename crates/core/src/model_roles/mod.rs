@@ -21,6 +21,7 @@ pub use fallback::{
 pub enum ModelRole {
     SessionOrchestrator,
     Implementer,
+    LowLevelEngineering,
     CodeReviewer,
     Security,
     Designer,
@@ -30,9 +31,10 @@ pub enum ModelRole {
 }
 
 impl ModelRole {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::SessionOrchestrator,
         Self::Implementer,
+        Self::LowLevelEngineering,
         Self::CodeReviewer,
         Self::Security,
         Self::Designer,
@@ -46,6 +48,7 @@ impl ModelRole {
         match self {
             Self::SessionOrchestrator => ModelRoleWire::SessionOrchestrator,
             Self::Implementer => ModelRoleWire::Implementer,
+            Self::LowLevelEngineering => ModelRoleWire::LowLevelEngineering,
             Self::CodeReviewer => ModelRoleWire::CodeReviewer,
             Self::Security => ModelRoleWire::Security,
             Self::Designer => ModelRoleWire::Designer,
@@ -70,6 +73,9 @@ impl ModelRole {
         match self {
             Self::SessionOrchestrator => "Main conversation, architecture and delegation",
             Self::Implementer => "Scoped coding tasks in isolated worktrees",
+            Self::LowLevelEngineering => {
+                "Low-level implementation details only, never architecture, output reshaped by caller"
+            }
             Self::CodeReviewer => "Parallel read-only code_review lenses",
             Self::Security => "Security audits, auth, crypto and safeguard-sensitive work",
             Self::Designer => "Visual design drafts and UI layout",
@@ -116,6 +122,7 @@ impl FromStr for ModelRole {
         match value {
             "session_orchestrator" => Ok(Self::SessionOrchestrator),
             "implementer" => Ok(Self::Implementer),
+            "low_level_engineering" => Ok(Self::LowLevelEngineering),
             "code_reviewer" => Ok(Self::CodeReviewer),
             "security" => Ok(Self::Security),
             "designer" => Ok(Self::Designer),

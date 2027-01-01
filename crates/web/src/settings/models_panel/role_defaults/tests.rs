@@ -169,3 +169,58 @@ fn security_role_defaults_support_ordered_fallbacks_same_as_conversation_and_non
     );
     Ok(())
 }
+
+#[test]
+fn low_level_engineering_role_defaults_support_ordered_fallbacks_same_as_conversation_and_clean_copy()
+-> Result<(), Box<dyn Error>> {
+    let fx = security_role_fixture()?;
+    let description =
+        "Low-level implementation details only, never architecture, output reshaped by caller";
+    assert!(!description.contains('—'));
+    assert!(!description.contains(';'));
+    let initial = ModelRoleDefaultDto {
+        role: ModelRoleWire::LowLevelEngineering,
+        label: String::from(ModelRoleWire::LowLevelEngineering.display_name()),
+        description: String::from(description),
+        allow_same_as_conversation: true,
+        prefers_lowest_effort: false,
+        entries: vec![RoleModelEntryWire::SameAsConversation],
+    };
+    assert_eq!(initial.label, "Advanced/Low-Level Engineering");
+    assert!(has_remaining_fallback_options(
+        &initial,
+        &fx.models,
+        &fx.harnesses
+    ));
+    assert_eq!(append_same_as_conversation(&initial), None);
+
+    let replaced = select_role_model_entry(&initial, Some(0), &fx.primary_model)
+        .ok_or("expected replacing low_level_engineering slot 0")?;
+    assert_eq!(
+        replaced,
+        vec![RoleModelEntryWire::Specific {
+            harness: fx.ha.clone(),
+            model_id: String::from("sec-primary"),
+            reasoning_effort: ReasoningEffortLevel::High,
+        }]
+    );
+    let with_primary = ModelRoleDefaultDto {
+        entries: replaced,
+        ..initial
+    };
+    let with_backup = ModelRoleDefaultDto {
+        entries: select_role_model_entry(&with_primary, None, &fx.backup_model)
+            .ok_or("expected appending backup model")?,
+        ..with_primary
+    };
+    let with_same = ModelRoleDefaultDto {
+        entries: append_same_as_conversation(&with_backup)
+            .ok_or("expected appending same_as_conversation")?,
+        ..with_backup
+    };
+    let formatted = format_role_entry(&with_same.entries[0], &fx.models, &fx.harnesses);
+    assert_eq!(formatted.primary, "Sec Primary");
+    assert_eq!(formatted.effort, Some("High"));
+    assert!(!formatted.hidden);
+    Ok(())
+}

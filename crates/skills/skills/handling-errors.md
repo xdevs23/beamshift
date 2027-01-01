@@ -4,7 +4,7 @@ title = "Handling Errors"
 description = "Typed errors, fail-loud propagation, actionable messages, and lifecycle-bounded idempotent retries."
 delivery = "auto"
 tier = "coding_core"
-roles = ["coding", "implementer", "quick_mechanical", "security"]
+roles = ["coding", "implementer", "low_level_engineering", "quick_mechanical", "security"]
 +++
 
 - Fail loud: every unhandled error condition must propagate as an explicit typed error. Never swallow failures or discard a good value on a transient error.

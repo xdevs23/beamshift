@@ -12,6 +12,9 @@ use crate::mcp_tools::media::MAX_MCP_TEXT_BYTES;
 const fn subagent_role_summary(role: SkillRole) -> &'static str {
     match role {
         SkillRole::Implementer => "scoped coding",
+        SkillRole::LowLevelEngineering => {
+            "gnarly low-level implementation details only (syscalls, wire/binary formats, FFI, concurrency, thorny algorithms) after parent defines architecture and interfaces; never for architecture; parent must reshape returned output into proper architecture before landing"
+        }
         SkillRole::QuickMechanical => "small targeted edits",
         SkillRole::Security => "security audits, auth, crypto and safeguard-sensitive work",
         SkillRole::Designer => "UI/visual drafts",

@@ -4,7 +4,7 @@ title = "Writing Python"
 description = "Idiomatic Python, strict enum closed sets, typed dataclasses/models, and zero untyped dict boundaries."
 delivery = "auto"
 tier = "language"
-roles = ["coding", "implementer", "quick_mechanical", "security", "reviewer"]
+roles = ["coding", "implementer", "low_level_engineering", "quick_mechanical", "security", "reviewer"]
 extensions = [".py", ".pyi"]
 +++
 

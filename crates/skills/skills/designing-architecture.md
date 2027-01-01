@@ -40,3 +40,8 @@ roles = ["coding", "implementer", "quick_mechanical", "security"]
 - Never roll back settled migrations, revive retired patterns, or relax invariants for a single change.
 - Build only what the task requires; delete unused, dead, or speculative code and ship changes across all affected layers in the same pass.
 - Never ship stubs, placeholder text, or dead links in a completed unit.
+
+## Low-level delegation
+- Delegate gnarly low-level implementation details (syscalls, wire or binary formats, FFI, concurrency or lock-free mechanics, thorny edge-case algorithms) to the `low_level_engineering` subagent role only after you have defined the architecture, module boundaries, and interfaces.
+- Never delegate architectural design, module boundaries, or API structure to `low_level_engineering`.
+- Always reshape `low_level_engineering` output when it comes back: review, clean up, and integrate the result into the project's proper architecture and abstractions before landing it.

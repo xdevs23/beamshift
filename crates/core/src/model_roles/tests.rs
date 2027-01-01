@@ -12,9 +12,9 @@ use super::{
 };
 
 #[test]
-fn model_role_parses_all_eight_built_in_roles_and_rejects_unknown()
+fn model_role_parses_all_nine_built_in_roles_and_rejects_unknown()
 -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(ModelRole::ALL.len(), 8);
+    assert_eq!(ModelRole::ALL.len(), 9);
     for role in ModelRole::ALL {
         assert_eq!(ModelRole::from_str(role.as_str())?, role);
         assert!(!role.display_name().is_empty());
@@ -34,6 +34,24 @@ fn model_role_parses_all_eight_built_in_roles_and_rejects_unknown()
     );
     assert!(ModelRole::Security.allows_same_as_conversation());
     assert!(!ModelRole::Security.prefers_lowest_effort());
+    assert_eq!(
+        ModelRole::from_str("low_level_engineering")?,
+        ModelRole::LowLevelEngineering
+    );
+    assert_eq!(
+        ModelRole::LowLevelEngineering.as_str(),
+        "low_level_engineering"
+    );
+    assert_eq!(
+        ModelRole::LowLevelEngineering.display_name(),
+        "Advanced/Low-Level Engineering"
+    );
+    assert_eq!(
+        ModelRole::LowLevelEngineering.description(),
+        "Low-level implementation details only, never architecture, output reshaped by caller"
+    );
+    assert!(ModelRole::LowLevelEngineering.allows_same_as_conversation());
+    assert!(!ModelRole::LowLevelEngineering.prefers_lowest_effort());
     assert!(ModelRole::from_str("unknown_role").is_err());
     Ok(())
 }
@@ -156,6 +174,35 @@ fn validate_role_entries_accepts_security_specific_and_same_as_conversation()
             RoleModelEntry::Specific {
                 harness: harness_b,
                 model_id: String::from("sec-model"),
+                reasoning_effort: ReasoningEffort::High,
+            },
+            RoleModelEntry::SameAsConversation,
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn validate_role_entries_accepts_low_level_engineering_specific_and_same_as_conversation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let harness_a = HarnessId::parse("harness-a")?;
+    let valid = validate_role_entries(
+        ModelRole::LowLevelEngineering,
+        &[
+            RoleModelEntry::Specific {
+                harness: harness_a.clone(),
+                model_id: String::from("  systems-model  "),
+                reasoning_effort: ReasoningEffort::High,
+            },
+            RoleModelEntry::SameAsConversation,
+        ],
+    )?;
+    assert_eq!(
+        valid,
+        vec![
+            RoleModelEntry::Specific {
+                harness: harness_a,
+                model_id: String::from("systems-model"),
                 reasoning_effort: ReasoningEffort::High,
             },
             RoleModelEntry::SameAsConversation,

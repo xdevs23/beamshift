@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use beamshift_core::ledger::{Block, BlockPayload, InjectedContextItem, InjectedItemKind, Role};
+use beamshift_skills::SkillRole;
 
 use crate::ledger_projection::project_skill_injection_block;
 use crate::manager_runner::format_subagent_notification;
@@ -24,6 +25,7 @@ pub(super) enum SubagentPromptMounts {
 
 pub(super) struct SubagentSystemPromptInput<'a> {
     pub(super) role: &'a str,
+    pub(super) skill_role: SkillRole,
     pub(super) workspace_subdir: &'a str,
     pub(super) mounts: SubagentPromptMounts,
     pub(super) can_spawn_nested: bool,
@@ -44,6 +46,11 @@ pub(super) fn build_subagent_system_prompt(input: &SubagentSystemPromptInput<'_>
     prompt.push_str(
         ". When you finish your task, you MUST call `subagent_submit_result` with a concise `summary` and complete `content` containing your full deliverable; calling `subagent_submit_result` permanently closes this subagent session and delivers your summary to your parent. Do not end your turn without calling `subagent_submit_result` once your work is complete. Do not run host commands.",
     );
+    if input.skill_role == SkillRole::LowLevelEngineering {
+        prompt.push_str(
+            " Focus strictly on implementing the specified low-level details accurately within the interfaces and boundaries defined by your parent. Do not redesign architecture, reorganize modules, or invent new API structure. If the requested low-level mechanics conflict with the given interfaces or architecture, flag the architectural mismatch back to your parent instead of restructuring the design yourself.",
+        );
+    }
     if input.read_only {
         prompt.push_str(
             " You are running in strict read-only mode: inspect files (via read-only `fs_list_dir`, `fs_glob`, `fs_grep` MCP tools when available), git state (via read-only `git_status`, `git_diff`, `git_log`, `git_show` MCP tools when available), and board items read-only, and do not modify files, run mutating commands, or perform write operations.",
@@ -173,12 +180,15 @@ pub(super) fn build_nudge_prompt(nudge_number: u32, max_nudges: u32) -> String {
 
 #[cfg(test)]
 mod tests {
+    use beamshift_skills::SkillRole;
+
     use super::{SubagentPromptMounts, SubagentSystemPromptInput, build_subagent_system_prompt};
 
     #[test]
     fn read_only_subagent_system_prompt_mentions_fs_and_git_mcp_tools() {
         let prompt = build_subagent_system_prompt(&SubagentSystemPromptInput {
             role: "reviewer",
+            skill_role: SkillRole::Reviewer,
             workspace_subdir: "",
             mounts: SubagentPromptMounts::Coding,
             can_spawn_nested: false,
@@ -198,5 +208,21 @@ mod tests {
                 "expected read-only subagent prompt to mention {tool}"
             );
         }
+        assert!(!prompt.contains("Do not redesign architecture"));
+    }
+
+    #[test]
+    fn low_level_engineering_system_prompt_enforces_detail_scope_and_flags_mismatches() {
+        let prompt = build_subagent_system_prompt(&SubagentSystemPromptInput {
+            role: "low-level-ffi",
+            skill_role: SkillRole::LowLevelEngineering,
+            workspace_subdir: "",
+            mounts: SubagentPromptMounts::Coding,
+            can_spawn_nested: false,
+            read_only: false,
+        });
+        assert!(prompt.contains("Focus strictly on implementing the specified low-level details"));
+        assert!(prompt.contains("Do not redesign architecture"));
+        assert!(prompt.contains("flag the architectural mismatch back to your parent"));
     }
 }

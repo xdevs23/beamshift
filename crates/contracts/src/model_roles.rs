@@ -10,6 +10,7 @@ use crate::manager::ReasoningEffortLevel;
 pub enum ModelRoleWire {
     SessionOrchestrator,
     Implementer,
+    LowLevelEngineering,
     CodeReviewer,
     Security,
     Designer,
@@ -26,6 +27,7 @@ impl ModelRoleWire {
         match self {
             Self::SessionOrchestrator => "session_orchestrator",
             Self::Implementer => "implementer",
+            Self::LowLevelEngineering => "low_level_engineering",
             Self::CodeReviewer => "code_reviewer",
             Self::Security => "security",
             Self::Designer => "designer",
@@ -41,6 +43,7 @@ impl ModelRoleWire {
         match self {
             Self::SessionOrchestrator => "Session / Orchestrator",
             Self::Implementer => "Implementer",
+            Self::LowLevelEngineering => "Advanced/Low-Level Engineering",
             Self::CodeReviewer => "Code Reviewer",
             Self::Security => "Security",
             Self::Designer => "Designer",
@@ -128,6 +131,18 @@ mod tests {
         assert_eq!(security_role, ModelRoleWire::Security);
         assert_eq!(security_role.as_str(), "security");
         assert_eq!(serde_json::to_string(&security_role)?, "\"security\"");
+
+        let low_level_role: ModelRoleWire = serde_json::from_str("\"low_level_engineering\"")?;
+        assert_eq!(low_level_role, ModelRoleWire::LowLevelEngineering);
+        assert_eq!(low_level_role.as_str(), "low_level_engineering");
+        assert_eq!(
+            low_level_role.display_name(),
+            "Advanced/Low-Level Engineering"
+        );
+        assert_eq!(
+            serde_json::to_string(&low_level_role)?,
+            "\"low_level_engineering\""
+        );
 
         let unknown_role: ModelRoleWire = serde_json::from_str("\"future_role\"")?;
         assert_eq!(unknown_role, ModelRoleWire::Unknown);

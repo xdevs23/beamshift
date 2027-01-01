@@ -3464,6 +3464,7 @@ fn resolve_subagent_model_role(
     }
     match role {
         SkillRole::Implementer => Some(ModelRole::Implementer),
+        SkillRole::LowLevelEngineering => Some(ModelRole::LowLevelEngineering),
         SkillRole::Reviewer => Some(ModelRole::CodeReviewer),
         SkillRole::Security => Some(ModelRole::Security),
         SkillRole::Designer => Some(ModelRole::Designer),
@@ -3751,6 +3752,7 @@ fn build_initial_subagent_system_prompt(
     )?;
     Ok(build_subagent_system_prompt(&SubagentSystemPromptInput {
         role: &validated.new_run.role,
+        skill_role: validated.skill_role,
         workspace_subdir: &validated.new_run.workspace_subdir,
         mounts: prompt_mounts,
         can_spawn_nested: validated.can_spawn_nested,

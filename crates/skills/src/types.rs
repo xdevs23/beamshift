@@ -74,6 +74,7 @@ impl SkillAction {
 impl SkillRole {
     pub const SUBAGENT_ROLES: &[Self] = &[
         Self::Implementer,
+        Self::LowLevelEngineering,
         Self::QuickMechanical,
         Self::Security,
         Self::Designer,
@@ -110,6 +111,9 @@ impl SkillRole {
             && let Some(role) = match_role_token(first)
         {
             return role;
+        }
+        if is_low_level_engineering(effective) {
+            return Self::LowLevelEngineering;
         }
         if is_quick_mechanical(effective) {
             return Self::QuickMechanical;
@@ -152,6 +156,26 @@ fn match_role_token(token: &str) -> Option<SkillRole> {
         "copywriter" => Some(SkillRole::Copywriter),
         _ => None,
     }
+}
+
+fn is_low_level_engineering(segments: &[&str]) -> bool {
+    if segments.iter().any(|&token| {
+        matches!(
+            token,
+            "research" | "researcher" | "audit" | "auditor" | "review" | "reviewer"
+        )
+    }) {
+        return false;
+    }
+    matches!(
+        segments,
+        ["low", "level", ..]
+            | [.., "low", "level"]
+            | [.., "low", "level", "engineering"]
+            | ["lowlevel", ..]
+            | [.., "lowlevel"]
+            | [.., "lowlevel", "engineering"]
+    )
 }
 
 fn is_quick_mechanical(segments: &[&str]) -> bool {

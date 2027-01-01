@@ -2728,4 +2728,213 @@ pub const MIGRATIONS: &[Migration] = &[
             WHERE is_implicit = 1;",
         disables_foreign_keys: true,
     },
+    Migration {
+        version: SchemaVersion::new(63),
+        name: "add_low_level_engineering_model_role",
+        sql: "CREATE TABLE model_role_defaults_next (
+            role TEXT NOT NULL CHECK (role IN (
+                'session_orchestrator',
+                'implementer',
+                'low_level_engineering',
+                'code_reviewer',
+                'security',
+                'designer',
+                'copywriter',
+                'quick_mechanical',
+                'title_generation'
+            )),
+            sort_order INTEGER NOT NULL CHECK (sort_order >= 0),
+            entry_kind TEXT NOT NULL CHECK (entry_kind IN ('same_as_conversation', 'specific')),
+            harness TEXT CHECK (harness IS NULL OR length(trim(harness)) > 0),
+            model_id TEXT CHECK (model_id IS NULL OR length(trim(model_id)) > 0),
+            reasoning_effort TEXT CHECK (reasoning_effort IS NULL OR reasoning_effort IN ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'maximum')),
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (role, sort_order),
+            CHECK (
+                (entry_kind = 'same_as_conversation'
+                 AND role != 'session_orchestrator'
+                 AND harness IS NULL
+                 AND model_id IS NULL
+                 AND reasoning_effort IS NULL)
+                OR
+                (entry_kind = 'specific'
+                 AND harness IS NOT NULL
+                 AND model_id IS NOT NULL
+                 AND reasoning_effort IS NOT NULL)
+            )
+        ) STRICT;
+        INSERT INTO model_role_defaults_next (
+            role, sort_order, entry_kind, harness, model_id, reasoning_effort, updated_at
+        )
+        SELECT role, sort_order, entry_kind, harness, model_id, reasoning_effort, updated_at
+        FROM model_role_defaults;
+        DROP TABLE model_role_defaults;
+        ALTER TABLE model_role_defaults_next RENAME TO model_role_defaults;
+        CREATE UNIQUE INDEX idx_model_role_defaults_same_once
+            ON model_role_defaults(role)
+            WHERE entry_kind = 'same_as_conversation';
+        CREATE UNIQUE INDEX idx_model_role_defaults_specific_once
+            ON model_role_defaults(role, harness, model_id)
+            WHERE entry_kind = 'specific';
+        CREATE TABLE subagent_invocations_next (
+            subagent_id INTEGER PRIMARY KEY REFERENCES subagents(id) ON DELETE CASCADE,
+            source_tool TEXT NOT NULL CHECK (source_tool IN ('subagent_spawn', 'code_review')),
+            raw_arguments_json TEXT NOT NULL CHECK (length(trim(raw_arguments_json)) > 0),
+            requested_model TEXT CHECK (requested_model IS NULL OR length(trim(requested_model)) > 0),
+            initial_resolved_model TEXT NOT NULL CHECK (length(trim(initial_resolved_model)) > 0),
+            model_source TEXT NOT NULL CHECK (model_source IN ('explicit_override', 'role_default', 'inherited_from_parent', 'catalog_default')),
+            model_role TEXT CHECK (model_role IS NULL OR model_role IN (
+                'session_orchestrator',
+                'implementer',
+                'low_level_engineering',
+                'code_reviewer',
+                'security',
+                'designer',
+                'copywriter',
+                'quick_mechanical',
+                'title_generation'
+            )),
+            reasoning_effort_source TEXT NOT NULL CHECK (reasoning_effort_source IN (
+                'explicit_override',
+                'adjusted_for_model',
+                'role_default',
+                'inherited_from_parent',
+                'model_default'
+            )),
+            requested_reasoning_effort TEXT CHECK (requested_reasoning_effort IS NULL OR requested_reasoning_effort IN (
+                'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'maximum'
+            )),
+            skill_role TEXT NOT NULL CHECK (length(trim(skill_role)) > 0),
+            skill_role_explicit INTEGER NOT NULL CHECK (skill_role_explicit IN (0, 1)),
+            actions_json TEXT NOT NULL DEFAULT '[]',
+            explicit_actions_json TEXT NOT NULL DEFAULT '[]',
+            workspace_subdir_explicit INTEGER NOT NULL CHECK (workspace_subdir_explicit IN (0, 1)),
+            read_only INTEGER NOT NULL CHECK (read_only IN (0, 1)),
+            allow_nested_subagents INTEGER NOT NULL CHECK (allow_nested_subagents IN (0, 1)),
+            allow_nested_subagents_provenance TEXT NOT NULL CHECK (allow_nested_subagents_provenance IN (
+                'explicit',
+                'defaulted',
+                'enforced_read_only',
+                'overridden_read_only'
+            )),
+            scoped_task_id INTEGER,
+            scoped_task_id_explicit INTEGER NOT NULL DEFAULT 0 CHECK (scoped_task_id_explicit IN (0, 1)),
+            allowed_permissions_json TEXT,
+            allowed_permissions_provenance TEXT NOT NULL CHECK (allowed_permissions_provenance IN (
+                'explicit',
+                'defaulted',
+                'enforced_read_only',
+                'overridden_read_only'
+            )),
+            allowed_tracks_json TEXT,
+            allowed_target_statuses_json TEXT,
+            allowed_subtask_target_statuses_json TEXT,
+            code_review_task_id INTEGER,
+            code_review_task_source TEXT CHECK (code_review_task_source IS NULL OR code_review_task_source IN (
+                'explicit',
+                'active_claim',
+                'parent_scoped_task'
+            )),
+            code_review_requested_lenses_json TEXT,
+            code_review_author_model TEXT CHECK (code_review_author_model IS NULL OR length(trim(code_review_author_model)) > 0),
+            code_review_author_model_explicit INTEGER NOT NULL DEFAULT 0 CHECK (code_review_author_model_explicit IN (0, 1)),
+            code_review_focus TEXT CHECK (code_review_focus IS NULL OR length(trim(code_review_focus)) > 0),
+            code_review_has_author_summary INTEGER NOT NULL DEFAULT 0 CHECK (code_review_has_author_summary IN (0, 1)),
+            code_review_has_previous_findings INTEGER NOT NULL DEFAULT 0 CHECK (code_review_has_previous_findings IN (0, 1)),
+            CHECK (
+                (model_source = 'role_default' AND model_role IS NOT NULL)
+                OR (model_source <> 'role_default' AND model_role IS NULL)
+            ),
+            CHECK (reasoning_effort_source <> 'adjusted_for_model' OR requested_reasoning_effort IS NOT NULL),
+            CHECK (scoped_task_id IS NOT NULL OR scoped_task_id_explicit = 0),
+            CHECK (
+                (code_review_task_id IS NULL AND code_review_task_source IS NULL)
+                OR (code_review_task_id IS NOT NULL AND code_review_task_source IS NOT NULL)
+            ),
+            CHECK (
+                source_tool = 'code_review'
+                OR (
+                    code_review_task_id IS NULL
+                    AND code_review_task_source IS NULL
+                    AND code_review_requested_lenses_json IS NULL
+                    AND code_review_author_model IS NULL
+                    AND code_review_author_model_explicit = 0
+                    AND code_review_focus IS NULL
+                    AND code_review_has_author_summary = 0
+                    AND code_review_has_previous_findings = 0
+                )
+            )
+        ) STRICT;
+        INSERT INTO subagent_invocations_next (
+            subagent_id,
+            source_tool,
+            raw_arguments_json,
+            requested_model,
+            initial_resolved_model,
+            model_source,
+            model_role,
+            reasoning_effort_source,
+            requested_reasoning_effort,
+            skill_role,
+            skill_role_explicit,
+            actions_json,
+            explicit_actions_json,
+            workspace_subdir_explicit,
+            read_only,
+            allow_nested_subagents,
+            allow_nested_subagents_provenance,
+            scoped_task_id,
+            scoped_task_id_explicit,
+            allowed_permissions_json,
+            allowed_permissions_provenance,
+            allowed_tracks_json,
+            allowed_target_statuses_json,
+            allowed_subtask_target_statuses_json,
+            code_review_task_id,
+            code_review_task_source,
+            code_review_requested_lenses_json,
+            code_review_author_model,
+            code_review_author_model_explicit,
+            code_review_focus,
+            code_review_has_author_summary,
+            code_review_has_previous_findings
+        )
+        SELECT
+            subagent_id,
+            source_tool,
+            raw_arguments_json,
+            requested_model,
+            initial_resolved_model,
+            model_source,
+            model_role,
+            reasoning_effort_source,
+            requested_reasoning_effort,
+            skill_role,
+            skill_role_explicit,
+            actions_json,
+            explicit_actions_json,
+            workspace_subdir_explicit,
+            read_only,
+            allow_nested_subagents,
+            allow_nested_subagents_provenance,
+            scoped_task_id,
+            scoped_task_id_explicit,
+            allowed_permissions_json,
+            allowed_permissions_provenance,
+            allowed_tracks_json,
+            allowed_target_statuses_json,
+            allowed_subtask_target_statuses_json,
+            code_review_task_id,
+            code_review_task_source,
+            code_review_requested_lenses_json,
+            code_review_author_model,
+            code_review_author_model_explicit,
+            code_review_focus,
+            code_review_has_author_summary,
+            code_review_has_previous_findings
+        FROM subagent_invocations;
+        DROP TABLE subagent_invocations;
+        ALTER TABLE subagent_invocations_next RENAME TO subagent_invocations;",
+        disables_foreign_keys: false,
+    },
 ];

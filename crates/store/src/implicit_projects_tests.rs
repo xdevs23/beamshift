@@ -206,7 +206,7 @@ fn migration_62_preserves_existing_projects_and_rebuilds_unique_indexes()
     }
 
     let store = SqliteStore::open(&dir.0)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(62));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(63));
     let listed = store.list_projects()?;
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, ProjectId::new("proj-pre-62"));

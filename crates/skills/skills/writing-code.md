@@ -4,7 +4,7 @@ title = "Writing Code"
 description = "Code cleanliness, strict file sizes, strict no-prose comments, continuous runtime-adaptive tunables, typed closed sets, and mergeable changes."
 delivery = "auto"
 tier = "coding_core"
-roles = ["coding", "implementer", "quick_mechanical", "security"]
+roles = ["coding", "implementer", "low_level_engineering", "quick_mechanical", "security"]
 +++
 
 Follow the language skill for every language you edit.
@@ -44,3 +44,4 @@ Follow the language skill for every language you edit.
 - Be pragmatic about dependencies vs hand-rolling: do not hand-roll parsers or protocols for established formats when a vetted crate/library is appropriate, and when the project already uses an ecosystem (such as `tokio`), using a small matching crate from that ecosystem is preferable to reinventing fragile plumbing. Always check security/maintenance before adding any new dependency.
 - Never copy rule-breaking code or cite existing code as "house style" to justify new violations.
 - Never include repository-local paths in strings meant for a model.
+- When delegating gnarly low-level implementation details (syscalls, wire or binary formats, FFI, concurrency or lock-free mechanics, thorny edge-case algorithms) to a `low_level_engineering` subagent, define the architecture and interfaces first, never delegate architectural design or module boundaries to it, and always review, clean up, and reshape its returned output into the project's proper architecture and abstractions before landing it.

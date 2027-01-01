@@ -4,7 +4,7 @@ title = "Hygiene"
 description = "Control what enters tracked files, commits, secrets, scratch directories, and external outputs."
 delivery = "auto"
 tier = "universal"
-roles = ["coding", "implementer", "quick_mechanical", "security", "designer", "copywriter", "reviewer", "project_manager", "scratch"]
+roles = ["coding", "implementer", "low_level_engineering", "quick_mechanical", "security", "designer", "copywriter", "reviewer", "project_manager", "scratch"]
 +++
 
 Apply these rules to everything that leaves the machine or enters tracked files: commits, branches, pull requests, issues, comments, published docs, packages, and tests. Project rules in `AGENTS.md` apply on top.

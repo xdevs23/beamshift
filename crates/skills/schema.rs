@@ -59,6 +59,7 @@ impl SkillTier {
 pub enum SkillRole {
     Coding,
     Implementer,
+    LowLevelEngineering,
     QuickMechanical,
     Security,
     Designer,
@@ -72,6 +73,7 @@ impl SkillRole {
     pub const ALL: &[Self] = &[
         Self::Coding,
         Self::Implementer,
+        Self::LowLevelEngineering,
         Self::QuickMechanical,
         Self::Security,
         Self::Designer,
@@ -86,6 +88,7 @@ impl SkillRole {
         match self {
             Self::Coding => "coding",
             Self::Implementer => "implementer",
+            Self::LowLevelEngineering => "low_level_engineering",
             Self::QuickMechanical => "quick_mechanical",
             Self::Security => "security",
             Self::Designer => "designer",

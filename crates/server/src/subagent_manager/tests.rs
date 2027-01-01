@@ -4033,6 +4033,7 @@ async fn predefined_subagent_roles_resolve_configured_model_role_chains()
         &[
             catalog_model_entry(&fx.harness, "pi-fast", "Pi Fast"),
             catalog_model_entry(&fx.harness, "pi-impl", "Pi Impl"),
+            catalog_model_entry(&fx.harness, "pi-low-level", "Pi Low Level"),
             catalog_model_entry(&fx.harness, "pi-security", "Pi Security"),
             catalog_model_entry(&fx.harness, "pi-design", "Pi Design"),
             catalog_model_entry(&fx.harness, "pi-copy", "Pi Copy"),
@@ -4054,6 +4055,12 @@ async fn predefined_subagent_roles_resolve_configured_model_role_chains()
             ModelRole::Implementer,
             "implementer",
             "pi-impl",
+            ReasoningEffort::High,
+        ),
+        (
+            ModelRole::LowLevelEngineering,
+            "low_level_engineering",
+            "pi-low-level",
             ReasoningEffort::High,
         ),
         (
@@ -4251,6 +4258,125 @@ async fn security_scoped_subagents_route_to_security_role_and_preserve_read_only
         });
         assert_eq!(has_security_skill, expects_security_skill);
     }
+
+    drop(ws);
+    fx.finish().await
+}
+
+fn seed_low_level_fallback_role(fx: &SubagentFixture) -> Result<(), SubagentTestError> {
+    use beamshift_core::model_roles::{ModelRole, ModelRolesStore, RoleModelEntry};
+
+    let disabled_harness = HarnessId::parse("cc")?;
+    assert!(fx.store.replace_harness_models_if_allowed(
+        &fx.harness,
+        CatalogWriteGate::Unconditional,
+        &[
+            catalog_model_entry(&fx.harness, "pi-fast", "Pi Fast"),
+            catalog_model_entry(&fx.harness, "pi-systems-backup", "Pi Systems Backup"),
+        ],
+    )?);
+    let seeded_parent = fx.store.append_blocks(
+        fx.conv_id,
+        &[config_block(ConversationConfig {
+            harness: fx.harness.clone(),
+            model: String::from("pi-fast"),
+            reasoning_effort: ReasoningEffort::Medium,
+        })],
+    )?;
+    assert_eq!(seeded_parent.len(), 1);
+    fx.store.set_model_role_default(
+        ModelRole::LowLevelEngineering,
+        &[
+            RoleModelEntry::Specific {
+                harness: disabled_harness,
+                model_id: String::from("claude-unconsented"),
+                reasoning_effort: ReasoningEffort::High,
+            },
+            RoleModelEntry::Specific {
+                harness: fx.harness.clone(),
+                model_id: String::from("pi-systems-backup"),
+                reasoning_effort: ReasoningEffort::High,
+            },
+            RoleModelEntry::SameAsConversation,
+        ],
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn low_level_engineering_subagent_routes_with_fallback_excludes_architecture_skill_and_injects_scope_prompt()
+-> Result<(), SubagentTestError> {
+    use beamshift_core::model_roles::ModelRole;
+    use beamshift_core::subagent_invocation::SubagentModelSource;
+
+    let fx = SubagentFixture::new("beamshift-subagent-low-level-routing").await?;
+    let pm = fx.provision_manager_principal(fx.conv_id).await?;
+    let mut ws = fx.connect_mock_peer(fx.conv_id).await?;
+    seed_low_level_fallback_role(&fx)?;
+
+    let spawned: SpawnOutput = fx
+        .call_ok(
+            &pm,
+            BoardTool::SubagentSpawn,
+            json!({
+                "role": "low-level-wire-codec",
+                "skill_role": "low_level_engineering",
+                "prompt": "Implement the framing codec byte parser within the existing Codec trait"
+            }),
+        )
+        .await?;
+    let subagent_id = SubagentId::new(spawned.subagent_id);
+    let stored = fx
+        .store
+        .get_subagent(subagent_id)?
+        .ok_or(SubagentTestError::Unexpected(
+            "missing stored low-level run",
+        ))?;
+    assert_eq!(stored.model, "pi-systems-backup");
+    assert_eq!(stored.reasoning_effort, ReasoningEffort::High);
+
+    let invocation =
+        fx.store
+            .get_subagent_invocation(subagent_id)?
+            .ok_or(SubagentTestError::Unexpected(
+                "missing stored low-level invocation",
+            ))?;
+    assert_eq!(
+        invocation.model_source,
+        SubagentModelSource::RoleDefault(ModelRole::LowLevelEngineering)
+    );
+    assert_eq!(invocation.skill_role, "low_level_engineering");
+
+    let (_, _, spec) = recv_start_session_spec(&mut ws).await?;
+    assert_eq!(spec.model, "pi-systems-backup");
+    assert!(!spec.tool_policy.read_only);
+    let system_prompt =
+        spec.system_prompt_append
+            .as_deref()
+            .ok_or(SubagentTestError::Unexpected(
+                "missing system_prompt_append",
+            ))?;
+    assert!(
+        system_prompt.contains("Focus strictly on implementing the specified low-level details")
+    );
+    assert!(system_prompt.contains("Do not redesign architecture"));
+
+    let blocks = fx.store.list_blocks(stored.ledger_conversation_id)?;
+    let injected_ids: Vec<&str> = blocks
+        .iter()
+        .filter_map(|block| match &block.payload {
+            BlockPayload::SkillInjection {
+                phase: SkillInjectionPhase::SubagentStart,
+                items,
+            } => Some(items.iter().map(|item| item.id.as_str())),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(injected_ids.contains(&"writing-code"));
+    assert!(injected_ids.contains(&"handling-errors"));
+    assert!(!injected_ids.contains(&"designing-architecture"));
+    assert!(!injected_ids.contains(&"hollow-lattice"));
 
     drop(ws);
     fx.finish().await

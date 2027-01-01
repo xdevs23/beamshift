@@ -200,9 +200,24 @@ fn wire_to_entry_and_dtos_validate_and_project_defaults() -> Result<(), Box<dyn 
     );
 
     let dtos = build_role_default_dtos(&[], &[]);
-    assert_eq!(dtos.len(), 8);
+    assert_eq!(dtos.len(), 9);
     assert!(dtos[0].entries.is_empty());
     assert!(!dtos[0].prefers_lowest_effort);
+    let low_level = dtos
+        .iter()
+        .find(|item| item.role == ModelRoleWire::LowLevelEngineering)
+        .ok_or("missing low_level_engineering role dto")?;
+    assert_eq!(low_level.label, "Advanced/Low-Level Engineering");
+    assert_eq!(
+        low_level.description,
+        "Low-level implementation details only, never architecture, output reshaped by caller"
+    );
+    assert!(low_level.allow_same_as_conversation);
+    assert!(!low_level.prefers_lowest_effort);
+    assert_eq!(
+        low_level.entries,
+        vec![RoleModelEntryWire::SameAsConversation]
+    );
     let security = dtos
         .iter()
         .find(|item| item.role == ModelRoleWire::Security)
@@ -218,8 +233,8 @@ fn wire_to_entry_and_dtos_validate_and_project_defaults() -> Result<(), Box<dyn 
         security.entries,
         vec![RoleModelEntryWire::SameAsConversation]
     );
-    assert!(dtos[6].prefers_lowest_effort);
     assert!(dtos[7].prefers_lowest_effort);
+    assert!(dtos[8].prefers_lowest_effort);
     Ok(())
 }
 

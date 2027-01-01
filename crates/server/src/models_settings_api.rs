@@ -1762,22 +1762,24 @@ mod tests {
         Ok(())
     }
 
-    async fn assert_security_role_default_round_trip(
+    async fn assert_built_in_role_default_round_trip(
         addr: SocketAddr,
         manager_cookie: &str,
         pi: &HarnessId,
         initial: &ModelsSettingsResponse,
+        role: ModelRoleWire,
+        expected_label: &str,
     ) -> Result<(), Box<dyn Error>> {
-        let security_default = initial
+        let role_default = initial
             .role_defaults
             .iter()
-            .find(|item| item.role == ModelRoleWire::Security)
-            .ok_or("missing security role default")?;
-        assert_eq!(security_default.label, "Security");
-        assert!(security_default.allow_same_as_conversation);
-        assert!(!security_default.prefers_lowest_effort);
+            .find(|item| item.role == role)
+            .ok_or("missing role default")?;
+        assert_eq!(role_default.label, expected_label);
+        assert!(role_default.allow_same_as_conversation);
+        assert!(!role_default.prefers_lowest_effort);
         assert_eq!(
-            security_default.entries,
+            role_default.entries,
             vec![RoleModelEntryWire::SameAsConversation]
         );
         let expected = vec![
@@ -1788,10 +1790,11 @@ mod tests {
             },
             RoleModelEntryWire::SameAsConversation,
         ];
+        let path = format!("/api/settings/models/roles/{}", role.as_str());
         let resp = send_json_ok(
             addr,
             "PUT",
-            "/api/settings/models/roles/security",
+            &path,
             manager_cookie,
             &UpdateModelRoleDefaultRequest {
                 entries: expected.clone(),
@@ -1803,11 +1806,37 @@ mod tests {
             saved
                 .role_defaults
                 .iter()
-                .find(|item| item.role == ModelRoleWire::Security)
+                .find(|item| item.role == role)
                 .map(|item| item.entries.as_slice()),
             Some(expected.as_slice())
         );
         Ok(())
+    }
+
+    async fn assert_built_in_role_default_round_trips(
+        addr: SocketAddr,
+        manager_cookie: &str,
+        pi: &HarnessId,
+        initial: &ModelsSettingsResponse,
+    ) -> Result<(), Box<dyn Error>> {
+        assert_built_in_role_default_round_trip(
+            addr,
+            manager_cookie,
+            pi,
+            initial,
+            ModelRoleWire::LowLevelEngineering,
+            "Advanced/Low-Level Engineering",
+        )
+        .await?;
+        assert_built_in_role_default_round_trip(
+            addr,
+            manager_cookie,
+            pi,
+            initial,
+            ModelRoleWire::Security,
+            "Security",
+        )
+        .await
     }
 
     #[tokio::test]
@@ -1829,9 +1858,9 @@ mod tests {
         .await?;
         assert_eq!(initial_resp.status, StatusCode::OK);
         let initial: ModelsSettingsResponse = serde_json::from_str(&initial_resp.body)?;
-        assert_eq!(initial.role_defaults.len(), 8);
+        assert_eq!(initial.role_defaults.len(), 9);
         assert!(!initial.role_defaults[0].allow_same_as_conversation);
-        let title_default = &initial.role_defaults[7];
+        let title_default = &initial.role_defaults[8];
         assert_eq!(title_default.role, ModelRoleWire::TitleGeneration);
         assert_eq!(
             title_default.entries,
@@ -1845,7 +1874,7 @@ mod tests {
             &cc,
         )
         .await?;
-        assert_security_role_default_round_trip(server.addr, &manager_cookie, &pi, &initial)
+        assert_built_in_role_default_round_trips(server.addr, &manager_cookie, &pi, &initial)
             .await?;
 
         let saved_resp = send_json_ok(

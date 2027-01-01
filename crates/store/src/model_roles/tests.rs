@@ -88,7 +88,7 @@ fn migration_v54_migrates_existing_title_generation_override_and_enforces_constr
     }
 
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(62));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(63));
 
     let harness_a = HarnessId::parse("harness-a")?;
     let migrated = store.get_model_role_default(ModelRole::TitleGeneration)?;
@@ -263,7 +263,7 @@ fn migration_v58_preserves_existing_roles_and_supports_security_role_constraints
     }
 
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(62));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(63));
 
     let harness_a = HarnessId::parse("harness-a")?;
     let harness_b = HarnessId::parse("harness-b")?;
@@ -307,6 +307,99 @@ fn migration_v58_preserves_existing_roles_and_supports_security_role_constraints
         "INSERT INTO model_role_defaults VALUES ('security', 3, 'same_as_conversation', NULL, NULL, NULL, 200);",
         "INSERT INTO model_role_defaults VALUES ('security', 3, 'specific', 'harness-a', 'sec-primary', 'low', 200);",
         "INSERT INTO model_role_defaults VALUES ('security', 3, 'same_as_conversation', 'harness-a', 'm', 'high', 200);",
+    ] {
+        assert!(
+            db.execute(invalid_sql, []).is_err(),
+            "expected constraint failure for {invalid_sql}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn migration_v63_upgrades_from_v62_and_supports_low_level_engineering_role_and_invocations()
+-> Result<(), Box<dyn Error>> {
+    let dir = TempDirGuard::new("beamshift-migration-v63")?;
+    let db_path = dir.path.join("state.db");
+    {
+        let mut connection = Connection::open(&db_path)?;
+        configure_connection(&connection)?;
+        let pre_v63: Vec<_> = MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|migration| migration.version < SchemaVersion::new(63))
+            .collect();
+        apply_migrations(
+            &mut connection,
+            &pre_v63,
+            &crate::build_permission_registry()?,
+        )?;
+        let inserted = connection.execute(
+            "INSERT INTO model_role_defaults (role, sort_order, entry_kind, harness, model_id, reasoning_effort, updated_at)
+             VALUES ('security', 0, 'specific', 'harness-a', 'sec-model', 'high', 100);",
+            [],
+        )?;
+        assert_eq!(inserted, 1);
+    }
+
+    let store = SqliteStore::open(&dir.path)?;
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(63));
+    assert_eq!(
+        store.get_model_role_default(ModelRole::LowLevelEngineering)?,
+        None
+    );
+
+    let harness_a = HarnessId::parse("harness-a")?;
+    let harness_b = HarnessId::parse("harness-b")?;
+    assert_eq!(
+        store.get_model_role_default(ModelRole::Security)?,
+        Some(vec![RoleModelEntry::Specific {
+            harness: harness_a.clone(),
+            model_id: String::from("sec-model"),
+            reasoning_effort: ReasoningEffort::High,
+        }])
+    );
+
+    store.set_model_role_default(
+        ModelRole::LowLevelEngineering,
+        &[RoleModelEntry::SameAsConversation],
+    )?;
+    assert_eq!(
+        store.get_model_role_default(ModelRole::LowLevelEngineering)?,
+        Some(vec![RoleModelEntry::SameAsConversation])
+    );
+
+    let low_level_chain = vec![
+        RoleModelEntry::Specific {
+            harness: harness_a,
+            model_id: String::from("systems-primary"),
+            reasoning_effort: ReasoningEffort::High,
+        },
+        RoleModelEntry::Specific {
+            harness: harness_b,
+            model_id: String::from("systems-backup"),
+            reasoning_effort: ReasoningEffort::Medium,
+        },
+        RoleModelEntry::SameAsConversation,
+    ];
+    store.set_model_role_default(ModelRole::LowLevelEngineering, &low_level_chain)?;
+    assert_eq!(
+        store.get_model_role_default(ModelRole::LowLevelEngineering)?,
+        Some(low_level_chain)
+    );
+
+    let listed = store.list_model_role_defaults()?;
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].role, ModelRole::LowLevelEngineering);
+    assert_eq!(listed[1].role, ModelRole::Security);
+    drop(store);
+
+    let db = Connection::open(&db_path)?;
+    configure_connection(&db)?;
+    for invalid_sql in [
+        "INSERT INTO model_role_defaults VALUES ('low_level_engineering', 3, 'same_as_conversation', NULL, NULL, NULL, 200);",
+        "INSERT INTO model_role_defaults VALUES ('low_level_engineering', 3, 'specific', 'harness-a', 'systems-primary', 'low', 200);",
+        "INSERT INTO model_role_defaults VALUES ('low_level_engineering', 3, 'same_as_conversation', 'harness-a', 'm', 'high', 200);",
     ] {
         assert!(
             db.execute(invalid_sql, []).is_err(),

@@ -268,10 +268,12 @@ pub async fn prune_task_checkout(
     context: &ServerContext,
     project_id: &ProjectId,
     task_id: TaskId,
+    delete_files: bool,
     force: bool,
 ) -> Result<(), ApiError> {
     let runtime = ClaimRuntime::from_context(context);
-    prune_task_checkout_with_runtime(context, &runtime, project_id, task_id, force).await
+    prune_task_checkout_with_runtime(context, &runtime, project_id, task_id, delete_files, force)
+        .await
 }
 
 pub(crate) async fn prune_task_checkout_with_runtime(
@@ -279,6 +281,7 @@ pub(crate) async fn prune_task_checkout_with_runtime(
     runtime: &ClaimRuntime,
     project_id: &ProjectId,
     task_id: TaskId,
+    delete_files: bool,
     force: bool,
 ) -> Result<(), ApiError> {
     let lifecycle_guard = context.project_lifecycle_lock.lock().await;
@@ -315,7 +318,16 @@ pub(crate) async fn prune_task_checkout_with_runtime(
     let data_dir = context.data_dir.clone();
     task::spawn_blocking(move || {
         prune_task_checkout_sync(
-            &store, &data_dir, &project, &checkout, worktree, &live_tabs, force,
+            &store,
+            &data_dir,
+            &project,
+            &checkout,
+            worktree,
+            &live_tabs,
+            PruneCheckoutDiskOptions {
+                delete_files,
+                force,
+            },
         )
     })
     .await
@@ -412,6 +424,12 @@ fn force_remove_confined_worktree_dir(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PruneCheckoutDiskOptions {
+    delete_files: bool,
+    force: bool,
+}
+
 fn prune_task_checkout_sync(
     store: &SqliteStore,
     data_dir: &Path,
@@ -419,7 +437,7 @@ fn prune_task_checkout_sync(
     checkout: &TaskCheckout,
     worktree: Option<ProjectWorktree>,
     live_tabs: &[TabMeta],
-    force: bool,
+    options: PruneCheckoutDiskOptions,
 ) -> Result<(), ApiError> {
     let task_id = checkout.task_id;
     if let Some(wt) = worktree {
@@ -429,31 +447,38 @@ fn prune_task_checkout_sync(
                 "Close active terminals and stop running VMs in this checkout before pruning it.",
             ));
         }
-        if let Some(backend) = git_repos::resolve_project_worktree_backend(project) {
-            match git_repos::remove_backend_worktree(
-                data_dir,
-                &backend,
-                &project.id,
-                &wt.id,
-                Path::new(&wt.path),
-                force,
-            ) {
-                Ok(()) => {}
-                Err(GitRepoError::WorktreeMissing { .. }) => {
-                    if let ProjectWorktreeBackend::SingleGit(git_repo) = &backend {
-                        git_repos::prune_worktrees_best_effort(git_repo);
+        if options.delete_files {
+            if let Some(backend) = git_repos::resolve_project_worktree_backend(project) {
+                match git_repos::remove_backend_worktree(
+                    data_dir,
+                    &backend,
+                    &project.id,
+                    &wt.id,
+                    Path::new(&wt.path),
+                    options.force,
+                ) {
+                    Ok(()) => {}
+                    Err(GitRepoError::WorktreeMissing { .. }) => {
+                        if let ProjectWorktreeBackend::SingleGit(git_repo) = &backend {
+                            git_repos::prune_worktrees_best_effort(git_repo);
+                        }
                     }
+                    Err(err) => return Err(worktrees_api::map_git_repo_error(&err)),
                 }
-                Err(err) => return Err(worktrees_api::map_git_repo_error(&err)),
+            } else {
+                if !options.force {
+                    return Err(ApiError::conflict(
+                        "git_repo_unavailable",
+                        "Cannot verify whether this checkout has uncommitted changes because the project Git repository is unavailable. Force-prune to remove it anyway.",
+                    ));
+                }
+                force_remove_confined_worktree_dir(
+                    data_dir,
+                    &project.id,
+                    &wt.id,
+                    Path::new(&wt.path),
+                )?;
             }
-        } else {
-            if !force {
-                return Err(ApiError::conflict(
-                    "git_repo_unavailable",
-                    "Cannot verify whether this checkout has uncommitted changes because the project Git repository is unavailable. Force-prune to remove it anyway.",
-                ));
-            }
-            force_remove_confined_worktree_dir(data_dir, &project.id, &wt.id, Path::new(&wt.path))?;
         }
         if !store
             .delete_task_checkout(task_id)
@@ -824,6 +849,7 @@ fn build_branch_session_response(created: BranchSessionCreated) -> StartBranchSe
         path: created.worktree.path,
         is_primary: created.worktree.is_primary,
         task_id: None,
+        moved_aside_path: None,
         created_at: created.worktree.created_at,
         updated_at: created.worktree.updated_at,
     };

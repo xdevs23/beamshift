@@ -4255,11 +4255,18 @@ pub async fn delete_session_conversation(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct DeleteScratchConversationQuery {
+    pub delete_files: Option<u8>,
+}
+
 pub async fn delete_scratch_conversation(
     session: AuthenticatedSession,
     State(context): State<Arc<ServerContext>>,
     Path(raw_conv_id): Path<i64>,
+    Query(query): Query<DeleteScratchConversationQuery>,
 ) -> Result<StatusCode, ManagerApiError> {
+    let delete_files = query.delete_files.unwrap_or(0) != 0;
     session
         .require_untargeted(Permission::HostScratchUse)
         .map_err(ManagerApiError::Auth)?;
@@ -4307,9 +4314,14 @@ pub async fn delete_scratch_conversation(
                     );
                 }
                 if let Some(dir) = scratch_dir
-                    && let Err(join_err) =
-                        task::spawn_blocking(move || scratch_cleanup.discard_stopped_vm_dir(&dir))
-                            .await
+                    && let Err(join_err) = task::spawn_blocking(move || {
+                        if delete_files {
+                            scratch_cleanup.delete_scratch_dir_explicit(&dir)
+                        } else {
+                            scratch_cleanup.discard_stopped_vm_dir(&dir)
+                        }
+                    })
+                    .await
                 {
                     warn!(
                         conversation_id = conv_id.as_i64(),

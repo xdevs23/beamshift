@@ -25,9 +25,9 @@ use beamshift_contracts::{
     ManagerConversationResponse, ManagerConversationSettingsDto, ManagerSubagentDetailResponse,
     MeResponse, MilestoneDependencyRecord, MilestoneRecord, ModelRoleWire, ModelsSettingsResponse,
     MutateRolePermissionRequest, OpenHomeTerminalRequest, OpenScratchTabRequest, OpenTabRequest,
-    OpenTabResponse, ProjectRecord, ProjectWorktreeRecord, PutServerDraftRequest,
-    PutServerDraftResponse, RecoverManagerTurnRequest, RecoverManagerTurnResponse,
-    RegenerateManagerTitleResponse, RenameManagerConversationRequest,
+    OpenTabResponse, PathConflictDetails, ProjectRecord, ProjectWorktreeRecord,
+    PutServerDraftRequest, PutServerDraftResponse, RecoverManagerTurnRequest,
+    RecoverManagerTurnResponse, RegenerateManagerTitleResponse, RenameManagerConversationRequest,
     RenameManagerConversationResponse, ResolveTaskRequestRequest, RevokeAccessLinkResponse,
     RoleSummaryDto, ScheduleDto, ScheduleListResponse, SendManagerMessageRequest,
     SendManagerMessageResponse, SendSlashCommandRequest, SendSlashCommandResponse,
@@ -120,8 +120,25 @@ impl ClientApiError {
                 ..
             } if code == "harness_auth_required" => match boxed.as_ref() {
                 ApiErrorDetails::HarnessAuthRequired(details) => Some(details),
-                ApiErrorDetails::Unknown(_) => None,
+                ApiErrorDetails::PathConflict(_) | ApiErrorDetails::Unknown(_) => None,
             },
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn path_conflict_details(&self) -> Option<&PathConflictDetails> {
+        match self {
+            Self::Server {
+                code: Some(code),
+                details: Some(boxed),
+                ..
+            } if code == "path_already_exists" || code == "conflict_action_not_allowed" => {
+                match boxed.as_ref() {
+                    ApiErrorDetails::PathConflict(details) => Some(details),
+                    ApiErrorDetails::HarnessAuthRequired(_) | ApiErrorDetails::Unknown(_) => None,
+                }
+            }
             _ => None,
         }
     }
@@ -152,13 +169,22 @@ pub async fn update_project(
     send_json("PATCH", &url, Some(payload)).await
 }
 
-pub async fn delete_project(id: &str, force: bool) -> Result<(), ClientApiError> {
+fn append_delete_query(base: String, delete_files: bool, force: bool) -> String {
+    match (delete_files, force) {
+        (true, true) => format!("{base}?delete_files=1&force=1"),
+        (true, false) => format!("{base}?delete_files=1"),
+        (false, true) => format!("{base}?force=1"),
+        (false, false) => base,
+    }
+}
+
+pub async fn delete_project(
+    id: &str,
+    delete_files: bool,
+    force: bool,
+) -> Result<(), ClientApiError> {
     let encoded_id = encode_path_segment(id);
-    let url = if force {
-        format!("/api/projects/{encoded_id}?force=1")
-    } else {
-        format!("/api/projects/{encoded_id}")
-    };
+    let url = append_delete_query(format!("/api/projects/{encoded_id}"), delete_files, force);
     send_json_within::<()>(RequestTimeout::Long, "DELETE", &url, None).await
 }
 
@@ -182,15 +208,16 @@ pub async fn create_project_worktree(
 pub async fn delete_project_worktree(
     project_id: &str,
     worktree_id: &str,
+    delete_files: bool,
     force: bool,
 ) -> Result<(), ClientApiError> {
     let encoded_project = encode_path_segment(project_id);
     let encoded_worktree = encode_path_segment(worktree_id);
-    let url = if force {
-        format!("/api/projects/{encoded_project}/worktrees/{encoded_worktree}?force=1")
-    } else {
-        format!("/api/projects/{encoded_project}/worktrees/{encoded_worktree}")
-    };
+    let url = append_delete_query(
+        format!("/api/projects/{encoded_project}/worktrees/{encoded_worktree}"),
+        delete_files,
+        force,
+    );
     send_json_within::<()>(RequestTimeout::Long, "DELETE", &url, None).await
 }
 
@@ -398,14 +425,15 @@ pub async fn start_or_resume_task_session(
 pub async fn prune_task_checkout(
     project_id: &str,
     task_id: i64,
+    delete_files: bool,
     force: bool,
 ) -> Result<(), ClientApiError> {
     let encoded_id = encode_path_segment(project_id);
-    let url = if force {
-        format!("/api/projects/{encoded_id}/tasks/{task_id}/checkout?force=1")
-    } else {
-        format!("/api/projects/{encoded_id}/tasks/{task_id}/checkout")
-    };
+    let url = append_delete_query(
+        format!("/api/projects/{encoded_id}/tasks/{task_id}/checkout"),
+        delete_files,
+        force,
+    );
     send_json_within::<()>(RequestTimeout::Long, "DELETE", &url, None).await
 }
 
@@ -985,9 +1013,15 @@ pub async fn delete_conversation(
     role: ChatSurfaceRole,
     project_id: Option<&str>,
     conv_id: i64,
+    delete_files: bool,
 ) -> Result<(), ClientApiError> {
-    let url =
+    let base =
         chat_conversation_url(role, project_id, conv_id).ok_or(ClientApiError::RequestBuild)?;
+    let url = if role == ChatSurfaceRole::ScratchSession && delete_files {
+        format!("{base}?delete_files=1")
+    } else {
+        base
+    };
     send_json_within::<()>(RequestTimeout::Long, "DELETE", &url, None).await
 }
 
@@ -995,12 +1029,18 @@ pub fn delete_conversation_keepalive(
     role: ChatSurfaceRole,
     project_id: Option<&str>,
     conv_id: i64,
+    delete_files: bool,
 ) {
     let Some(window) = web_sys::window() else {
         return;
     };
-    let Some(url) = chat_conversation_url(role, project_id, conv_id) else {
+    let Some(base) = chat_conversation_url(role, project_id, conv_id) else {
         return;
+    };
+    let url = if role == ChatSurfaceRole::ScratchSession && delete_files {
+        format!("{base}?delete_files=1")
+    } else {
+        base
     };
     let init = RequestInit::new();
     init.set_method("DELETE");

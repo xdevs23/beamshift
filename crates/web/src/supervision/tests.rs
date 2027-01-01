@@ -42,6 +42,7 @@ fn sample_agent(
             beamshift_contracts::ScratchSummary {
                 name: String::from("scratch-2026"),
                 path: String::from("/tmp/beamshift-scratch/scratch-2026"),
+                has_files: false,
             }
         }),
         project_name: if kind == SupervisionAgentKindWire::Scratch {

@@ -92,6 +92,7 @@ mod voice_hotkey;
 mod voice_model_status;
 mod voice_ui;
 mod wake_lock;
+mod worktree_dialogs;
 mod worktree_launcher;
 
 use std::collections::{HashMap, HashSet};

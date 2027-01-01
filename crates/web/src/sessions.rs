@@ -551,6 +551,7 @@ mod tests {
             source_kind: ProjectSourceKindWire::Local,
             remote_url: None,
             git_backed: false,
+            has_managed_files: false,
             created_at: 1_000,
             updated_at: 1_000,
         }
@@ -652,6 +653,7 @@ mod tests {
                 scratch: Some(beamshift_contracts::ScratchSummary {
                     name: String::from("scratch-2026-01"),
                     path: String::from("/tmp/beamshift-scratch/scratch-2026-01"),
+                    has_files: false,
                 }),
                 title: Some(String::from("Scratch probe")),
                 harness: Some(HarnessId::parse("pi")?),

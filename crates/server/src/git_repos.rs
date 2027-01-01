@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use beamshift_confined_fs::{ConfinedPathError, ConfinedRoot, resolve_or_keep};
 use beamshift_core::project::{Project, ProjectId, ProjectSourceKind};
@@ -1608,6 +1608,244 @@ pub(crate) fn prune_worktrees_best_effort(bare_repo: &Path) {
         )
     {
         warn!(repo = %bare_repo.display(), %err, "failed to prune git worktrees after cleanup");
+    }
+}
+
+pub(crate) fn prepare_managed_repos_dir(data_dir: &Path) -> Result<PathBuf, GitRepoError> {
+    prepare_private_subdir(data_dir, REPOS_DIR_NAME)
+}
+
+pub(crate) fn prepare_project_worktrees_dir(
+    data_dir: &Path,
+    project_id: &ProjectId,
+) -> Result<PathBuf, GitRepoError> {
+    validate_single_segment(project_id.as_str(), "project identifier")?;
+    let worktrees_root = prepare_private_subdir(data_dir, WORKTREES_DIR_NAME)?;
+    prepare_private_subdir(&worktrees_root, project_id.as_str())
+}
+
+#[must_use]
+pub(crate) fn managed_project_worktrees_dir_has_entries(
+    data_dir: &Path,
+    project_id: &ProjectId,
+) -> bool {
+    if validate_single_segment(project_id.as_str(), "project identifier").is_err() {
+        return false;
+    }
+    let worktrees_root = data_dir.join(WORKTREES_DIR_NAME);
+    let Ok(wt_root) = ConfinedRoot::open(&worktrees_root) else {
+        return false;
+    };
+    let expected = wt_root.as_path().join(project_id.as_str());
+    let Ok(resolved) = wt_root.resolve_dir_nofollow(Path::new(project_id.as_str())) else {
+        return false;
+    };
+    if resolved != expected {
+        return false;
+    }
+    fs::read_dir(&resolved)
+        .ok()
+        .and_then(|mut iter| iter.next())
+        .is_some()
+}
+
+#[must_use]
+pub(crate) fn is_bare_git_repo(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    if fs::symlink_metadata(path.join(".git")).is_ok() {
+        return false;
+    }
+    let head_ok = fs::symlink_metadata(path.join("HEAD"))
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file());
+    let objects_ok = fs::symlink_metadata(path.join("objects"))
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+    let refs_ok = fs::symlink_metadata(path.join("refs"))
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+    head_ok && objects_ok && refs_ok
+}
+
+pub(crate) fn init_git_repo_in_place(dir: &Path) -> Result<(), GitRepoError> {
+    run_git_checked(
+        GitOperation::Init,
+        ConfigInspectTarget::None,
+        GitNetwork::Offline,
+        |cmd| cmd.arg("init").arg("--").arg(dir),
+    )
+}
+
+#[must_use]
+pub(crate) fn is_linked_worktree_of_repo(
+    bare_repo: &Path,
+    worktree_id: &WorktreeId,
+    wt_path: &Path,
+) -> bool {
+    let Ok(expected_admin) = resolve_trusted_worktree_git_dir(bare_repo, worktree_id) else {
+        return false;
+    };
+    let dot_git = wt_path.join(".git");
+    let Ok(meta) = fs::symlink_metadata(&dot_git) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(&dot_git) else {
+        return false;
+    };
+    let Some(target_raw) = raw
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("gitdir:"))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return false;
+    };
+    let target = if Path::new(target_raw).is_absolute() {
+        PathBuf::from(target_raw)
+    } else {
+        wt_path.join(target_raw)
+    };
+    fs::canonicalize(&target).is_ok_and(|canonical| canonical == expected_admin)
+}
+
+pub(crate) fn repair_reused_worktree_linkage(
+    bare_repo: &Path,
+    worktree_id: &WorktreeId,
+    wt_path: &Path,
+) -> Result<Option<String>, GitRepoError> {
+    if !is_linked_worktree_of_repo(bare_repo, worktree_id, wt_path) {
+        return Err(GitRepoError::UntrustedWorktreePath {
+            path: wt_path.to_path_buf(),
+        });
+    }
+    let wt_git_dir = resolve_trusted_worktree_git_dir(bare_repo, worktree_id)?;
+    let gitdir_file = wt_git_dir.join("gitdir");
+    let canonical_wt =
+        fs::canonicalize(wt_path).map_err(|source| GitRepoError::PrepareDirectory {
+            path: wt_path.to_path_buf(),
+            source,
+        })?;
+    let expected_dot_git = canonical_wt.join(".git");
+    let expected_text = format!("{}\n", path_to_utf8(&expected_dot_git)?);
+    let current_matches =
+        fs::read_to_string(&gitdir_file).is_ok_and(|text| text.trim() == expected_text.trim());
+    if !current_matches {
+        fs::write(&gitdir_file, expected_text).map_err(|source| {
+            GitRepoError::PrepareDirectory {
+                path: gitdir_file,
+                source,
+            }
+        })?;
+    }
+    Ok(read_worktree_branch(&wt_git_dir))
+}
+
+pub(crate) fn find_checked_out_worktree_in_project_dir(
+    data_dir: &Path,
+    bare_repo: &Path,
+    project_id: &ProjectId,
+    branch: &str,
+) -> Result<Option<(WorktreeId, PathBuf)>, GitRepoError> {
+    validate_single_segment(project_id.as_str(), "project identifier")?;
+    let valid_branch = validate_branch_name(branch)?;
+    let worktrees_root = data_dir.join(WORKTREES_DIR_NAME);
+    let Ok(wt_root) = ConfinedRoot::open(&worktrees_root) else {
+        return Ok(None);
+    };
+    let expected_project_dir = wt_root.as_path().join(project_id.as_str());
+    let Ok(project_dir) = wt_root.resolve_dir_nofollow(Path::new(project_id.as_str())) else {
+        return Ok(None);
+    };
+    if project_dir != expected_project_dir {
+        return Ok(None);
+    }
+    let Ok(project_confined) = ConfinedRoot::open_nofollow(&project_dir) else {
+        return Ok(None);
+    };
+
+    let output = run_git_output_checked(
+        GitOperation::WorktreeList,
+        ConfigInspectTarget::GitDir(bare_repo),
+        GitNetwork::Offline,
+        |cmd| {
+            cmd.arg("--git-dir")
+                .arg(bare_repo)
+                .args(["worktree", "list", "--porcelain"])
+        },
+    )?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for entry in parse_worktree_list_porcelain(&stdout) {
+        if entry.bare || entry.prunable || entry.branch.as_deref() != Some(valid_branch.as_str()) {
+            continue;
+        }
+        let Ok(resolved) = project_confined.resolve_absolute_dir_nofollow(&entry.path) else {
+            continue;
+        };
+        if resolved.parent() != Some(project_confined.as_path()) {
+            continue;
+        }
+        let Some(seg) = resolved.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if validate_single_segment(seg, "worktree identifier").is_ok() {
+            return Ok(Some((WorktreeId::new(seg.to_owned()), resolved)));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn move_aside_confined_dir(
+    parent_dir: &Path,
+    entry_name: &str,
+) -> Result<PathBuf, GitRepoError> {
+    validate_single_segment(entry_name, "directory name")?;
+    let parent_root = ConfinedRoot::open_nofollow(parent_dir).map_err(|_| {
+        GitRepoError::UntrustedWorktreePath {
+            path: parent_dir.to_path_buf(),
+        }
+    })?;
+    let expected_src = parent_root.as_path().join(entry_name);
+    let canonical_src = parent_root
+        .resolve_dir_nofollow(Path::new(entry_name))
+        .map_err(|_| GitRepoError::UntrustedWorktreePath {
+            path: expected_src.clone(),
+        })?;
+    if canonical_src != expected_src {
+        return Err(GitRepoError::UntrustedWorktreePath {
+            path: canonical_src,
+        });
+    }
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    loop {
+        let [b0, b1, b2, b3, ..] = *Uuid::new_v4().as_bytes();
+        let backup_name = format!("{entry_name}.kept-{timestamp}-{b0:02x}{b1:02x}{b2:02x}{b3:02x}");
+        let candidate = parent_root.as_path().join(&backup_name);
+        match fs::symlink_metadata(&candidate) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                fs::rename(&canonical_src, &candidate).map_err(|source| {
+                    GitRepoError::PrepareDirectory {
+                        path: candidate.clone(),
+                        source,
+                    }
+                })?;
+                return Ok(resolve_or_keep(candidate));
+            }
+            Ok(_) => {}
+            Err(source) => {
+                return Err(GitRepoError::PrepareDirectory {
+                    path: candidate,
+                    source,
+                });
+            }
+        }
     }
 }
 

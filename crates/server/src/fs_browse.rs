@@ -88,6 +88,7 @@ pub fn path_has_control_chars(path: &Path) -> bool {
 pub fn validate_project_directory(
     raw_path: &str,
     data_dir: &Path,
+    active_managed_paths: &[PathBuf],
 ) -> Result<String, FsBrowseError> {
     if path_has_control_chars(Path::new(raw_path)) {
         return Err(FsBrowseError::InvalidPath);
@@ -106,12 +107,61 @@ pub fn validate_project_directory(
     if path_has_control_chars(root.as_path()) {
         return Err(FsBrowseError::InvalidPath);
     }
-    for managed_dir in git_repos::managed_storage_dirs(data_dir) {
-        if root.contains_or_overlaps(&managed_dir) {
+    let overlaps_managed = root.contains_or_overlaps(data_dir)
+        || git_repos::managed_storage_dirs(data_dir)
+            .iter()
+            .any(|managed_dir| root.contains_or_overlaps(managed_dir));
+    if overlaps_managed {
+        let adoptable_kept = is_adoptable_kept_managed_dir(root.as_path(), data_dir);
+        let overlaps_active = active_managed_paths
+            .iter()
+            .any(|active| root.contains_or_overlaps(active));
+        if !adoptable_kept || overlaps_active {
             return Err(FsBrowseError::ManagedStorageOverlap);
         }
     }
     Ok(path_to_string(root.as_path()))
+}
+
+#[must_use]
+pub fn is_adoptable_kept_worktree_dir(resolved: &Path, data_dir: &Path) -> bool {
+    let [_, worktrees_dir] = git_repos::managed_storage_dirs(data_dir);
+    let Ok(rel) = resolved.strip_prefix(&worktrees_dir) else {
+        return false;
+    };
+    let mut comps = rel.components();
+    let Some(Component::Normal(_)) = comps.next() else {
+        return false;
+    };
+    let Some(Component::Normal(_)) = comps.next() else {
+        return false;
+    };
+    comps.next().is_none()
+}
+
+#[must_use]
+pub fn is_adoptable_kept_bare_repo_dir(resolved: &Path, data_dir: &Path) -> Option<String> {
+    let [repos_dir, _] = git_repos::managed_storage_dirs(data_dir);
+    let rel = resolved.strip_prefix(&repos_dir).ok()?;
+    let mut comps = rel.components();
+    let Component::Normal(seg) = comps.next()? else {
+        return None;
+    };
+    if comps.next().is_some() {
+        return None;
+    }
+    let name = seg.to_str()?;
+    let project_seg = name.strip_suffix(".git")?;
+    if project_seg.is_empty() || project_seg.starts_with('-') {
+        return None;
+    }
+    git_repos::is_bare_git_repo(resolved).then(|| project_seg.to_owned())
+}
+
+#[must_use]
+pub fn is_adoptable_kept_managed_dir(resolved: &Path, data_dir: &Path) -> bool {
+    is_adoptable_kept_worktree_dir(resolved, data_dir)
+        || is_adoptable_kept_bare_repo_dir(resolved, data_dir).is_some()
 }
 
 pub fn paths_match(left: &str, left_resolved: Option<&Path>, right: &str) -> bool {

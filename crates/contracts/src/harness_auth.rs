@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::HarnessId;
+use crate::{HarnessId, PathConflictDetails};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -74,6 +74,7 @@ impl<'de> Deserialize<'de> for UnknownErrorDetails {
 #[serde(untagged)]
 pub enum ApiErrorDetails {
     HarnessAuthRequired(HarnessAuthRequiredDetails),
+    PathConflict(PathConflictDetails),
     #[serde(skip_serializing)]
     Unknown(UnknownErrorDetails),
 }

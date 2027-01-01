@@ -4,7 +4,9 @@ use beamshift_contracts::{ProjectRecord, UpdateProjectRequest};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
-use super::{BrowserState, DeleteConfirmState, DialogBodyKind, ProjectDeleteControls};
+use super::{
+    BrowserState, DialogBodyKind, ProjectDeleteAction, ProjectDeleteBanner, ProjectDeleteControls,
+};
 use crate::access::AccessCtx;
 use crate::api;
 use crate::icons::{IconDownload, IconFolder, IconGitBranch};
@@ -320,7 +322,7 @@ fn CloneInfoWell(st: BrowserState) -> impl IntoView {
 pub(super) fn EditManagedGitForm(
     st: BrowserState,
     on_close: Callback<()>,
-    on_delete: Callback<bool>,
+    on_delete: Callback<ProjectDeleteAction>,
     on_toast: Callback<(String, bool)>,
 ) -> impl IntoView {
     let field_cls = project_field_class();
@@ -393,14 +395,7 @@ pub(super) fn EditManagedGitForm(
                     </span>
                 </div>
 
-                <Show when=move || st.delete_confirm.get() != DeleteConfirmState::Idle>
-                    <p
-                        class="px-3 py-2.5 rounded-lg bg-danger-bg text-danger-text shadow-[inset_0_0_0_1px_var(--danger-ring)] text-[12.5px] leading-relaxed"
-                        role="alert"
-                    >
-                        "Deletes the managed Git repo and all worktrees on disk, including uncommitted changes."
-                    </p>
-                </Show>
+                <ProjectDeleteBanner st=st />
 
                 <FormErrorBanner st=st />
             </div>

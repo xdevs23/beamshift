@@ -10,7 +10,7 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use beamshift_confined_fs::resolve_existing_path;
-use beamshift_contracts::{CreateWorktreeRequest, ProjectWorktreeRecord};
+use beamshift_contracts::{CreateWorktreeRequest, PathConflictActionWire, ProjectWorktreeRecord};
 use beamshift_core::access::Permission;
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::LedgerStore;
@@ -22,7 +22,6 @@ use beamshift_store::SqliteStore;
 use serde::Deserialize;
 use tokio::task;
 use tracing::{error, warn};
-use uuid::Uuid;
 
 use crate::api::ApiError;
 use crate::auth::AuthenticatedSession;
@@ -35,13 +34,20 @@ use crate::scratch_cleanup::load_project_roots;
 use crate::session_git::summarize_git_error_text;
 use crate::task_claims::{ClaimRuntime, probe_subject};
 use crate::vms;
-use crate::workspace_vcs::repo_worktrees;
+use crate::worktree_conflicts::{WorktreeCreateTarget, prepare_or_create_worktree};
 
 const MAX_WORKTREE_NAME_CHARS: usize = 120;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct DeleteWorktreeQuery {
     pub force: Option<u8>,
+    pub delete_files: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DeleteWorktreeOptions {
+    pub(crate) delete_files: bool,
+    pub(crate) force: bool,
 }
 
 pub struct SessionWorktreeRollback {
@@ -58,6 +64,7 @@ pub struct SessionWorktree {
 struct CreatedWorktreeRecord {
     worktree: ProjectWorktree,
     branch_created: bool,
+    moved_aside_path: Option<String>,
 }
 
 pub async fn list_worktrees(
@@ -90,7 +97,7 @@ pub async fn list_worktrees(
                 let state =
                     inspect_backend_worktree(&backend, &worktree.id, Path::new(&worktree.path));
                 let task_id = task_id_by_wt.get(&worktree.id).copied();
-                worktree_to_record(worktree, state, task_id)
+                worktree_to_record(worktree, state, task_id, None)
             })
             .collect())
     })
@@ -109,6 +116,28 @@ pub async fn create_worktree(
     let pid = ProjectId::new(project_id);
     session.require_project(Permission::ProjectWorktreesWrite, &pid)?;
     let lifecycle_guard = context.project_lifecycle_lock.lock().await;
+    let needs_live_check = matches!(
+        payload.on_conflict,
+        Some(
+            PathConflictActionWire::Convert
+                | PathConflictActionWire::MoveAside
+                | PathConflictActionWire::Delete
+        )
+    );
+    let live_tabs = if needs_live_check {
+        context
+            .daemon
+            .list_tabs(Some(&pid))
+            .await
+            .map_err(|err| ApiError::from_daemon(&err))?
+    } else {
+        Vec::new()
+    };
+    let active_coding_worktrees = if needs_live_check {
+        context.manager_vms.active_coding_worktree_ids().await
+    } else {
+        HashSet::new()
+    };
     let store = Arc::clone(&context.store);
     let data_dir = context.data_dir.clone();
 
@@ -128,6 +157,9 @@ pub async fn create_worktree(
                 raw_branch: payload.branch.as_deref(),
                 repo_paths: &payload.repo_paths,
                 is_primary: false,
+                on_conflict: payload.on_conflict,
+                live_tabs: &live_tabs,
+                active_coding_worktrees: &active_coding_worktrees,
             },
         )?;
         let state = inspect_backend_worktree(
@@ -135,7 +167,12 @@ pub async fn create_worktree(
             &created.worktree.id,
             Path::new(&created.worktree.path),
         );
-        Ok(worktree_to_record(created.worktree, state, None))
+        Ok(worktree_to_record(
+            created.worktree,
+            state,
+            None,
+            created.moved_aside_path,
+        ))
     })
     .await
     .map_err(|_| ApiError::internal("worktree creation task failed"))?;
@@ -161,6 +198,7 @@ pub async fn delete_worktree(
     Query(query): Query<DeleteWorktreeQuery>,
 ) -> Result<StatusCode, ApiError> {
     let force = query.force.unwrap_or(0) != 0;
+    let delete_files = query.delete_files.unwrap_or(0) != 0;
     let pid = ProjectId::new(project_id);
     session.require_project(Permission::ProjectWorktreesWrite, &pid)?;
     let wt_id = WorktreeId::new(worktree_id);
@@ -221,7 +259,10 @@ pub async fn delete_worktree(
             &wt_id,
             &live_tabs,
             &active_coding_worktrees,
-            force,
+            DeleteWorktreeOptions {
+                delete_files,
+                force,
+            },
         )
     })
     .await
@@ -247,7 +288,7 @@ fn delete_worktree_blocking(
     wt_id: &WorktreeId,
     live_tabs: &[TabMeta],
     active_coding_worktrees: &HashSet<WorktreeId>,
-    force: bool,
+    options: DeleteWorktreeOptions,
 ) -> Result<(), ApiError> {
     let project = store
         .get_explicit_project(pid)
@@ -277,15 +318,17 @@ fn delete_worktree_blocking(
         ));
     }
 
-    remove_backend_worktree(
-        data_dir,
-        &backend,
-        &project.id,
-        &worktree.id,
-        Path::new(&worktree.path),
-        force,
-    )
-    .map_err(|err| map_git_repo_error(&err))?;
+    if options.delete_files {
+        remove_backend_worktree(
+            data_dir,
+            &backend,
+            &project.id,
+            &worktree.id,
+            Path::new(&worktree.path),
+            options.force,
+        )
+        .map_err(|err| map_git_repo_error(&err))?;
+    }
 
     let deleted = store
         .delete_worktree(&worktree.id)
@@ -458,6 +501,7 @@ fn resolve_or_create_for_session_blocking_with_policy(
 
     if requested_branch.is_some() || create_worktree {
         allow_create_worktree?;
+        let empty_coding = HashSet::new();
         let created = create_worktree_blocking(
             data_dir,
             store,
@@ -468,6 +512,9 @@ fn resolve_or_create_for_session_blocking_with_policy(
                 raw_branch: requested_branch,
                 repo_paths: &[],
                 is_primary: false,
+                on_conflict: None,
+                live_tabs: &[],
+                active_coding_worktrees: &empty_coding,
             },
         )?;
         return Ok(session_worktree_from_created(created));
@@ -498,6 +545,7 @@ fn resolve_or_create_for_session_blocking_with_policy(
         }
         _ => git_repos::generate_session_branch(),
     };
+    let empty_coding = HashSet::new();
     let created = create_worktree_blocking(
         data_dir,
         store,
@@ -508,6 +556,9 @@ fn resolve_or_create_for_session_blocking_with_policy(
             raw_branch: Some(&default_branch),
             repo_paths: &[],
             is_primary,
+            on_conflict: None,
+            live_tabs: &[],
+            active_coding_worktrees: &empty_coding,
         },
     )?;
     Ok(session_worktree_from_created(created))
@@ -967,6 +1018,9 @@ struct CreateWorktreeSpec<'a> {
     raw_branch: Option<&'a str>,
     repo_paths: &'a [String],
     is_primary: bool,
+    on_conflict: Option<PathConflictActionWire>,
+    live_tabs: &'a [TabMeta],
+    active_coding_worktrees: &'a HashSet<WorktreeId>,
 }
 
 fn create_worktree_blocking(
@@ -981,8 +1035,12 @@ fn create_worktree_blocking(
         raw_branch,
         repo_paths,
         is_primary,
+        on_conflict,
+        live_tabs,
+        active_coding_worktrees,
     } = spec;
-    let branch = match raw_branch.map(str::trim).filter(|value| !value.is_empty()) {
+    let trimmed_branch = raw_branch.map(str::trim).filter(|value| !value.is_empty());
+    let branch = match trimmed_branch {
         Some(value) => {
             git_repos::validate_branch_name(value).map_err(|err| map_git_repo_error(&err))?
         }
@@ -992,63 +1050,69 @@ fn create_worktree_blocking(
         Some(value) => validate_worktree_name(value)?,
         None => branch.clone(),
     };
+    let id_key = if trimmed_branch.is_some() {
+        branch.as_str()
+    } else {
+        name.as_str()
+    };
 
-    let worktree_id = WorktreeId::new(Uuid::new_v4().to_string());
-    let created_git = match backend {
-        ProjectWorktreeBackend::SingleGit(bare_repo) => {
-            git_repos::create_worktree(data_dir, bare_repo, &project.id, &worktree_id, &branch)
-        }
-        ProjectWorktreeBackend::RepoManifest(repo_root) => repo_worktrees::create_repo_worktree(
-            data_dir,
-            repo_root,
-            &project.id,
-            &worktree_id,
-            &branch,
-            repo_paths,
-        ),
-    }
-    .map_err(|err| map_git_repo_error(&err))?;
+    let resolved = prepare_or_create_worktree(&WorktreeCreateTarget {
+        data_dir,
+        store,
+        project,
+        backend,
+        branch: &branch,
+        id_key,
+        repo_paths,
+        on_conflict,
+        live_tabs,
+        active_coding_worktrees,
+    })?;
     let wt_path_str =
-        git_repos::path_to_utf8(&created_git.path).map_err(|err| map_git_repo_error(&err))?;
+        git_repos::path_to_utf8(&resolved.path).map_err(|err| map_git_repo_error(&err))?;
 
     let input = NewProjectWorktree {
-        id: worktree_id,
+        id: resolved.worktree_id,
         project_id: project.id.clone(),
         name,
-        branch: Some(branch),
+        branch: Some(resolved.branch),
         path: wt_path_str,
         is_primary,
     };
+    let created_fresh_on_disk = !matches!(on_conflict, Some(PathConflictActionWire::Reuse));
     match store.create_worktree(&input) {
         Ok(worktree) => Ok(CreatedWorktreeRecord {
             worktree,
-            branch_created: created_git.branch_created,
+            branch_created: resolved.branch_created,
+            moved_aside_path: resolved.moved_aside_path,
         }),
         Err(err) => {
-            if let Err(cleanup_err) = remove_backend_worktree(
-                data_dir,
-                backend,
-                &project.id,
-                &input.id,
-                &created_git.path,
-                true,
-            ) {
-                warn!(
-                    path = %created_git.path.display(),
-                    %cleanup_err,
-                    "failed to remove git worktree after database insert failure"
-                );
-            }
-            if let ProjectWorktreeBackend::SingleGit(bare_repo) = backend
-                && created_git.branch_created
-                && let Some(branch_name) = input.branch.as_deref()
-                && let Err(cleanup_err) = git_repos::delete_branch(bare_repo, branch_name)
-            {
-                warn!(
-                    branch = branch_name,
-                    %cleanup_err,
-                    "failed to delete git branch after database insert failure"
-                );
+            if created_fresh_on_disk {
+                if let Err(cleanup_err) = remove_backend_worktree(
+                    data_dir,
+                    backend,
+                    &project.id,
+                    &input.id,
+                    &resolved.path,
+                    true,
+                ) {
+                    warn!(
+                        path = %resolved.path.display(),
+                        %cleanup_err,
+                        "failed to remove git worktree after database insert failure"
+                    );
+                }
+                if let ProjectWorktreeBackend::SingleGit(bare_repo) = backend
+                    && resolved.branch_created
+                    && let Some(branch_name) = input.branch.as_deref()
+                    && let Err(cleanup_err) = git_repos::delete_branch(bare_repo, branch_name)
+                {
+                    warn!(
+                        branch = branch_name,
+                        %cleanup_err,
+                        "failed to delete git branch after database insert failure"
+                    );
+                }
             }
             Err(ApiError::from_store(err))
         }
@@ -1072,7 +1136,7 @@ fn validate_worktree_name(raw: &str) -> Result<String, ApiError> {
     Ok(trimmed.to_owned())
 }
 
-fn worktree_has_active_session(
+pub(crate) fn worktree_has_active_session(
     worktree_path: &str,
     live_tabs: &[TabMeta],
     store: &SqliteStore,
@@ -1103,6 +1167,7 @@ fn worktree_to_record(
     worktree: ProjectWorktree,
     state: WorktreeGitState,
     task_id: Option<i64>,
+    moved_aside_path: Option<String>,
 ) -> ProjectWorktreeRecord {
     ProjectWorktreeRecord {
         id: worktree.id.into_inner(),
@@ -1115,6 +1180,7 @@ fn worktree_to_record(
         path: worktree.path,
         is_primary: worktree.is_primary,
         task_id,
+        moved_aside_path,
         created_at: worktree.created_at,
         updated_at: worktree.updated_at,
     }

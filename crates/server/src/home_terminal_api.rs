@@ -236,7 +236,10 @@ mod tests {
             owner.clone(),
             State(Arc::clone(&fixture.context)),
             AxumPath(implicit.id.as_str().to_owned()),
-            Query(DeleteProjectQuery { force: Some(1) }),
+            Query(DeleteProjectQuery {
+                force: Some(1),
+                delete_files: None,
+            }),
         )
         .await
         .err()

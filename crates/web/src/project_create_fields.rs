@@ -102,6 +102,7 @@ impl ProjectCreateDraft {
         Ok(CreateProjectRequest::InitGit {
             name,
             default_branch,
+            on_conflict: None,
         })
     }
 
@@ -114,7 +115,11 @@ impl ProjectCreateDraft {
         if name.is_empty() {
             return Err("Enter a project name.");
         }
-        Ok(CreateProjectRequest::CloneGit { name, remote_url })
+        Ok(CreateProjectRequest::CloneGit {
+            name,
+            remote_url,
+            on_conflict: None,
+        })
     }
 
     pub fn build_local_request(&self) -> Result<CreateProjectRequest, &'static str> {
@@ -126,7 +131,11 @@ impl ProjectCreateDraft {
         if root_path.is_empty() {
             return Err("Enter a local directory path.");
         }
-        Ok(CreateProjectRequest::Local { name, root_path })
+        Ok(CreateProjectRequest::Local {
+            name,
+            root_path,
+            on_conflict: None,
+        })
     }
 
     pub fn build_request(&self) -> Result<CreateProjectRequest, &'static str> {
@@ -177,6 +186,7 @@ mod tests {
             Ok(CreateProjectRequest::InitGit {
                 name: String::from("alpha"),
                 default_branch: Some(String::from("trunk")),
+                on_conflict: None,
             })
         );
 
@@ -189,6 +199,7 @@ mod tests {
             Ok(CreateProjectRequest::CloneGit {
                 name: String::from("app"),
                 remote_url: String::from("git@example.com:team/app.git"),
+                on_conflict: None,
             })
         );
 
@@ -201,6 +212,7 @@ mod tests {
             Ok(CreateProjectRequest::Local {
                 name: String::from("local-app"),
                 root_path: String::from("/srv/local-app"),
+                on_conflict: None,
             })
         );
     }

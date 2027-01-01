@@ -25,6 +25,7 @@ pub(super) struct PendingDelete {
     pub(super) conversation_id: i64,
     pub(super) title: String,
     pub(super) was_active: bool,
+    pub(super) delete_files: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +43,7 @@ pub(super) struct ConfirmDeleteInput<'a> {
     pub(super) bounds: Option<LocalCalendarBounds>,
     pub(super) active_conversation_id: Option<i64>,
     pub(super) target_id: i64,
+    pub(super) delete_files: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -68,7 +70,7 @@ pub(super) enum UndoTimerAction {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct DeleteFlowEffects {
-    pub(super) commit: Option<(ChatScope, i64)>,
+    pub(super) commit: Option<(ChatScope, i64, bool)>,
     pub(super) navigation: DeleteNavigation,
     pub(super) timer: UndoTimerAction,
     pub(super) announcement: Option<String>,
@@ -99,20 +101,15 @@ impl DeleteFlowState {
     ) -> DeleteFlowEffects {
         let mut effects = self.commit_pending();
         let mut effective_hidden = input.hidden_ids.clone();
-        if let Some((ref committed_scope, committed_cid)) = effects.commit
+        if let Some((ref committed_scope, committed_cid, _)) = effects.commit
             && committed_scope == input.scope
         {
             effective_hidden.extend([committed_cid]);
         }
-        let Some(plan) = plan_confirm_delete(
-            input.scope,
-            input.conversations,
-            &effective_hidden,
-            input.unread_ids,
-            input.bounds,
-            input.active_conversation_id,
-            input.target_id,
-        ) else {
+        let Some(plan) = plan_confirm_delete(&ConfirmDeleteInput {
+            hidden_ids: &effective_hidden,
+            ..*input
+        }) else {
             self.confirming_id = None;
             return effects;
         };
@@ -153,42 +150,37 @@ impl DeleteFlowState {
             ..DeleteFlowEffects::default()
         };
         if let Some(pending) = self.pending_delete.take() {
-            effects.commit = Some((pending.scope, pending.conversation_id));
+            effects.commit = Some((pending.scope, pending.conversation_id, pending.delete_files));
         }
         effects
     }
 }
 
 #[must_use]
-pub(super) fn plan_confirm_delete(
-    scope: &ChatScope,
-    conversations: &[ManagerConversationDto],
-    hidden_ids: &HashSet<i64>,
-    unread_ids: &HashSet<i64>,
-    bounds: Option<LocalCalendarBounds>,
-    active_conversation_id: Option<i64>,
-    target_id: i64,
-) -> Option<ConfirmDeletePlan> {
-    let target = conversations.iter().find(|conv| conv.id == target_id)?;
+pub(super) fn plan_confirm_delete(input: &ConfirmDeleteInput<'_>) -> Option<ConfirmDeletePlan> {
+    let target = input
+        .conversations
+        .iter()
+        .find(|conv| conv.id == input.target_id)?;
     let title = conversation_title(target).into_owned();
-    let was_active = active_conversation_id == Some(target_id);
+    let was_active = input.active_conversation_id == Some(input.target_id);
     let groups = build_grouped_tree(
-        conversations,
-        hidden_ids,
-        unread_ids,
+        input.conversations,
+        input.hidden_ids,
+        input.unread_ids,
         FilterMode::All,
         "",
-        bounds,
+        input.bounds,
     );
     let ordered_ids = flatten_tree_ids(&groups);
     let next_active_id = if was_active {
-        pick_next_active_after_delete(&ordered_ids, target_id)
+        pick_next_active_after_delete(&ordered_ids, input.target_id)
     } else {
         None
     };
     let announcement = if was_active {
         match next_active_id
-            .and_then(|next_id| conversations.iter().find(|conv| conv.id == next_id))
+            .and_then(|next_id| input.conversations.iter().find(|conv| conv.id == next_id))
         {
             Some(next_conv) => {
                 let next_title = conversation_title(next_conv);
@@ -201,10 +193,11 @@ pub(super) fn plan_confirm_delete(
     };
     Some(ConfirmDeletePlan {
         pending: PendingDelete {
-            scope: scope.clone(),
-            conversation_id: target_id,
+            scope: input.scope.clone(),
+            conversation_id: input.target_id,
             title,
             was_active,
+            delete_files: input.delete_files,
         },
         next_active_id,
         announcement,
@@ -218,8 +211,8 @@ struct UndoTimerSlot {
 struct DeleteFlowInner {
     state: DeleteFlowState,
     timer_slot: Rc<RefCell<UndoTimerSlot>>,
-    on_commit_delete: Callback<(ChatScope, i64)>,
-    on_keepalive_delete: Callback<(ChatScope, i64)>,
+    on_commit_delete: Callback<(ChatScope, i64, bool)>,
+    on_keepalive_delete: Callback<(ChatScope, i64, bool)>,
     on_select: Callback<i64>,
     on_new_chat: Callback<()>,
 }
@@ -252,8 +245,8 @@ pub(super) struct RailbarDeleteController {
 
 impl RailbarDeleteController {
     pub(super) fn new(
-        on_commit_delete: Callback<(ChatScope, i64)>,
-        on_keepalive_delete: Callback<(ChatScope, i64)>,
+        on_commit_delete: Callback<(ChatScope, i64, bool)>,
+        on_keepalive_delete: Callback<(ChatScope, i64, bool)>,
         on_select: Callback<i64>,
         on_new_chat: Callback<()>,
     ) -> Self {
@@ -335,8 +328,8 @@ impl RailbarDeleteController {
         else {
             return;
         };
-        if let Some((pid, cid)) = effects.commit {
-            on_commit.run((pid, cid));
+        if let Some((pid, cid, delete_files)) = effects.commit {
+            on_commit.run((pid, cid, delete_files));
         }
         match effects.navigation {
             DeleteNavigation::Stay => {}
@@ -453,8 +446,8 @@ impl RailbarDeleteController {
         };
         self.sync_signals(&snapshot);
         self.cancel_timer();
-        if let Some((pid, cid)) = effects.commit {
-            on_keepalive.run((pid, cid));
+        if let Some((pid, cid, delete_files)) = effects.commit {
+            on_keepalive.run((pid, cid, delete_files));
         }
     }
 

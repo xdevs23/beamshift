@@ -6,7 +6,7 @@ use beamshift_contracts::{MAX_CONVERSATION_TITLE_CHARS, ManagerConversationDto, 
 
 use crate::chat_role::ChatScope;
 
-use super::chat_list::delete_confirmation_copy;
+use super::chat_list::{ScratchDeleteState, delete_confirmation_copy};
 use super::delete_flow::{
     ConfirmDeleteInput, ConfirmDeletePlan, DeleteFlowEffects, DeleteFlowState, DeleteNavigation,
     PendingDelete, UndoTimerAction, plan_confirm_delete,
@@ -409,15 +409,17 @@ fn active_chat_deletion_picks_next_then_previous_then_empty_and_announces_name()
     ];
 
     let proj_scope = ChatScope::Project(String::from("proj-1"));
-    let plan_first = plan_confirm_delete(
-        &proj_scope,
-        &list,
-        &HashSet::new(),
-        &HashSet::new(),
+    let empty = HashSet::new();
+    let plan_first = plan_confirm_delete(&ConfirmDeleteInput {
+        scope: &proj_scope,
+        conversations: &list,
+        hidden_ids: &empty,
+        unread_ids: &empty,
         bounds,
-        Some(20),
-        20,
-    );
+        active_conversation_id: Some(20),
+        target_id: 20,
+        delete_files: false,
+    });
     assert_eq!(
         plan_first,
         Some(ConfirmDeletePlan {
@@ -426,6 +428,7 @@ fn active_chat_deletion_picks_next_then_previous_then_empty_and_announces_name()
                 conversation_id: 20,
                 title: String::from("First chat"),
                 was_active: true,
+                delete_files: false,
             },
             next_active_id: Some(10),
             announcement: String::from("Deleted First chat. Switched to Second chat."),
@@ -433,15 +436,16 @@ fn active_chat_deletion_picks_next_then_previous_then_empty_and_announces_name()
     );
 
     let only_one = vec![chat(10, None, Some("Last chat"), "Solo", NOW_MS, false)];
-    let plan_last = plan_confirm_delete(
-        &proj_scope,
-        &only_one,
-        &HashSet::new(),
-        &HashSet::new(),
+    let plan_last = plan_confirm_delete(&ConfirmDeleteInput {
+        scope: &proj_scope,
+        conversations: &only_one,
+        hidden_ids: &empty,
+        unread_ids: &empty,
         bounds,
-        Some(10),
-        10,
-    );
+        active_conversation_id: Some(10),
+        target_id: 10,
+        delete_files: false,
+    });
     assert_eq!(
         plan_last,
         Some(ConfirmDeletePlan {
@@ -450,6 +454,7 @@ fn active_chat_deletion_picks_next_then_previous_then_empty_and_announces_name()
                 conversation_id: 10,
                 title: String::from("Last chat"),
                 was_active: true,
+                delete_files: false,
             },
             next_active_id: None,
             announcement: String::from("Deleted Last chat. Switched to New chat."),
@@ -484,6 +489,7 @@ fn delete_flow_state_handles_superseding_undo_timer_expiry_and_failure_restore()
         bounds,
         active_conversation_id: Some(30),
         target_id: 30,
+        delete_files: false,
     });
     assert_eq!(
         first_delete,
@@ -517,6 +523,7 @@ fn delete_flow_state_handles_superseding_undo_timer_expiry_and_failure_restore()
         bounds,
         active_conversation_id: Some(30),
         target_id: 30,
+        delete_files: false,
     });
     assert_eq!(redelete.commit, None);
     assert_eq!(redelete.navigation, DeleteNavigation::Select(20));
@@ -529,11 +536,12 @@ fn delete_flow_state_handles_superseding_undo_timer_expiry_and_failure_restore()
         bounds,
         active_conversation_id: Some(20),
         target_id: 20,
+        delete_files: true,
     });
     assert_eq!(
         superseding,
         DeleteFlowEffects {
-            commit: Some((proj_scope.clone(), 30)),
+            commit: Some((proj_scope.clone(), 30, false)),
             navigation: DeleteNavigation::Select(10),
             timer: UndoTimerAction::Restart,
             announcement: Some(String::from("Deleted Beta. Switched to Gamma.")),
@@ -551,7 +559,7 @@ fn delete_flow_state_handles_superseding_undo_timer_expiry_and_failure_restore()
     assert_eq!(
         expiry_commit,
         DeleteFlowEffects {
-            commit: Some((proj_scope.clone(), 20)),
+            commit: Some((proj_scope.clone(), 20, true)),
             navigation: DeleteNavigation::Stay,
             timer: UndoTimerAction::Cancel,
             announcement: None,
@@ -728,30 +736,35 @@ fn inline_rename_flow_normalizes_submits_cancels_and_handles_blur() {
 #[test]
 fn delete_confirmation_copy_clarifies_imported_scratch_and_forked_child_behavior() {
     assert_eq!(
-        delete_confirmation_copy(false, false, false),
+        delete_confirmation_copy(false, ScratchDeleteState::None, false),
         "Delete this chat?"
     );
     assert_eq!(
-        delete_confirmation_copy(true, false, false),
-        "Delete this imported chat? Removes this chat here; original session stays untouched."
+        delete_confirmation_copy(true, ScratchDeleteState::None, false),
+        "Delete this imported chat? Removes this chat here. Original session stays untouched."
     );
 
-    let with_forks = delete_confirmation_copy(false, false, true);
+    let with_forks = delete_confirmation_copy(false, ScratchDeleteState::None, true);
     assert!(with_forks.contains("Forked child chats"));
     assert!(with_forks.contains("intact"));
 
     assert_eq!(
-        delete_confirmation_copy(true, false, true),
-        "Delete this imported chat? Removes this chat here; original session stays untouched, and forked child chats will move up intact."
+        delete_confirmation_copy(true, ScratchDeleteState::None, true),
+        "Delete this imported chat? Removes this chat here. Original session stays untouched, and forked child chats will move up intact."
     );
 
-    let scratch_plain = delete_confirmation_copy(false, true, false);
-    assert!(scratch_plain.contains("temporary folder"));
-    assert!(scratch_plain.contains("files inside it"));
+    let scratch_empty = delete_confirmation_copy(false, ScratchDeleteState::EmptyFolder, false);
+    assert!(scratch_empty.contains("empty folder"));
+    assert!(!scratch_empty.contains(';'));
 
-    let scratch_with_forks = delete_confirmation_copy(false, true, true);
-    assert!(scratch_with_forks.contains("temporary folder"));
-    assert!(scratch_with_forks.contains("forked child chats"));
+    let scratch_non_empty = delete_confirmation_copy(false, ScratchDeleteState::HasFiles, false);
+    assert!(scratch_non_empty.contains("keep or delete"));
+    assert!(!scratch_non_empty.contains(';'));
+
+    let scratch_with_forks = delete_confirmation_copy(false, ScratchDeleteState::HasFiles, true);
+    assert!(scratch_with_forks.contains("keep or delete"));
+    assert!(scratch_with_forks.contains("Forked child chats"));
+    assert!(!scratch_with_forks.contains(';'));
 
     let bounds = Some(sample_bounds());
     let list = vec![

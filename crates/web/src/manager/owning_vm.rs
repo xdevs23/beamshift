@@ -162,21 +162,21 @@ pub(in crate::manager) fn scratch_stop_warning_message(
     active_work: StopVmActiveWork,
     scratch: Option<&ScratchSummary>,
 ) -> String {
-    let delete_warning = match scratch {
+    let keep_note = match scratch {
         Some(summary) => format!(
-            "Stopping this VM permanently deletes {} and everything created inside it.",
+            "Stopping this VM keeps any files in {} on disk. Empty scratch folders are removed.",
             summary.path
         ),
         None => String::from(
-            "Stopping this VM permanently deletes its temporary scratch folder and everything created inside it.",
+            "Stopping this VM keeps any files in its scratch folder on disk. Empty scratch folders are removed.",
         ),
     };
     match active_work {
-        StopVmActiveWork::Idle => delete_warning,
+        StopVmActiveWork::Idle => keep_note,
         StopVmActiveWork::ActiveTurn
         | StopVmActiveWork::Subagents
         | StopVmActiveWork::TurnAndSubagents => {
-            format!("{} {delete_warning}", active_work.warning_message())
+            format!("{} {keep_note}", active_work.warning_message())
         }
     }
 }
@@ -520,9 +520,9 @@ fn StopVmConfirmPopover(
                                 view! {
                                     <>
                                         {active_prefix}
-                                        "Stops the isolated microVM and permanently deletes "
+                                        "Stops the isolated microVM and keeps any files in "
                                         <span class="font-mono text-text">{summary.path}</span>
-                                        " with everything created in it."
+                                        " on disk. Empty scratch folders are removed."
                                     </>
                                 }
                                 .into_any()
@@ -724,16 +724,17 @@ mod tests {
         let scratch = ScratchSummary {
             name: String::from("calm-otter-1a2b3c4d"),
             path: String::from("/tmp/beamshift-scratch-1000/calm-otter-1a2b3c4d"),
+            has_files: true,
         };
         let idle_scratch = scratch_stop_warning_message(StopVmActiveWork::Idle, Some(&scratch));
-        assert!(idle_scratch.contains("permanently deletes"));
+        assert!(idle_scratch.contains("keeps any files"));
         assert!(idle_scratch.contains(&scratch.path));
 
         let busy_scratch =
             scratch_stop_warning_message(StopVmActiveWork::ActiveTurn, Some(&scratch));
         assert!(busy_scratch.contains("active turn"));
         assert!(busy_scratch.contains(&scratch.path));
-        assert!(busy_scratch.contains("permanently deletes"));
+        assert!(busy_scratch.contains("keeps any files"));
     }
 
     #[test]

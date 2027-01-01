@@ -623,6 +623,7 @@ async fn assert_takeover_and_force_prune(
         runtime,
         project_id,
         standalone_id,
+        true,
         false,
     )
     .await
@@ -631,9 +632,16 @@ async fn assert_takeover_and_force_prune(
     assert_eq!(dirty_prune_err.status_code(), StatusCode::CONFLICT);
     assert_eq!(dirty_prune_err.error_code(), "worktree_dirty");
 
-    prune_task_checkout_with_runtime(&fixture.context, runtime, project_id, standalone_id, true)
-        .await
-        .map_err(|err| map_api_err(&err))?;
+    prune_task_checkout_with_runtime(
+        &fixture.context,
+        runtime,
+        project_id,
+        standalone_id,
+        true,
+        true,
+    )
+    .await
+    .map_err(|err| map_api_err(&err))?;
     assert!(!Path::new(&resumed.checkout.path).exists());
     assert!(
         fixture
@@ -725,6 +733,7 @@ async fn task_session_lifecycle_auto_claim_duplicate_takeover_and_prune()
         &runtime,
         &project.id,
         standalone_id,
+        true,
         false,
     )
     .await
@@ -1443,7 +1452,7 @@ async fn pruned_task_checkout_marks_conversation_pruned_and_blocks_send_recover_
     let conv_id = ConversationId::new(started.conversation.id);
     fixture.context.manager_runner.forget_conversation(conv_id);
 
-    prune_task_checkout(&fixture.context, &project.id, task_id, false)
+    prune_task_checkout(&fixture.context, &project.id, task_id, true, false)
         .await
         .map_err(|err| map_api_err(&err))?;
 
@@ -1668,7 +1677,7 @@ async fn prune_missing_dir_succeeds_and_unavailable_git_fails_closed_for_prune_a
         .manager_runner
         .forget_conversation(ConversationId::new(started_missing.conversation.id));
     fs::remove_dir_all(&started_missing.checkout.path)?;
-    prune_task_checkout(&fixture.context, &project.id, task_missing, false)
+    prune_task_checkout(&fixture.context, &project.id, task_missing, true, false)
         .await
         .map_err(|err| map_api_err(&err))?;
 
@@ -1689,7 +1698,7 @@ async fn prune_missing_dir_succeeds_and_unavailable_git_fails_closed_for_prune_a
 
     fs::remove_dir_all(repo_dir.join(".git"))?;
 
-    let prune_err = prune_task_checkout(&fixture.context, &project.id, task_nogit, false)
+    let prune_err = prune_task_checkout(&fixture.context, &project.id, task_nogit, true, false)
         .await
         .err()
         .ok_or("non-force prune must fail closed when .git is unavailable")?;
@@ -1707,7 +1716,7 @@ async fn prune_missing_dir_succeeds_and_unavailable_git_fails_closed_for_prune_a
     let (del_status, del_body) = send_authed_json(
         server.addr,
         "DELETE",
-        "/api/projects/proj-miss-wt",
+        "/api/projects/proj-miss-wt?delete_files=1",
         &cookie,
         None,
     )
@@ -1715,7 +1724,7 @@ async fn prune_missing_dir_succeeds_and_unavailable_git_fails_closed_for_prune_a
     assert_eq!(del_status, StatusCode::CONFLICT);
     assert!(del_body.contains("project_has_dirty_worktrees"));
 
-    prune_task_checkout(&fixture.context, &project.id, task_nogit, true)
+    prune_task_checkout(&fixture.context, &project.id, task_nogit, true, true)
         .await
         .map_err(|err| map_api_err(&err))?;
     assert!(!Path::new(&started_nogit.checkout.path).exists());

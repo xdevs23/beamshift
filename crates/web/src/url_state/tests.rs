@@ -521,6 +521,7 @@ fn access_reconciliation_preserves_compatible_overlays_and_prunes_forbidden_ones
         source_kind: ProjectSourceKindWire::Local,
         remote_url: None,
         git_backed: false,
+        has_managed_files: false,
         created_at: 1,
         updated_at: 1,
     }];

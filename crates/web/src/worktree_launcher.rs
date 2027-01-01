@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    CreateWorktreeRequest, ProjectWorktreeRecord, RunningVmSummary, TabStateWire, TabSummary,
-    VmCatalogResponse,
+    CreateWorktreeRequest, PathConflictActionWire, ProjectWorktreeRecord, RunningVmSummary,
+    TabStateWire, TabSummary, VmCatalogResponse,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -11,8 +11,7 @@ use crate::access::{AccessCtx, can_project_memo};
 use crate::api;
 use crate::harness_consent::{HarnessConsentCtx, NonFreeChip};
 use crate::icons::{
-    IconChevronRight, IconClock, IconClose, IconGitBranch, IconLock, IconPlus, IconTerminal,
-    IconTrash,
+    IconChevronRight, IconClock, IconGitBranch, IconLock, IconPlus, IconTerminal, IconTrash,
 };
 use crate::project_display::{
     find_tab_worktree, find_worktree_for_path, format_worktree_count, host_shell_label,
@@ -22,7 +21,11 @@ use crate::sessions::{format_relative_age, use_minute_clock};
 use crate::shell::OpenTabAction;
 use crate::spinner::Spinner;
 use crate::styles::{
-    BTN, BTN_DANGER, FIELD, POP_SHEET, SEGMENT_GROUP, SEGMENT_OPTION, STAGE_CARD, STAGE_ICON_BOX,
+    BTN, FIELD, POP_SHEET, SEGMENT_GROUP, SEGMENT_OPTION, STAGE_CARD, STAGE_ICON_BOX,
+};
+use crate::worktree_dialogs::{
+    WorktreeConflictPrompt, WorktreeConflictState, WorktreeDeleteConfirmAction,
+    WorktreeDeletePrompt, WorktreeDeletePromptState, WorktreeDeleteTarget,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -284,7 +287,7 @@ fn WorktreeLauncherBody(ctx: WorktreeLauncherCtx) -> impl IntoView {
     let last_project_id = RwSignal::new(ctx.project_id.get_untracked());
     let branch_draft = RwSignal::new(String::new());
     let selected_target = RwSignal::new(Option::<LauncherTarget>::None);
-    let confirm_delete_id = RwSignal::new(Option::<String>::None);
+    let delete_prompt = RwSignal::new(Option::<WorktreeDeletePromptState>::None);
     let creating_wt = RwSignal::new(false);
     let deleting_wt_id = RwSignal::new(Option::<String>::None);
     let now_secs = use_minute_clock();
@@ -322,14 +325,15 @@ fn WorktreeLauncherBody(ctx: WorktreeLauncherCtx) -> impl IntoView {
         if next_target != current_target {
             selected_target.set(next_target);
         }
-        if let Some(confirm_id) = confirm_delete_id.get_untracked()
+        if let Some(prompt_wt_id) =
+            delete_prompt.with_untracked(|slot| slot.as_ref().map(|s| s.target.worktree_id.clone()))
             && !ctx.with_targets(|targets| {
                 targets
-                    .find_worktree(&confirm_id)
+                    .find_worktree(&prompt_wt_id)
                     .is_some_and(|wt| !wt.is_primary)
             })
         {
-            confirm_delete_id.set(None);
+            delete_prompt.set(None);
         }
     });
     on_cleanup(move || sync_selection.stop());
@@ -359,7 +363,7 @@ fn WorktreeLauncherBody(ctx: WorktreeLauncherCtx) -> impl IntoView {
                     disabled=move || creating_wt.get()
                     class=format!("{SEGMENT_OPTION} inline-flex items-center justify-center gap-1.5 px-2 disabled:opacity-45 disabled:cursor-default")
                     on:click=move |_| {
-                        confirm_delete_id.set(None);
+                        delete_prompt.set(None);
                         user_picked_tab.set(true);
                         tab.set(LauncherTab::Existing);
                     }
@@ -375,7 +379,7 @@ fn WorktreeLauncherBody(ctx: WorktreeLauncherCtx) -> impl IntoView {
                         disabled=move || creating_wt.get()
                         class=format!("{SEGMENT_OPTION} inline-flex items-center justify-center gap-1.5 px-2 disabled:opacity-45 disabled:cursor-default")
                         on:click=move |_| {
-                            confirm_delete_id.set(None);
+                            delete_prompt.set(None);
                             user_picked_tab.set(true);
                             tab.set(LauncherTab::NewWorktree);
                         }
@@ -400,7 +404,7 @@ fn WorktreeLauncherBody(ctx: WorktreeLauncherCtx) -> impl IntoView {
                     <ExistingWorktreesPane
                         ctx=ctx
                         selected_target=selected_target
-                        confirm_delete_id=confirm_delete_id
+                        delete_prompt=delete_prompt
                         deleting_wt_id=deleting_wt_id
                         now_secs=now_secs
                     />
@@ -418,45 +422,92 @@ fn NewWorktreePane(
     creating_wt: RwSignal<bool>,
     on_created: Callback<(String, String)>,
 ) -> impl IntoView {
+    let conflict = RwSignal::new(Option::<WorktreeConflictState>::None);
+
+    let submit_create = Callback::new(
+        move |(branch, on_conflict): (Option<String>, Option<PathConflictActionWire>)| {
+            if creating_wt.get_untracked() {
+                return;
+            }
+            let Some(project_id) = ctx.project_id.get_untracked() else {
+                return;
+            };
+            creating_wt.set(true);
+            let branch_for_retry = branch.clone();
+            spawn_local(async move {
+                let result = api::create_project_worktree(
+                    &project_id,
+                    &CreateWorktreeRequest {
+                        name: None,
+                        branch,
+                        repo_paths: Vec::new(),
+                        on_conflict,
+                    },
+                )
+                .await;
+                let ui_alive = !creating_wt.is_disposed();
+                if ui_alive {
+                    creating_wt.set(false);
+                }
+                match result {
+                    Ok(created) => {
+                        if ui_alive {
+                            conflict.set(None);
+                        }
+                        let label = worktree_branch_label(&created).to_owned();
+                        let moved_aside = created.moved_aside_path.clone();
+                        ctx.on_worktrees_changed.run(());
+                        if ui_alive {
+                            on_created.run((project_id, created.id));
+                        }
+                        let toast = match (on_conflict, moved_aside) {
+                            (Some(PathConflictActionWire::MoveAside), Some(backup)) => {
+                                format!(
+                                    "Created worktree {label}. Previous folder moved to {backup}"
+                                )
+                            }
+                            (Some(PathConflictActionWire::Reuse), _) => {
+                                format!("Reused worktree {label}")
+                            }
+                            (Some(PathConflictActionWire::Convert), _) => {
+                                format!("Converted folder into worktree {label}")
+                            }
+                            (Some(PathConflictActionWire::Delete), _) => {
+                                format!("Replaced worktree {label}")
+                            }
+                            _ => format!("Created worktree {label}"),
+                        };
+                        ctx.show_toast.run((toast, false));
+                    }
+                    Err(err) => {
+                        if let Some(details) = err.path_conflict_details().cloned()
+                            && ui_alive
+                        {
+                            conflict.set(Some(WorktreeConflictState {
+                                branch: branch_for_retry,
+                                details,
+                            }));
+                        } else {
+                            ctx.show_toast.run((err.to_string(), true));
+                        }
+                    }
+                }
+            });
+        },
+    );
+
     let create_only = move || {
-        if creating_wt.get_untracked() {
-            return;
-        }
-        let Some(project_id) = ctx.project_id.get_untracked() else {
-            return;
-        };
         let raw_branch = branch_draft.get_untracked();
         let trimmed = raw_branch.trim();
         let branch = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-        creating_wt.set(true);
-        spawn_local(async move {
-            let result = api::create_project_worktree(
-                &project_id,
-                &CreateWorktreeRequest {
-                    name: None,
-                    branch,
-                    repo_paths: Vec::new(),
-                },
-            )
-            .await;
-            let ui_alive = !creating_wt.is_disposed();
-            if ui_alive {
-                creating_wt.set(false);
-            }
-            match result {
-                Ok(created) => {
-                    let label = worktree_branch_label(&created).to_owned();
-                    ctx.on_worktrees_changed.run(());
-                    if ui_alive {
-                        on_created.run((project_id, created.id));
-                    }
-                    ctx.show_toast
-                        .run((format!("Created worktree {label}"), false));
-                }
-                Err(err) => ctx.show_toast.run((err.to_string(), true)),
-            }
-        });
+        conflict.set(None);
+        submit_create.run((branch, None));
     };
+
+    let resolve_conflict = Callback::new(move |action: PathConflictActionWire| {
+        let branch = conflict.with_untracked(|slot| slot.as_ref().and_then(|c| c.branch.clone()));
+        submit_create.run((branch, Some(action)));
+    });
 
     let draft_branch_arg = move || {
         let raw = branch_draft.get_untracked();
@@ -513,6 +564,12 @@ fn NewWorktreePane(
                     </button>
                 </div>
             </form>
+
+            <WorktreeConflictPrompt
+                conflict=conflict
+                busy=creating_wt
+                on_resolve=resolve_conflict
+            />
 
             <div class="h-px mx-1.5 bg-border flex-none"></div>
 
@@ -707,36 +764,68 @@ fn NewWorktreePane(
 fn ExistingWorktreesPane(
     ctx: WorktreeLauncherCtx,
     selected_target: RwSignal<Option<LauncherTarget>>,
-    confirm_delete_id: RwSignal<Option<String>>,
+    delete_prompt: RwSignal<Option<WorktreeDeletePromptState>>,
     deleting_wt_id: RwSignal<Option<String>>,
     now_secs: ReadSignal<u64>,
 ) -> impl IntoView {
-    let delete_worktree = Callback::new(
-        move |(wt_id, branch_label, force): (String, String, bool)| {
-            if deleting_wt_id.get_untracked().is_some() {
-                return;
+    let delete_worktree = Callback::new(move |action: WorktreeDeleteConfirmAction| {
+        if deleting_wt_id.get_untracked().is_some() {
+            return;
+        }
+        let Some(project_id) = ctx.project_id.get_untracked() else {
+            return;
+        };
+        let wt_id = action.worktree_id.clone();
+        let branch_label = action.branch_label.clone();
+        deleting_wt_id.set(Some(wt_id.clone()));
+        spawn_local(async move {
+            let result = api::delete_project_worktree(
+                &project_id,
+                &wt_id,
+                action.delete_files,
+                action.force,
+            )
+            .await;
+            let ui_alive = !deleting_wt_id.is_disposed();
+            if ui_alive {
+                deleting_wt_id.set(None);
             }
-            let Some(project_id) = ctx.project_id.get_untracked() else {
-                return;
-            };
-            deleting_wt_id.set(Some(wt_id.clone()));
-            spawn_local(async move {
-                let result = api::delete_project_worktree(&project_id, &wt_id, force).await;
-                if !deleting_wt_id.is_disposed() {
-                    deleting_wt_id.set(None);
-                    confirm_delete_id.set(None);
-                }
-                match result {
-                    Ok(()) => {
-                        ctx.on_worktrees_changed.run(());
-                        ctx.show_toast
-                            .run((format!("Deleted worktree {branch_label}"), false));
+            match result {
+                Ok(()) => {
+                    if ui_alive {
+                        delete_prompt.set(None);
                     }
-                    Err(err) => ctx.show_toast.run((err.to_string(), true)),
+                    ctx.on_worktrees_changed.run(());
+                    let message = if action.delete_files {
+                        format!("Deleted worktree {branch_label} and its files")
+                    } else {
+                        format!("Removed worktree {branch_label}. Files kept on disk.")
+                    };
+                    ctx.show_toast.run((message, false));
                 }
-            });
-        },
-    );
+                Err(err) => {
+                    let is_dirty_conflict = action.delete_files
+                        && !action.force
+                        && (err.is_server_code(409, "worktree_dirty")
+                            || err.is_server_code(409, "worktree_missing_on_disk"));
+                    if is_dirty_conflict && ui_alive {
+                        delete_prompt.update(|slot| {
+                            if let Some(current) = slot.as_mut() {
+                                current.dirty_conflict = Some(err.to_string());
+                            }
+                        });
+                    } else {
+                        if ui_alive {
+                            delete_prompt.set(None);
+                        }
+                        ctx.show_toast.run((err.to_string(), true));
+                    }
+                }
+            }
+        });
+    });
+
+    let is_deleting = Memo::new(move |_| deleting_wt_id.with(Option::is_some));
 
     let worktree_ids = Memo::new(move |_| {
         ctx.worktrees
@@ -770,7 +859,7 @@ fn ExistingWorktreesPane(
                 <Show when=move || ctx.is_local_project.get()>
                     <LocalCheckoutRow
                         selected_target=selected_target
-                        confirm_delete_id=confirm_delete_id
+                        delete_prompt=delete_prompt
                     />
                 </Show>
 
@@ -807,12 +896,16 @@ fn ExistingWorktreesPane(
                         wt_id=wt_id
                         now_secs=now_secs
                         selected_target=selected_target
-                        confirm_delete_id=confirm_delete_id
-                        deleting_wt_id=deleting_wt_id
-                        on_delete=delete_worktree
+                        delete_prompt=delete_prompt
                     />
                 </For>
             </div>
+
+            <WorktreeDeletePrompt
+                state=delete_prompt
+                deleting=is_deleting
+                on_confirm=delete_worktree
+            />
 
             <Show when=move || has_selected.get()>
                 <div class="h-px mx-1.5 bg-border flex-none"></div>
@@ -829,7 +922,7 @@ fn ExistingWorktreesPane(
 #[component]
 fn LocalCheckoutRow(
     selected_target: RwSignal<Option<LauncherTarget>>,
-    confirm_delete_id: RwSignal<Option<String>>,
+    delete_prompt: RwSignal<Option<WorktreeDeletePromptState>>,
 ) -> impl IntoView {
     let is_selected = Memo::new(move |_| {
         selected_target.with(|selected| selected.as_ref() == Some(&LauncherTarget::LocalCheckout))
@@ -842,7 +935,7 @@ fn LocalCheckoutRow(
                 class="flex-1 min-w-0 min-h-11 px-2 py-[5px] rounded-[7px] flex items-center gap-1.5 text-left cursor-pointer"
                 aria-pressed=move || if is_selected.get() { "true" } else { "false" }
                 on:click=move |_| {
-                    confirm_delete_id.set(None);
+                    delete_prompt.set(None);
                     selected_target.set(Some(LauncherTarget::LocalCheckout));
                 }
             >
@@ -862,17 +955,12 @@ fn ExistingWorktreeRow(
     wt_id: String,
     now_secs: ReadSignal<u64>,
     selected_target: RwSignal<Option<LauncherTarget>>,
-    confirm_delete_id: RwSignal<Option<String>>,
-    deleting_wt_id: RwSignal<Option<String>>,
-    on_delete: Callback<(String, String, bool)>,
+    delete_prompt: RwSignal<Option<WorktreeDeletePromptState>>,
 ) -> impl IntoView {
     let wt_id_lookup = wt_id.clone();
     let wt_id_select = wt_id.clone();
     let wt_id_selected = wt_id.clone();
-    let wt_id_confirm = wt_id.clone();
-    let wt_id_deleting = wt_id.clone();
-    let wt_id_request = wt_id.clone();
-    let wt_id_exec = wt_id;
+    let wt_id_request = wt_id;
 
     let worktree = Memo::new(move |_| {
         ctx.worktrees
@@ -883,6 +971,12 @@ fn ExistingWorktreeRow(
             wt.as_ref().map_or_else(String::new, |record| {
                 worktree_branch_label(record).to_owned()
             })
+        })
+    });
+    let wt_path = Memo::new(move |_| {
+        worktree.with(|wt| {
+            wt.as_ref()
+                .map_or_else(String::new, |record| record.path.clone())
         })
     });
     let is_dirty = Memo::new(move |_| worktree.with(|wt| wt.as_ref().is_some_and(|r| r.dirty)));
@@ -927,12 +1021,6 @@ fn ExistingWorktreeRow(
                 .is_some_and(|target| target.is_worktree(&wt_id_selected))
         })
     });
-    let is_confirming = Memo::new(move |_| {
-        confirm_delete_id.with(|id| id.as_deref() == Some(wt_id_confirm.as_str()))
-    });
-    let is_deleting = Memo::new(move |_| {
-        deleting_wt_id.with(|id| id.as_deref() == Some(wt_id_deleting.as_str()))
-    });
 
     view! {
         <div class=move || launcher_row_class(is_selected.get())>
@@ -941,7 +1029,7 @@ fn ExistingWorktreeRow(
                 class="flex-1 min-w-0 min-h-11 px-2 py-[5px] rounded-[7px] flex flex-col justify-center gap-0.5 text-left cursor-pointer"
                 aria-pressed=move || if is_selected.get() { "true" } else { "false" }
                 on:click=move |_| {
-                    confirm_delete_id.set(None);
+                    delete_prompt.set(None);
                     selected_target.set(Some(LauncherTarget::Worktree(wt_id_select.clone())));
                 }
             >
@@ -974,76 +1062,32 @@ fn ExistingWorktreeRow(
             <Show
                 when=move || is_open.get()
                 fallback=move || {
-                    let exec_id = wt_id_exec.clone();
                     let req_id = wt_id_request.clone();
                     view! {
                         <Show when=move || can_delete.get()>
                             {
-                                let exec_id = exec_id.clone();
                                 let req_id = req_id.clone();
                                 view! {
-                                    <Show
-                                        when=move || is_confirming.get()
-                                        fallback=move || {
-                                            let req_id = req_id.clone();
-                                            view! {
-                                                <button
-                                                    type="button"
-                                                    class="w-8 h-8 max-md:w-11 max-md:h-11 mr-0.5 flex-none rounded-[7px] grid place-items-center text-text-faint hover:bg-danger-bg hover:text-danger-text transition-colors cursor-pointer"
-                                                    aria-label=move || format!("Delete {}", branch_label.get())
-                                                    title=move || {
-                                                        if is_dirty.get() {
-                                                            "Delete worktree (has uncommitted changes)"
-                                                        } else {
-                                                            "Delete worktree"
-                                                        }
-                                                    }
-                                                    on:click=move |_| confirm_delete_id.set(Some(req_id.clone()))
-                                                >
-                                                    <IconTrash class="!w-3.5 !h-3.5" />
-                                                </button>
-                                            }
+                                    <button
+                                        type="button"
+                                        class="w-8 h-8 max-md:w-11 max-md:h-11 mr-0.5 flex-none rounded-[7px] grid place-items-center text-text-faint hover:bg-danger-bg hover:text-danger-text transition-colors cursor-pointer"
+                                        aria-label=move || format!("Remove {}", branch_label.get())
+                                        title="Remove worktree"
+                                        on:click=move |_| {
+                                            delete_prompt.set(Some(WorktreeDeletePromptState {
+                                                target: WorktreeDeleteTarget {
+                                                    worktree_id: req_id.clone(),
+                                                    branch_label: branch_label.get_untracked(),
+                                                    path: wt_path.get_untracked(),
+                                                    is_dirty: is_dirty.get_untracked(),
+                                                },
+                                                delete_files: false,
+                                                dirty_conflict: None,
+                                            }));
                                         }
                                     >
-                                        {
-                                            let exec_id = exec_id.clone();
-                                            view! {
-                                                <span class="flex items-center gap-1 mr-1 flex-none">
-                                                    <button
-                                                        type="button"
-                                                        class=format!("{BTN_DANGER} !min-h-8 max-md:!min-h-11 !px-2.5 !text-xs")
-                                                        disabled=move || is_deleting.get()
-                                                        on:click=move |_| {
-                                                            on_delete.run((
-                                                                exec_id.clone(),
-                                                                branch_label.get_untracked(),
-                                                                is_dirty.get_untracked(),
-                                                            ));
-                                                        }
-                                                    >
-                                                        {move || {
-                                                            if is_deleting.get() {
-                                                                "Deleting…"
-                                                            } else if is_dirty.get() {
-                                                                "Force discard?"
-                                                            } else {
-                                                                "Confirm?"
-                                                            }
-                                                        }}
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        class="w-7 h-7 max-md:w-11 max-md:h-11 flex-none rounded-[7px] grid place-items-center text-text-faint hover:bg-hover hover:text-text-strong cursor-pointer"
-                                                        aria-label="Cancel delete"
-                                                        disabled=move || is_deleting.get()
-                                                        on:click=move |_| confirm_delete_id.set(None)
-                                                    >
-                                                        <IconClose class="!w-3 !h-3" />
-                                                    </button>
-                                                </span>
-                                            }
-                                        }
-                                    </Show>
+                                        <IconTrash class="!w-3.5 !h-3.5" />
+                                    </button>
                                 }
                             }
                         </Show>
@@ -1308,6 +1352,7 @@ mod tests {
             path: format!("/tmp/wt/{id}"),
             is_primary,
             task_id: None,
+            moved_aside_path: None,
             created_at: 100,
             updated_at: 100,
         }

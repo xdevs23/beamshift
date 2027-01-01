@@ -2267,12 +2267,13 @@ mod tests {
                 None
             );
             assert!(matches!(
-                validate_project_directory(bad, &data_dir),
+                validate_project_directory(bad, &data_dir, &[]),
                 Err(FsBrowseError::InvalidPath)
             ));
         }
 
-        let validated = validate_project_directory(&sibling_project.to_string_lossy(), &data_dir)?;
+        let validated =
+            validate_project_directory(&sibling_project.to_string_lossy(), &data_dir, &[])?;
         assert_eq!(PathBuf::from(validated), expected_sibling);
         Ok(())
     }

@@ -4517,7 +4517,9 @@ pub(crate) fn validate_project_mount_dir(project_dir: &Path, data_dir: &Path) ->
         );
         return None;
     }
-    if project_root.contains_or_overlaps(data_dir) {
+    if project_root.contains_or_overlaps(data_dir)
+        && !crate::fs_browse::is_adoptable_kept_worktree_dir(project_root.as_path(), data_dir)
+    {
         warn!(
             project_dir = %project_root.as_path().display(),
             data_dir = %data_dir.display(),

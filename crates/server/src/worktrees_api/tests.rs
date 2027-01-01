@@ -8,14 +8,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use axum::http::StatusCode;
+use beamshift_contracts::{ApiErrorDetails, PathConflictActionWire, PathConflictKindWire};
 use beamshift_core::project::{NewProject, Project, ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_core::worktree::{NewProjectWorktree, WorktreeId, WorktreeStore};
 use beamshift_store::{SqliteStore, StoreError};
 use uuid::Uuid;
 
 use super::{
-    SessionWorktreeRollback, create_worktree_blocking, delete_worktree_blocking,
-    map_git_repo_error, resolve_or_create_for_session_blocking,
+    DeleteWorktreeOptions, SessionWorktreeRollback, create_worktree_blocking,
+    delete_worktree_blocking, map_git_repo_error, resolve_or_create_for_session_blocking,
     rollback_created_session_worktree_blocking,
 };
 use crate::api::ApiError;
@@ -202,7 +203,10 @@ fn delete_worktree_protects_primary_and_allows_secondary() -> Result<(), Worktre
         &WorktreeId::new("wt-primary"),
         &[],
         &std::collections::HashSet::new(),
-        true,
+        DeleteWorktreeOptions {
+            delete_files: true,
+            force: true,
+        },
     );
     let Err(err) = primary_err else {
         return Err(WorktreeApiTestError::ExpectedFailure(
@@ -230,7 +234,10 @@ fn delete_worktree_protects_primary_and_allows_secondary() -> Result<(), Worktre
         &secondary.worktree.id,
         &[],
         &std::collections::HashSet::new(),
-        false,
+        DeleteWorktreeOptions {
+            delete_files: true,
+            force: false,
+        },
     )?;
     assert_eq!(store.get_worktree(&secondary.worktree.id)?, None);
     Ok(())
@@ -412,6 +419,32 @@ fn resolve_session_keeps_legacy_non_primary_worktree_selection() -> Result<(), W
     Ok(())
 }
 
+fn create_branch_worktree(
+    data_dir: &Path,
+    store: &SqliteStore,
+    project: &Project,
+    backend: &crate::git_repos::ProjectWorktreeBackend,
+    branch: &str,
+    on_conflict: Option<PathConflictActionWire>,
+) -> Result<super::CreatedWorktreeRecord, ApiError> {
+    let empty_coding = std::collections::HashSet::new();
+    create_worktree_blocking(
+        data_dir,
+        store,
+        project,
+        backend,
+        super::CreateWorktreeSpec {
+            raw_name: None,
+            raw_branch: Some(branch),
+            repo_paths: &[],
+            is_primary: false,
+            on_conflict,
+            live_tabs: &[],
+            active_coding_worktrees: &empty_coding,
+        },
+    )
+}
+
 #[test]
 fn rollback_paths_preserve_preexisting_branch_and_avoid_orphaning_rows()
 -> Result<(), WorktreeApiTestError> {
@@ -428,23 +461,21 @@ fn rollback_paths_preserve_preexisting_branch_and_avoid_orphaning_rows()
     drop(created_ref);
     assert!(branch_ref_exists(bare, "feat/preexisting")?);
 
-    let db_fail = create_worktree_blocking(
-        &dir.path,
-        &store,
-        &project,
-        &backend,
-        super::CreateWorktreeSpec {
-            raw_name: None,
-            raw_branch: Some("feat/preexisting"),
-            repo_paths: &[],
-            is_primary: true,
-        },
-    );
-    let Err(db_err) = db_fail else {
-        return Err(WorktreeApiTestError::ExpectedFailure(
-            "expected duplicate primary insert to fail",
-        ));
+    let empty_coding = std::collections::HashSet::new();
+    let db_fail_spec = super::CreateWorktreeSpec {
+        raw_name: None,
+        raw_branch: Some("feat/preexisting"),
+        repo_paths: &[],
+        is_primary: true,
+        on_conflict: None,
+        live_tabs: &[],
+        active_coding_worktrees: &empty_coding,
     };
+    let db_err = create_worktree_blocking(&dir.path, &store, &project, &backend, db_fail_spec)
+        .err()
+        .ok_or(WorktreeApiTestError::ExpectedFailure(
+            "expected duplicate primary insert to fail",
+        ))?;
     assert_eq!(db_err.status_code(), StatusCode::CONFLICT);
     assert_eq!(db_err.error_code(), "primary_worktree_already_exists");
     assert!(branch_ref_exists(bare, "feat/preexisting")?);
@@ -463,7 +494,6 @@ fn rollback_paths_preserve_preexisting_branch_and_avoid_orphaning_rows()
             "expected rollback payload",
         ))?;
     assert_eq!(attach_rollback.created_branch, None);
-
     rollback_created_session_worktree_blocking(
         &dir.path,
         &backend,
@@ -573,7 +603,10 @@ fn delete_worktree_rejects_worktree_mounted_by_active_coding_vm() -> Result<(), 
         &secondary.worktree.id,
         &[],
         &active_coding_worktrees,
-        true,
+        DeleteWorktreeOptions {
+            delete_files: true,
+            force: true,
+        },
     );
     let Err(err) = outcome else {
         return Err(WorktreeApiTestError::ExpectedFailure(
@@ -583,5 +616,271 @@ fn delete_worktree_rejects_worktree_mounted_by_active_coding_vm() -> Result<(), 
     assert_eq!(err.status_code(), StatusCode::CONFLICT);
     assert_eq!(err.error_code(), "worktree_in_use");
     assert!(store.get_worktree(&secondary.worktree.id)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn delete_worktree_keeps_files_by_default_and_supports_reuse_conflict_flow()
+-> Result<(), WorktreeApiTestError> {
+    let dir = TempDir::new("beamshift-wt-keep-reuse")?;
+    let (store, project) = setup_managed_project(&dir, "main", true)?;
+    let bare = Path::new(&project.root_path);
+    let backend = crate::git_repos::ProjectWorktreeBackend::SingleGit(bare.to_path_buf());
+    let empty_coding = std::collections::HashSet::new();
+
+    let created =
+        create_branch_worktree(&dir.path, &store, &project, &backend, "feat/keep-me", None)?;
+    let wt_path = PathBuf::from(&created.worktree.path);
+    let dirty_file = wt_path.join("uncommitted.txt");
+    fs::write(&dirty_file, "local work in progress\n")?;
+
+    delete_worktree_blocking(
+        &dir.path,
+        &store,
+        &project.id,
+        &created.worktree.id,
+        &[],
+        &empty_coding,
+        DeleteWorktreeOptions {
+            delete_files: false,
+            force: false,
+        },
+    )?;
+    assert_eq!(store.get_worktree(&created.worktree.id)?, None);
+    assert!(dirty_file.is_file());
+
+    let conflict_err =
+        create_branch_worktree(&dir.path, &store, &project, &backend, "feat/keep-me", None)
+            .err()
+            .ok_or(WorktreeApiTestError::ExpectedFailure(
+                "expected path_already_exists conflict for kept worktree",
+            ))?;
+    let (conflict_status, conflict_body) = conflict_err.into_error_response();
+    assert_eq!(conflict_status, StatusCode::CONFLICT);
+    assert_eq!(conflict_body.code, "path_already_exists");
+    let Some(ApiErrorDetails::PathConflict(details)) = conflict_body.details else {
+        return Err(WorktreeApiTestError::ExpectedFailure(
+            "expected structured PathConflict details",
+        ));
+    };
+    assert_eq!(details.kind, PathConflictKindWire::ManagedWorktree);
+    assert!(
+        details
+            .allowed_actions
+            .contains(&PathConflictActionWire::Reuse)
+    );
+    assert!(
+        details
+            .allowed_actions
+            .contains(&PathConflictActionWire::MoveAside)
+    );
+    assert!(
+        details
+            .allowed_actions
+            .contains(&PathConflictActionWire::Delete)
+    );
+
+    let reused = create_branch_worktree(
+        &dir.path,
+        &store,
+        &project,
+        &backend,
+        "feat/keep-me",
+        Some(PathConflictActionWire::Reuse),
+    )?;
+    assert_eq!(reused.worktree.id, created.worktree.id);
+    assert_eq!(fs::read_to_string(&dirty_file)?, "local work in progress\n");
+
+    let dirty_err = delete_worktree_blocking(
+        &dir.path,
+        &store,
+        &project.id,
+        &reused.worktree.id,
+        &[],
+        &empty_coding,
+        DeleteWorktreeOptions {
+            delete_files: true,
+            force: false,
+        },
+    )
+    .err()
+    .ok_or(WorktreeApiTestError::ExpectedFailure(
+        "expected dirty refusal when delete_files=true without force",
+    ))?;
+    assert_eq!(dirty_err.status_code(), StatusCode::CONFLICT);
+    assert_eq!(dirty_err.error_code(), "worktree_dirty");
+    assert!(dirty_file.is_file());
+
+    delete_worktree_blocking(
+        &dir.path,
+        &store,
+        &project.id,
+        &reused.worktree.id,
+        &[],
+        &empty_coding,
+        DeleteWorktreeOptions {
+            delete_files: true,
+            force: true,
+        },
+    )?;
+    assert!(!wt_path.exists());
+    assert_eq!(store.get_worktree(&reused.worktree.id)?, None);
+    Ok(())
+}
+
+#[test]
+fn worktree_path_conflict_convert_preserves_files_and_rejects_disallowed_reuse()
+-> Result<(), WorktreeApiTestError> {
+    let dir = TempDir::new("beamshift-wt-convert")?;
+    let (store, project) = setup_managed_project(&dir, "main", true)?;
+    let bare = Path::new(&project.root_path);
+    let backend = crate::git_repos::ProjectWorktreeBackend::SingleGit(bare.to_path_buf());
+    let project_wt_dir = git_repos::prepare_project_worktrees_dir(&dir.path, &project.id)?;
+
+    let convert_id = crate::worktree_conflicts::deterministic_worktree_id(&project.id, "feat/conv");
+    let convert_dir = project_wt_dir.join(convert_id.as_str());
+    fs::create_dir_all(convert_dir.join("nested"))?;
+    fs::write(convert_dir.join("notes.txt"), "keep this note\n")?;
+    fs::write(convert_dir.join("nested/data.txt"), "keep nested data\n")?;
+
+    let conflict_err =
+        create_branch_worktree(&dir.path, &store, &project, &backend, "feat/conv", None)
+            .err()
+            .ok_or(WorktreeApiTestError::ExpectedFailure(
+                "expected path_already_exists for plain directory",
+            ))?;
+    let (conflict_status, conflict_body) = conflict_err.into_error_response();
+    assert_eq!(conflict_status, StatusCode::CONFLICT);
+    assert_eq!(conflict_body.code, "path_already_exists");
+    let Some(ApiErrorDetails::PathConflict(details)) = conflict_body.details else {
+        return Err(WorktreeApiTestError::ExpectedFailure(
+            "expected PathConflict details",
+        ));
+    };
+    assert_eq!(details.kind, PathConflictKindWire::NonEmptyDirectory);
+    assert_eq!(
+        details.allowed_actions,
+        vec![
+            PathConflictActionWire::Convert,
+            PathConflictActionWire::MoveAside,
+            PathConflictActionWire::Delete,
+        ]
+    );
+
+    let disallowed_err = create_branch_worktree(
+        &dir.path,
+        &store,
+        &project,
+        &backend,
+        "feat/conv",
+        Some(PathConflictActionWire::Reuse),
+    )
+    .err()
+    .ok_or(WorktreeApiTestError::ExpectedFailure(
+        "expected Reuse to be rejected for non-git folder",
+    ))?;
+    assert_eq!(disallowed_err.status_code(), StatusCode::CONFLICT);
+    assert_eq!(disallowed_err.error_code(), "conflict_action_not_allowed");
+
+    let converted = create_branch_worktree(
+        &dir.path,
+        &store,
+        &project,
+        &backend,
+        "feat/conv",
+        Some(PathConflictActionWire::Convert),
+    )?;
+    assert_eq!(
+        fs::read_to_string(Path::new(&converted.worktree.path).join("notes.txt"))?,
+        "keep this note\n"
+    );
+    assert_eq!(
+        fs::read_to_string(Path::new(&converted.worktree.path).join("nested/data.txt"))?,
+        "keep nested data\n"
+    );
+    let conv_state = git_repos::inspect_worktree(
+        bare,
+        &converted.worktree.id,
+        Path::new(&converted.worktree.path),
+    );
+    assert!(conv_state.exists);
+    assert_eq!(conv_state.current_branch.as_deref(), Some("feat/conv"));
+    Ok(())
+}
+
+#[test]
+fn worktree_path_conflict_move_aside_delete_and_symlink_safety() -> Result<(), WorktreeApiTestError>
+{
+    let dir = TempDir::new("beamshift-wt-move-delete")?;
+    let (store, project) = setup_managed_project(&dir, "main", true)?;
+    let bare = Path::new(&project.root_path);
+    let backend = crate::git_repos::ProjectWorktreeBackend::SingleGit(bare.to_path_buf());
+    let project_wt_dir = git_repos::prepare_project_worktrees_dir(&dir.path, &project.id)?;
+
+    let move_id = crate::worktree_conflicts::deterministic_worktree_id(&project.id, "feat/move");
+    let move_dir = project_wt_dir.join(move_id.as_str());
+    fs::create_dir_all(&move_dir)?;
+    fs::write(move_dir.join("backup.txt"), "important backup\n")?;
+
+    let moved = create_branch_worktree(
+        &dir.path,
+        &store,
+        &project,
+        &backend,
+        "feat/move",
+        Some(PathConflictActionWire::MoveAside),
+    )?;
+    let backup_path =
+        moved
+            .moved_aside_path
+            .as_deref()
+            .ok_or(WorktreeApiTestError::ExpectedFailure(
+                "expected moved_aside_path",
+            ))?;
+    assert_eq!(
+        fs::read_to_string(Path::new(backup_path).join("backup.txt"))?,
+        "important backup\n"
+    );
+    assert!(!Path::new(&moved.worktree.path).join("backup.txt").exists());
+
+    let replace_id =
+        crate::worktree_conflicts::deterministic_worktree_id(&project.id, "feat/replace");
+    let replace_dir = project_wt_dir.join(replace_id.as_str());
+    fs::create_dir_all(&replace_dir)?;
+    fs::write(replace_dir.join("discard.txt"), "gone\n")?;
+
+    let replaced = create_branch_worktree(
+        &dir.path,
+        &store,
+        &project,
+        &backend,
+        "feat/replace",
+        Some(PathConflictActionWire::Delete),
+    )?;
+    assert!(
+        !Path::new(&replaced.worktree.path)
+            .join("discard.txt")
+            .exists()
+    );
+    assert!(Path::new(&replaced.worktree.path).join(".git").is_file());
+
+    let outside = TempDir::new("beamshift-wt-outside-symlink")?;
+    fs::write(outside.path.join("sentinel.txt"), "do not delete")?;
+    let sym_id = crate::worktree_conflicts::deterministic_worktree_id(&project.id, "feat/symlink");
+    std::os::unix::fs::symlink(&outside.path, project_wt_dir.join(sym_id.as_str()))?;
+    let sym_err = create_branch_worktree(
+        &dir.path,
+        &store,
+        &project,
+        &backend,
+        "feat/symlink",
+        Some(PathConflictActionWire::Delete),
+    )
+    .err()
+    .ok_or(WorktreeApiTestError::ExpectedFailure(
+        "expected symlink collision to fail closed",
+    ))?;
+    assert_eq!(sym_err.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(outside.path.join("sentinel.txt").is_file());
     Ok(())
 }

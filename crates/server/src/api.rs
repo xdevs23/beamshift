@@ -12,9 +12,9 @@ use beamshift_confined_fs::{paths_equivalent_with_resolved, resolve_existing_pat
 use beamshift_contracts::{
     ApiErrorDetails, ApiErrorResponse, CreateDirectoryRequest, CreateDirectoryResponse,
     CreateProjectRequest, FsBrowseResponse, HarnessAuthRequiredDetails, OpenScratchTabRequest,
-    OpenTabRequest, OpenTabResponse, ProjectRecord, ProjectSourceKindWire, ScratchSummary,
-    StopVmResponse, TabKindWire, TabOwnerWire, TabStateWire, TabSummary, UpdateProjectRequest,
-    VmCatalogResponse,
+    OpenTabRequest, OpenTabResponse, PathConflictActionWire, PathConflictDetails,
+    PathConflictKindWire, ProjectRecord, ProjectSourceKindWire, ScratchSummary, StopVmResponse,
+    TabKindWire, TabOwnerWire, TabStateWire, TabSummary, UpdateProjectRequest, VmCatalogResponse,
 };
 use beamshift_core::access::Permission;
 use beamshift_core::change::{ChangeScope, ChangeSignal, ChangeTopic};
@@ -80,9 +80,10 @@ pub struct TabsQuery {
     pub project_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct DeleteProjectQuery {
     pub force: Option<u8>,
+    pub delete_files: Option<u8>,
 }
 
 #[derive(Debug)]
@@ -142,6 +143,30 @@ impl ApiError {
         }
     }
 
+    pub(crate) fn path_already_exists(
+        message: impl Into<String>,
+        details: PathConflictDetails,
+    ) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "path_already_exists",
+            message: message.into(),
+            details: Some(Box::new(ApiErrorDetails::PathConflict(details))),
+        }
+    }
+
+    pub(crate) fn path_conflict_action_not_allowed(
+        message: impl Into<String>,
+        details: PathConflictDetails,
+    ) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "conflict_action_not_allowed",
+            message: message.into(),
+            details: Some(Box::new(ApiErrorDetails::PathConflict(details))),
+        }
+    }
+
     pub(crate) fn unavailable(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
@@ -191,6 +216,20 @@ impl ApiError {
     #[must_use]
     pub(crate) fn message(&self) -> &str {
         &self.message
+    }
+
+    #[must_use]
+    pub(crate) fn into_error_response(self) -> (StatusCode, ApiErrorResponse) {
+        let status = self.status_code();
+        let code = self.error_code().to_owned();
+        (
+            status,
+            ApiErrorResponse {
+                code,
+                message: self.message,
+                details: self.details.map(|boxed| *boxed),
+            },
+        )
     }
 
     fn from_fs(err: &FsBrowseError) -> Self {
@@ -302,17 +341,8 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let status = self.status_code();
-        let code = self.error_code().to_owned();
-        (
-            status,
-            Json(ApiErrorResponse {
-                code,
-                message: self.message,
-                details: self.details.map(|boxed| *boxed),
-            }),
-        )
-            .into_response()
+        let (status, body) = self.into_error_response();
+        (status, Json(body)).into_response()
     }
 }
 
@@ -321,6 +351,7 @@ pub async fn list_projects(
     State(context): State<Arc<ServerContext>>,
 ) -> Result<Json<Vec<ProjectRecord>>, ApiError> {
     let store = Arc::clone(&context.store);
+    let data_dir = context.data_dir.clone();
     let permissions = Arc::clone(&session.permissions);
     let can_list_all = permissions.allows_untargeted(Permission::ProjectsRead);
     let records = task::spawn_blocking(move || -> Result<Vec<ProjectRecord>, ApiError> {
@@ -330,7 +361,10 @@ pub async fn list_projects(
             .filter(|project| {
                 can_list_all || permissions.allows_project(Permission::ProjectRead, &project.id)
             })
-            .map(project_to_record)
+            .map(|project| {
+                let has_managed = project_has_managed_files(&data_dir, store.as_ref(), &project);
+                project_to_record(project, has_managed)
+            })
             .collect())
     })
     .await
@@ -349,22 +383,20 @@ pub async fn create_project(
     let data_dir = context.data_dir.clone();
 
     let created = match payload {
-        CreateProjectRequest::Local { name, root_path } => {
+        CreateProjectRequest::Local {
+            name,
+            root_path,
+            on_conflict,
+        } => {
             let valid_name = validate_project_name(&name)?;
             task::spawn_blocking(move || -> Result<ProjectRecord, ApiError> {
-                let project = scratch_cleanup.update_project_roots(|store| {
-                    let canonical = fs_browse::validate_project_directory(&root_path, &data_dir)
-                        .map_err(|err| ApiError::from_fs(&err))?;
-                    let input = NewProject {
-                        id: ProjectId::new(Uuid::new_v4().to_string()),
-                        name: valid_name,
-                        root_path: canonical,
-                        source_kind: ProjectSourceKind::Local,
-                        remote_url: None,
-                    };
-                    store.create_project(&input).map_err(ApiError::from_store)
-                })?;
-                Ok(project_to_record(project))
+                create_local_project_blocking(
+                    &scratch_cleanup,
+                    &data_dir,
+                    valid_name,
+                    &root_path,
+                    on_conflict,
+                )
             })
             .await
             .map_err(|_| ApiError::internal("storage task failed"))??
@@ -372,63 +404,30 @@ pub async fn create_project(
         CreateProjectRequest::InitGit {
             name,
             default_branch,
+            on_conflict,
         } => {
             let valid_name = validate_project_name(&name)?;
             task::spawn_blocking(move || -> Result<ProjectRecord, ApiError> {
-                let project = create_init_git_project_blocking(
+                let project = create_init_git_project_with_id_blocking(
                     &scratch_cleanup,
                     &data_dir,
+                    ProjectId::new(Uuid::new_v4().to_string()),
                     valid_name,
                     default_branch.as_deref(),
+                    on_conflict,
                 )?;
-                Ok(project_to_record(project))
+                Ok(project_to_record(project, true))
             })
             .await
             .map_err(|_| ApiError::internal("git project initialization task failed"))??
         }
-        CreateProjectRequest::CloneGit { name, remote_url } => {
-            let valid_name = validate_project_name(&name)?;
-            let valid_remote = git_repos::validate_remote_url(&remote_url)
-                .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
-            let owner = GitPromptOwner {
-                session_id: session.session.session_id,
-                role_id: session.session.role_id,
-                operation: GitPromptOperation::Clone,
-                project_id: None,
-                target: Some(crate::session_git::redact_url_credentials(&valid_remote)),
-            };
-            let prompt_guard = context
-                .git_prompts
-                .begin_operation(owner, &context.shutdown)
-                .map_err(|err| {
-                    error!(%err, "failed to prepare interactive git askpass session for clone");
-                    ApiError::internal("Failed to initialize interactive Git prompt session.")
-                })?;
-            let prompt_ctx = prompt_guard.exec_context();
-            let outcome = task::spawn_blocking(move || -> Result<ProjectRecord, ApiError> {
-                let project = create_clone_git_project_blocking(
-                    &scratch_cleanup,
-                    &data_dir,
-                    valid_name,
-                    valid_remote,
-                    Some(&prompt_ctx),
-                )?;
-                Ok(project_to_record(project))
-            })
-            .await
-            .map_err(|_| ApiError::internal("git project clone task failed"))?;
-            let cancelled = prompt_guard.was_cancelled_by_user();
-            drop(prompt_guard);
-            match outcome {
-                Ok(record) => record,
-                Err(_) if cancelled => {
-                    return Err(ApiError::conflict(
-                        "git_operation_cancelled",
-                        "Git clone was cancelled.",
-                    ));
-                }
-                Err(err) => return Err(err),
-            }
+        CreateProjectRequest::CloneGit {
+            name,
+            remote_url,
+            on_conflict,
+        } => {
+            create_clone_git_project_async(&session, &context, name, remote_url, on_conflict)
+                .await?
         }
     };
 
@@ -444,15 +443,316 @@ pub async fn create_project(
     Ok((StatusCode::CREATED, Json(created)))
 }
 
-fn create_init_git_project_blocking(
+async fn create_clone_git_project_async(
+    session: &AuthenticatedSession,
+    context: &Arc<ServerContext>,
+    name: String,
+    remote_url: String,
+    on_conflict: Option<PathConflictActionWire>,
+) -> Result<ProjectRecord, ApiError> {
+    let valid_name = validate_project_name(&name)?;
+    let valid_remote = git_repos::validate_remote_url(&remote_url)
+        .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
+    let owner = GitPromptOwner {
+        session_id: session.session.session_id,
+        role_id: session.session.role_id,
+        operation: GitPromptOperation::Clone,
+        project_id: None,
+        target: Some(crate::session_git::redact_url_credentials(&valid_remote)),
+    };
+    let prompt_guard = context
+        .git_prompts
+        .begin_operation(owner, &context.shutdown)
+        .map_err(|err| {
+            error!(%err, "failed to prepare interactive git askpass session for clone");
+            ApiError::internal("Failed to initialize interactive Git prompt session.")
+        })?;
+    let prompt_ctx = prompt_guard.exec_context();
+    let scratch_cleanup = Arc::clone(&context.scratch_cleanup);
+    let data_dir = context.data_dir.clone();
+    let outcome = task::spawn_blocking(move || -> Result<ProjectRecord, ApiError> {
+        let project = create_clone_git_project_with_id_blocking(
+            &scratch_cleanup,
+            &data_dir,
+            ProjectId::new(Uuid::new_v4().to_string()),
+            valid_name,
+            valid_remote,
+            on_conflict,
+            Some(&prompt_ctx),
+        )?;
+        Ok(project_to_record(project, true))
+    })
+    .await
+    .map_err(|_| ApiError::internal("git project clone task failed"))?;
+    let cancelled = prompt_guard.was_cancelled_by_user();
+    drop(prompt_guard);
+    match outcome {
+        Ok(record) => Ok(record),
+        Err(_) if cancelled => Err(ApiError::conflict(
+            "git_operation_cancelled",
+            "Git clone was cancelled.",
+        )),
+        Err(err) => Err(err),
+    }
+}
+
+fn collect_active_managed_paths(
+    store: &beamshift_store::SqliteStore,
+    exclude_project_id: Option<&ProjectId>,
+) -> Result<Vec<PathBuf>, ApiError> {
+    let projects = store.list_projects().map_err(ApiError::from_store)?;
+    let worktrees = store.list_all_worktrees().map_err(ApiError::from_store)?;
+    let mut paths = Vec::new();
+    for project in projects {
+        if exclude_project_id == Some(&project.id) {
+            continue;
+        }
+        if project.source_kind == ProjectSourceKind::ManagedGit {
+            paths.push(PathBuf::from(project.root_path));
+        }
+    }
+    for wt in worktrees {
+        if exclude_project_id == Some(&wt.project_id) {
+            continue;
+        }
+        paths.push(PathBuf::from(wt.path));
+    }
+    Ok(paths)
+}
+
+fn create_local_project_blocking(
     scratch_cleanup: &crate::scratch_cleanup::ScratchCleanup,
     data_dir: &FsPath,
     valid_name: String,
-    default_branch: Option<&str>,
+    root_path: &str,
+    on_conflict: Option<PathConflictActionWire>,
+) -> Result<ProjectRecord, ApiError> {
+    let (canonical, adoptable_bare_seg) = scratch_cleanup.update_project_roots(|store| {
+        let active_managed = collect_active_managed_paths(store, None)?;
+        let canonical = fs_browse::validate_project_directory(root_path, data_dir, &active_managed)
+            .map_err(|err| ApiError::from_fs(&err))?;
+        let bare_seg =
+            fs_browse::is_adoptable_kept_bare_repo_dir(FsPath::new(&canonical), data_dir);
+        Ok::<(String, Option<String>), ApiError>((canonical, bare_seg))
+    })?;
+
+    if let Some(bare_seg) = adoptable_bare_seg {
+        let bare_path = FsPath::new(&canonical);
+        let branch = git_repos::read_default_branch(bare_path)
+            .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
+        let project_id = scratch_cleanup.update_project_roots(|store| {
+            let candidate = ProjectId::new(bare_seg);
+            let exists = store
+                .get_explicit_project(&candidate)
+                .map_err(ApiError::from_store)?
+                .is_some();
+            Ok::<ProjectId, ApiError>(if exists {
+                ProjectId::new(Uuid::new_v4().to_string())
+            } else {
+                candidate
+            })
+        })?;
+        let input = NewProject {
+            id: project_id,
+            name: valid_name,
+            root_path: canonical,
+            source_kind: ProjectSourceKind::ManagedGit,
+            remote_url: None,
+        };
+        let project = adopt_kept_managed_project(scratch_cleanup, data_dir, &input, &branch)?;
+        return Ok(project_to_record(project, true));
+    }
+
+    if on_conflict == Some(PathConflictActionWire::Convert)
+        && !FsPath::new(&canonical).join(".git").exists()
+    {
+        git_repos::init_git_repo_in_place(FsPath::new(&canonical))
+            .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
+    }
+
+    let project = scratch_cleanup.update_project_roots(|store| {
+        let input = NewProject {
+            id: ProjectId::new(Uuid::new_v4().to_string()),
+            name: valid_name,
+            root_path: canonical,
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+        };
+        store.create_project(&input).map_err(ApiError::from_store)
+    })?;
+    Ok(project_to_record(project, false))
+}
+
+fn adopt_kept_managed_project(
+    scratch_cleanup: &crate::scratch_cleanup::ScratchCleanup,
+    data_dir: &FsPath,
+    input: &NewProject,
+    default_branch: &str,
 ) -> Result<Project, ApiError> {
+    let bare_path = FsPath::new(&input.root_path);
+    let existing_wt = git_repos::find_checked_out_worktree_in_project_dir(
+        data_dir,
+        bare_path,
+        &input.id,
+        default_branch,
+    )
+    .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
+    let (worktree_id, wt_path) = if let Some((existing_id, existing_path)) = existing_wt {
+        let path_str = git_repos::path_to_utf8(&existing_path)
+            .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
+        (existing_id, path_str)
+    } else {
+        let worktree_id = WorktreeId::new(Uuid::new_v4().to_string());
+        let created = git_repos::create_worktree(
+            data_dir,
+            bare_path,
+            &input.id,
+            &worktree_id,
+            default_branch,
+        )
+        .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
+        let path_str = git_repos::path_to_utf8(&created.path)
+            .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
+        (worktree_id, path_str)
+    };
+    let primary_wt = NewProjectWorktree {
+        id: worktree_id,
+        project_id: input.id.clone(),
+        name: default_branch.to_owned(),
+        branch: Some(default_branch.to_owned()),
+        path: wt_path,
+        is_primary: true,
+    };
+    scratch_cleanup.update_project_roots(|store| {
+        let (project, _) = store
+            .create_project_with_primary_worktree(input, &primary_wt)
+            .map_err(ApiError::from_store)?;
+        Ok(project)
+    })
+}
+
+enum ManagedRepoPrep {
+    CreateFresh,
+    Reused(PathBuf),
+}
+
+fn prepare_managed_repo_target(
+    data_dir: &FsPath,
+    project_id: &ProjectId,
+    on_conflict: Option<PathConflictActionWire>,
+) -> Result<ManagedRepoPrep, ApiError> {
+    let repos_dir = git_repos::prepare_managed_repos_dir(data_dir)
+        .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
+    let repo_name = format!("{}.git", project_id.as_str());
+    let bare_path = repos_dir.join(&repo_name);
+    match std::fs::symlink_metadata(&bare_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ManagedRepoPrep::CreateFresh);
+        }
+        Err(source) => {
+            return Err(worktrees_api::map_git_repo_error(
+                &git_repos::GitRepoError::PrepareDirectory {
+                    path: bare_path,
+                    source,
+                },
+            ));
+        }
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(worktrees_api::map_git_repo_error(
+                &git_repos::GitRepoError::UntrustedWorktreePath { path: bare_path },
+            ));
+        }
+        Ok(_) => {}
+    }
+
+    let is_bare = git_repos::is_bare_git_repo(&bare_path);
+    let existing_path = git_repos::path_to_utf8(&bare_path)
+        .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
+    let allowed_actions = if is_bare {
+        vec![
+            PathConflictActionWire::Reuse,
+            PathConflictActionWire::MoveAside,
+            PathConflictActionWire::Delete,
+        ]
+    } else {
+        vec![
+            PathConflictActionWire::MoveAside,
+            PathConflictActionWire::Delete,
+        ]
+    };
+    let details = PathConflictDetails {
+        existing_path,
+        kind: if is_bare {
+            PathConflictKindWire::ManagedRepo
+        } else {
+            PathConflictKindWire::NonEmptyDirectory
+        },
+        allowed_actions: allowed_actions.clone(),
+        hint: Some(String::from(
+            "A managed repository directory already exists on disk.",
+        )),
+    };
+
+    let Some(action) = on_conflict else {
+        return Err(ApiError::path_already_exists(
+            "A managed repository directory already exists on disk.",
+            details,
+        ));
+    };
+    if !allowed_actions.contains(&action) {
+        return Err(ApiError::path_conflict_action_not_allowed(
+            "The requested conflict action is not valid for this managed repository path.",
+            details,
+        ));
+    }
+
+    match action {
+        PathConflictActionWire::Reuse => Ok(ManagedRepoPrep::Reused(bare_path)),
+        PathConflictActionWire::MoveAside => {
+            let moved = git_repos::move_aside_confined_dir(&repos_dir, &repo_name)
+                .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
+            drop(moved);
+            Ok(ManagedRepoPrep::CreateFresh)
+        }
+        PathConflictActionWire::Delete => {
+            git_repos::remove_managed_project_dirs(data_dir, project_id, &bare_path);
+            Ok(ManagedRepoPrep::CreateFresh)
+        }
+        PathConflictActionWire::Convert | PathConflictActionWire::Unknown => {
+            Err(ApiError::path_conflict_action_not_allowed(
+                "The requested conflict action is not valid for this managed repository path.",
+                details,
+            ))
+        }
+    }
+}
+
+fn create_init_git_project_with_id_blocking(
+    scratch_cleanup: &crate::scratch_cleanup::ScratchCleanup,
+    data_dir: &FsPath,
+    project_id: ProjectId,
+    valid_name: String,
+    default_branch: Option<&str>,
+    on_conflict: Option<PathConflictActionWire>,
+) -> Result<Project, ApiError> {
+    let prep = prepare_managed_repo_target(data_dir, &project_id, on_conflict)?;
+    if let ManagedRepoPrep::Reused(bare_path) = prep {
+        let branch = git_repos::read_default_branch(&bare_path)
+            .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
+        let root_path = git_repos::path_to_utf8(&bare_path)
+            .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
+        let input = NewProject {
+            id: project_id,
+            name: valid_name,
+            root_path,
+            source_kind: ProjectSourceKind::ManagedGit,
+            remote_url: None,
+        };
+        return adopt_kept_managed_project(scratch_cleanup, data_dir, &input, &branch);
+    }
+
     let branch = git_repos::resolve_initial_branch(default_branch)
         .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
-    let project_id = ProjectId::new(Uuid::new_v4().to_string());
     let bare_path = git_repos::init_bare_repo(data_dir, &project_id, &branch)
         .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
     let root_path = match git_repos::path_to_utf8(&bare_path) {
@@ -472,14 +772,31 @@ fn create_init_git_project_blocking(
     persist_managed_project(scratch_cleanup, data_dir, &input, &branch)
 }
 
-fn create_clone_git_project_blocking(
+fn create_clone_git_project_with_id_blocking(
     scratch_cleanup: &crate::scratch_cleanup::ScratchCleanup,
     data_dir: &FsPath,
+    project_id: ProjectId,
     valid_name: String,
     valid_remote: String,
+    on_conflict: Option<PathConflictActionWire>,
     prompt_ctx: Option<&GitPromptExecContext>,
 ) -> Result<Project, ApiError> {
-    let project_id = ProjectId::new(Uuid::new_v4().to_string());
+    let prep = prepare_managed_repo_target(data_dir, &project_id, on_conflict)?;
+    if let ManagedRepoPrep::Reused(bare_path) = prep {
+        let branch = git_repos::read_default_branch(&bare_path)
+            .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
+        let root_path = git_repos::path_to_utf8(&bare_path)
+            .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
+        let input = NewProject {
+            id: project_id,
+            name: valid_name,
+            root_path,
+            source_kind: ProjectSourceKind::ManagedGit,
+            remote_url: Some(valid_remote),
+        };
+        return adopt_kept_managed_project(scratch_cleanup, data_dir, &input, &branch);
+    }
+
     let bare_path = git_repos::clone_bare_repo(data_dir, &project_id, &valid_remote, prompt_ctx)
         .map_err(|err| worktrees_api::map_git_repo_error(&err))?;
     let branch = match git_repos::read_default_branch(&bare_path) {
@@ -593,8 +910,10 @@ pub async fn update_project(
             };
             let next_root_path = match (existing.source_kind, raw_path) {
                 (ProjectSourceKind::Local, Some(path)) => {
-                    let canonical = fs_browse::validate_project_directory(&path, &data_dir)
-                        .map_err(|err| ApiError::from_fs(&err))?;
+                    let active_managed = collect_active_managed_paths(store, Some(&project_id))?;
+                    let canonical =
+                        fs_browse::validate_project_directory(&path, &data_dir, &active_managed)
+                            .map_err(|err| ApiError::from_fs(&err))?;
                     Some(canonical)
                 }
                 (ProjectSourceKind::ManagedGit, Some(path)) => {
@@ -631,6 +950,7 @@ pub async fn delete_project(
     Query(query): Query<DeleteProjectQuery>,
 ) -> Result<StatusCode, ApiError> {
     let force = query.force.unwrap_or(0) != 0;
+    let delete_files = query.delete_files.unwrap_or(0) != 0;
     let project_id = ProjectId::new(id);
     session.require_project(Permission::ProjectDelete, &project_id)?;
     let lifecycle_guard = context.project_lifecycle_lock.lock().await;
@@ -654,6 +974,7 @@ pub async fn delete_project(
             store.as_ref(),
             &project_for_check,
             &live_tabs,
+            delete_files,
             force,
         )
     })
@@ -709,7 +1030,7 @@ pub async fn delete_project(
             .delete_project(&project.id)
             .await;
         context.board_attachments.delete_project(&project.id).await;
-        remove_deleted_project_dirs(context.data_dir.clone(), project).await;
+        remove_deleted_project_dirs(context.data_dir.clone(), project, delete_files).await;
         context.schedule_notify.notify_one();
         context.bus.push(ChangeSignal::for_project(
             ChangeTopic::Projects,
@@ -752,6 +1073,7 @@ fn verify_project_deletable_and_list_conversations(
     store: &beamshift_store::SqliteStore,
     project: &Project,
     live_tabs: &[beamshift_core::terminal::TabMeta],
+    delete_files: bool,
     force: bool,
 ) -> Result<Vec<ConversationId>, ApiError> {
     let worktrees = store
@@ -764,7 +1086,7 @@ fn verify_project_deletable_and_list_conversations(
                 "Stop running VMs and close active terminals in this project before deleting it.",
             ));
         }
-        if !force && !worktrees.is_empty() {
+        if delete_files && !force && !worktrees.is_empty() {
             let Some(backend) = git_repos::resolve_project_worktree_backend(project) else {
                 return Err(ApiError::conflict(
                     "project_has_dirty_worktrees",
@@ -802,9 +1124,12 @@ fn verify_project_deletable_and_list_conversations(
     Ok(conversation_ids)
 }
 
-async fn remove_deleted_project_dirs(data_dir: PathBuf, project: Project) {
+async fn remove_deleted_project_dirs(data_dir: PathBuf, project: Project, delete_files: bool) {
     if let Err(err) = task::spawn_blocking(move || {
         draft_storage::remove_project_drafts_dir(&data_dir, &project.id);
+        if !delete_files {
+            return;
+        }
         match project.source_kind {
             ProjectSourceKind::ManagedGit => {
                 git_repos::remove_managed_project_dirs(
@@ -1952,7 +2277,21 @@ fn validate_project_name(raw: &str) -> Result<String, ApiError> {
     Ok(trimmed.to_owned())
 }
 
-fn project_to_record(project: Project) -> ProjectRecord {
+fn project_has_managed_files(
+    data_dir: &FsPath,
+    store: &beamshift_store::SqliteStore,
+    project: &Project,
+) -> bool {
+    if project.source_kind == ProjectSourceKind::ManagedGit {
+        return true;
+    }
+    store
+        .list_worktrees(&project.id)
+        .is_ok_and(|list| !list.is_empty())
+        || git_repos::managed_project_worktrees_dir_has_entries(data_dir, &project.id)
+}
+
+fn project_to_record(project: Project, has_managed_files: bool) -> ProjectRecord {
     let git_backed = git_repos::resolve_project_worktree_backend(&project).is_some();
     let source_kind = match project.source_kind {
         ProjectSourceKind::Local => ProjectSourceKindWire::Local,
@@ -1965,6 +2304,7 @@ fn project_to_record(project: Project) -> ProjectRecord {
         source_kind,
         remote_url: project.remote_url,
         git_backed,
+        has_managed_files,
         created_at: project.created_at,
         updated_at: project.updated_at,
     }

@@ -580,6 +580,7 @@ mod tests {
             path: format!("/srv/wt/{id}"),
             is_primary,
             task_id: None,
+            moved_aside_path: None,
             created_at: 1,
             updated_at,
         }

@@ -3271,6 +3271,8 @@ async fn assert_scratch_fork_copies_files_and_serves_them(
     assert_eq!(serve_child.status, StatusCode::OK);
     assert_eq!(serve_child.body, "<p>scratch report</p>");
 
+    assert!(child_scratch.has_files);
+
     let delete_child = http_request(
         addr,
         "DELETE",
@@ -3280,7 +3282,8 @@ async fn assert_scratch_fork_copies_files_and_serves_them(
     )
     .await?;
     assert_eq!(delete_child.status, StatusCode::NO_CONTENT);
-    assert!(!child_dir.exists());
+    assert!(child_dir.join("out/report.html").is_file());
+    fs::remove_dir_all(&child_dir)?;
     Ok(())
 }
 
@@ -3517,7 +3520,7 @@ async fn scratch_headless_routes_enforce_rbac_crud_and_folder_cleanup() -> Resul
     let delete_conv_resp = http_request(
         server.addr,
         "DELETE",
-        &format!("/api/scratch/conversations/{conv_id}"),
+        &format!("/api/scratch/conversations/{conv_id}?delete_files=1"),
         Some(&scratch_cookie),
         None,
     )

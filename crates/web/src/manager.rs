@@ -1268,7 +1268,7 @@ impl ActionCtx {
                     Ok(resp) => {
                         let message = match resp.deleted_scratch {
                             Some(scratch) => {
-                                format!("Stopped {vm_id} and deleted {}", scratch.name)
+                                format!("Stopped {vm_id} and removed empty folder {}", scratch.name)
                             }
                             None => format!("Stopped VM {vm_id}"),
                         };
@@ -2520,6 +2520,7 @@ fn spawn_new_chat_worktree_create(
                 name: None,
                 branch,
                 repo_paths: Vec::new(),
+                on_conflict: None,
             },
         )
         .await;
@@ -4693,9 +4694,9 @@ impl ActionCtx {
     fn build_commit_delete_callback(
         &self,
         dictation: ManagerDictation,
-    ) -> Callback<(ChatScope, i64)> {
+    ) -> Callback<(ChatScope, i64, bool)> {
         let ctx = *self;
-        Callback::new(move |(scope, cid): (ChatScope, i64)| {
+        Callback::new(move |(scope, cid, delete_files): (ChatScope, i64, bool)| {
             let already_deleting = ctx
                 .deleting_targets
                 .with_untracked(|pending| pending.contains(&(scope.clone(), cid)));
@@ -4705,7 +4706,8 @@ impl ActionCtx {
             ctx.deleting_targets
                 .maybe_update(|pending| pending.insert((scope.clone(), cid)));
             spawn_local(async move {
-                let outcome = api::delete_conversation(ctx.role, scope.project_id(), cid).await;
+                let outcome =
+                    api::delete_conversation(ctx.role, scope.project_id(), cid, delete_files).await;
                 if !ctx.deleting_targets.is_disposed() {
                     ctx.deleting_targets
                         .maybe_update(|pending| pending.remove(&(scope.clone(), cid)));
@@ -4734,10 +4736,10 @@ impl ActionCtx {
     fn build_keepalive_delete_callback(
         &self,
         dictation: ManagerDictation,
-    ) -> Callback<(ChatScope, i64)> {
+    ) -> Callback<(ChatScope, i64, bool)> {
         let ctx = *self;
-        Callback::new(move |(scope, cid): (ChatScope, i64)| {
-            api::delete_conversation_keepalive(ctx.role, scope.project_id(), cid);
+        Callback::new(move |(scope, cid, delete_files): (ChatScope, i64, bool)| {
+            api::delete_conversation_keepalive(ctx.role, scope.project_id(), cid, delete_files);
             let same_scope =
                 ctx.thread.scope.try_get_untracked().flatten().as_ref() == Some(&scope);
             apply_deleted_conversation(&ctx, dictation, &scope, cid, same_scope, false);

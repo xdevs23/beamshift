@@ -12,7 +12,10 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use beamshift_confined_fs::resolve_or_keep;
-use beamshift_contracts::{HarnessId, InvalidHarnessId, OpenScratchTabRequest, OpenTabRequest};
+use beamshift_contracts::{
+    CreateProjectRequest, HarnessId, InvalidHarnessId, OpenScratchTabRequest, OpenTabRequest,
+    ProjectSourceKindWire,
+};
 use beamshift_core::access::AccessStore;
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::ledger::{ConversationKind, LedgerStore};
@@ -40,9 +43,26 @@ use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
 use super::{
-    ApiError, VmCatalogQuery, create_init_git_project_blocking, list_vms, open_scratch_tab,
-    open_tab, persist_managed_project, persist_managed_project_with_worktree_id, stop_vm,
+    ApiError, DeleteProjectQuery, VmCatalogQuery, create_init_git_project_with_id_blocking,
+    create_project, delete_project, list_projects, list_vms, open_scratch_tab, open_tab,
+    persist_managed_project, persist_managed_project_with_worktree_id, stop_vm,
 };
+
+fn create_init_git_project_blocking(
+    scratch_cleanup: &ScratchCleanup,
+    data_dir: &Path,
+    valid_name: String,
+    default_branch: Option<&str>,
+) -> Result<beamshift_core::project::Project, ApiError> {
+    create_init_git_project_with_id_blocking(
+        scratch_cleanup,
+        data_dir,
+        ProjectId::new(Uuid::new_v4().to_string()),
+        valid_name,
+        default_branch,
+        None,
+    )
+}
 use crate::agentd_bridge::{AgentdBridgeError, AgentdBroker};
 use crate::board_attachments::BoardAttachmentStore;
 use crate::bus::ChangeHub;
@@ -1292,6 +1312,217 @@ async fn stop_vm_falls_through_for_live_file_backed_headless_vm_with_deleted_con
         &[vm_id.as_str().to_owned()]
     );
     assert!(!agentd_file.exists());
+
+    fixture.shutdown_context().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn delete_local_project_never_deletes_user_files_even_with_delete_files_enabled()
+-> Result<(), ApiTestError> {
+    let (fixture, defer_signal) = StopVmRouteFixture::new("bs-delete-local").await?;
+    drop(defer_signal);
+    let owner = crate::auth_test_support::owner_session(&fixture.context.store)?;
+
+    let user_repo = TempDir::new("bs-local-user-files")?;
+    let user_file = user_repo.path.join("important.txt");
+    fs::write(&user_file, "user-owned file\n")?;
+    let init_out = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .arg("init")
+        .arg("-b")
+        .arg("main")
+        .arg(&user_repo.path)
+        .output()?;
+    assert!(init_out.status.success());
+    let add_out = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .arg("-C")
+        .arg(&user_repo.path)
+        .args(["add", "important.txt"])
+        .output()?;
+    assert!(add_out.status.success());
+    let commit_out = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .arg("-C")
+        .arg(&user_repo.path)
+        .args(["commit", "-m", "initial"])
+        .output()?;
+    assert!(commit_out.status.success());
+
+    let (_, Json(created)) = create_project(
+        owner.clone(),
+        State(Arc::clone(&fixture.context)),
+        Json(CreateProjectRequest::Local {
+            name: String::from("User Local"),
+            root_path: user_repo.path.to_string_lossy().into_owned(),
+            on_conflict: None,
+        }),
+    )
+    .await?;
+    assert!(!created.has_managed_files);
+
+    let wt_id = WorktreeId::new("wt-local-sec");
+    let wt_created = git_repos::create_worktree(
+        &fixture.context.data_dir,
+        &user_repo.path.join(".git"),
+        &ProjectId::new(created.id.clone()),
+        &wt_id,
+        "feat/local-wt",
+    )?;
+    let wt_path = wt_created.path.clone();
+    let created_wt = fixture.context.store.create_worktree(&NewProjectWorktree {
+        id: wt_id,
+        project_id: ProjectId::new(created.id.clone()),
+        name: String::from("feat/local-wt"),
+        branch: Some(String::from("feat/local-wt")),
+        path: wt_path.to_string_lossy().into_owned(),
+        is_primary: false,
+    })?;
+    assert!(!created_wt.is_primary);
+
+    let Json(listed) = list_projects(owner.clone(), State(Arc::clone(&fixture.context))).await?;
+    assert!(
+        listed
+            .iter()
+            .any(|p| p.id == created.id && p.has_managed_files)
+    );
+
+    let del_status = delete_project(
+        owner.clone(),
+        State(Arc::clone(&fixture.context)),
+        AxumPath(created.id.clone()),
+        Query(DeleteProjectQuery {
+            force: Some(1),
+            delete_files: Some(1),
+        }),
+    )
+    .await?;
+    assert_eq!(del_status, StatusCode::NO_CONTENT);
+    assert!(user_file.is_file());
+    assert_eq!(fs::read_to_string(&user_file)?, "user-owned file\n");
+    assert!(!wt_path.exists());
+
+    fixture.shutdown_context().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn delete_managed_project_keeps_files_by_default_and_allows_readopting_kept_repo_and_scratch()
+-> Result<(), ApiTestError> {
+    let (fixture, defer_signal) = StopVmRouteFixture::new("bs-delete-managed").await?;
+    drop(defer_signal);
+    let owner = crate::auth_test_support::owner_session(&fixture.context.store)?;
+
+    let (_, Json(managed)) = create_project(
+        owner.clone(),
+        State(Arc::clone(&fixture.context)),
+        Json(CreateProjectRequest::InitGit {
+            name: String::from("Managed Kept"),
+            default_branch: Some(String::from("main")),
+            on_conflict: None,
+        }),
+    )
+    .await?;
+    assert!(managed.has_managed_files);
+    assert_eq!(managed.source_kind, ProjectSourceKindWire::ManagedGit);
+
+    let worktrees = fixture
+        .context
+        .store
+        .list_worktrees(&ProjectId::new(managed.id.clone()))?;
+    assert_eq!(worktrees.len(), 1);
+    let primary_wt_path = PathBuf::from(&worktrees[0].path);
+    let dirty_note = primary_wt_path.join("wip.txt");
+    fs::write(&dirty_note, "unsaved managed work\n")?;
+
+    let keep_status = delete_project(
+        owner.clone(),
+        State(Arc::clone(&fixture.context)),
+        AxumPath(managed.id.clone()),
+        Query(DeleteProjectQuery::default()),
+    )
+    .await?;
+    assert_eq!(keep_status, StatusCode::NO_CONTENT);
+    assert!(Path::new(&managed.root_path).is_dir());
+    assert_eq!(fs::read_to_string(&dirty_note)?, "unsaved managed work\n");
+
+    let (_, Json(readopted)) = create_project(
+        owner.clone(),
+        State(Arc::clone(&fixture.context)),
+        Json(CreateProjectRequest::Local {
+            name: String::from("Readopted Managed"),
+            root_path: managed.root_path.clone(),
+            on_conflict: None,
+        }),
+    )
+    .await?;
+    assert_eq!(readopted.source_kind, ProjectSourceKindWire::ManagedGit);
+    assert_eq!(readopted.root_path, managed.root_path);
+    assert_eq!(fs::read_to_string(&dirty_note)?, "unsaved managed work\n");
+
+    let dirty_err = delete_project(
+        owner.clone(),
+        State(Arc::clone(&fixture.context)),
+        AxumPath(readopted.id.clone()),
+        Query(DeleteProjectQuery {
+            delete_files: Some(1),
+            force: None,
+        }),
+    )
+    .await
+    .err()
+    .ok_or_else(|| ApiTestError::GitCommandFailed {
+        stderr: String::from("expected dirty refusal when delete_files=1 without force"),
+    })?;
+    assert_eq!(dirty_err.status_code(), StatusCode::CONFLICT);
+    assert_eq!(dirty_err.error_code(), "project_has_dirty_worktrees");
+
+    let deleted_status = delete_project(
+        owner.clone(),
+        State(Arc::clone(&fixture.context)),
+        AxumPath(readopted.id.clone()),
+        Query(DeleteProjectQuery {
+            delete_files: Some(1),
+            force: Some(1),
+        }),
+    )
+    .await?;
+    assert_eq!(deleted_status, StatusCode::NO_CONTENT);
+    assert!(!Path::new(&managed.root_path).exists());
+    assert!(!primary_wt_path.exists());
+
+    let scratch_session =
+        crate::scratch::create_scratch_session_with_check(|_| false).map_err(|err| {
+            ApiTestError::GitCommandFailed {
+                stderr: err.to_string(),
+            }
+        })?;
+    let scratch_file = scratch_session.dir.join("draft.txt");
+    fs::write(&scratch_file, "scratch data\n")?;
+
+    let (_, Json(adopted_scratch)) = create_project(
+        owner,
+        State(Arc::clone(&fixture.context)),
+        Json(CreateProjectRequest::Local {
+            name: String::from("Adopted Scratch"),
+            root_path: scratch_session.dir.to_string_lossy().into_owned(),
+            on_conflict: None,
+        }),
+    )
+    .await?;
+    assert_eq!(adopted_scratch.source_kind, ProjectSourceKindWire::Local);
+    assert!(scratch_file.is_file());
+    if let Err(err) = fs::remove_dir_all(&scratch_session.dir) {
+        eprintln!("failed to clean test scratch dir: {err}");
+    }
 
     fixture.shutdown_context().await;
     Ok(())

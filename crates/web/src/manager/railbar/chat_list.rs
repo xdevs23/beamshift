@@ -33,7 +33,7 @@ pub(super) struct ChatListActions {
     pub(super) on_retry: Callback<()>,
     pub(super) on_rename: Callback<(i64, String)>,
     pub(super) on_transfer: Callback<i64>,
-    pub(super) on_confirm_delete: Callback<i64>,
+    pub(super) on_confirm_delete: Callback<(i64, bool)>,
     pub(super) on_open_board_task: Option<Callback<i64>>,
     pub(super) show_toast: Callback<(String, bool)>,
 }
@@ -521,11 +521,18 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
                                 <span class=preview_cls>
                                     {move || {
                                         if is_confirming.get() {
-                                            let is_scratch = current_entry
-                                                .with(|entry| entry.conversation.scratch.is_some());
+                                            let scratch_state = current_entry.with(|entry| {
+                                                match entry.conversation.scratch.as_ref() {
+                                                    Some(s) if s.has_files => {
+                                                        ScratchDeleteState::HasFiles
+                                                    }
+                                                    Some(_) => ScratchDeleteState::EmptyFolder,
+                                                    None => ScratchDeleteState::None,
+                                                }
+                                            });
                                             delete_confirmation_copy(
                                                 is_imported.get(),
-                                                is_scratch,
+                                                scratch_state,
                                                 has_forked_children.get(),
                                             )
                                             .to_owned()
@@ -735,23 +742,68 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
                             }
                         }
                     >
-                        <div class="inline-flex items-center justify-end gap-1.5 flex-none">
-                            <button
-                                node_ref=confirm_delete_ref
-                                type="button"
-                                class="h-[26px] px-2 rounded-[7px] bg-danger text-on-tile text-[11.8px] font-semibold whitespace-nowrap hover:opacity-90 transition-opacity duration-[120ms] cursor-pointer disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus"
-                                aria-label=format!("Confirm delete chat #{conv_id}")
-                                disabled=move || props.any_busy.get()
-                                on:click=move |event: MouseEvent| {
-                                    event.stop_propagation();
-                                    actions.on_confirm_delete.run(conv_id);
+                        <div class="inline-flex flex-wrap items-center justify-end gap-1.5 flex-none">
+                            {move || {
+                                let scratch_has_files = current_entry.with(|entry| {
+                                    entry
+                                        .conversation
+                                        .scratch
+                                        .as_ref()
+                                        .is_some_and(|s| s.has_files)
+                                });
+                                if scratch_has_files {
+                                    view! {
+                                        <>
+                                            <button
+                                                node_ref=confirm_delete_ref
+                                                type="button"
+                                                class="min-h-[26px] max-md:min-h-11 px-2 rounded-[7px] bg-dock-hover hover:bg-dock-active text-text-strong shadow-[inset_0_0_0_1px_var(--dock-border-strong)] text-[11.8px] font-semibold whitespace-nowrap transition-colors duration-[120ms] cursor-pointer disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus"
+                                                aria-label=format!("Delete chat #{conv_id} and keep files")
+                                                disabled=move || props.any_busy.get()
+                                                on:click=move |event: MouseEvent| {
+                                                    event.stop_propagation();
+                                                    actions.on_confirm_delete.run((conv_id, false));
+                                                }
+                                            >
+                                                "Keep files"
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="min-h-[26px] max-md:min-h-11 px-2 rounded-[7px] bg-danger text-on-tile text-[11.8px] font-semibold whitespace-nowrap hover:opacity-90 transition-opacity duration-[120ms] cursor-pointer disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus"
+                                                aria-label=format!("Delete chat #{conv_id} and delete files")
+                                                disabled=move || props.any_busy.get()
+                                                on:click=move |event: MouseEvent| {
+                                                    event.stop_propagation();
+                                                    actions.on_confirm_delete.run((conv_id, true));
+                                                }
+                                            >
+                                                "Delete files"
+                                            </button>
+                                        </>
+                                    }
+                                    .into_any()
+                                } else {
+                                    view! {
+                                        <button
+                                            node_ref=confirm_delete_ref
+                                            type="button"
+                                            class="min-h-[26px] max-md:min-h-11 px-2 rounded-[7px] bg-danger text-on-tile text-[11.8px] font-semibold whitespace-nowrap hover:opacity-90 transition-opacity duration-[120ms] cursor-pointer disabled:opacity-40 disabled:cursor-default focus-visible:outline-2 focus-visible:outline-focus"
+                                            aria-label=format!("Confirm delete chat #{conv_id}")
+                                            disabled=move || props.any_busy.get()
+                                            on:click=move |event: MouseEvent| {
+                                                event.stop_propagation();
+                                                actions.on_confirm_delete.run((conv_id, false));
+                                            }
+                                        >
+                                            "Delete"
+                                        </button>
+                                    }
+                                    .into_any()
                                 }
-                            >
-                                "Delete"
-                            </button>
+                            }}
                             <button
                                 type="button"
-                                class="h-[26px] px-2 rounded-[7px] bg-dock-hover hover:bg-dock-active text-text shadow-[inset_0_0_0_1px_var(--dock-border-strong)] text-[11.8px] font-semibold whitespace-nowrap transition-colors duration-[120ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
+                                class="min-h-[26px] max-md:min-h-11 px-2 rounded-[7px] bg-dock-hover hover:bg-dock-active text-text shadow-[inset_0_0_0_1px_var(--dock-border-strong)] text-[11.8px] font-semibold whitespace-nowrap transition-colors duration-[120ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
                                 aria-label="Cancel delete"
                                 on:click=move |event: MouseEvent| {
                                     event.stop_propagation();
@@ -770,28 +822,41 @@ fn ChatRow(conv_id: i64, initial_entry: TreeEntry, props: ChatListProps) -> impl
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScratchDeleteState {
+    None,
+    EmptyFolder,
+    HasFiles,
+}
+
 #[must_use]
 pub(super) const fn delete_confirmation_copy(
     is_imported: bool,
-    is_scratch: bool,
+    scratch: ScratchDeleteState,
     has_forked_children: bool,
 ) -> &'static str {
-    match (is_imported, is_scratch, has_forked_children) {
-        (false, true, false) => {
-            "Delete this scratch session? Removes its temporary folder and any files inside it."
+    match (is_imported, scratch, has_forked_children) {
+        (false, ScratchDeleteState::HasFiles, false) => {
+            "Delete this scratch session? Choose whether to keep or delete its files on disk."
         }
-        (false, true, true) => {
-            "Delete this scratch session? Removes its temporary folder and any files inside it; forked child chats will move up intact."
+        (false, ScratchDeleteState::HasFiles, true) => {
+            "Delete this scratch session? Forked child chats stay intact. Choose whether to keep or delete its files on disk."
         }
-        (false, false, false) => "Delete this chat?",
+        (false, ScratchDeleteState::EmptyFolder, false) => {
+            "Delete this scratch session? Its empty folder will be removed."
+        }
+        (false, ScratchDeleteState::EmptyFolder, true) => {
+            "Delete this scratch session? Its empty folder will be removed, and forked child chats will move up intact."
+        }
+        (false, ScratchDeleteState::None, false) => "Delete this chat?",
         (true, _, false) => {
-            "Delete this imported chat? Removes this chat here; original session stays untouched."
+            "Delete this imported chat? Removes this chat here. Original session stays untouched."
         }
-        (false, false, true) => {
+        (false, ScratchDeleteState::None, true) => {
             "Delete this chat? Forked child chats will move up and stay intact."
         }
         (true, _, true) => {
-            "Delete this imported chat? Removes this chat here; original session stays untouched, and forked child chats will move up intact."
+            "Delete this imported chat? Removes this chat here. Original session stays untouched, and forked child chats will move up intact."
         }
     }
 }

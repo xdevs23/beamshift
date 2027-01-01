@@ -30,6 +30,7 @@ use crate::task_sessions::{
 #[derive(Debug, Default, Deserialize)]
 pub struct PruneCheckoutQuery {
     pub force: Option<u8>,
+    pub delete_files: Option<u8>,
 }
 
 pub async fn start_or_resume_task_session(
@@ -72,7 +73,15 @@ pub async fn prune_task_checkout(
     session.require_project(Permission::ProjectWorktreesWrite, &pid)?;
 
     let force = query.force.unwrap_or(0) != 0;
-    prune_task_checkout_service(&context, &pid, TaskId::new(raw_task_id), force).await?;
+    let delete_files = query.delete_files.unwrap_or(0) != 0;
+    prune_task_checkout_service(
+        &context,
+        &pid,
+        TaskId::new(raw_task_id),
+        delete_files,
+        force,
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

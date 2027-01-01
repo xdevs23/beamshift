@@ -15,12 +15,14 @@ use crate::icons::{
 };
 use crate::project_create_fields::{CreateSourceMode, ProjectCreateDraft};
 use crate::project_display::is_managed_git;
-use crate::styles::{BTN, BTN_DANGER, BTN_DANGER_GHOST, BTN_PRIMARY, GLASS_SHEET, ICON_BTN, RISE};
+use crate::styles::{BTN, BTN_PRIMARY, GLASS_SHEET, ICON_BTN, RISE};
 use crate::url_state::{SheetView, UrlState};
 
+mod delete_controls;
 mod git_modes;
 mod new_folder;
 
+use delete_controls::{ProjectDeleteAction, ProjectDeleteBanner, ProjectDeleteControls};
 use git_modes::{CloneGitProjectForm, EditManagedGitForm, NewGitProjectForm, SourceModeTabs};
 use new_folder::{NewFolderForm, NewFolderRow};
 
@@ -41,7 +43,9 @@ pub(super) enum DialogBodyKind {
 pub(super) enum DeleteConfirmState {
     #[default]
     Idle,
-    Confirm,
+    Confirm {
+        delete_files: bool,
+    },
     ConfirmForce,
 }
 
@@ -175,7 +179,9 @@ pub fn ProjectFormSheet(
     let on_submit = Callback::new(move |()| {
         submit_project_form(st, close_sheet, on_project_created, on_toast);
     });
-    let on_delete = Callback::new(move |force: bool| delete_editing_project(st, force, on_toast));
+    let on_delete = Callback::new(move |action: ProjectDeleteAction| {
+        delete_editing_project(st, action, on_toast);
+    });
 
     let is_open = Memo::new(move |_| {
         matches!(
@@ -292,7 +298,7 @@ fn ProjectDialogBody(
     on_navigate: Callback<String>,
     on_back: Callback<()>,
     on_submit: Callback<()>,
-    on_delete: Callback<bool>,
+    on_delete: Callback<ProjectDeleteAction>,
     on_project_created: Callback<ProjectRecord>,
     on_toast: Callback<(String, bool)>,
 ) -> impl IntoView {
@@ -350,7 +356,7 @@ fn LocalBrowserPane(
     on_navigate: Callback<String>,
     on_back: Callback<()>,
     on_submit: Callback<()>,
-    on_delete: Callback<bool>,
+    on_delete: Callback<ProjectDeleteAction>,
 ) -> impl IntoView {
     view! {
         <div class="flex-1 min-h-0 min-w-0 grid grid-cols-[minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)_auto]">
@@ -768,7 +774,7 @@ fn ProjectFormFooter(
     st: BrowserState,
     on_close: Callback<()>,
     on_submit: Callback<()>,
-    on_delete: Callback<bool>,
+    on_delete: Callback<ProjectDeleteAction>,
 ) -> impl IntoView {
     view! {
         <form
@@ -838,6 +844,10 @@ fn ProjectFormFooter(
                     </button>
                 </div>
             </div>
+
+            <Show when=move || st.url_state.get().view == SheetView::EditProject>
+                <ProjectDeleteBanner st=st />
+            </Show>
 
             <Show when=move || st.form_error.get().is_some()>
                 <p class="text-[12.5px] text-danger-text w-full" role="alert">
@@ -911,87 +921,6 @@ fn setup_reset_effects(st: BrowserState) {
         }
     });
     on_cleanup(move || hydrate.stop());
-}
-
-#[component]
-fn ProjectDeleteControls(st: BrowserState, on_delete: Callback<bool>) -> impl IntoView {
-    let access = use_context::<AccessCtx>();
-    let can_delete = Memo::new(move |_| {
-        st.url_state.with(|state| {
-            state
-                .edit_project
-                .as_deref()
-                .is_some_and(|id| access.is_some_and(|a| a.can_project_delete(id)))
-        })
-    });
-    move || {
-        if !can_delete.get() {
-            return ().into_any();
-        }
-        match st.delete_confirm.get() {
-        DeleteConfirmState::Idle => view! {
-            <button
-                type="button"
-                class=BTN_DANGER_GHOST
-                disabled=move || st.submitting.get()
-                on:click=move |_| {
-                    st.form_error.set(None);
-                    st.delete_confirm.set(DeleteConfirmState::Confirm);
-                }
-            >
-                "Remove project"
-            </button>
-        }
-        .into_any(),
-        DeleteConfirmState::Confirm => view! {
-            <span class="inline-flex items-center gap-2 py-0.5 pr-1.5 pl-2.5 rounded-[7px] bg-well text-[13px] text-text-muted">
-                <span>"Remove project?"</span>
-                <button
-                    type="button"
-                    class=BTN
-                    disabled=move || st.submitting.get()
-                    on:click=move |_| st.delete_confirm.set(DeleteConfirmState::Idle)
-                >
-                    "Keep"
-                </button>
-                <button
-                    type="button"
-                    class=BTN_DANGER
-                    disabled=move || st.submitting.get()
-                    on:click=move |_| on_delete.run(false)
-                >
-                    {move || if st.submitting.get() { "Removing…" } else { "Remove" }}
-                </button>
-            </span>
-        }
-        .into_any(),
-        DeleteConfirmState::ConfirmForce => view! {
-            <span class="inline-flex items-center gap-2 py-0.5 pr-1.5 pl-2.5 rounded-[7px] bg-well text-[13px] text-text-muted">
-                <span>"Force delete all?"</span>
-                <button
-                    type="button"
-                    class=BTN
-                    disabled=move || st.submitting.get()
-                    on:click=move |_| {
-                        st.form_error.set(None);
-                        st.delete_confirm.set(DeleteConfirmState::Idle);
-                    }
-                >
-                    "Keep"
-                </button>
-                <button
-                    type="button"
-                    class=BTN_DANGER
-                    disabled=move || st.submitting.get()
-                    on:click=move |_| on_delete.run(true)
-                >
-                    {move || if st.submitting.get() { "Deleting…" } else { "Force delete all" }}
-                </button>
-            </span>
-        }
-        .into_any(),
-    }
-    }
 }
 
 fn setup_browse_effect(st: BrowserState) {
@@ -1086,6 +1015,7 @@ fn submit_project_form(
             _ => api::create_project(&CreateProjectRequest::Local {
                 name: trimmed_name.clone(),
                 root_path: current_dir,
+                on_conflict: None,
             })
             .await
             .map(SubmittedProject::Added),
@@ -1113,7 +1043,11 @@ fn submit_project_form(
     });
 }
 
-fn delete_editing_project(st: BrowserState, force: bool, on_toast: Callback<(String, bool)>) {
+fn delete_editing_project(
+    st: BrowserState,
+    action: ProjectDeleteAction,
+    on_toast: Callback<(String, bool)>,
+) {
     let Some(id) = st.url_state.get_untracked().edit_project else {
         return;
     };
@@ -1127,7 +1061,7 @@ fn delete_editing_project(st: BrowserState, force: bool, on_toast: Callback<(Str
     let attempt_id = st.begin_submit();
 
     spawn_local(async move {
-        let result = api::delete_project(&id, force).await;
+        let result = api::delete_project(&id, action.delete_files, action.force).await;
         if !st.is_current_submit(attempt_id) {
             return;
         }
@@ -1144,10 +1078,18 @@ fn delete_editing_project(st: BrowserState, force: bool, on_toast: Callback<(Str
                     state.view = SheetView::None;
                     state.edit_project = None;
                 });
-                on_toast.run((format!("Removed {removed_name}"), false));
+                let message = if action.delete_files {
+                    format!("Removed {removed_name} and deleted managed files")
+                } else {
+                    format!("Removed {removed_name}. Files kept on disk.")
+                };
+                on_toast.run((message, false));
             }
             Err(err) => {
-                if !force && err.is_server_code(409, "project_has_dirty_worktrees") {
+                if action.delete_files
+                    && !action.force
+                    && err.is_server_code(409, "project_has_dirty_worktrees")
+                {
                     st.delete_confirm.set(DeleteConfirmState::ConfirmForce);
                 } else {
                     st.delete_confirm.set(DeleteConfirmState::Idle);

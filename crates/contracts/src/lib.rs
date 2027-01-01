@@ -16,6 +16,7 @@ mod host_tls;
 mod manager;
 mod model_roles;
 mod models_settings;
+mod path_conflict;
 mod realtime;
 mod schedules;
 mod subagent_invocation;
@@ -119,6 +120,7 @@ pub use models_settings::{
     UpdateCustomModelRequest, UpdateDiscoveredModelRequest, UpdateModelsPolicyRequest,
     UpsertCustomModelRequest,
 };
+pub use path_conflict::{PathConflictActionWire, PathConflictDetails, PathConflictKindWire};
 pub use realtime::{ChatSubscriptionScope, WsSaveDraftOutcome};
 pub use schedules::{
     CreateScheduleActionRequest, CreateScheduleRequest, CreateScheduleTriggerRequest,
@@ -308,6 +310,8 @@ pub struct ProjectRecord {
     pub remote_url: Option<String>,
     #[serde(default)]
     pub git_backed: bool,
+    #[serde(default)]
+    pub has_managed_files: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -318,15 +322,21 @@ pub enum CreateProjectRequest {
     Local {
         name: String,
         root_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_conflict: Option<PathConflictActionWire>,
     },
     InitGit {
         name: String,
         #[serde(default)]
         default_branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_conflict: Option<PathConflictActionWire>,
     },
     CloneGit {
         name: String,
         remote_url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_conflict: Option<PathConflictActionWire>,
     },
 }
 
@@ -357,6 +367,8 @@ pub struct ProjectWorktreeRecord {
     pub is_primary: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_aside_path: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -369,6 +381,8 @@ pub struct CreateWorktreeRequest {
     pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repo_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_conflict: Option<PathConflictActionWire>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -437,6 +451,8 @@ pub struct VmEntrypoint {
 pub struct ScratchSummary {
     pub name: String,
     pub path: String,
+    #[serde(default)]
+    pub has_files: bool,
 }
 
 #[must_use]

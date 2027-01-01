@@ -15,7 +15,7 @@ use beamshift_confined_fs::{
 };
 use beamshift_contracts::ScratchSummary;
 use beamshift_core::terminal::ScratchSession;
-use tracing::warn;
+use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::private_files::{self, PreviousAccess};
@@ -222,6 +222,24 @@ pub enum ScratchRemoval {
     Missing,
     KeptProjectFolder,
     KeptForeignFolder,
+    KeptNonEmptyFolder,
+}
+
+pub fn dir_has_entries(path: &Path) -> io::Result<bool> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Ok(true);
+    }
+    let mut entries = fs::read_dir(path)?;
+    match entries.next() {
+        None => Ok(false),
+        Some(Ok(_)) => Ok(true),
+        Some(Err(err)) => Err(err),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -597,6 +615,34 @@ pub fn identify_scratch_dir(path: &Path, project_roots: &ProjectRoots) -> Option
     })
 }
 
+pub fn remove_empty_scratch_dir(
+    path: &Path,
+    project_roots: &ProjectRoots,
+) -> io::Result<ScratchRemoval> {
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(ScratchRemoval::Missing),
+        Err(err) => return Err(err),
+        Ok(_) => {}
+    }
+    if project_roots.holds_project_inside(path) {
+        return Ok(ScratchRemoval::KeptProjectFolder);
+    }
+    let Some(session) = identify_scratch_dir(path, project_roots) else {
+        return Ok(ScratchRemoval::KeptForeignFolder);
+    };
+    if dir_has_entries(&session.dir)? {
+        return Ok(ScratchRemoval::KeptNonEmptyFolder);
+    }
+    match fs::remove_dir(&session.dir) {
+        Ok(()) => Ok(ScratchRemoval::Removed),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(ScratchRemoval::Missing),
+        Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => {
+            Ok(ScratchRemoval::KeptNonEmptyFolder)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub fn remove_scratch_dir(path: &Path, project_roots: &ProjectRoots) -> io::Result<ScratchRemoval> {
     match fs::symlink_metadata(path) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(ScratchRemoval::Missing),
@@ -634,9 +680,11 @@ pub fn sweep_inactive_scratch_dirs(
 }
 
 pub fn summarize_scratch_session(session: &ScratchSession) -> Option<ScratchSummary> {
+    let has_files = dir_has_entries(&session.dir).unwrap_or(true);
     Some(ScratchSummary {
         name: session.name.clone(),
         path: session.dir.to_str()?.to_owned(),
+        has_files,
     })
 }
 
@@ -645,12 +693,25 @@ fn sweep_scratch_entry(
     is_active: &impl Fn(&Path) -> bool,
     project_roots: &ProjectRoots,
 ) {
-    let is_real_dir = fs::symlink_metadata(dir).is_ok_and(|metadata| metadata.is_dir());
+    let is_real_dir = fs::symlink_metadata(dir)
+        .is_ok_and(|metadata| !metadata.file_type().is_symlink() && metadata.is_dir());
     if !is_real_dir || is_active(dir) || project_roots.holds_project_inside(dir) {
         return;
     }
-    if let Err(err) = fs::remove_dir_all(dir) {
-        warn!(path = %dir.display(), %err, "failed to remove inactive scratch session folder");
+    match remove_empty_scratch_dir(dir, project_roots) {
+        Ok(ScratchRemoval::KeptNonEmptyFolder) => debug!(
+            path = %dir.display(),
+            "kept non-empty inactive scratch session folder on disk"
+        ),
+        Ok(
+            ScratchRemoval::Removed
+            | ScratchRemoval::Missing
+            | ScratchRemoval::KeptProjectFolder
+            | ScratchRemoval::KeptForeignFolder,
+        ) => {}
+        Err(err) => {
+            warn!(path = %dir.display(), %err, "failed to remove inactive empty scratch session folder");
+        }
     }
 }
 
@@ -761,8 +822,10 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        ProjectRoots, ScratchError, copy_scratch_dir_contents, create_scratch_session_with_check,
-        ensure_scratch_dir_exists, identify_scratch_dir, prepare_scratch_root,
+        ProjectRoots, ScratchError, ScratchRemoval, copy_scratch_dir_contents,
+        create_scratch_session_with_check, dir_has_entries, ensure_scratch_dir_exists,
+        identify_scratch_dir, prepare_scratch_root, remove_empty_scratch_dir, remove_scratch_dir,
+        sweep_inactive_scratch_dirs,
     };
 
     struct CleanupDir(PathBuf);
@@ -926,6 +989,53 @@ mod tests {
         );
         assert!(fs::symlink_metadata(dst.dir.join("abs-escape.txt")).is_err());
         assert!(fs::symlink_metadata(dst.dir.join("rel-escape.txt")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn empty_cleanup_keeps_non_empty_scratch_dirs_and_removes_empty_ones()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let empty_roots = ProjectRoots(HashSet::new());
+        let empty_dir = create_scratch_session_with_check(|_| false)?;
+        let _empty_guard = CleanupDir(empty_dir.dir.clone());
+        let populated_dir = create_scratch_session_with_check(|_| false)?;
+        let _populated_guard = CleanupDir(populated_dir.dir.clone());
+        fs::write(populated_dir.dir.join("notes.txt"), "keep me")?;
+
+        assert!(!dir_has_entries(&empty_dir.dir)?);
+        assert!(dir_has_entries(&populated_dir.dir)?);
+
+        assert_eq!(
+            remove_empty_scratch_dir(&populated_dir.dir, &empty_roots)?,
+            ScratchRemoval::KeptNonEmptyFolder
+        );
+        assert!(populated_dir.dir.join("notes.txt").is_file());
+
+        assert_eq!(
+            remove_empty_scratch_dir(&empty_dir.dir, &empty_roots)?,
+            ScratchRemoval::Removed
+        );
+        assert!(!empty_dir.dir.exists());
+
+        let sweep_empty = create_scratch_session_with_check(|_| false)?;
+        let _sweep_empty_guard = CleanupDir(sweep_empty.dir.clone());
+        let sweep_non_empty = create_scratch_session_with_check(|_| false)?;
+        let _sweep_non_empty_guard = CleanupDir(sweep_non_empty.dir.clone());
+        fs::write(sweep_non_empty.dir.join("work.rs"), "fn main() {}")?;
+
+        let keep_other = |candidate: &std::path::Path| {
+            candidate != sweep_empty.dir && candidate != sweep_non_empty.dir
+        };
+        sweep_inactive_scratch_dirs(keep_other, &empty_roots)?;
+
+        assert!(!sweep_empty.dir.exists());
+        assert!(sweep_non_empty.dir.join("work.rs").is_file());
+
+        assert_eq!(
+            remove_scratch_dir(&populated_dir.dir, &empty_roots)?,
+            ScratchRemoval::Removed
+        );
+        assert!(!populated_dir.dir.exists());
         Ok(())
     }
 }

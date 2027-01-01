@@ -635,6 +635,7 @@ mod tests {
             source_kind,
             remote_url: Some(String::from("https://example.invalid/org/ledger.git")),
             git_backed,
+            has_managed_files: source_kind == ProjectSourceKindWire::ManagedGit,
             created_at: 1,
             updated_at: 1,
         }
@@ -658,6 +659,7 @@ mod tests {
             path: format!("/srv/wt/{id}"),
             is_primary,
             task_id: None,
+            moved_aside_path: None,
             created_at: 1,
             updated_at,
         }

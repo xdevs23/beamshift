@@ -83,8 +83,8 @@ pub(super) struct RailbarActions {
     pub(super) on_retry_load: Callback<()>,
     pub(super) on_toggle_board_notifications: Callback<(i64, bool)>,
     pub(super) on_transfer: Callback<i64>,
-    pub(super) on_commit_delete: Callback<(ChatScope, i64)>,
-    pub(super) on_keepalive_delete: Callback<(ChatScope, i64)>,
+    pub(super) on_commit_delete: Callback<(ChatScope, i64, bool)>,
+    pub(super) on_keepalive_delete: Callback<(ChatScope, i64, bool)>,
     pub(super) on_dismiss_stage_popovers: Callback<()>,
     pub(super) show_toast: Callback<(String, bool)>,
 }
@@ -190,7 +190,7 @@ struct RailbarCallbacks {
     select: Callback<i64>,
     new_chat: Callback<()>,
     transfer: Callback<i64>,
-    confirm_delete: Callback<i64>,
+    confirm_delete: Callback<(i64, bool)>,
 }
 
 struct RailbarDerivedView {
@@ -235,7 +235,7 @@ fn build_railbar_callbacks(
         actions.on_transfer.run(cid);
     });
 
-    let on_confirm_delete = Callback::new(move |cid: i64| {
+    let on_confirm_delete = Callback::new(move |(cid, delete_files): (i64, bool)| {
         state.rename_flow.clear();
         let Some(scope) = ctx.scope.get_untracked() else {
             return;
@@ -253,6 +253,7 @@ fn build_railbar_callbacks(
                 bounds,
                 active_conversation_id: active_id,
                 target_id: cid,
+                delete_files,
             });
         });
         state.forget_unread_and_republish(cid);

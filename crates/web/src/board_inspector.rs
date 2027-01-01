@@ -494,6 +494,7 @@ fn AgentSessionForTaskCard(
 
     let starting = RwSignal::new(false);
     let pruning = RwSignal::new(false);
+    let prune_confirm_open = RwSignal::new(false);
     let prune_confirm_force = RwSignal::new(false);
     let releasing = RwSignal::new(false);
     let action_error = RwSignal::new(None::<String>);
@@ -546,7 +547,7 @@ fn AgentSessionForTaskCard(
     });
 
     let pid_prune = project_id.clone();
-    let on_prune = Callback::new(move |force: bool| {
+    let on_prune = Callback::new(move |(delete_files, force): (bool, bool)| {
         if pruning.get_untracked() || starting.get_untracked() {
             return;
         }
@@ -554,20 +555,24 @@ fn AgentSessionForTaskCard(
         pruning.set(true);
         action_error.set(None);
         spawn_local(async move {
-            match api::prune_task_checkout(&pid, task_id, force).await {
+            match api::prune_task_checkout(&pid, task_id, delete_files, force).await {
                 Ok(()) => {
                     sidepane.board_cache.clear_task_checkout(&pid, task_id);
                     if !pruning.is_disposed() {
                         pruning.set(false);
+                        prune_confirm_open.set(false);
                         prune_confirm_force.set(false);
                     }
-                    sidepane
-                        .show_toast
-                        .run((String::from("Pruned task checkout"), false));
+                    let msg = if delete_files {
+                        String::from("Deleted task checkout files")
+                    } else {
+                        String::from("Removed task checkout. Files kept on disk.")
+                    };
+                    sidepane.show_toast.run((msg, false));
                 }
                 Err(err) if !pruning.is_disposed() => {
                     pruning.set(false);
-                    if !force && err.is_server_code(409, "worktree_dirty") {
+                    if delete_files && !force && err.is_server_code(409, "worktree_dirty") {
                         prune_confirm_force.set(true);
                     }
                     action_error.set(Some(err.to_string()));
@@ -865,30 +870,82 @@ fn AgentSessionForTaskCard(
                                         </button>
                                     </Show>
                                     <Show when=move || can_prune_checkout.get()>
-                                        <Show
-                                            when=move || prune_confirm_force.get()
-                                            fallback=move || view! {
-                                                <button
-                                                    type="button"
-                                                    class=GHOST_DANGER_ACTION
-                                                    disabled=busy
-                                                    on:click=move |_| on_prune.run(false)
-                                                >
-                                                    <IconTrash class="!w-3 !h-3 flex-none" />
-                                                    <span>{move || if pruning.get() { "Pruning…" } else { "Prune checkout" }}</span>
-                                                </button>
+                                        {move || {
+                                            if prune_confirm_force.get() {
+                                                view! {
+                                                    <div class="inline-flex flex-wrap items-center gap-1.5">
+                                                        <button
+                                                            type="button"
+                                                            class=format!("{BTN_DANGER} !min-h-7 max-md:!min-h-11 !px-2.5 !text-[12px] !gap-1")
+                                                            disabled=busy
+                                                            on:click=move |_| on_prune.run((true, true))
+                                                        >
+                                                            <IconTrash class="!w-3 !h-3 flex-none" />
+                                                            <span>{move || if pruning.get() { "Deleting…" } else { "Force delete files" }}</span>
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            class=format!("{GHOST_DANGER_ACTION} max-md:!min-h-11")
+                                                            disabled=busy
+                                                            on:click=move |_| on_prune.run((false, false))
+                                                        >
+                                                            <span>"Keep files instead"</span>
+                                                        </button>
+                                                    </div>
+                                                }
+                                                .into_any()
+                                            } else if prune_confirm_open.get() {
+                                                view! {
+                                                    <div class="inline-flex flex-wrap items-center gap-1.5">
+                                                        <button
+                                                            type="button"
+                                                            class=format!("{BTN_PRIMARY} !min-h-7 max-md:!min-h-11 !px-2.5 !text-[12px]")
+                                                            disabled=busy
+                                                            on:click=move |_| on_prune.run((false, false))
+                                                        >
+                                                            <span>{move || if pruning.get() { "Removing…" } else { "Keep files" }}</span>
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            class=format!("{BTN_DANGER} !min-h-7 max-md:!min-h-11 !px-2.5 !text-[12px] !gap-1")
+                                                            disabled=busy
+                                                            on:click=move |_| on_prune.run((true, false))
+                                                        >
+                                                            <IconTrash class="!w-3 !h-3 flex-none" />
+                                                            <span>{move || if pruning.get() { "Deleting…" } else { "Delete files" }}</span>
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            class=format!("{GHOST_DANGER_ACTION} max-md:!min-h-11")
+                                                            disabled=busy
+                                                            on:click=move |_| {
+                                                                prune_confirm_open.set(false);
+                                                                action_error.set(None);
+                                                            }
+                                                        >
+                                                            <span>"Cancel"</span>
+                                                        </button>
+                                                    </div>
+                                                }
+                                                .into_any()
+                                            } else {
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        class=GHOST_DANGER_ACTION
+                                                        disabled=busy
+                                                        on:click=move |_| {
+                                                            action_error.set(None);
+                                                            prune_confirm_open.set(true);
+                                                        }
+                                                    >
+                                                        <IconTrash class="!w-3 !h-3 flex-none" />
+                                                        <span>"Remove checkout"</span>
+                                                    </button>
+                                                }
+                                                .into_any()
                                             }
-                                        >
-                                            <button
-                                                type="button"
-                                                class=format!("{BTN_DANGER} !min-h-7 !px-2.5 !text-[12px] !gap-1")
-                                                disabled=busy
-                                                on:click=move |_| on_prune.run(true)
-                                            >
-                                                <IconTrash class="!w-3 !h-3 flex-none" />
-                                                <span>{move || if pruning.get() { "Pruning…" } else { "Force prune checkout" }}</span>
-                                            </button>
-                                        </Show>
+                                        }}
                                     </Show>
                                     <Show when=move || has_dead_claim && can_write.get()>
                                         <button

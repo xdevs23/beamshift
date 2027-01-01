@@ -14,7 +14,7 @@ use beamshift_core::project::ProjectStore;
 use beamshift_core::terminal::{ScratchSession, TabExitHook, TabMeta, TabOwner};
 use beamshift_core::worktree::WorktreeStore;
 use beamshift_store::{SqliteStore, StoreError};
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::manager_vm;
 use crate::scratch::{self, ProjectRoots, ScratchError, ScratchRemoval};
@@ -50,7 +50,7 @@ impl ScratchCleanup {
                 );
                 None
             } else {
-                discard_scratch_dir(dir, project_roots)
+                discard_empty_scratch_dir(dir, project_roots)
             }
         }) {
             Ok(removed) => removed
@@ -61,6 +61,33 @@ impl ScratchCleanup {
                     %err,
                     path = %dir.display(),
                     "kept stopped VM scratch folder because projects could not be read"
+                );
+                None
+            }
+        }
+    }
+
+    pub fn delete_scratch_dir_explicit(&self, dir: &Path) -> Option<ScratchSummary> {
+        match self.with_current_project_roots(|project_roots| {
+            let running_vm_paths = active_vm_paths(project_roots);
+            if path_matches_any(dir, &running_vm_paths) {
+                warn!(
+                    path = %dir.display(),
+                    "kept scratch session folder because a VM is still running in it"
+                );
+                None
+            } else {
+                delete_scratch_dir_confirmed(dir, project_roots)
+            }
+        }) {
+            Ok(removed) => removed
+                .as_ref()
+                .and_then(scratch::summarize_scratch_session),
+            Err(err) => {
+                error!(
+                    %err,
+                    path = %dir.display(),
+                    "kept scratch folder because projects could not be read"
                 );
                 None
             }
@@ -88,13 +115,13 @@ impl TabExitHook for ScratchCleanup {
             if path_matches_any(&session.dir, &running_vm_paths) {
                 None
             } else {
-                discard_scratch_dir(&session.dir, project_roots)
+                discard_empty_scratch_dir(&session.dir, project_roots)
             }
         });
         match removed {
             Ok(Some(removed)) => debug!(
                 path = %removed.dir.display(),
-                "removed scratch session folder after its tab exited"
+                "removed empty scratch session folder after its tab exited"
             ),
             Ok(None) => {}
             Err(err) => {
@@ -234,11 +261,38 @@ fn path_matches_any(path: &Path, set: &HashSet<PathBuf>) -> bool {
         .is_some_and(|resolved| set.contains(&resolved))
 }
 
-fn discard_scratch_dir(dir: &Path, project_roots: &ProjectRoots) -> Option<ScratchSession> {
+fn discard_empty_scratch_dir(dir: &Path, project_roots: &ProjectRoots) -> Option<ScratchSession> {
+    let session = scratch::identify_scratch_dir(dir, project_roots);
+    match scratch::remove_empty_scratch_dir(dir, project_roots) {
+        Ok(ScratchRemoval::Removed) => return session,
+        Ok(ScratchRemoval::Missing) => {}
+        Ok(ScratchRemoval::KeptNonEmptyFolder) => info!(
+            path = %dir.display(),
+            "kept non-empty scratch session folder on disk"
+        ),
+        Ok(ScratchRemoval::KeptProjectFolder) => warn!(
+            path = %dir.display(),
+            "kept scratch session folder that holds a registered project"
+        ),
+        Ok(ScratchRemoval::KeptForeignFolder) => warn!(
+            path = %dir.display(),
+            "kept folder that is no longer a scratch session folder"
+        ),
+        Err(err) => {
+            warn!(path = %dir.display(), %err, "failed to remove empty scratch session folder");
+        }
+    }
+    None
+}
+
+fn delete_scratch_dir_confirmed(
+    dir: &Path,
+    project_roots: &ProjectRoots,
+) -> Option<ScratchSession> {
     let session = scratch::identify_scratch_dir(dir, project_roots);
     match scratch::remove_scratch_dir(dir, project_roots) {
         Ok(ScratchRemoval::Removed) => return session,
-        Ok(ScratchRemoval::Missing) => {}
+        Ok(ScratchRemoval::Missing | ScratchRemoval::KeptNonEmptyFolder) => {}
         Ok(ScratchRemoval::KeptProjectFolder) => warn!(
             path = %dir.display(),
             "kept scratch session folder that holds a registered project"
@@ -343,6 +397,72 @@ mod tests {
 
         sweep_inactive_scratch_dirs(&store, &data_dir, &HashSet::new(), |_| false);
         assert!(victim.dir.is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn non_empty_scratch_dirs_survive_tab_exit_vm_stop_and_sweep_until_explicit_delete()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+
+        use beamshift_core::terminal::{TabExitHook, TabId, TabKind, TabMeta, TabOwner, TabState};
+
+        use super::ScratchCleanup;
+
+        let data_dir =
+            std::env::temp_dir().join(format!("bs-scratch-nondestructive-{}", Uuid::new_v4()));
+        fs::create_dir_all(&data_dir)?;
+        let _data_guard = CleanupDir(data_dir.clone());
+        let store = Arc::new(SqliteStore::open(&data_dir)?);
+        let cleanup = ScratchCleanup::new(Arc::clone(&store));
+
+        let populated = scratch::create_scratch_session_with_check(|_| false)?;
+        let _populated_guard = CleanupDir(populated.dir.clone());
+        fs::write(populated.dir.join("artifact.txt"), "important output")?;
+
+        let empty = scratch::create_scratch_session_with_check(|_| false)?;
+        let _empty_guard = CleanupDir(empty.dir.clone());
+
+        let meta = TabMeta {
+            id: TabId::new("tab-scratch-1"),
+            owner: TabOwner::Scratch(populated.clone()),
+            kind: TabKind::Vm,
+            label: String::from("shell"),
+            entrypoint: None,
+            vm_id: None,
+            workdir: Some(populated.dir.to_string_lossy().into_owned()),
+            title: None,
+            state: TabState::Exited { code: 0 },
+            created_at: 0,
+        };
+        cleanup.tab_exited(&meta);
+        assert!(populated.dir.join("artifact.txt").is_file());
+
+        assert!(cleanup.discard_stopped_vm_dir(&populated.dir).is_none());
+        assert!(populated.dir.join("artifact.txt").is_file());
+
+        assert!(cleanup.discard_stopped_vm_dir(&empty.dir).is_some());
+        assert!(!empty.dir.exists());
+
+        let populated_for_sweep = scratch::create_scratch_session_with_check(|_| false)?;
+        let _sweep_guard = CleanupDir(populated_for_sweep.dir.clone());
+        fs::write(populated_for_sweep.dir.join("keep.txt"), "preserved")?;
+
+        let empty_for_sweep = scratch::create_scratch_session_with_check(|_| false)?;
+        let _empty_sweep_guard = CleanupDir(empty_for_sweep.dir.clone());
+
+        sweep_inactive_scratch_dirs(&store, &data_dir, &HashSet::new(), |dir| {
+            dir != populated_for_sweep.dir && dir != empty_for_sweep.dir
+        });
+        assert!(populated_for_sweep.dir.join("keep.txt").is_file());
+        assert!(!empty_for_sweep.dir.exists());
+
+        assert!(
+            cleanup
+                .delete_scratch_dir_explicit(&populated.dir)
+                .is_some()
+        );
+        assert!(!populated.dir.exists());
         Ok(())
     }
 }

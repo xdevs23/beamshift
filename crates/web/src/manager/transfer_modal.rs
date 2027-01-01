@@ -525,6 +525,7 @@ mod tests {
             source_kind: ProjectSourceKindWire::Local,
             remote_url: None,
             git_backed: false,
+            has_managed_files: false,
             created_at: 0,
             updated_at: 0,
         }

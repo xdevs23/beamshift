@@ -195,6 +195,7 @@ mod tests {
             scratch: Some(crate::ScratchSummary {
                 name: String::from("brisk-otter"),
                 path: String::from("/tmp/beamshift-scratch-1000/brisk-otter"),
+                has_files: false,
             }),
             kind: SupervisionAgentKindWire::Scratch,
             title: Some(String::from("Quick script")),

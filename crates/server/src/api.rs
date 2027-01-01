@@ -29,7 +29,7 @@ use beamshift_core::terminal::{
 };
 use beamshift_core::worktree::{NewProjectWorktree, ProjectWorktree, WorktreeId, WorktreeStore};
 use beamshift_daemon_protocol::client::{DaemonClient, DaemonClientError};
-use beamshift_daemon_protocol::protocol::DaemonErrorWire;
+use beamshift_daemon_protocol::protocol::{DaemonCapability, DaemonErrorWire};
 use beamshift_store::{ManagedGitStoreError, StoreError};
 use serde::Deserialize;
 use tokio::task;
@@ -273,6 +273,12 @@ impl ApiError {
             }
             DaemonClientError::Daemon(refusal @ DaemonErrorWire::CommandFailed { .. }) => {
                 Self::internal(refusal.to_string())
+            }
+            DaemonClientError::UnsupportedCapability(DaemonCapability::VmToolchain) => {
+                Self::unavailable(
+                    "daemon_outdated",
+                    "The running terminal daemon does not support the current VM toolchain. Close active terminal tabs or VMs so the daemon can restart before launching a new VM.",
+                )
             }
             DaemonClientError::UnsupportedCapability(capability) => Self::unavailable(
                 "daemon_capability_unsupported",

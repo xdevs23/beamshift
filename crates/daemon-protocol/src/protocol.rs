@@ -355,6 +355,13 @@ pub struct VmToolchainWire {
     pub nix_bin: PathBuf,
 }
 
+impl VmToolchainWire {
+    #[must_use]
+    pub const fn has_flake_override(&self) -> bool {
+        self.agentic_vm_flake.is_some() || self.vm_flake_attr.is_some()
+    }
+}
+
 define_wire_enum! {
     pub enum InvalidHostFileReasonWire {
         InvalidEnvVarName,

@@ -9415,11 +9415,19 @@ mod session_routes_tests {
             data_dir.to_path_buf(),
             Arc::clone(&bus) as Arc<dyn beamshift_core::change::ChangeBus>,
         ));
+        let daemon = Arc::new(daemon);
+        let component_rollouts = Arc::new(
+            beamshift_server::component_rollout::ComponentRolloutCoordinator::for_daemon(
+                Arc::clone(&daemon),
+                beamshift_server::build_info::DAEMON_BUILD_HASH,
+            ),
+        );
         let context = Arc::new(ServerContext {
             data_dir: data_dir.to_path_buf(),
             store: Arc::clone(&store),
             harnesses,
-            daemon: Arc::new(daemon),
+            daemon,
+            component_rollouts,
             vm_attach_lock: Arc::new(Mutex::new(())),
             project_lifecycle_lock: Arc::new(Mutex::new(())),
             git_sync_locks: Arc::new(crate::session_git::SessionGitSyncLocks::default()),

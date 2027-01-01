@@ -94,6 +94,7 @@ pub struct RevSignals {
     pub schedules: WriteSignal<u64>,
     pub access: WriteSignal<u64>,
     pub host_tls: WriteSignal<u64>,
+    pub daemon_rollout: WriteSignal<u64>,
     pub manager_drafts: WriteSignal<u64>,
     pub coding_drafts: WriteSignal<u64>,
     pub board_drafts: WriteSignal<u64>,
@@ -1000,6 +1001,7 @@ impl RevSignals {
         bump_rev(self.schedules);
         bump_rev(self.access);
         bump_rev(self.host_tls);
+        bump_rev(self.daemon_rollout);
         bump_rev(self.manager_drafts);
         bump_rev(self.coding_drafts);
         bump_rev(self.board_drafts);
@@ -1019,6 +1021,7 @@ impl RevSignals {
             ChangeTopic::Schedules => bump_rev(self.schedules),
             ChangeTopic::Access => bump_rev(self.access),
             ChangeTopic::HostTls => bump_rev(self.host_tls),
+            ChangeTopic::DaemonRollout => bump_rev(self.daemon_rollout),
             ChangeTopic::ManagerDrafts => bump_rev(self.manager_drafts),
             ChangeTopic::CodingDrafts => bump_rev(self.coding_drafts),
             ChangeTopic::BoardDrafts => bump_rev(self.board_drafts),
@@ -1100,6 +1103,7 @@ mod tests {
             let (schedules_rev, set_schedules_rev) = signal(1_u64);
             let (access_rev, set_access_rev) = signal(1_u64);
             let (host_tls_rev, set_host_tls_rev) = signal(1_u64);
+            let (daemon_rollout_rev, set_daemon_rollout_rev) = signal(1_u64);
             let (manager_drafts_rev, set_manager_drafts_rev) = signal(1_u64);
             let (coding_drafts_rev, set_coding_drafts_rev) = signal(1_u64);
             let (board_drafts_rev, set_board_drafts_rev) = signal(1_u64);
@@ -1118,6 +1122,7 @@ mod tests {
                 schedules: set_schedules_rev,
                 access: set_access_rev,
                 host_tls: set_host_tls_rev,
+                daemon_rollout: set_daemon_rollout_rev,
                 manager_drafts: set_manager_drafts_rev,
                 coding_drafts: set_coding_drafts_rev,
                 board_drafts: set_board_drafts_rev,
@@ -1160,6 +1165,7 @@ mod tests {
             assert_eq!(schedules_rev.get_untracked(), 3);
             assert_eq!(access_rev.get_untracked(), 3);
             assert_eq!(host_tls_rev.get_untracked(), 3);
+            assert_eq!(daemon_rollout_rev.get_untracked(), 3);
             assert_eq!(manager_drafts_rev.get_untracked(), 3);
             assert_eq!(coding_drafts_rev.get_untracked(), 3);
             assert_eq!(board_drafts_rev.get_untracked(), 3);

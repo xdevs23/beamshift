@@ -46,6 +46,9 @@ pub enum DaemonClientError {
         path: PathBuf,
         source: io::Error,
     },
+    PeerCred {
+        source: io::Error,
+    },
     Exchange {
         source: FrameError,
     },
@@ -155,6 +158,9 @@ impl fmt::Display for DaemonClientError {
                 "failed to connect to terminal daemon socket {}",
                 path.display()
             ),
+            Self::PeerCred { .. } => {
+                formatter.write_str("failed to read terminal daemon socket peer credentials")
+            }
             Self::Exchange { .. } => {
                 formatter.write_str("failed to exchange messages with the terminal daemon")
             }
@@ -225,7 +231,8 @@ impl Error for DaemonClientError {
             | Self::Spawn { source, .. }
             | Self::ReadReadiness { source }
             | Self::WaitForExit { source }
-            | Self::Connect { source, .. } => Some(source),
+            | Self::Connect { source, .. }
+            | Self::PeerCred { source } => Some(source),
             Self::DecodeReadiness { source } => Some(source),
             Self::Exchange { source } => Some(source),
             Self::Daemon(source) => Some(source),

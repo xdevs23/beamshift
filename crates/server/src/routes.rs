@@ -4,8 +4,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::header::CACHE_CONTROL;
+use axum::http::{HeaderValue, StatusCode};
 use axum::middleware;
+use axum::response::IntoResponse;
 use axum::routing::{any, delete, get, patch, post, put};
 use axum::{Json, Router};
 use beamshift_contracts::{HealthStatus, PROTOCOL_VERSION};
@@ -18,6 +20,7 @@ use beamshift_guest_wire::{
     VM_FILES_STREAM_SUBPATH, VM_FILES_TELEMETRY_SUBPATH,
 };
 use beamshift_server::build_info;
+use beamshift_server::component_rollout::ComponentRolloutCoordinator;
 use beamshift_store::SqliteStore;
 use beamshift_voice::VoiceRuntime;
 use tokio::sync::{Mutex, Notify};
@@ -93,6 +96,7 @@ pub struct ServerContext {
     pub store: Arc<SqliteStore>,
     pub harnesses: Arc<HarnessPolicy>,
     pub daemon: Arc<DaemonClient>,
+    pub component_rollouts: Arc<ComponentRolloutCoordinator>,
     pub vm_attach_lock: Arc<Mutex<()>>,
     pub project_lifecycle_lock: Arc<Mutex<()>>,
     pub git_sync_locks: Arc<SessionGitSyncLocks>,
@@ -223,6 +227,7 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         .route("/api/dashboard", get(dashboard::get_dashboard))
         .route("/api/supervision", get(supervision_api::get_supervision))
         .route("/api/host/tls", get(host_tls_api::get_host_tls))
+        .route("/api/system/daemon-rollout", get(daemon_rollout_status))
         .route("/api/vms", get(api::list_vms))
         .route("/api/vms/{vm_id}/stop", post(api::stop_vm))
         .route("/api/host-commands", get(hostdo_api::list_host_commands))
@@ -688,6 +693,13 @@ fn scratch_routes() -> Router<Arc<ServerContext>> {
             "/api/scratch/conversations/{conv_id}/files/{*rel_path}",
             get(files_api::serve_scratch_file),
         )
+}
+
+async fn daemon_rollout_status(State(context): State<Arc<ServerContext>>) -> impl IntoResponse {
+    (
+        [(CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(context.component_rollouts.daemon_rollout_status()),
+    )
 }
 
 async fn health(

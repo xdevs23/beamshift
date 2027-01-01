@@ -121,7 +121,7 @@ use std::time::Duration;
 
 use axum::Router;
 use beamshift_actor::lock_unpoison;
-use beamshift_core::change::ChangeBus;
+use beamshift_core::change::{ChangeBus, ChangeSignal, ChangeTopic};
 use beamshift_core::manager_catalog::ManagerCatalogStore;
 use beamshift_core::store::{Database, StoreStatus};
 use beamshift_core::terminal::TabId;
@@ -136,7 +136,7 @@ use beamshift_server::build_info::{
     HandoffIdentityDecision, ServerBuildIdentity, current_executable_sha256,
     current_runtime_env_sha256,
 };
-use beamshift_server::component_rollout::{ComponentRolloutCoordinator, DaemonRolloutBackend};
+use beamshift_server::component_rollout::ComponentRolloutCoordinator;
 use beamshift_server::control::{
     ControlClient, ControlClientError, ControlListenerHandoff, ControlRuntime,
     ControlRuntimeConfig, ControlServer, ControlSocket, ControlSocketError, HANDOFF_DRAIN_GRACE,
@@ -1113,13 +1113,20 @@ async fn notify_handoff_error(session: &mut Option<HandoffChildSession>, err: &S
     }
 }
 
-fn build_component_rollouts(daemon: &Arc<DaemonClient>) -> Arc<ComponentRolloutCoordinator> {
-    Arc::new(ComponentRolloutCoordinator::new(vec![Arc::new(
-        DaemonRolloutBackend::new(
+fn build_component_rollouts(
+    daemon: &Arc<DaemonClient>,
+    bus: &Arc<ChangeHub>,
+) -> Arc<ComponentRolloutCoordinator> {
+    let bus_for_rollout = Arc::clone(bus);
+    Arc::new(
+        ComponentRolloutCoordinator::for_daemon(
             Arc::clone(daemon),
             beamshift_server::build_info::DAEMON_BUILD_HASH,
-        ),
-    )]))
+        )
+        .with_on_change(Arc::new(move || {
+            bus_for_rollout.push(ChangeSignal::new(ChangeTopic::DaemonRollout));
+        })),
+    )
 }
 
 async fn spawn_shutdown_watcher(
@@ -1170,7 +1177,7 @@ async fn unseal_and_serve(inputs: UnsealInputs) -> Result<(), ServerError> {
     let started_at_ms = clock::current_unix_millis();
     let background_stop = inputs.shutdown.child_token();
     let handoff_notice = CancellationToken::new();
-    let component_rollouts = build_component_rollouts(&inputs.sealed.daemon);
+    let component_rollouts = build_component_rollouts(&inputs.sealed.daemon, &bus);
     let initialized = initialize_runtime(StartupRuntimeInputs {
         paths: inputs.paths,
         store: inputs.store,
@@ -1527,6 +1534,7 @@ async fn initialize_runtime(
             store: inputs.store,
             harnesses: inputs.harnesses,
             connected,
+            component_rollouts: Arc::clone(&inputs.component_rollouts),
             project_lifecycle_lock: coords.project_lifecycle_lock,
             host_command_tasks: coords.host_command_tasks.clone(),
             bus: inputs.bus,
@@ -1569,6 +1577,7 @@ struct ServerContextBuildInputs {
     store: Arc<SqliteStore>,
     harnesses: Arc<HarnessPolicy>,
     connected: ConnectedDaemonState,
+    component_rollouts: Arc<ComponentRolloutCoordinator>,
     project_lifecycle_lock: Arc<Mutex<()>>,
     host_command_tasks: TaskTracker,
     bus: Arc<ChangeHub>,
@@ -1609,6 +1618,7 @@ fn build_server_context(
         store: inputs.store,
         harnesses: inputs.harnesses,
         daemon: inputs.connected.daemon,
+        component_rollouts: inputs.component_rollouts,
         vm_attach_lock: Arc::new(Mutex::new(())),
         project_lifecycle_lock: inputs.project_lifecycle_lock,
         git_sync_locks: Arc::new(session_git::SessionGitSyncLocks::default()),

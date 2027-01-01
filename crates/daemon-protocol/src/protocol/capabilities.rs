@@ -22,6 +22,7 @@ pub enum DaemonCapability {
     GracefulStop,
     HostCommand,
     HostCommandEnv,
+    VmToolchain,
     Unknown(String),
 }
 
@@ -40,6 +41,7 @@ impl DaemonCapability {
             Self::GracefulStop => "graceful_stop",
             Self::HostCommand => "host_command",
             Self::HostCommandEnv => "host_command_env",
+            Self::VmToolchain => "vm_toolchain",
             Self::Unknown(name) => name.as_str(),
         }
     }
@@ -57,6 +59,7 @@ impl DaemonCapability {
             "graceful_stop" => Some(Self::GracefulStop),
             "host_command" => Some(Self::HostCommand),
             "host_command_env" => Some(Self::HostCommandEnv),
+            "vm_toolchain" => Some(Self::VmToolchain),
             _ => None,
         }
     }
@@ -128,6 +131,7 @@ impl DaemonCapabilities {
                 DaemonCapability::GracefulStop,
                 DaemonCapability::HostCommand,
                 DaemonCapability::HostCommandEnv,
+                DaemonCapability::VmToolchain,
             ])
             .collect()
     }

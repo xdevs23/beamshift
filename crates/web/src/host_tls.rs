@@ -10,7 +10,6 @@ use crate::access::{AccessCtx, ResolvedAccess};
 use crate::api;
 use crate::dom_events::update_rim_pointer;
 use crate::icons::{IconAlertCircle, IconClose};
-use crate::sidepane::SidepaneCtx;
 use crate::styles::RimTone;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,7 +197,7 @@ pub fn setup_host_tls_loader(host_tls_rev: ReadSignal<u64>, ctx: HostTlsCtx, acc
 }
 
 #[component]
-pub fn HostTlsBanner(ctx: HostTlsCtx, sidepane: SidepaneCtx) -> impl IntoView {
+pub fn HostTlsBannerCard(ctx: HostTlsCtx) -> impl IntoView {
     let access = use_context::<AccessCtx>();
 
     view! {
@@ -209,46 +208,37 @@ pub fn HostTlsBanner(ctx: HostTlsCtx, sidepane: SidepaneCtx) -> impl IntoView {
             let issue = ctx.visible_issue()?;
             let copy = format_issue_copy(&issue);
             let domain = issue.domain;
-            let banner_cls = move || {
-                if sidepane.is_open() {
-                    "fixed left-4 @max-top-islands:left-3 max-md:right-4 max-md:@max-top-islands:right-3 md:right-[calc(var(--sidepane-w)+var(--sidepane-gap)*2)] top-[72px] @max-top-islands:top-[calc(var(--mobile-top-bar-h)+10px)] z-[35] flex justify-end @max-top-islands:justify-center pointer-events-none motion-safe:transition-[right] motion-safe:duration-200 motion-safe:ease-[cubic-bezier(0.2,0.8,0.2,1)]"
-                } else {
-                    "fixed left-4 right-4 @max-top-islands:left-3 @max-top-islands:right-3 top-[72px] @max-top-islands:top-[calc(var(--mobile-top-bar-h)+10px)] z-[35] flex justify-end @max-top-islands:justify-center pointer-events-none motion-safe:transition-[right] motion-safe:duration-200 motion-safe:ease-[cubic-bezier(0.2,0.8,0.2,1)]"
-                }
-            };
             Some(view! {
-                <div class=banner_cls>
-                    <div
-                        class="bs-rim-left backdrop-blur-2xl w-[min(460px,100%)] px-3.5 py-2.5 flex items-start gap-2.5 text-[12.5px] leading-[1.45] text-text shadow-[0_20px_50px_-18px_var(--shade)] pointer-events-auto"
-                        data-tone=RimTone::Warn.as_data_tone()
-                        role="status"
-                        aria-live="polite"
-                        on:pointermove=move |event| update_rim_pointer(&event)
-                    >
-                        <IconAlertCircle class="mt-[1px] text-warn" />
-                        <div class="flex-1 min-w-0 flex flex-col gap-0.5">
-                            <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                                <span class="font-display text-[13px] font-semibold text-text-strong">
-                                    {copy.title}
+                <div
+                    class="bs-rim-left backdrop-blur-2xl w-[min(460px,100%)] px-3.5 py-2.5 flex items-start gap-2.5 text-[12.5px] leading-[1.45] text-text shadow-[0_20px_50px_-18px_var(--shade)] pointer-events-auto"
+                    data-tone=RimTone::Warn.as_data_tone()
+                    role="status"
+                    aria-live="polite"
+                    on:pointermove=move |event| update_rim_pointer(&event)
+                >
+                    <IconAlertCircle class="mt-[1px] text-warn" />
+                    <div class="flex-1 min-w-0 flex flex-col gap-0.5">
+                        <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                            <span class="font-display text-[13px] font-semibold text-text-strong">
+                                {copy.title}
+                            </span>
+                            {domain.map(|name| view! {
+                                <span class="font-mono text-[11.5px] text-text-muted break-all">
+                                    {name}
                                 </span>
-                                {domain.map(|name| view! {
-                                    <span class="font-mono text-[11.5px] text-text-muted break-all">
-                                        {name}
-                                    </span>
-                                })}
-                            </div>
-                            <p class="text-text break-words">{copy.summary}</p>
-                            <p class="text-[12px] text-text-muted break-words">{copy.hint}</p>
+                            })}
                         </div>
-                        <button
-                            type="button"
-                            class="w-7 h-7 @max-top-islands:w-9 @max-top-islands:h-9 grid place-items-center rounded-[7px] flex-none text-text-muted hover:bg-hover hover:text-text-strong transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
-                            aria-label="Dismiss Tailscale TLS warning"
-                            on:click=move |_| ctx.dismiss_current()
-                        >
-                            <IconClose />
-                        </button>
+                        <p class="text-text break-words">{copy.summary}</p>
+                        <p class="text-[12px] text-text-muted break-words">{copy.hint}</p>
                     </div>
+                    <button
+                        type="button"
+                        class="w-7 h-7 max-md:w-11 max-md:h-11 [@media(pointer:coarse)]:w-11 [@media(pointer:coarse)]:h-11 grid place-items-center rounded-[7px] flex-none text-text-muted hover:bg-hover hover:text-text-strong transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
+                        aria-label="Dismiss Tailscale TLS warning"
+                        on:click=move |_| ctx.dismiss_current()
+                    >
+                        <IconClose />
+                    </button>
                 </div>
             })
         }}

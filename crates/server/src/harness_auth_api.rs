@@ -655,6 +655,12 @@ mod tests {
                 data_dir: dir.path.clone(),
                 store: Arc::clone(&store),
                 harnesses: bundle.policy,
+                component_rollouts: Arc::new(
+                    beamshift_server::component_rollout::ComponentRolloutCoordinator::for_daemon(
+                        Arc::clone(&daemon),
+                        beamshift_server::build_info::DAEMON_BUILD_HASH,
+                    ),
+                ),
                 daemon,
                 vm_attach_lock: Arc::new(Mutex::new(())),
                 project_lifecycle_lock: Arc::new(Mutex::new(())),

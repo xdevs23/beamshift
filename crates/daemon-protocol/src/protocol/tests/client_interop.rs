@@ -858,3 +858,76 @@ async fn client_sends_native_host_command_env_when_daemon_supports_it() -> Resul
     assert!(modern_server.await?);
     Ok(())
 }
+
+#[tokio::test]
+async fn legacy_daemon_blocks_vm_launch_with_flake_override_and_exposes_peer_credentials()
+-> Result<(), Box<dyn Error>> {
+    let dir = TempDataDir::new()?;
+    let run_dir = RunDirectory::new(&dir.path());
+    run_dir.create()?;
+    let listener = UnixListener::bind(run_dir.socket_path())?;
+    let expected_pid = std::process::id();
+
+    let server = tokio::spawn(async move {
+        let mut saw_open_tab = false;
+        for _ in 0..2 {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let (read_half, write_half) = stream.into_split();
+            let mut reader = FrameReader::new(read_half);
+            let mut writer = FrameWriter::new(write_half);
+            let Ok(Some(hello)) = reader.read::<ObservedClientHello>().await else {
+                break;
+            };
+            match hello {
+                ObservedClientHello::Rpc(ObservedRpc::Ping) => {
+                    let reply = LegacyPong::Pong {
+                        protocol_version: LEGACY_WIRE_COMPAT_VERSION,
+                        daemon_pid: expected_pid,
+                    };
+                    if writer.write(&reply).await.is_err() {
+                        break;
+                    }
+                }
+                ObservedClientHello::Rpc(ObservedRpc::OpenTab(_)) => {
+                    saw_open_tab = true;
+                    break;
+                }
+                _ => break,
+            }
+        }
+        saw_open_tab
+    });
+
+    let mut toolchain = sample_toolchain_wire();
+    toolchain.agentic_vm_flake = Some(String::from("github:example/agentic-vm"));
+    let client =
+        DaemonClient::connect_or_spawn(dir.path(), PathBuf::from("/nonexistent-daemon"), toolchain)
+            .await?;
+    assert!(!client.supports(DaemonCapability::VmToolchain));
+
+    let peer = client.probe_connected_peer().await?;
+    assert_eq!(peer.reported_pid, expected_pid);
+    assert_eq!(peer.socket_peer_pid, Some(expected_pid));
+
+    let Some(size) = TerminalSize::new(80, 24) else {
+        return Err("invalid test terminal size".into());
+    };
+    let err = client
+        .open_tab(
+            TabId::new("tab-stale-vm"),
+            sample_launch_spec(),
+            size,
+            sample_host_files(),
+        )
+        .await;
+    assert!(matches!(
+        err,
+        Err(DaemonClientError::UnsupportedCapability(
+            DaemonCapability::VmToolchain
+        ))
+    ));
+    assert!(!server.await?);
+    Ok(())
+}

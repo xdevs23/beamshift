@@ -16,6 +16,10 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::time::Duration;
 
+use beamshift_contracts::{
+    ComponentKind, ComponentUpdateDecision, compare_component_hash, normalize_component_hash,
+    short_component_hash,
+};
 use nix::unistd::geteuid;
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
@@ -33,8 +37,11 @@ use uuid::Uuid;
 
 use super::daemon::DAEMON_CHILD_FLAG;
 use super::frame::{ControlFrameError, ControlFrameReader, ControlFrameWriter};
-use super::protocol::{ControlErrorWire, HandoffRequest, ServerStatus, TlsMode};
+use super::protocol::{
+    ComponentRolloutState, ControlErrorWire, HandoffRequest, ServerStatus, TlsMode,
+};
 use super::run_dir::{ServerRunDirectory, UnauthorizedPeerError, verify_peer_uid};
+use crate::build_info::is_pinned_component_hash;
 
 pub const HANDOFF_SOCKET_FLAG: &str = "--handoff-socket";
 pub const FOREGROUND_FLAG: &str = "--foreground";
@@ -1570,7 +1577,111 @@ async fn await_child_active(
     }
 }
 
+fn short_server_build_hash(status: &ServerStatus) -> Option<&str> {
+    if let Some(hash) = status.components.get_known(ComponentKind::Server)
+        && is_pinned_component_hash(hash)
+    {
+        return Some(short_component_hash(hash));
+    }
+    if let Some(sha) = normalize_component_hash(status.executable_sha256.as_deref()) {
+        return Some(short_component_hash(sha));
+    }
+    if let Some(hash) = status.components.get_known(ComponentKind::Server) {
+        return Some(short_component_hash(hash));
+    }
+    normalize_component_hash(Some(&status.web_assets_hash)).map(short_component_hash)
+}
+
+#[must_use]
+pub fn format_component_rollout_warning_lines(status: &ServerStatus) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut reported_daemon = false;
+    for rollout in &status.component_rollouts {
+        if rollout.component == ComponentKind::Daemon.as_str() {
+            reported_daemon = true;
+        }
+        match &rollout.status {
+            ComponentRolloutState::Deferred {
+                running_hash,
+                target_hash,
+                active_sessions,
+            } => {
+                let noun = if *active_sessions == 1 {
+                    "active session"
+                } else {
+                    "active sessions"
+                };
+                lines.push(format!(
+                    "  Warning: {} rollout deferred ({active_sessions} {noun} keeping {} alive, target {}). Close active tabs or VMs so the daemon can restart.",
+                    rollout.component,
+                    short_component_hash(running_hash),
+                    short_component_hash(target_hash),
+                ));
+            }
+            ComponentRolloutState::Unsupported {
+                running_hash,
+                target_hash,
+            } => {
+                lines.push(format!(
+                    "  Warning: {} rollout unsupported by running {} (target {}). Close active tabs and restart the terminal daemon.",
+                    rollout.component,
+                    short_component_hash(running_hash),
+                    short_component_hash(target_hash),
+                ));
+            }
+            ComponentRolloutState::BackedOff {
+                running_hash,
+                target_hash,
+                attempts,
+                exhausted,
+            } => {
+                let phase = if *exhausted {
+                    "exhausted"
+                } else {
+                    "backing off"
+                };
+                let running = running_hash
+                    .as_deref()
+                    .map_or("unknown", short_component_hash);
+                lines.push(format!(
+                    "  Warning: {} rollout {phase} after {attempts} attempt(s) (running {running}, target {}).",
+                    rollout.component,
+                    short_component_hash(target_hash),
+                ));
+            }
+            ComponentRolloutState::Applying {
+                running_hash,
+                target_hash,
+            } => {
+                lines.push(format!(
+                    "  Rollout ({}): applying update ({} -> {})",
+                    rollout.component,
+                    short_component_hash(running_hash),
+                    short_component_hash(target_hash),
+                ));
+            }
+            ComponentRolloutState::UpToDate | ComponentRolloutState::MissingHash => {}
+        }
+    }
+    if !reported_daemon
+        && let (Some(running), Some(target)) = (
+            normalize_component_hash(status.running_daemon_hash.as_deref()),
+            status.components.get_known(ComponentKind::Daemon),
+        )
+        && compare_component_hash(Some(running), Some(target))
+            == ComponentUpdateDecision::UpdateRequired
+    {
+        lines.push(format!(
+            "  Warning: terminal daemon build {} differs from target {}. New VM launches require the updated daemon.",
+            short_component_hash(running),
+            short_component_hash(target),
+        ));
+    }
+    lines
+}
+
 fn append_status_summary_lines(lines: &mut Vec<String>, status: &ServerStatus) {
+    lines.extend(format_component_rollout_warning_lines(status));
     match status.discovered_urls.as_slice() {
         [single] => lines.push(format!("  URL: {single}")),
         many if !many.is_empty() => {
@@ -1606,10 +1717,17 @@ pub fn format_handoff_summary(new_pid: u32, status: Option<&ServerStatus>) -> St
 
 #[must_use]
 pub fn format_handoff_skipped_summary(status: &ServerStatus) -> String {
-    let mut lines = vec![format!(
-        "beamshift-server is already running the same version {} (pid {}), skipping handoff",
-        status.version, status.pid
-    )];
+    let header = match short_server_build_hash(status) {
+        Some(short_hash) => format!(
+            "beamshift-server is already running the same version {} ({short_hash}), pid {}, skipping handoff",
+            status.version, status.pid
+        ),
+        None => format!(
+            "beamshift-server is already running the same version {} (pid {}), skipping handoff",
+            status.version, status.pid
+        ),
+    };
+    let mut lines = vec![header];
     append_status_summary_lines(&mut lines, status);
     let mut out = lines.join("\n");
     out.push('\n');

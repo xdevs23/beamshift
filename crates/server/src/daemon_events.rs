@@ -448,6 +448,7 @@ impl DaemonEventHandler {
                     ChangeTopic::Tabs,
                     scope_for_tab_owner(&owner),
                 ));
+                self.trigger_rollout_check();
             }
             DaemonEvent::TabExited { meta } => {
                 if let Some(vm_id) = meta.vm_id.as_deref() {

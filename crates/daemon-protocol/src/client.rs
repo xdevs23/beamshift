@@ -20,6 +20,7 @@ use beamshift_core::project::ProjectId;
 use beamshift_core::terminal::{LaunchSpec, TabId, TabMeta, TerminalSize};
 use tokio::net::UnixStream;
 use tokio::time::timeout;
+use tracing::debug;
 
 pub use attachment::{AttachmentUpdate, DaemonEvent, ServerAttachment, ServerEventStream};
 pub use error::{DaemonClientError, DaemonExchangeStage};
@@ -41,6 +42,13 @@ const EXTERNAL_TOOL_REPLY_LIMIT: Duration = Duration::from_secs(30);
 pub enum DaemonStopOutcome {
     Stopped,
     Busy { active_sessions: usize },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectedDaemonPeer {
+    pub reported_pid: u32,
+    pub socket_peer_pid: Option<u32>,
+    pub socket_peer_uid: u32,
 }
 
 pub struct DaemonClient {
@@ -90,6 +98,11 @@ impl DaemonClient {
     #[must_use]
     pub const fn run_dir(&self) -> &RunDirectory {
         &self.run_dir
+    }
+
+    #[must_use]
+    pub const fn toolchain(&self) -> &VmToolchainWire {
+        &self.toolchain
     }
 
     #[must_use]
@@ -180,6 +193,9 @@ impl DaemonClient {
             LaunchSpec::LaunchVm { .. } | LaunchSpec::AttachVm { .. }
         ) {
             self.require_capability(DaemonCapability::VmLaunch)?;
+        }
+        if matches!(spec, LaunchSpec::LaunchVm { .. }) && self.toolchain.has_flake_override() {
+            self.require_capability(DaemonCapability::VmToolchain)?;
         }
         if matches!(spec, LaunchSpec::HostCommand { .. }) {
             self.require_capability(DaemonCapability::HostCommand)?;
@@ -357,23 +373,51 @@ impl DaemonClient {
         Ok(attachment)
     }
 
-    async fn ping(&self) -> Result<(), DaemonClientError> {
-        match self.call(RpcRequest::Ping).await? {
-            RpcResponse::Pong {
+    pub async fn probe_connected_peer(&self) -> Result<ConnectedDaemonPeer, DaemonClientError> {
+        let stream = self
+            .open_connection(&ClientHello::Rpc(RpcRequest::Ping))
+            .await?;
+        let credentials = stream
+            .peer_cred()
+            .map_err(|source| DaemonClientError::PeerCred { source })?;
+        let owner_uid = credentials.uid();
+        let process_id = credentials
+            .pid()
+            .and_then(|raw| u32::try_from(raw).ok())
+            .filter(|&pid| pid > 0);
+        match await_reply(
+            QUICK_EXCHANGE_LIMIT,
+            FrameReader::new(stream).read::<RpcResponse>(),
+        )
+        .await?
+        {
+            Some(RpcResponse::Pong {
                 protocol_version,
                 daemon_pid,
                 capabilities,
                 build_hash,
-            } => {
+            }) => {
                 let negotiated =
                     DaemonCapabilities::from_handshake(capabilities, protocol_version, daemon_pid)?;
                 self.record_capabilities(negotiated);
                 self.record_build_hash(build_hash.as_deref());
                 self.record_daemon_pid(daemon_pid);
-                Ok(())
+                Ok(ConnectedDaemonPeer {
+                    reported_pid: daemon_pid,
+                    socket_peer_pid: process_id,
+                    socket_peer_uid: owner_uid,
+                })
             }
-            other => Err(unexpected_reply(other)),
+            Some(RpcResponse::Failed(error)) => Err(DaemonClientError::Daemon(error)),
+            Some(other) => Err(unexpected_reply(other)),
+            None => Err(DaemonClientError::ClosedWithoutReply),
         }
+    }
+
+    async fn ping(&self) -> Result<(), DaemonClientError> {
+        let peer = self.probe_connected_peer().await?;
+        debug!(daemon_pid = peer.reported_pid, "pinged terminal daemon");
+        Ok(())
     }
 
     async fn call_for_unit(&self, request: RpcRequest) -> Result<(), DaemonClientError> {

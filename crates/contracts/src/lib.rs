@@ -42,8 +42,9 @@ pub use attachments::{
     sniff_draft_media_type,
 };
 pub use components::{
-    ComponentKind, ComponentUpdateDecision, ComponentVersions, compare_component_hash,
-    effective_web_assets_hash, normalize_component_hash,
+    ComponentKind, ComponentUpdateDecision, ComponentVersions, DaemonRolloutStatusDto,
+    DaemonRolloutWarningWire, compare_component_hash, effective_web_assets_hash,
+    normalize_component_hash, short_component_hash,
 };
 pub use dashboard::{
     ConversationKindWire, DashboardSnapshot, HostCpuVitals, HostDiskVitals, HostMemoryVitals,
@@ -170,6 +171,7 @@ pub enum ChangeTopic {
     Schedules,
     Access,
     HostTls,
+    DaemonRollout,
     ManagerDrafts,
     CodingDrafts,
     BoardDrafts,

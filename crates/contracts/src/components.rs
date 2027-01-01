@@ -68,6 +68,49 @@ pub fn normalize_component_hash(hash: Option<&str>) -> Option<&str> {
 }
 
 #[must_use]
+pub fn short_component_hash(hash: &str) -> &str {
+    let trimmed = hash.trim();
+    match trimmed.char_indices().nth(8) {
+        Some((idx, _)) => &trimmed[..idx],
+        None => trimmed,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum DaemonRolloutWarningWire {
+    Deferred {
+        active_sessions: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        running_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_hash: Option<String>,
+    },
+    Unsupported {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        running_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_hash: Option<String>,
+    },
+    BackedOff {
+        attempts: u32,
+        exhausted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        running_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_hash: Option<String>,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonRolloutStatusDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<DaemonRolloutWarningWire>,
+}
+
+#[must_use]
 pub fn compare_component_hash(
     current: Option<&str>,
     target: Option<&str>,

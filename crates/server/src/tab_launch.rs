@@ -14,6 +14,8 @@ use beamshift_core::terminal::{
 use beamshift_daemon_protocol::client::DaemonClientError;
 use beamshift_daemon_protocol::protocol::{DaemonErrorWire, HostFileWire};
 use beamshift_harness::HarnessAuthCheckTarget;
+use beamshift_server::build_info;
+use beamshift_server::component_rollout::VmLaunchDaemonBlock;
 use tokio::task;
 use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
@@ -169,6 +171,7 @@ async fn open_reserved_tab(
     if let LaunchSpec::LaunchVm { entrypoint, .. } = &spec {
         ensure_entrypoint_allowed_async(&context.store, &context.harnesses, entrypoint.as_deref())
             .await?;
+        ensure_daemon_ready_for_vm_launch(context).await?;
     }
     let tab_id = opening.tab_id().clone();
     let attached = attached_vm_credentials(&spec);
@@ -208,6 +211,40 @@ async fn open_reserved_tab(
             }
             Err(ApiError::from_daemon(&err))
         }
+    }
+}
+
+async fn ensure_daemon_ready_for_vm_launch(context: &ServerContext) -> Result<(), ApiError> {
+    context
+        .component_rollouts
+        .ensure_daemon_ready_for_vm_launch(&context.daemon, build_info::DAEMON_BUILD_HASH)
+        .await
+        .map_err(vm_launch_daemon_block_error)
+}
+
+fn vm_launch_daemon_block_error(block: VmLaunchDaemonBlock) -> ApiError {
+    match block {
+        VmLaunchDaemonBlock::Deferred { active_sessions } => {
+            let noun = if active_sessions == 1 {
+                "active terminal tab or VM"
+            } else {
+                "active terminal tabs or VMs"
+            };
+            ApiError::unavailable(
+                "daemon_outdated_active_sessions",
+                format!(
+                    "An outdated terminal daemon is kept alive by {active_sessions} {noun}. Close those tabs or VMs so the daemon can restart before launching a new VM."
+                ),
+            )
+        }
+        VmLaunchDaemonBlock::Unsupported => ApiError::unavailable(
+            "daemon_outdated_unsupported",
+            "The running terminal daemon is outdated and could not be replaced automatically. Close all terminal tabs and restart the terminal daemon before launching a new VM.",
+        ),
+        VmLaunchDaemonBlock::Outdated => ApiError::unavailable(
+            "daemon_outdated",
+            "The running terminal daemon does not match the current server build. Close active terminal tabs or restart the terminal daemon before launching a new VM.",
+        ),
     }
 }
 

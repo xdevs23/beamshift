@@ -16,6 +16,7 @@ pub enum ChangeTopic {
     Schedules,
     Access,
     HostTls,
+    DaemonRollout,
     ManagerDrafts,
     CodingDrafts,
     BoardDrafts,

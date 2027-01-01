@@ -13,11 +13,11 @@ use beamshift_contracts::{
     CreateManagerConversationResponse, CreateMilestoneDependencyRequest, CreateMilestoneRequest,
     CreateProjectRequest, CreateRoleRequest, CreateScheduleRequest, CreateTaskCommentRequest,
     CreateTaskRelationRequest, CreateTaskRequest, CreateTaskSnippetRequest, CreateWorktreeRequest,
-    DashboardSnapshot, DecideBoardDraftRequest, DecideHostCommandRequest, DeleteCustomModelRequest,
-    DeleteDiscoveredModelOverrideRequest, DraftScopeKindWire, FileShareLinkResponse,
-    ForkManagerContinuationRequest, ForkManagerConversationResponse, FsBrowseResponse,
-    GetServerDraftResponse, GitFileDiffResponse, GitFileGroupWire, GitStatusResponse,
-    GitSyncAction, GitSyncRequest, GitSyncResponse, HarnessAuthCheckRequest,
+    DaemonRolloutStatusDto, DashboardSnapshot, DecideBoardDraftRequest, DecideHostCommandRequest,
+    DeleteCustomModelRequest, DeleteDiscoveredModelOverrideRequest, DraftScopeKindWire,
+    FileShareLinkResponse, ForkManagerContinuationRequest, ForkManagerConversationResponse,
+    FsBrowseResponse, GetServerDraftResponse, GitFileDiffResponse, GitFileGroupWire,
+    GitStatusResponse, GitSyncAction, GitSyncRequest, GitSyncResponse, HarnessAuthCheckRequest,
     HarnessAuthCheckResponse, HarnessAuthRequiredDetails, HarnessConsentResponse, HarnessId,
     HeadlessSessionSummary, HealthStatus, HostCommandRecord, HostCommandSnapshotRecord,
     HostTlsStatusDto, ImportTerminalSessionRequest, ImportTerminalSessionResponse,
@@ -235,6 +235,10 @@ pub async fn fetch_supervision() -> Result<SupervisionResponse, ClientApiError> 
 
 pub async fn fetch_host_tls() -> Result<HostTlsStatusDto, ClientApiError> {
     get_json("/api/host/tls").await
+}
+
+pub async fn fetch_daemon_rollout() -> Result<DaemonRolloutStatusDto, ClientApiError> {
+    get_json("/api/system/daemon-rollout").await
 }
 
 pub async fn fetch_vms(project_id: Option<&str>) -> Result<VmCatalogResponse, ClientApiError> {

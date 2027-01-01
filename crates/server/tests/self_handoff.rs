@@ -16,24 +16,28 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use beamshift_contracts::HealthStatus;
+use beamshift_core::project::ProjectId;
+use beamshift_core::terminal::{LaunchSpec, TabId, TabOwner, TerminalSize};
 use beamshift_daemon_protocol::client::DaemonClient;
 use beamshift_daemon_protocol::frame::{FrameReader, FrameWriter};
 use beamshift_daemon_protocol::protocol::{
-    ClientHello, DaemonCapabilities, DaemonReady, LEGACY_WIRE_COMPAT_VERSION, RpcRequest,
-    RpcResponse, ServerEvent, VmToolchainWire,
+    ClientHello, DaemonCapabilities, DaemonCapability, DaemonReady, LEGACY_WIRE_COMPAT_VERSION,
+    RpcRequest, RpcResponse, ServerEvent, TabKindWire, TabMetaWire, TabOwnerWire, TabStateWire,
+    VmToolchainWire,
 };
 use beamshift_daemon_protocol::run_dir::RunDirectory;
 use beamshift_server::component_rollout::{
-    ComponentRolloutBackend, ComponentRolloutCoordinator, DaemonRolloutBackend,
+    ComponentRolloutBackend, ComponentRolloutCoordinator, DaemonRolloutBackend, VmLaunchDaemonBlock,
 };
 use beamshift_server::control::{
     AuthorizeRequest, ComponentRolloutState, ControlClient, ControlClientError, ControlErrorWire,
     HandoffRequest, TlsMode,
 };
-use rustix::process::{Pid, test_kill_process};
+use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::process::Command;
+use tokio::signal::unix::{SignalKind, signal as unix_signal};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
@@ -998,12 +1002,81 @@ async fn tls_self_handoff_keeps_http3_across_failure_transfer_and_rebind()
     Ok(())
 }
 
+struct FakeDaemonChildProfile {
+    capabilities: Option<Vec<DaemonCapability>>,
+    reported_hash: Option<String>,
+    fake_tabs: Vec<TabMetaWire>,
+}
+
+async fn handle_fake_daemon_child_stream(
+    mut stream: UnixStream,
+    profile: &FakeDaemonChildProfile,
+    stop: &CancellationToken,
+) -> Result<(), Box<dyn Error>> {
+    let (read_half, write_half) = stream.split();
+    let mut reader = FrameReader::new(read_half);
+    let mut writer = FrameWriter::new(write_half);
+    if let Ok(Some(ClientHello::Rpc(request))) = reader.read::<ClientHello>().await {
+        match request {
+            RpcRequest::Ping => {
+                let pong = RpcResponse::Pong {
+                    protocol_version: Some(LEGACY_WIRE_COMPAT_VERSION),
+                    daemon_pid: std::process::id(),
+                    capabilities: profile.capabilities.clone(),
+                    build_hash: profile.reported_hash.clone(),
+                };
+                writer.write(&pong).await?;
+            }
+            RpcRequest::ListTabs { .. } => {
+                writer
+                    .write(&RpcResponse::Tabs(profile.fake_tabs.clone()))
+                    .await?;
+            }
+            RpcRequest::OpenTab { tab_id, .. } => {
+                let opened = TabMetaWire {
+                    id: tab_id,
+                    owner: TabOwnerWire::Project {
+                        project_id: String::from("proj-vm"),
+                    },
+                    kind: TabKindWire::Vm,
+                    label: String::from("Fresh VM"),
+                    entrypoint: None,
+                    vm_id: Some(String::from("vm-fresh")),
+                    workdir: Some(String::from("/tmp/work")),
+                    title: None,
+                    state: TabStateWire::Running,
+                    created_at: 2,
+                };
+                writer.write(&RpcResponse::OpenedTab(opened)).await?;
+            }
+            RpcRequest::StopIfIdle => {
+                let active_sessions = profile.fake_tabs.len();
+                let reply = RpcResponse::StopIfIdle {
+                    stopped: active_sessions == 0,
+                    active_sessions,
+                };
+                writer.write(&reply).await?;
+                if active_sessions == 0 {
+                    stop.cancel();
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn fake_daemon_child_entrypoint() -> Result<(), Box<dyn Error>> {
     let Ok(data_dir) = env::var("BEAMSHIFT_FAKE_DAEMON_DATA_DIR") else {
         return Ok(());
     };
     let build_hash = env::var("BEAMSHIFT_FAKE_DAEMON_HASH")?;
+    let is_legacy = env::var("BEAMSHIFT_FAKE_DAEMON_LEGACY").is_ok_and(|v| v == "1");
+    let active_tabs: usize = env::var("BEAMSHIFT_FAKE_DAEMON_ACTIVE_TABS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     let lock_hold_ms: u64 = env::var("BEAMSHIFT_FAKE_DAEMON_LOCK_HOLD_MS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -1021,12 +1094,34 @@ async fn fake_daemon_child_entrypoint() -> Result<(), Box<dyn Error>> {
         fs::remove_file(&socket_path)?;
     }
     let listener = UnixListener::bind(&socket_path)?;
+    let mut sigterm = unix_signal(SignalKind::terminate())?;
+
+    let profile = FakeDaemonChildProfile {
+        capabilities: (!is_legacy).then(|| DaemonCapabilities::current_daemon().to_wire()),
+        reported_hash: (!is_legacy).then_some(build_hash),
+        fake_tabs: (0..active_tabs)
+            .map(|idx| TabMetaWire {
+                id: format!("legacy-tab-{idx}"),
+                owner: TabOwnerWire::Project {
+                    project_id: String::from("proj-legacy"),
+                },
+                kind: TabKindWire::Vm,
+                label: format!("Legacy VM {idx}"),
+                entrypoint: None,
+                vm_id: Some(format!("vm-legacy-{idx}")),
+                workdir: Some(String::from("/tmp/work")),
+                title: None,
+                state: TabStateWire::Running,
+                created_at: 1,
+            })
+            .collect(),
+    };
 
     let ready = DaemonReady {
         protocol_version: Some(LEGACY_WIRE_COMPAT_VERSION),
         daemon_pid: std::process::id(),
-        capabilities: Some(DaemonCapabilities::current_daemon().to_wire()),
-        build_hash: Some(build_hash.clone()),
+        capabilities: profile.capabilities.clone(),
+        build_hash: profile.reported_hash.clone(),
     };
     let mut line = serde_json::to_vec(&ready)?;
     line.push(b'\n');
@@ -1041,34 +1136,9 @@ async fn fake_daemon_child_entrypoint() -> Result<(), Box<dyn Error>> {
     loop {
         tokio::select! {
             () = stop.cancelled() => break,
+            _ = sigterm.recv() => break,
             accepted = listener.accept() => match accepted {
-                Ok((mut stream, _)) => {
-                    let (read_half, write_half) = stream.split();
-                    let mut reader = FrameReader::new(read_half);
-                    let mut writer = FrameWriter::new(write_half);
-                    if let Ok(Some(ClientHello::Rpc(request))) = reader.read::<ClientHello>().await {
-                        match request {
-                            RpcRequest::Ping => {
-                                let pong = RpcResponse::Pong {
-                                    protocol_version: Some(LEGACY_WIRE_COMPAT_VERSION),
-                                    daemon_pid: std::process::id(),
-                                    capabilities: Some(DaemonCapabilities::current_daemon().to_wire()),
-                                    build_hash: Some(build_hash.clone()),
-                                };
-                                writer.write(&pong).await?;
-                            }
-                            RpcRequest::StopIfIdle => {
-                                let reply = RpcResponse::StopIfIdle {
-                                    stopped: true,
-                                    active_sessions: 0,
-                                };
-                                writer.write(&reply).await?;
-                                stop.cancel();
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+                Ok((stream, _)) => handle_fake_daemon_child_stream(stream, &profile, &stop).await?,
                 Err(_) => break,
             }
         }
@@ -1086,14 +1156,17 @@ async fn fake_daemon_child_entrypoint() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn write_fake_daemon_wrapper(
+fn write_fake_daemon_wrapper_with_options(
     dir: &Path,
     name: &str,
     hash: &str,
     lock_hold_ms: u64,
+    legacy: bool,
+    active_tabs: usize,
 ) -> Result<PathBuf, Box<dyn Error>> {
     let exe = env::current_exe()?;
     let script_path = dir.join(name);
+    let legacy_flag = if legacy { "1" } else { "0" };
     let script = format!(
         "#!/bin/sh\n\
          DATA_DIR=\"\"\n\
@@ -1109,6 +1182,8 @@ fn write_fake_daemon_wrapper(
          exec 1>&2\n\
          export BEAMSHIFT_FAKE_DAEMON_DATA_DIR=\"$DATA_DIR\"\n\
          export BEAMSHIFT_FAKE_DAEMON_HASH=\"{hash}\"\n\
+         export BEAMSHIFT_FAKE_DAEMON_LEGACY=\"{legacy_flag}\"\n\
+         export BEAMSHIFT_FAKE_DAEMON_ACTIVE_TABS=\"{active_tabs}\"\n\
          export BEAMSHIFT_FAKE_DAEMON_LOCK_HOLD_MS=\"{lock_hold_ms}\"\n\
          export BEAMSHIFT_FAKE_DAEMON_READY_PATH=\"/dev/fd/3\"\n\
          exec \"{}\" --exact fake_daemon_child_entrypoint --nocapture\n",
@@ -1117,6 +1192,15 @@ fn write_fake_daemon_wrapper(
     fs::write(&script_path, script)?;
     fs::set_permissions(&script_path, Permissions::from_mode(0o755))?;
     Ok(script_path)
+}
+
+fn write_fake_daemon_wrapper(
+    dir: &Path,
+    name: &str,
+    hash: &str,
+    lock_hold_ms: u64,
+) -> Result<PathBuf, Box<dyn Error>> {
+    write_fake_daemon_wrapper_with_options(dir, name, hash, lock_hold_ms, false, 0)
 }
 
 #[tokio::test]
@@ -1201,5 +1285,228 @@ async fn real_daemon_rollout_backend_replaces_idle_daemon_and_waits_for_lock_rel
         wait_for_pid_exit(v2_pid, Duration::from_secs(5)).await,
         "v2 daemon pid {v2_pid} did not exit after cleanup stop"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_idle_daemon_without_graceful_stop_is_verified_terminated_and_replaced()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDataDir::new("rollout-legacy-idle")?;
+    let legacy_bin = write_fake_daemon_wrapper_with_options(
+        &temp.path,
+        "fake-daemon-legacy.sh",
+        "legacy-ignored",
+        0,
+        true,
+        0,
+    )?;
+    let modern_bin = write_fake_daemon_wrapper(&temp.path, "fake-daemon-modern.sh", "hash-v2", 0)?;
+
+    let test_toolchain = || VmToolchainWire {
+        agentic_vm_flake: Some(String::from("github:example/agentic-vm")),
+        vm_flake_attr: Some(String::from("multi")),
+        launcher_bin: None,
+        attach_bin: None,
+        manager_bin: None,
+        nix_bin: PathBuf::from("nix"),
+    };
+
+    let legacy_client =
+        DaemonClient::connect_or_spawn(temp.path.clone(), legacy_bin, test_toolchain()).await?;
+    let legacy_pid = legacy_client
+        .daemon_pid()
+        .ok_or("expected running legacy daemon PID")?;
+    assert!(!legacy_client.supports(DaemonCapability::GracefulStop));
+    assert!(!legacy_client.supports(DaemonCapability::VmToolchain));
+    assert_eq!(legacy_client.daemon_build_hash(), None);
+
+    let upgraded_client = Arc::new(
+        DaemonClient::connect_or_spawn(temp.path.clone(), modern_bin, test_toolchain()).await?,
+    );
+    assert_eq!(upgraded_client.daemon_pid(), Some(legacy_pid));
+    assert!(!upgraded_client.supports(DaemonCapability::GracefulStop));
+
+    let backend = Arc::new(DaemonRolloutBackend::new(
+        Arc::clone(&upgraded_client),
+        "hash-v2",
+    ));
+    let coordinator = Arc::new(ComponentRolloutCoordinator::new(vec![
+        backend as Arc<dyn ComponentRolloutBackend>,
+    ]));
+    coordinator.reconcile_now().await;
+
+    assert_eq!(
+        upgraded_client.daemon_build_hash().as_deref(),
+        Some("hash-v2")
+    );
+    assert!(upgraded_client.supports(DaemonCapability::GracefulStop));
+    assert!(upgraded_client.supports(DaemonCapability::VmToolchain));
+    assert_eq!(
+        coordinator.reports().first().map(|r| &r.status),
+        Some(&ComponentRolloutState::UpToDate)
+    );
+
+    let new_pid = upgraded_client
+        .daemon_pid()
+        .ok_or("expected modern daemon PID")?;
+    assert_ne!(new_pid, legacy_pid);
+    assert!(
+        wait_for_pid_exit(legacy_pid, Duration::from_secs(5)).await,
+        "idle legacy daemon pid {legacy_pid} should have exited"
+    );
+
+    let stop_outcome = upgraded_client.stop_if_idle().await?;
+    assert_eq!(
+        stop_outcome,
+        beamshift_daemon_protocol::client::DaemonStopOutcome::Stopped
+    );
+    assert!(wait_for_pid_exit(new_pid, Duration::from_secs(5)).await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_busy_daemon_is_deferred_never_killed_and_blocks_vm_launch()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDataDir::new("rollout-legacy-busy")?;
+    let legacy_bin = write_fake_daemon_wrapper_with_options(
+        &temp.path,
+        "fake-daemon-legacy-busy.sh",
+        "legacy-ignored",
+        0,
+        true,
+        2,
+    )?;
+    let modern_bin = write_fake_daemon_wrapper(&temp.path, "fake-daemon-modern.sh", "hash-v2", 0)?;
+
+    let test_toolchain = || VmToolchainWire {
+        agentic_vm_flake: Some(String::from("github:example/agentic-vm")),
+        vm_flake_attr: None,
+        launcher_bin: None,
+        attach_bin: None,
+        manager_bin: None,
+        nix_bin: PathBuf::from("nix"),
+    };
+
+    let legacy_client =
+        DaemonClient::connect_or_spawn(temp.path.clone(), legacy_bin, test_toolchain()).await?;
+    let legacy_pid = legacy_client
+        .daemon_pid()
+        .ok_or("expected running busy legacy daemon PID")?;
+
+    let upgraded_client = Arc::new(
+        DaemonClient::connect_or_spawn(temp.path.clone(), modern_bin, test_toolchain()).await?,
+    );
+    let backend = Arc::new(DaemonRolloutBackend::new(
+        Arc::clone(&upgraded_client),
+        "hash-v2",
+    ));
+    let coordinator = Arc::new(ComponentRolloutCoordinator::new(vec![
+        backend as Arc<dyn ComponentRolloutBackend>,
+    ]));
+
+    let block = coordinator
+        .ensure_daemon_ready_for_vm_launch(&upgraded_client, "hash-v2")
+        .await;
+    assert_eq!(
+        block,
+        Err(VmLaunchDaemonBlock::Deferred { active_sessions: 2 })
+    );
+    assert_eq!(upgraded_client.daemon_pid(), Some(legacy_pid));
+    assert_eq!(
+        coordinator.reports().first().map(|r| &r.status),
+        Some(&ComponentRolloutState::Deferred {
+            running_hash: String::from("legacy"),
+            target_hash: String::from("hash-v2"),
+            active_sessions: 2,
+        })
+    );
+
+    if let Some(pid) = i32::try_from(legacy_pid).ok().and_then(Pid::from_raw) {
+        assert!(
+            test_kill_process(pid).is_ok(),
+            "busy legacy daemon pid {legacy_pid} must stay alive"
+        );
+        kill_process(pid, Signal::TERM)?;
+    }
+    assert!(wait_for_pid_exit(legacy_pid, Duration::from_secs(5)).await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn vm_launch_against_idle_legacy_daemon_replaces_on_demand_and_opens_vm()
+-> Result<(), Box<dyn Error>> {
+    let temp = TempDataDir::new("rollout-vm-ondemand")?;
+    let legacy_bin = write_fake_daemon_wrapper_with_options(
+        &temp.path,
+        "fake-daemon-legacy-idle.sh",
+        "legacy-ignored",
+        0,
+        true,
+        0,
+    )?;
+    let modern_bin = write_fake_daemon_wrapper(&temp.path, "fake-daemon-modern.sh", "hash-v2", 0)?;
+
+    let test_toolchain = || VmToolchainWire {
+        agentic_vm_flake: Some(String::from("github:example/agentic-vm")),
+        vm_flake_attr: Some(String::from("multi")),
+        launcher_bin: None,
+        attach_bin: None,
+        manager_bin: None,
+        nix_bin: PathBuf::from("nix"),
+    };
+
+    let legacy_client =
+        DaemonClient::connect_or_spawn(temp.path.clone(), legacy_bin, test_toolchain()).await?;
+    let legacy_pid = legacy_client
+        .daemon_pid()
+        .ok_or("expected running idle legacy daemon PID")?;
+
+    let upgraded_client = Arc::new(
+        DaemonClient::connect_or_spawn(temp.path.clone(), modern_bin, test_toolchain()).await?,
+    );
+    let backend = Arc::new(DaemonRolloutBackend::new(
+        Arc::clone(&upgraded_client),
+        "hash-v2",
+    ));
+    let coordinator = Arc::new(ComponentRolloutCoordinator::new(vec![
+        backend as Arc<dyn ComponentRolloutBackend>,
+    ]));
+
+    coordinator
+        .ensure_daemon_ready_for_vm_launch(&upgraded_client, "hash-v2")
+        .await
+        .map_err(|err| format!("expected on-demand legacy replacement to succeed: {err:?}"))?;
+
+    let Some(size) = TerminalSize::new(120, 34) else {
+        return Err("invalid test terminal size".into());
+    };
+    let opened = upgraded_client
+        .open_tab(
+            TabId::new("tab-fresh-vm"),
+            LaunchSpec::LaunchVm {
+                owner: TabOwner::Project(ProjectId::new("proj-vm")),
+                workdir: String::from("/tmp/work"),
+                git_repo_dir: None,
+                entrypoint: None,
+                label: String::from("Fresh VM"),
+            },
+            size,
+            Vec::new(),
+        )
+        .await?;
+    assert_eq!(opened.id.as_str(), "tab-fresh-vm");
+
+    let new_pid = upgraded_client
+        .daemon_pid()
+        .ok_or("expected replacement daemon PID")?;
+    assert_ne!(new_pid, legacy_pid);
+    assert!(wait_for_pid_exit(legacy_pid, Duration::from_secs(5)).await);
+
+    let stop_outcome = upgraded_client.stop_if_idle().await?;
+    assert_eq!(
+        stop_outcome,
+        beamshift_daemon_protocol::client::DaemonStopOutcome::Stopped
+    );
+    assert!(wait_for_pid_exit(new_pid, Duration::from_secs(5)).await);
     Ok(())
 }

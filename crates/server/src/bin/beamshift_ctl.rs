@@ -13,8 +13,8 @@ use beamshift_core::access::SEEDED_OWNER_ROLE_NAME;
 use beamshift_daemon_protocol::run_dir::default_data_dir;
 use beamshift_server::access_links::{MAX_TTL_MINS, MIN_TTL_MINS};
 use beamshift_server::control::{
-    AuthorizeRequest, AuthorizeResponse, ComponentRolloutState, ControlClient, ControlClientError,
-    ControlErrorWire, ServerStatus, TlsMode, control_socket_path,
+    AuthorizeRequest, AuthorizeResponse, ControlClient, ControlClientError, ControlErrorWire,
+    ServerStatus, TlsMode, control_socket_path, format_component_rollout_warning_lines,
 };
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
@@ -420,7 +420,7 @@ fn format_status_text(status: &ServerStatus) -> String {
     {
         lines.push(format!("  Running daemon: {running}"));
     }
-    append_component_rollout_lines(&mut lines, &status.component_rollouts);
+    lines.extend(format_component_rollout_warning_lines(status));
     lines.push(format!("  Boot ID: {}", status.boot_id));
     lines.push(format!(
         "  Started: {}",
@@ -457,47 +457,6 @@ fn format_status_text(status: &ServerStatus) -> String {
     let mut out = lines.join("\n");
     out.push('\n');
     out
-}
-
-fn append_component_rollout_lines(
-    lines: &mut Vec<String>,
-    rollouts: &[beamshift_server::control::ComponentRolloutReport],
-) {
-    for rollout in rollouts {
-        match &rollout.status {
-            ComponentRolloutState::Unsupported { .. } => {
-                lines.push(format!(
-                    "  Rollout ({}): unsupported by running daemon",
-                    rollout.component
-                ));
-            }
-            ComponentRolloutState::Deferred {
-                active_sessions, ..
-            } => lines.push(format!(
-                "  Rollout ({}): deferred ({active_sessions} active session(s))",
-                rollout.component
-            )),
-            ComponentRolloutState::Applying { .. } => {
-                lines.push(format!("  Rollout ({}): applying", rollout.component));
-            }
-            ComponentRolloutState::BackedOff {
-                attempts,
-                exhausted,
-                ..
-            } => {
-                let suffix = if *exhausted {
-                    "exhausted"
-                } else {
-                    "backing off"
-                };
-                lines.push(format!(
-                    "  Rollout ({}): {suffix} after {attempts} attempt(s)",
-                    rollout.component
-                ));
-            }
-            ComponentRolloutState::UpToDate | ComponentRolloutState::MissingHash => {}
-        }
-    }
 }
 
 const fn format_tls_mode(mode: TlsMode) -> &'static str {
@@ -886,6 +845,7 @@ mod tests {
         assert!(
             rendered.contains("    daemon: dmn-new456 (running: dmn-old111, update available)")
         );
+        assert!(rendered.contains("Warning: terminal daemon build dmn-old1 differs from target"));
         assert!(rendered.contains("    agentd: agd-7890ab"));
         assert!(rendered.contains("Boot ID: boot-42"));
         assert!(rendered.contains("Started: 2023-11-14T22:13:20Z"));
@@ -897,6 +857,21 @@ mod tests {
         assert!(rendered.contains("Data dir: /tmp/beamshift"));
         assert!(rendered.contains("Control socket: /tmp/beamshift/run/control.sock"));
         assert!(rendered.contains("Log file: /tmp/beamshift/run/server.log"));
+
+        let mut deferred = status.clone();
+        deferred.component_rollouts = vec![beamshift_server::control::ComponentRolloutReport {
+            component: String::from("daemon"),
+            target_hash: Some(String::from("dmn-new456")),
+            running_hash: Some(String::from("dmn-old111")),
+            status: beamshift_server::control::ComponentRolloutState::Deferred {
+                running_hash: String::from("dmn-old111"),
+                target_hash: String::from("dmn-new456"),
+                active_sessions: 1,
+            },
+        }];
+        let rendered_deferred = format_status_text(&deferred);
+        assert!(rendered_deferred.contains("Warning: daemon rollout deferred (1 active session"));
+        assert!(rendered_deferred.contains("Close active tabs or VMs"));
 
         let mut multi = status;
         multi.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);

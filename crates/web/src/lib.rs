@@ -37,6 +37,7 @@ mod browser;
 mod chat_role;
 mod client_state;
 mod clipboard;
+mod daemon_rollout;
 mod dashboard;
 mod dom_events;
 mod draft_sync;
@@ -112,13 +113,14 @@ use board::BoardStage;
 use board_cache::{BoardCache, BoardDemand, setup_board_cache_loader};
 use browser::ProjectFormSheet;
 use client_state::{SessionsMode, setup_project_ui_tracking};
+use daemon_rollout::{DaemonRolloutBannerCard, DaemonRolloutCtx, setup_daemon_rollout_loader};
 use dashboard::{DashboardDeps, DashboardStage};
 use git_panel::{GitDrawer, GitPanelDeps, setup_git_panel};
 use git_prompt_dialog::{GitPromptCtx, GitPromptDialog, setup_git_prompts_loader};
 use harness_auth::{HarnessAuthCtx, HarnessAuthDialog};
 use harness_consent::{HarnessConsentCtx, HarnessUnlockDialog, setup_harness_consent_loader};
 use host_commands::{HostCommandsCtx, setup_host_commands_loader};
-use host_tls::{HostTlsBanner, HostTlsCtx, setup_host_tls_loader};
+use host_tls::{HostTlsBannerCard, HostTlsCtx, setup_host_tls_loader};
 use hotbar::{HotbarDeps, HotbarDragGhost, setup_hotbar};
 use http_health::{HttpHealth, HttpHealthCtx, install_http_health};
 use manager::{CodingSessionViewProps, HeadlessChatLaunchCtx, ManagerMaterializerCtx};
@@ -193,6 +195,7 @@ fn App() -> impl IntoView {
     let (schedules_rev, set_schedules_rev) = signal(1_u64);
     let (access_rev, set_access_rev) = signal(1_u64);
     let (host_tls_rev, set_host_tls_rev) = signal(1_u64);
+    let (daemon_rollout_rev, set_daemon_rollout_rev) = signal(1_u64);
     let (manager_drafts_rev, set_manager_drafts_rev) = signal(1_u64);
     let (coding_drafts_rev, set_coding_drafts_rev) = signal(1_u64);
     let (board_drafts_rev, set_board_drafts_rev) = signal(1_u64);
@@ -234,6 +237,7 @@ fn App() -> impl IntoView {
             schedules: set_schedules_rev,
             access: set_access_rev,
             host_tls: set_host_tls_rev,
+            daemon_rollout: set_daemon_rollout_rev,
             manager_drafts: set_manager_drafts_rev,
             coding_drafts: set_coding_drafts_rev,
             board_drafts: set_board_drafts_rev,
@@ -287,6 +291,8 @@ fn App() -> impl IntoView {
     setup_host_commands_loader(hostdo_rev, host_commands, access);
     let host_tls = HostTlsCtx::new();
     setup_host_tls_loader(host_tls_rev, host_tls, access);
+    let daemon_rollout = DaemonRolloutCtx::new();
+    setup_daemon_rollout_loader(daemon_rollout_rev, daemon_rollout);
     let git_prompts = GitPromptCtx::new(show_toast);
     setup_git_prompts_loader(git_prompts_rev, git_prompts, access);
 
@@ -1030,7 +1036,16 @@ fn App() -> impl IntoView {
             />
             <GlobalSidepane sidepane=sidepane />
             <SidepaneDockPill sidepane=sidepane />
-            <HostTlsBanner ctx=host_tls sidepane=sidepane />
+            <div class=move || {
+                if sidepane.is_open() {
+                    "fixed left-4 @max-top-islands:left-3 max-md:right-4 max-md:@max-top-islands:right-3 md:right-[calc(var(--sidepane-w)+var(--sidepane-gap)*2)] top-[72px] @max-top-islands:top-[calc(var(--mobile-top-bar-h)+10px)] z-[35] flex flex-col items-end @max-top-islands:items-center gap-2 pointer-events-none motion-safe:transition-[right] motion-safe:duration-200 motion-safe:ease-[cubic-bezier(0.2,0.8,0.2,1)]"
+                } else {
+                    "fixed left-4 right-4 @max-top-islands:left-3 @max-top-islands:right-3 top-[72px] @max-top-islands:top-[calc(var(--mobile-top-bar-h)+10px)] z-[35] flex flex-col items-end @max-top-islands:items-center gap-2 pointer-events-none motion-safe:transition-[right] motion-safe:duration-200 motion-safe:ease-[cubic-bezier(0.2,0.8,0.2,1)]"
+                }
+            }>
+                <HostTlsBannerCard ctx=host_tls />
+                <DaemonRolloutBannerCard ctx=daemon_rollout />
+            </div>
         </WorkspaceSplit>
 
         <GlobalDraftReviewModal sidepane=sidepane />

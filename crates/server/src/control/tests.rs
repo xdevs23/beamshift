@@ -1022,13 +1022,37 @@ fn server_status_wire_compat_defaults_missing_executable_sha256_and_formats_skip
 
     let summary = format_handoff_skipped_summary(&legacy);
     assert!(
-        summary.contains("beamshift-server is already running the same version 0.1.0 (pid 4242)")
+        summary.contains("beamshift-server is already running the same version 0.1.0 (01234567)")
     );
+    assert!(summary.contains("pid 4242"));
     assert!(summary.contains("skipping handoff"));
     assert!(summary.contains("URL: http://127.0.0.1:8787"));
     assert!(summary.contains("Control socket: /tmp/beamshift/run/control.sock"));
     assert!(summary.contains("Log file: /tmp/beamshift/run/server.log"));
     assert!(!summary.contains('\u{2014}'));
     assert!(!summary.contains(';'));
+
+    let mut deferred_status = legacy;
+    deferred_status.components = ComponentVersions::new()
+        .with_known(ComponentKind::Server, "a1b2c3d4e5f67890")
+        .with_known(ComponentKind::Daemon, "dmn-new-99990000");
+    deferred_status.running_daemon_hash = Some(String::from("dmn-old-11112222"));
+    deferred_status.component_rollouts = vec![super::ComponentRolloutReport {
+        component: String::from("daemon"),
+        target_hash: Some(String::from("dmn-new-99990000")),
+        running_hash: Some(String::from("dmn-old-11112222")),
+        status: super::ComponentRolloutState::Deferred {
+            running_hash: String::from("dmn-old-11112222"),
+            target_hash: String::from("dmn-new-99990000"),
+            active_sessions: 2,
+        },
+    }];
+    let deferred_summary = format_handoff_skipped_summary(&deferred_status);
+    assert!(deferred_summary.contains("same version 0.1.0 (a1b2c3d4)"));
+    assert!(deferred_summary.contains("Warning: daemon rollout deferred (2 active sessions"));
+    assert!(deferred_summary.contains("dmn-old-"));
+    assert!(deferred_summary.contains("dmn-new-"));
+    assert!(!deferred_summary.contains('\u{2014}'));
+    assert!(!deferred_summary.contains(';'));
     Ok(())
 }

@@ -14,12 +14,15 @@ use std::time::{Duration, Instant};
 
 use beamshift_actor::lock_unpoison;
 use beamshift_contracts::{
-    ComponentKind, ComponentUpdateDecision, compare_component_hash, normalize_component_hash,
+    ComponentKind, ComponentUpdateDecision, DaemonRolloutStatusDto, DaemonRolloutWarningWire,
+    compare_component_hash, normalize_component_hash,
 };
-use beamshift_daemon_protocol::client::{DaemonClient, DaemonClientError, DaemonStopOutcome};
+use beamshift_daemon_protocol::client::{
+    ConnectedDaemonPeer, DaemonClient, DaemonClientError, DaemonStopOutcome,
+};
 use beamshift_daemon_protocol::protocol::DaemonCapability;
 use rustix::io::Errno;
-use rustix::process::{Pid, test_kill_process};
+use rustix::process::{Pid, Signal, geteuid, kill_process, test_kill_process};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task;
 use tokio::time::sleep;
@@ -65,9 +68,17 @@ pub enum RolloutApplyOutcome {
     Unsupported,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VmLaunchDaemonBlock {
+    Deferred { active_sessions: usize },
+    Unsupported,
+    Outdated,
+}
+
 #[derive(Debug)]
 pub enum ComponentRolloutError {
     Daemon(DaemonClientError),
+    LegacyStopFailed { pid: u32, source: io::Error },
     DaemonExitTimedOut { pid: Option<u32> },
 }
 
@@ -75,14 +86,16 @@ impl fmt::Display for ComponentRolloutError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Daemon(err) => write!(formatter, "terminal daemon rollout failed: {err}"),
+            Self::LegacyStopFailed { pid, .. } => write!(
+                formatter,
+                "failed to signal idle legacy terminal daemon pid {pid}"
+            ),
             Self::DaemonExitTimedOut { pid } => match pid {
                 Some(pid) => write!(
                     formatter,
-                    "terminal daemon pid {pid} did not exit after graceful stop request"
+                    "terminal daemon pid {pid} did not exit after stop request"
                 ),
-                None => {
-                    formatter.write_str("terminal daemon did not exit after graceful stop request")
-                }
+                None => formatter.write_str("terminal daemon did not exit after stop request"),
             },
         }
     }
@@ -92,6 +105,7 @@ impl Error for ComponentRolloutError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Daemon(source) => Some(source),
+            Self::LegacyStopFailed { source, .. } => Some(source),
             Self::DaemonExitTimedOut { .. } => None,
         }
     }
@@ -103,7 +117,24 @@ pub type RolloutApplyFuture<'a> =
 pub trait ComponentRolloutBackend: Send + Sync {
     fn descriptor(&self) -> ComponentDescriptor;
     fn running_hash(&self) -> Option<String>;
+    fn requires_capability_upgrade(&self) -> bool {
+        false
+    }
     fn apply_update(&self) -> RolloutApplyFuture<'_>;
+}
+
+#[must_use]
+pub fn is_daemon_compatible_for_vm_launch(daemon: &DaemonClient, target_hash: &str) -> bool {
+    if !daemon.supports(&DaemonCapability::VmLaunch)
+        || !daemon.supports(&DaemonCapability::GracefulStop)
+        || !daemon.supports(&DaemonCapability::VmToolchain)
+        || !daemon.supports(&DaemonCapability::GenericHostFiles)
+    {
+        return false;
+    }
+    let running_hash = daemon.daemon_build_hash();
+    compare_component_hash(running_hash.as_deref(), Some(target_hash))
+        == ComponentUpdateDecision::Unchanged
 }
 
 pub struct DaemonRolloutBackend {
@@ -121,9 +152,15 @@ impl DaemonRolloutBackend {
     }
 
     async fn replace_idle_daemon(&self) -> Result<RolloutApplyOutcome, ComponentRolloutError> {
-        if !self.daemon.supports(&DaemonCapability::GracefulStop) {
-            return Ok(RolloutApplyOutcome::Unsupported);
+        if self.daemon.supports(&DaemonCapability::GracefulStop) {
+            return self.replace_idle_graceful_daemon().await;
         }
+        self.replace_idle_legacy_daemon().await
+    }
+
+    async fn replace_idle_graceful_daemon(
+        &self,
+    ) -> Result<RolloutApplyOutcome, ComponentRolloutError> {
         let old_pid = self.daemon.daemon_pid();
         match self
             .daemon
@@ -144,6 +181,118 @@ impl DaemonRolloutBackend {
             .map_err(ComponentRolloutError::Daemon)?;
         Ok(RolloutApplyOutcome::Replaced)
     }
+
+    async fn replace_idle_legacy_daemon(
+        &self,
+    ) -> Result<RolloutApplyOutcome, ComponentRolloutError> {
+        let active_tabs = self
+            .daemon
+            .list_tabs(None)
+            .await
+            .map_err(ComponentRolloutError::Daemon)?;
+        if !active_tabs.is_empty() {
+            let active_sessions = active_tabs.len();
+            warn!(
+                daemon_pid = self.daemon.daemon_pid(),
+                running_hash = self.daemon.daemon_build_hash().as_deref().unwrap_or("unknown"),
+                target_hash = %self.target_hash,
+                active_sessions,
+                "outdated legacy terminal daemon is kept alive by active tabs or VMs and cannot be replaced until they close"
+            );
+            return Ok(RolloutApplyOutcome::Deferred { active_sessions });
+        }
+
+        let peer = self
+            .daemon
+            .probe_connected_peer()
+            .await
+            .map_err(ComponentRolloutError::Daemon)?;
+        if self.daemon.supports(&DaemonCapability::GracefulStop) {
+            return self.replace_idle_graceful_daemon().await;
+        }
+        let Some(signal_pid) = verify_legacy_daemon_peer(&self.daemon, peer) else {
+            return Ok(RolloutApplyOutcome::Unsupported);
+        };
+
+        let tabs_before_signal = self
+            .daemon
+            .list_tabs(None)
+            .await
+            .map_err(ComponentRolloutError::Daemon)?;
+        if !tabs_before_signal.is_empty() {
+            let active_sessions = tabs_before_signal.len();
+            warn!(
+                daemon_pid = peer.reported_pid,
+                running_hash = self.daemon.daemon_build_hash().as_deref().unwrap_or("unknown"),
+                target_hash = %self.target_hash,
+                active_sessions,
+                "outdated legacy terminal daemon became busy before replacement and cannot be replaced until active tabs or VMs close"
+            );
+            return Ok(RolloutApplyOutcome::Deferred { active_sessions });
+        }
+
+        match kill_process(signal_pid, Signal::TERM) {
+            Ok(()) | Err(Errno::SRCH) => {}
+            Err(errno) => {
+                return Err(ComponentRolloutError::LegacyStopFailed {
+                    pid: peer.reported_pid,
+                    source: io::Error::from(errno),
+                });
+            }
+        }
+
+        wait_for_daemon_exit(&self.daemon, Some(peer.reported_pid)).await?;
+        self.daemon
+            .ensure_running()
+            .await
+            .map_err(ComponentRolloutError::Daemon)?;
+        info!(
+            old_pid = peer.reported_pid,
+            new_pid = self.daemon.daemon_pid(),
+            target_hash = %self.target_hash,
+            "replaced idle legacy terminal daemon"
+        );
+        Ok(RolloutApplyOutcome::Replaced)
+    }
+}
+
+fn verify_legacy_daemon_peer(daemon: &DaemonClient, peer: ConnectedDaemonPeer) -> Option<Pid> {
+    let expected_uid = geteuid().as_raw();
+    if peer.socket_peer_uid != expected_uid {
+        warn!(
+            expected_uid,
+            peer_uid = peer.socket_peer_uid,
+            reported_pid = peer.reported_pid,
+            "refusing to terminate legacy terminal daemon owned by a different user"
+        );
+        return None;
+    }
+    if peer.socket_peer_pid != Some(peer.reported_pid) {
+        warn!(
+            socket_peer_pid = ?peer.socket_peer_pid,
+            reported_pid = peer.reported_pid,
+            "refusing to terminate legacy terminal daemon whose PID does not match socket peer credentials"
+        );
+        return None;
+    }
+    if peer.reported_pid == process::id() {
+        warn!(
+            pid = peer.reported_pid,
+            "refusing to signal current process while replacing legacy terminal daemon"
+        );
+        return None;
+    }
+    if daemon.daemon_pid() != Some(peer.reported_pid) {
+        warn!(
+            tracked_pid = ?daemon.daemon_pid(),
+            reported_pid = peer.reported_pid,
+            "refusing to terminate legacy terminal daemon because tracked PID changed"
+        );
+        return None;
+    }
+    i32::try_from(peer.reported_pid)
+        .ok()
+        .and_then(Pid::from_raw)
 }
 
 impl ComponentRolloutBackend for DaemonRolloutBackend {
@@ -153,6 +302,11 @@ impl ComponentRolloutBackend for DaemonRolloutBackend {
 
     fn running_hash(&self) -> Option<String> {
         self.daemon.daemon_build_hash()
+    }
+
+    fn requires_capability_upgrade(&self) -> bool {
+        !self.daemon.supports(&DaemonCapability::GracefulStop)
+            || !self.daemon.supports(&DaemonCapability::VmToolchain)
     }
 
     fn apply_update(&self) -> RolloutApplyFuture<'_> {
@@ -248,6 +402,14 @@ async fn wait_for_daemon_exit(
     }
 }
 
+struct RolloutAttemptContext {
+    component: String,
+    running_hash: Option<String>,
+    running_label: String,
+    target: String,
+    previous_status: ComponentRolloutState,
+}
+
 #[derive(Debug, Clone)]
 struct RolloutAttemptState {
     last_target_hash: Option<String>,
@@ -285,6 +447,7 @@ pub struct ComponentRolloutCoordinator {
     states: StdMutex<BTreeMap<String, RolloutAttemptState>>,
     reconcile_lock: AsyncMutex<()>,
     notify: Notify,
+    on_change: Option<Arc<dyn Fn() + Send + Sync>>,
     max_attempts_per_target: u32,
     base_backoff: Duration,
     max_backoff: Duration,
@@ -303,14 +466,33 @@ impl ComponentRolloutCoordinator {
             states: StdMutex::new(states),
             reconcile_lock: AsyncMutex::new(()),
             notify: Notify::new(),
+            on_change: None,
             max_attempts_per_target: DEFAULT_MAX_ATTEMPTS_PER_TARGET,
             base_backoff: DEFAULT_BASE_BACKOFF,
             max_backoff: DEFAULT_MAX_BACKOFF,
         }
     }
 
+    #[must_use]
+    pub fn for_daemon(daemon: Arc<DaemonClient>, target_hash: impl Into<String>) -> Self {
+        Self::new(vec![Arc::new(DaemonRolloutBackend::new(
+            daemon,
+            target_hash,
+        ))])
+    }
+
+    #[must_use]
+    pub fn with_on_change(mut self, on_change: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.on_change = Some(on_change);
+        self
+    }
+
     pub fn notify_check(&self) {
         self.notify.notify_one();
+    }
+
+    pub async fn reconcile_now(&self) {
+        self.reconcile_all().await;
     }
 
     #[must_use]
@@ -322,11 +504,88 @@ impl ComponentRolloutCoordinator {
     }
 
     #[must_use]
+    pub fn daemon_rollout_status(&self) -> DaemonRolloutStatusDto {
+        let states = lock_unpoison(&self.states);
+        let warning = states
+            .get(ComponentKind::Daemon.as_str())
+            .and_then(|entry| match &entry.report.status {
+                ComponentRolloutState::Deferred {
+                    running_hash,
+                    target_hash,
+                    active_sessions,
+                } => Some(DaemonRolloutWarningWire::Deferred {
+                    active_sessions: *active_sessions,
+                    running_hash: Some(running_hash.clone()),
+                    target_hash: Some(target_hash.clone()),
+                }),
+                ComponentRolloutState::Unsupported {
+                    running_hash,
+                    target_hash,
+                } => Some(DaemonRolloutWarningWire::Unsupported {
+                    running_hash: Some(running_hash.clone()),
+                    target_hash: Some(target_hash.clone()),
+                }),
+                ComponentRolloutState::BackedOff {
+                    running_hash,
+                    target_hash,
+                    attempts,
+                    exhausted,
+                } => Some(DaemonRolloutWarningWire::BackedOff {
+                    attempts: *attempts,
+                    exhausted: *exhausted,
+                    running_hash: running_hash.clone(),
+                    target_hash: Some(target_hash.clone()),
+                }),
+                ComponentRolloutState::UpToDate
+                | ComponentRolloutState::MissingHash
+                | ComponentRolloutState::Applying { .. } => None,
+            });
+        DaemonRolloutStatusDto { warning }
+    }
+
+    pub async fn ensure_daemon_ready_for_vm_launch(
+        &self,
+        daemon: &DaemonClient,
+        target_hash: &str,
+    ) -> Result<(), VmLaunchDaemonBlock> {
+        if is_daemon_compatible_for_vm_launch(daemon, target_hash) {
+            return Ok(());
+        }
+        self.reconcile_all().await;
+        if is_daemon_compatible_for_vm_launch(daemon, target_hash) {
+            return Ok(());
+        }
+        let report_status = lock_unpoison(&self.states)
+            .get(ComponentKind::Daemon.as_str())
+            .map(|entry| entry.report.status.clone());
+        match report_status {
+            Some(ComponentRolloutState::Deferred {
+                active_sessions, ..
+            }) if active_sessions > 0 => Err(VmLaunchDaemonBlock::Deferred { active_sessions }),
+            Some(ComponentRolloutState::Unsupported { .. }) => {
+                Err(VmLaunchDaemonBlock::Unsupported)
+            }
+            _ => match daemon.list_tabs(None).await {
+                Ok(tabs) if !tabs.is_empty() => Err(VmLaunchDaemonBlock::Deferred {
+                    active_sessions: tabs.len(),
+                }),
+                Ok(_) | Err(_) => Err(VmLaunchDaemonBlock::Outdated),
+            },
+        }
+    }
+
+    #[must_use]
     pub fn spawn(self: &Arc<Self>, shutdown: CancellationToken) -> task::JoinHandle<()> {
         let coordinator = Arc::clone(self);
         tokio::spawn(async move {
             coordinator.run_loop(shutdown).await;
         })
+    }
+
+    fn emit_change(&self) {
+        if let Some(callback) = &self.on_change {
+            callback();
+        }
     }
 
     async fn run_loop(&self, shutdown: CancellationToken) {
@@ -375,32 +634,45 @@ impl ComponentRolloutCoordinator {
         let running_hash = backend
             .running_hash()
             .and_then(|hash| normalize_component_hash(Some(&hash)).map(ToOwned::to_owned));
+        let capability_upgrade = backend.requires_capability_upgrade();
 
-        match compare_component_hash(running_hash.as_deref(), target_hash.as_deref()) {
-            ComponentUpdateDecision::Unchanged => {
-                self.record_up_to_date(&component, running_hash, target_hash);
-                return;
-            }
-            ComponentUpdateDecision::Missing => {
-                self.record_missing(&component, running_hash, target_hash);
-                return;
-            }
-            ComponentUpdateDecision::UpdateRequired => {}
-        }
-
-        let (Some(running), Some(target)) = (running_hash, target_hash) else {
+        let Some(target) = target_hash else {
+            self.record_missing(&component, running_hash, None);
             return;
         };
-        let Some(previous_status) = self.begin_attempt(&component, &running, &target) else {
+
+        match compare_component_hash(running_hash.as_deref(), Some(&target)) {
+            ComponentUpdateDecision::Unchanged if !capability_upgrade => {
+                self.record_up_to_date(&component, running_hash, Some(target));
+                return;
+            }
+            ComponentUpdateDecision::Missing if !capability_upgrade => {
+                self.record_missing(&component, running_hash, Some(target));
+                return;
+            }
+            ComponentUpdateDecision::Unchanged
+            | ComponentUpdateDecision::Missing
+            | ComponentUpdateDecision::UpdateRequired => {}
+        }
+
+        let running_label = running_hash
+            .clone()
+            .unwrap_or_else(|| String::from("legacy"));
+        let Some(previous_status) =
+            self.begin_attempt(&component, running_hash.as_deref(), &running_label, &target)
+        else {
             return;
         };
         let outcome = backend.apply_update().await;
         self.finish_attempt(
             backend,
-            component,
-            running,
-            target,
-            &previous_status,
+            RolloutAttemptContext {
+                component,
+                running_hash,
+                running_label,
+                target,
+                previous_status,
+            },
             outcome,
         );
     }
@@ -408,86 +680,118 @@ impl ComponentRolloutCoordinator {
     fn begin_attempt(
         &self,
         component: &str,
-        running: &str,
+        running_hash: Option<&str>,
+        running_label: &str,
         target: &str,
     ) -> Option<ComponentRolloutState> {
         let now = Instant::now();
-        let mut states = lock_unpoison(&self.states);
-        let entry = states
-            .entry(component.to_owned())
-            .or_insert_with(|| RolloutAttemptState::new(component));
-        entry.reset_for_target(target);
-        if entry.attempts_for_target >= self.max_attempts_per_target {
-            entry.report = ComponentRolloutReport {
-                component: component.to_owned(),
-                target_hash: Some(target.to_owned()),
-                running_hash: Some(running.to_owned()),
-                status: ComponentRolloutState::BackedOff {
-                    running_hash: Some(running.to_owned()),
-                    target_hash: target.to_owned(),
-                    attempts: entry.attempts_for_target,
-                    exhausted: true,
-                },
-            };
-            return None;
+        let (result, changed) = {
+            let mut states = lock_unpoison(&self.states);
+            let entry = states
+                .entry(component.to_owned())
+                .or_insert_with(|| RolloutAttemptState::new(component));
+            entry.reset_for_target(target);
+            if entry.attempts_for_target >= self.max_attempts_per_target {
+                let next_report = ComponentRolloutReport {
+                    component: component.to_owned(),
+                    target_hash: Some(target.to_owned()),
+                    running_hash: running_hash.map(ToOwned::to_owned),
+                    status: ComponentRolloutState::BackedOff {
+                        running_hash: running_hash.map(ToOwned::to_owned),
+                        target_hash: target.to_owned(),
+                        attempts: entry.attempts_for_target,
+                        exhausted: true,
+                    },
+                };
+                let changed = entry.report != next_report;
+                entry.report = next_report;
+                (None, changed)
+            } else if entry.next_retry_at.is_some_and(|retry_at| now < retry_at) {
+                let next_report = ComponentRolloutReport {
+                    component: component.to_owned(),
+                    target_hash: Some(target.to_owned()),
+                    running_hash: running_hash.map(ToOwned::to_owned),
+                    status: ComponentRolloutState::BackedOff {
+                        running_hash: running_hash.map(ToOwned::to_owned),
+                        target_hash: target.to_owned(),
+                        attempts: entry.attempts_for_target,
+                        exhausted: false,
+                    },
+                };
+                let changed = entry.report != next_report;
+                entry.report = next_report;
+                (None, changed)
+            } else {
+                let previous_status = entry.report.status.clone();
+                let mut changed = false;
+                if !matches!(
+                    previous_status,
+                    ComponentRolloutState::Deferred { .. }
+                        | ComponentRolloutState::Unsupported { .. }
+                ) {
+                    let next_report = ComponentRolloutReport {
+                        component: component.to_owned(),
+                        target_hash: Some(target.to_owned()),
+                        running_hash: running_hash.map(ToOwned::to_owned),
+                        status: ComponentRolloutState::Applying {
+                            running_hash: running_label.to_owned(),
+                            target_hash: target.to_owned(),
+                        },
+                    };
+                    changed = entry.report != next_report;
+                    entry.report = next_report;
+                }
+                (Some(previous_status), changed)
+            }
+        };
+        if changed {
+            self.emit_change();
         }
-        if entry.next_retry_at.is_some_and(|retry_at| now < retry_at) {
-            entry.report = ComponentRolloutReport {
-                component: component.to_owned(),
-                target_hash: Some(target.to_owned()),
-                running_hash: Some(running.to_owned()),
-                status: ComponentRolloutState::BackedOff {
-                    running_hash: Some(running.to_owned()),
-                    target_hash: target.to_owned(),
-                    attempts: entry.attempts_for_target,
-                    exhausted: false,
-                },
-            };
-            return None;
-        }
-        let previous_status = entry.report.status.clone();
-        if !matches!(
-            previous_status,
-            ComponentRolloutState::Deferred { .. } | ComponentRolloutState::Unsupported { .. }
-        ) {
-            entry.report = ComponentRolloutReport {
-                component: component.to_owned(),
-                target_hash: Some(target.to_owned()),
-                running_hash: Some(running.to_owned()),
-                status: ComponentRolloutState::Applying {
-                    running_hash: running.to_owned(),
-                    target_hash: target.to_owned(),
-                },
-            };
-        }
-        Some(previous_status)
+        result
     }
 
     fn finish_attempt(
         &self,
         backend: &dyn ComponentRolloutBackend,
-        component: String,
-        running: String,
-        target: String,
-        previous_status: &ComponentRolloutState,
+        attempt: RolloutAttemptContext,
         outcome: Result<RolloutApplyOutcome, ComponentRolloutError>,
     ) {
+        let RolloutAttemptContext {
+            component,
+            running_hash,
+            running_label,
+            target,
+            previous_status,
+        } = attempt;
         match outcome {
             Ok(RolloutApplyOutcome::Unsupported) => {
-                self.record_unsupported(component, running, target, previous_status);
+                self.record_unsupported(
+                    component,
+                    running_hash,
+                    running_label,
+                    target,
+                    &previous_status,
+                );
             }
             Ok(RolloutApplyOutcome::Deferred { active_sessions }) => {
-                self.record_deferred(component, running, target, active_sessions, previous_status);
+                self.record_deferred(
+                    component,
+                    running_hash,
+                    running_label,
+                    target,
+                    active_sessions,
+                    &previous_status,
+                );
             }
             Ok(RolloutApplyOutcome::Replaced) => {
-                self.record_replaced(backend, &component, &running, target);
+                self.record_replaced(backend, &component, &running_label, target);
             }
             Err(err) => {
                 let (attempts, exhausted, backoff) =
-                    self.record_failure(&component, Some(running.clone()), target.clone());
+                    self.record_failure(&component, running_hash, target.clone());
                 warn!(
                     component = %component,
-                    running_hash = %running,
+                    running_hash = %running_label,
                     target_hash = %target,
                     attempts,
                     exhausted,
@@ -502,7 +806,8 @@ impl ComponentRolloutCoordinator {
     fn record_unsupported(
         &self,
         component: String,
-        running: String,
+        running_hash: Option<String>,
+        running_label: String,
         target: String,
         previous_status: &ComponentRolloutState,
     ) {
@@ -511,35 +816,44 @@ impl ComponentRolloutCoordinator {
             ComponentRolloutState::Unsupported {
                 running_hash: prev_running,
                 target_hash: prev_target,
-            } if prev_running == &running && prev_target == &target
+            } if prev_running == &running_label && prev_target == &target
         );
         if newly_unsupported {
-            info!(
+            warn!(
                 component = %component,
-                running_hash = %running,
+                running_hash = %running_label,
                 target_hash = %target,
-                "skipping rolling component update because running daemon lacks graceful stop support"
+                "cannot replace outdated terminal daemon automatically"
             );
         }
-        let mut states = lock_unpoison(&self.states);
-        let entry = states
-            .entry(component.clone())
-            .or_insert_with(|| RolloutAttemptState::new(&component));
-        entry.report = ComponentRolloutReport {
-            component,
-            target_hash: Some(target.clone()),
-            running_hash: Some(running.clone()),
-            status: ComponentRolloutState::Unsupported {
-                running_hash: running,
-                target_hash: target,
-            },
+        let changed = {
+            let mut states = lock_unpoison(&self.states);
+            let entry = states
+                .entry(component.clone())
+                .or_insert_with(|| RolloutAttemptState::new(&component));
+            let next_report = ComponentRolloutReport {
+                component,
+                target_hash: Some(target.clone()),
+                running_hash,
+                status: ComponentRolloutState::Unsupported {
+                    running_hash: running_label,
+                    target_hash: target,
+                },
+            };
+            let changed = entry.report != next_report;
+            entry.report = next_report;
+            changed
         };
+        if changed {
+            self.emit_change();
+        }
     }
 
     fn record_deferred(
         &self,
         component: String,
-        running: String,
+        running_hash: Option<String>,
+        running_label: String,
         target: String,
         active_sessions: usize,
         previous_status: &ComponentRolloutState,
@@ -550,33 +864,41 @@ impl ComponentRolloutCoordinator {
                 running_hash: prev_running,
                 target_hash: prev_target,
                 active_sessions: prev_sessions,
-            } if prev_running == &running
+            } if prev_running == &running_label
                 && prev_target == &target
                 && *prev_sessions == active_sessions
         );
         if newly_deferred {
-            info!(
+            warn!(
                 component = %component,
-                running_hash = %running,
+                running_hash = %running_label,
                 target_hash = %target,
                 active_sessions,
                 "deferring component rollout until active terminal sessions close"
             );
         }
-        let mut states = lock_unpoison(&self.states);
-        let entry = states
-            .entry(component.clone())
-            .or_insert_with(|| RolloutAttemptState::new(&component));
-        entry.report = ComponentRolloutReport {
-            component,
-            target_hash: Some(target.clone()),
-            running_hash: Some(running.clone()),
-            status: ComponentRolloutState::Deferred {
-                running_hash: running,
-                target_hash: target,
-                active_sessions,
-            },
+        let changed = {
+            let mut states = lock_unpoison(&self.states);
+            let entry = states
+                .entry(component.clone())
+                .or_insert_with(|| RolloutAttemptState::new(&component));
+            let next_report = ComponentRolloutReport {
+                component,
+                target_hash: Some(target.clone()),
+                running_hash,
+                status: ComponentRolloutState::Deferred {
+                    running_hash: running_label,
+                    target_hash: target,
+                    active_sessions,
+                },
+            };
+            let changed = entry.report != next_report;
+            entry.report = next_report;
+            changed
         };
+        if changed {
+            self.emit_change();
+        }
     }
 
     fn record_replaced(
@@ -589,9 +911,10 @@ impl ComponentRolloutCoordinator {
         let post_hash = backend
             .running_hash()
             .and_then(|hash| normalize_component_hash(Some(&hash)).map(ToOwned::to_owned));
-        if compare_component_hash(post_hash.as_deref(), Some(&target))
+        let post_ready = compare_component_hash(post_hash.as_deref(), Some(&target))
             == ComponentUpdateDecision::Unchanged
-        {
+            && !backend.requires_capability_upgrade();
+        if post_ready {
             info!(
                 component = %component,
                 previous_hash = %running,
@@ -609,7 +932,7 @@ impl ComponentRolloutCoordinator {
                 attempts,
                 exhausted,
                 retry_after_ms = backoff.as_millis(),
-                "component restarted but still reports mismatched build hash; backing off"
+                "component restarted but still reports mismatched build hash or missing capabilities; backing off"
             );
         }
     }
@@ -620,19 +943,27 @@ impl ComponentRolloutCoordinator {
         running_hash: Option<String>,
         target_hash: Option<String>,
     ) {
-        let mut states = lock_unpoison(&self.states);
-        let entry = states
-            .entry(component.to_owned())
-            .or_insert_with(|| RolloutAttemptState::new(component));
-        entry.attempts_for_target = 0;
-        entry.next_retry_at = None;
-        entry.last_target_hash.clone_from(&target_hash);
-        entry.report = ComponentRolloutReport {
-            component: component.to_owned(),
-            target_hash,
-            running_hash,
-            status: ComponentRolloutState::UpToDate,
+        let changed = {
+            let mut states = lock_unpoison(&self.states);
+            let entry = states
+                .entry(component.to_owned())
+                .or_insert_with(|| RolloutAttemptState::new(component));
+            entry.attempts_for_target = 0;
+            entry.next_retry_at = None;
+            entry.last_target_hash.clone_from(&target_hash);
+            let next_report = ComponentRolloutReport {
+                component: component.to_owned(),
+                target_hash,
+                running_hash,
+                status: ComponentRolloutState::UpToDate,
+            };
+            let changed = entry.report != next_report;
+            entry.report = next_report;
+            changed
         };
+        if changed {
+            self.emit_change();
+        }
     }
 
     fn record_missing(
@@ -641,16 +972,24 @@ impl ComponentRolloutCoordinator {
         running_hash: Option<String>,
         target_hash: Option<String>,
     ) {
-        let mut states = lock_unpoison(&self.states);
-        let entry = states
-            .entry(component.to_owned())
-            .or_insert_with(|| RolloutAttemptState::new(component));
-        entry.report = ComponentRolloutReport {
-            component: component.to_owned(),
-            target_hash,
-            running_hash,
-            status: ComponentRolloutState::MissingHash,
+        let changed = {
+            let mut states = lock_unpoison(&self.states);
+            let entry = states
+                .entry(component.to_owned())
+                .or_insert_with(|| RolloutAttemptState::new(component));
+            let next_report = ComponentRolloutReport {
+                component: component.to_owned(),
+                target_hash,
+                running_hash,
+                status: ComponentRolloutState::MissingHash,
+            };
+            let changed = entry.report != next_report;
+            entry.report = next_report;
+            changed
         };
+        if changed {
+            self.emit_change();
+        }
     }
 
     fn record_failure(
@@ -659,37 +998,45 @@ impl ComponentRolloutCoordinator {
         running_hash: Option<String>,
         target_hash: String,
     ) -> (u32, bool, Duration) {
-        let mut states = lock_unpoison(&self.states);
-        let entry = states
-            .entry(component.to_owned())
-            .or_insert_with(|| RolloutAttemptState::new(component));
-        entry.reset_for_target(&target_hash);
-        entry.attempts_for_target = entry.attempts_for_target.saturating_add(1);
-        let attempts = entry.attempts_for_target;
-        let exhausted = attempts >= self.max_attempts_per_target;
-        let multiplier = 1_u32
-            .checked_shl(attempts.saturating_sub(1))
-            .unwrap_or(u32::MAX);
-        let backoff = self
-            .base_backoff
-            .saturating_mul(multiplier)
-            .min(self.max_backoff);
-        entry.next_retry_at = if exhausted {
-            None
-        } else {
-            Some(Instant::now() + backoff)
+        let (attempts, exhausted, backoff, changed) = {
+            let mut states = lock_unpoison(&self.states);
+            let entry = states
+                .entry(component.to_owned())
+                .or_insert_with(|| RolloutAttemptState::new(component));
+            entry.reset_for_target(&target_hash);
+            entry.attempts_for_target = entry.attempts_for_target.saturating_add(1);
+            let attempts = entry.attempts_for_target;
+            let exhausted = attempts >= self.max_attempts_per_target;
+            let multiplier = 1_u32
+                .checked_shl(attempts.saturating_sub(1))
+                .unwrap_or(u32::MAX);
+            let backoff = self
+                .base_backoff
+                .saturating_mul(multiplier)
+                .min(self.max_backoff);
+            entry.next_retry_at = if exhausted {
+                None
+            } else {
+                Some(Instant::now() + backoff)
+            };
+            let next_report = ComponentRolloutReport {
+                component: component.to_owned(),
+                target_hash: Some(target_hash.clone()),
+                running_hash: running_hash.clone(),
+                status: ComponentRolloutState::BackedOff {
+                    running_hash,
+                    target_hash,
+                    attempts,
+                    exhausted,
+                },
+            };
+            let changed = entry.report != next_report;
+            entry.report = next_report;
+            (attempts, exhausted, backoff, changed)
         };
-        entry.report = ComponentRolloutReport {
-            component: component.to_owned(),
-            target_hash: Some(target_hash.clone()),
-            running_hash: running_hash.clone(),
-            status: ComponentRolloutState::BackedOff {
-                running_hash,
-                target_hash,
-                attempts,
-                exhausted,
-            },
-        };
+        if changed {
+            self.emit_change();
+        }
         (attempts, exhausted, backoff)
     }
 }
@@ -702,7 +1049,7 @@ mod tests {
     use std::time::Duration;
 
     use beamshift_actor::lock_unpoison;
-    use beamshift_contracts::ComponentKind;
+    use beamshift_contracts::{ComponentKind, DaemonRolloutWarningWire};
     use tokio::time::{sleep, timeout};
     use tokio_util::sync::CancellationToken;
 
@@ -737,6 +1084,7 @@ mod tests {
         running_hash: StdMutex<Option<String>>,
         active_sessions: AtomicUsize,
         unsupported: AtomicBool,
+        capability_upgrade: AtomicBool,
         next_hash_after_replace: StdMutex<Option<String>>,
         apply_calls: StdMutex<usize>,
     }
@@ -748,6 +1096,7 @@ mod tests {
                 running_hash: StdMutex::new(running.map(ToOwned::to_owned)),
                 active_sessions: AtomicUsize::new(active_sessions),
                 unsupported: AtomicBool::new(false),
+                capability_upgrade: AtomicBool::new(false),
                 next_hash_after_replace: StdMutex::new(Some(target.to_owned())),
                 apply_calls: StdMutex::new(0),
             }
@@ -759,6 +1108,10 @@ mod tests {
 
         fn set_unsupported(&self, unsupported: bool) {
             self.unsupported.store(unsupported, Ordering::SeqCst);
+        }
+
+        fn set_capability_upgrade(&self, required: bool) {
+            self.capability_upgrade.store(required, Ordering::SeqCst);
         }
 
         fn set_next_hash_after_replace(&self, hash: Option<&str>) {
@@ -780,6 +1133,10 @@ mod tests {
             lock_unpoison(&self.running_hash).clone()
         }
 
+        fn requires_capability_upgrade(&self) -> bool {
+            self.capability_upgrade.load(Ordering::SeqCst)
+        }
+
         fn apply_update(&self) -> RolloutApplyFuture<'_> {
             Box::pin(async move {
                 *lock_unpoison(&self.apply_calls) += 1;
@@ -794,6 +1151,7 @@ mod tests {
                 }
                 let next = lock_unpoison(&self.next_hash_after_replace).clone();
                 *lock_unpoison(&self.running_hash) = next;
+                self.capability_upgrade.store(false, Ordering::SeqCst);
                 Ok(RolloutApplyOutcome::Replaced)
             })
         }
@@ -972,5 +1330,48 @@ mod tests {
             reached_second.is_ok(),
             "backoff timer should trigger retry promptly without waiting 30s"
         );
+    }
+
+    #[tokio::test]
+    async fn hashless_legacy_daemon_replaces_when_idle_and_emits_status_changes() {
+        let backend = Arc::new(MockDaemonBackend::new(None, "hash-v2", 1));
+        backend.set_capability_upgrade(true);
+        let notifications = Arc::new(AtomicUsize::new(0));
+        let notifications_for_cb = Arc::clone(&notifications);
+        let coordinator = ComponentRolloutCoordinator::new(vec![
+            Arc::clone(&backend) as Arc<dyn ComponentRolloutBackend>
+        ])
+        .with_on_change(Arc::new(move || {
+            let next = notifications_for_cb.load(Ordering::SeqCst) + 1;
+            notifications_for_cb.store(next, Ordering::SeqCst);
+        }));
+
+        let deferred = reconcile_and_report(&coordinator).await;
+        assert_eq!(backend.apply_calls(), 1);
+        assert_eq!(
+            deferred[0].status,
+            ComponentRolloutState::Deferred {
+                running_hash: String::from("legacy"),
+                target_hash: String::from("hash-v2"),
+                active_sessions: 1,
+            }
+        );
+        assert_eq!(
+            coordinator.daemon_rollout_status().warning,
+            Some(DaemonRolloutWarningWire::Deferred {
+                active_sessions: 1,
+                running_hash: Some(String::from("legacy")),
+                target_hash: Some(String::from("hash-v2")),
+            })
+        );
+        let count_after_defer = notifications.load(Ordering::SeqCst);
+        assert!(count_after_defer >= 1);
+
+        backend.set_active_sessions(0);
+        let replaced = reconcile_and_report(&coordinator).await;
+        assert_eq!(backend.apply_calls(), 2);
+        assert_eq!(replaced[0].status, ComponentRolloutState::UpToDate);
+        assert_eq!(coordinator.daemon_rollout_status().warning, None);
+        assert!(notifications.load(Ordering::SeqCst) > count_after_defer);
     }
 }

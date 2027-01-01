@@ -534,6 +534,28 @@ pub(crate) struct StopVmRouteFixture {
     daemon_task: tokio::task::JoinHandle<()>,
 }
 
+fn build_test_title_generator(
+    store: &Arc<SqliteStore>,
+    harnesses: &Arc<crate::harness_policy::HarnessPolicy>,
+    bus: &Arc<ChangeHub>,
+    agentd: &Arc<AgentdBroker>,
+    manager: &ManagerTestStack,
+    shutdown: &CancellationToken,
+) -> Arc<TitleGenerator> {
+    TitleGenerator::new(TitleGeneratorConfig {
+        store: Arc::clone(store),
+        harnesses: Arc::clone(harnesses),
+        bus: Arc::clone(bus),
+        deriver: Arc::new(AgentdTitleDeriver::new(
+            Arc::clone(store),
+            Arc::clone(agentd),
+            Arc::clone(&manager.manager_vms),
+            Arc::clone(&manager.manager_runner),
+        )),
+        shutdown: shutdown.clone(),
+    })
+}
+
 impl StopVmRouteFixture {
     pub(crate) async fn new(
         prefix: &str,
@@ -606,30 +628,27 @@ impl StopVmRouteFixture {
         let manager = build_manager_test_stack(
             &dir.path, &store, &harnesses, &bus, &agentd, &mcp_auth, &shutdown,
         );
-        let title_generator = TitleGenerator::new(TitleGeneratorConfig {
-            store: Arc::clone(&store),
-            harnesses: Arc::clone(&harnesses),
-            bus: Arc::clone(&bus),
-            deriver: Arc::new(AgentdTitleDeriver::new(
-                Arc::clone(&store),
-                Arc::clone(&agentd),
-                Arc::clone(&manager.manager_vms),
-                Arc::clone(&manager.manager_runner),
-            )),
-            shutdown: shutdown.clone(),
-        });
-        let host_tls = Arc::new(crate::tls::TailscaleTlsState::new(
-            Arc::clone(&bus) as Arc<dyn beamshift_core::change::ChangeBus>
-        ));
+        let title_generator =
+            build_test_title_generator(&store, &harnesses, &bus, &agentd, &manager, &shutdown);
+        let change_bus = Arc::clone(&bus) as Arc<dyn beamshift_core::change::ChangeBus>;
+        let host_tls = Arc::new(crate::tls::TailscaleTlsState::new(Arc::clone(&change_bus)));
         let git_prompts = Arc::new(crate::git_prompt::GitPromptBroker::new(
             dir.path.clone(),
-            Arc::clone(&bus) as Arc<dyn beamshift_core::change::ChangeBus>,
+            change_bus,
         ));
+        let daemon = Arc::new(daemon);
+        let component_rollouts = Arc::new(
+            beamshift_server::component_rollout::ComponentRolloutCoordinator::for_daemon(
+                Arc::clone(&daemon),
+                beamshift_server::build_info::DAEMON_BUILD_HASH,
+            ),
+        );
         let context = Arc::new(ServerContext {
             data_dir: dir.path.clone(),
             store: Arc::clone(&store),
             harnesses,
-            daemon: Arc::new(daemon),
+            daemon,
+            component_rollouts,
             vm_attach_lock: Arc::new(Mutex::new(())),
             project_lifecycle_lock: Arc::new(Mutex::new(())),
             git_sync_locks: Arc::new(crate::session_git::SessionGitSyncLocks::default()),

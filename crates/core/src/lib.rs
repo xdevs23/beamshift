@@ -19,6 +19,7 @@ pub mod host_command;
 pub mod host_shell;
 pub mod imported_terminal_session;
 pub mod ledger;
+pub mod llm;
 pub mod manager_catalog;
 pub mod manager_session;
 pub mod mcp_auth;

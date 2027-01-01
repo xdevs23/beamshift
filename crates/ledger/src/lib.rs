@@ -3,4 +3,5 @@
 
 pub mod agency;
 pub mod bus;
+pub mod projection;
 pub mod reactivity;

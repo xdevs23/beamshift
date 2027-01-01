@@ -44,7 +44,7 @@ fn seed_import_store(
 {
     let dir = TempDir::new(prefix)?;
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version.as_u32(), 65);
+    assert_eq!(store.status()?.schema_version.as_u32(), 66);
 
     let project_id = ProjectId::new("proj-import");
     let project = store.create_project(&NewProject {

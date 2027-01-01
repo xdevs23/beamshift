@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use crate::access_error::AccessStoreError;
 use crate::auth::{generate_secret_token, hash_secret};
-use crate::{PermissionCacheMode, SqliteStore, StoreError, migrations, unix_millis_now};
+use crate::{PermissionCacheMode, SqliteStore, StoreError, unix_millis_now};
 
 struct TempDir {
     path: PathBuf,
@@ -111,8 +111,8 @@ fn seed_v38_db_with_legacy_auth(
             applied_at INTEGER NOT NULL
         ) STRICT;",
     )?;
-    for migration in migrations::MIGRATIONS
-        .iter()
+    for migration in crate::forward_migrations::all_migrations()
+        .into_iter()
         .filter(|m| m.version <= SchemaVersion::new(38))
     {
         if migration.disables_foreign_keys {
@@ -260,7 +260,7 @@ fn migration_v39_upgrades_v38_and_backfills_legacy_sessions_with_not_null()
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(65));
+    assert_eq!(status.schema_version, SchemaVersion::new(66));
     let auth_tokens_exists: i64 = store.with_connection(|c| {
         c.query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'auth_tokens';",
@@ -345,7 +345,7 @@ fn migration_v39_upgrades_v38_and_backfills_legacy_sessions_with_not_null()
 
     drop(store);
     let reopened = SqliteStore::open(&dir.path)?;
-    assert_eq!(reopened.status()?.schema_version, SchemaVersion::new(65));
+    assert_eq!(reopened.status()?.schema_version, SchemaVersion::new(66));
     assert!(reopened.is_valid_session(&fixtures.live_session)?);
     assert!(reopened.is_valid_session(&session_grant.session)?);
     drop(reopened);

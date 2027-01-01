@@ -9,7 +9,7 @@ use std::process::Command;
 
 use beamshift_core::store::{Migration, SchemaVersion};
 
-use crate::migrations::MIGRATIONS;
+use crate::forward_migrations::all_migrations;
 use settled_digests::SETTLED_MIGRATION_DIGESTS;
 use verifier::{
     MigrationViolation, canonical_migration_digest, verify_migration_immutability,
@@ -44,12 +44,13 @@ fn sample_baseline() -> Vec<Migration> {
 
 #[test]
 fn production_migrations_satisfy_structure_and_pinned_immutability() {
-    let structure = verify_migrations_structure(MIGRATIONS);
+    let all = all_migrations();
+    let structure = verify_migrations_structure(&all);
     assert!(
         structure.is_ok(),
         "production MIGRATIONS failed structure check: {structure:?}"
     );
-    let pinned = verify_pinned_digests(SETTLED_MIGRATION_DIGESTS, MIGRATIONS);
+    let pinned = verify_pinned_digests(SETTLED_MIGRATION_DIGESTS, &all);
     assert!(
         pinned.is_ok(),
         "production MIGRATIONS failed pinned digest check: {pinned:?}"

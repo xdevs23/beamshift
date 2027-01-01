@@ -526,7 +526,7 @@ mod tests {
 
     use crate::{
         CatalogStoreError, SqliteStore, StoreError, apply_migrations, configure_connection,
-        migrations::MIGRATIONS,
+        forward_migrations::all_migrations,
     };
 
     struct TempDirGuard {
@@ -568,9 +568,8 @@ mod tests {
         {
             let mut connection = Connection::open(&db_path)?;
             configure_connection(&connection)?;
-            let pre_v49: Vec<_> = MIGRATIONS
-                .iter()
-                .copied()
+            let pre_v49: Vec<_> = all_migrations()
+                .into_iter()
                 .filter(|migration| migration.version < SchemaVersion::new(49))
                 .collect();
             apply_migrations(
@@ -581,7 +580,7 @@ mod tests {
         }
 
         let store = SqliteStore::open(&dir.path)?;
-        assert_eq!(store.status()?.schema_version, SchemaVersion::new(65));
+        assert_eq!(store.status()?.schema_version, SchemaVersion::new(66));
         let config = store.get_model_curation_config()?;
         assert!(!config.enforce_allowlist);
         assert!(config.entries.is_empty());

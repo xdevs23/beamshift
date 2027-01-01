@@ -13,6 +13,7 @@ mod harness;
 mod harness_auth;
 mod harness_consent;
 mod host_tls;
+pub mod llm;
 mod manager;
 mod model_roles;
 mod models_settings;
@@ -24,8 +25,7 @@ mod supervision;
 mod terminal_import;
 mod turn_boundaries;
 
-use std::fmt;
-use std::str::FromStr;
+use std::{fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 

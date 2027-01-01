@@ -77,32 +77,15 @@ impl Agency for Block {
             | BlockPayload::Title { .. }
             | BlockPayload::SystemPrompt { .. }
             | BlockPayload::SkillInjection { .. }
-            | BlockPayload::SystemNotice { .. } => None,
+            | BlockPayload::SystemNotice { .. }
+            | BlockPayload::ModelCapability(_)
+            | BlockPayload::ReasoningRefusal(_)
+            | BlockPayload::ContextCompaction(_) => None,
         }
     }
 
     fn frontier_transparent(&self) -> bool {
-        matches!(
-            self.payload,
-            BlockPayload::Text {
-                role: Role::System,
-                ..
-            } | BlockPayload::Attachment {
-                role: Role::System,
-                ..
-            } | BlockPayload::Thinking { .. }
-                | BlockPayload::GateResponse { .. }
-                | BlockPayload::QueuedUserMessage { .. }
-                | BlockPayload::QueuedRemoved { .. }
-                | BlockPayload::Status {
-                    kind: StatusKind::Compacted { .. } | StatusKind::ScratchFolderRecreated { .. },
-                }
-                | BlockPayload::ConversationConfig { .. }
-                | BlockPayload::Title { .. }
-                | BlockPayload::SystemPrompt { .. }
-                | BlockPayload::SkillInjection { .. }
-                | BlockPayload::SystemNotice { .. }
-        )
+        self.payload.is_frontier_transparent()
     }
 
     fn fulfilled_block_id(&self) -> Option<BlockId> {
@@ -1303,14 +1286,12 @@ mod tests {
         };
 
         let stopped_blocks = vec![
-            Block {
-                id: BlockId::new(1),
-                created_at: 1,
-                frontend_visible: false,
-                payload: BlockPayload::SystemPrompt {
+            make_block(
+                1,
+                BlockPayload::SystemPrompt {
                     content: String::from("You are the session manager."),
                 },
-            },
+            ),
             make_block(
                 2,
                 BlockPayload::Text {

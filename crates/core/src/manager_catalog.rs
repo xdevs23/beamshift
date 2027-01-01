@@ -8,6 +8,7 @@ pub use beamshift_contracts::{
 };
 
 use crate::ledger::ReasoningEffort;
+pub use crate::llm::CatalogModelMetadata;
 
 pub const COMPACT_COMMAND_NAME: &str = "compact";
 
@@ -53,6 +54,60 @@ pub struct CatalogModel {
     pub context: Option<String>,
     pub default_effort: ReasoningEffort,
     pub supported_efforts: Vec<ReasoningEffort>,
+}
+
+impl CatalogModel {
+    #[must_use]
+    pub const fn with_metadata(
+        self,
+        metadata: Option<CatalogModelMetadata>,
+    ) -> CatalogModelWithMetadata {
+        CatalogModelWithMetadata {
+            model: self,
+            metadata,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogModelMetadataRecord {
+    pub harness: HarnessId,
+    pub model_id: String,
+    pub metadata: CatalogModelMetadata,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogModelWithMetadata {
+    pub model: CatalogModel,
+    pub metadata: Option<CatalogModelMetadata>,
+}
+
+pub trait CatalogModelMetadataStore: Send + Sync {
+    type Error: Error + Send + Sync + 'static;
+
+    fn get_catalog_model_metadata(
+        &self,
+        harness: &HarnessId,
+        model_id: &str,
+    ) -> Result<Option<CatalogModelMetadata>, Self::Error>;
+
+    fn list_catalog_model_metadata(&self) -> Result<Vec<CatalogModelMetadataRecord>, Self::Error>;
+
+    fn upsert_catalog_model_metadata(
+        &self,
+        record: &CatalogModelMetadataRecord,
+    ) -> Result<(), Self::Error>;
+
+    fn list_catalog_models_with_metadata(
+        &self,
+    ) -> Result<Vec<CatalogModelWithMetadata>, Self::Error>;
+
+    fn replace_harness_models_with_metadata_if_allowed(
+        &self,
+        harness: &HarnessId,
+        gate: CatalogWriteGate,
+        models: &[CatalogModelWithMetadata],
+    ) -> Result<bool, Self::Error>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

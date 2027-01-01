@@ -475,7 +475,10 @@ fn payload_to_dto(
         },
         BlockPayload::ScheduledWake { .. }
         | BlockPayload::BoardNotification { .. }
-        | BlockPayload::SubagentNotification { .. } => autonomous_trigger_to_dto(payload)?,
+        | BlockPayload::SubagentNotification { .. }
+        | BlockPayload::SystemPrompt { .. }
+        | BlockPayload::SkillInjection { .. }
+        | BlockPayload::SystemNotice { .. } => autonomous_trigger_to_dto(payload)?,
         BlockPayload::SlashCommand {
             name,
             args,
@@ -488,18 +491,14 @@ fn payload_to_dto(
         BlockPayload::CommandOutput { content, is_error } => {
             ManagerBlockPayloadDto::CommandOutput { content, is_error }
         }
-        BlockPayload::SystemPrompt { content } => ManagerBlockPayloadDto::SystemPrompt { content },
-        BlockPayload::SkillInjection { phase, items } => skill_injection_to_dto(phase, items),
-        BlockPayload::SystemNotice {
-            category,
-            source,
-            content,
-        } => system_notice_to_dto(category, source, content),
         BlockPayload::GateResponse { .. }
         | BlockPayload::QueuedUserMessage { .. }
         | BlockPayload::QueuedRemoved { .. }
         | BlockPayload::ConversationConfig { .. }
-        | BlockPayload::Title { .. } => return None,
+        | BlockPayload::Title { .. }
+        | BlockPayload::ModelCapability(_)
+        | BlockPayload::ReasoningRefusal(_)
+        | BlockPayload::ContextCompaction(_) => return None,
     })
 }
 
@@ -542,6 +541,15 @@ fn autonomous_trigger_to_dto(payload: BlockPayload) -> Option<ManagerBlockPayloa
             summary,
             notified_at,
         }),
+        BlockPayload::SystemPrompt { content } => {
+            Some(ManagerBlockPayloadDto::SystemPrompt { content })
+        }
+        BlockPayload::SkillInjection { phase, items } => Some(skill_injection_to_dto(phase, items)),
+        BlockPayload::SystemNotice {
+            category,
+            source,
+            content,
+        } => Some(system_notice_to_dto(category, source, content)),
         BlockPayload::Text { .. }
         | BlockPayload::Attachment { .. }
         | BlockPayload::Thinking { .. }
@@ -560,9 +568,9 @@ fn autonomous_trigger_to_dto(payload: BlockPayload) -> Option<ManagerBlockPayloa
         | BlockPayload::Title { .. }
         | BlockPayload::SlashCommand { .. }
         | BlockPayload::CommandOutput { .. }
-        | BlockPayload::SystemPrompt { .. }
-        | BlockPayload::SkillInjection { .. }
-        | BlockPayload::SystemNotice { .. } => None,
+        | BlockPayload::ModelCapability(_)
+        | BlockPayload::ReasoningRefusal(_)
+        | BlockPayload::ContextCompaction(_) => None,
     }
 }
 
@@ -1306,39 +1314,25 @@ mod tests {
     #[test]
     fn blocks_to_dtos_projects_system_notices_and_converts_wire_categories()
     -> Result<(), &'static str> {
-        use beamshift_agent_protocol::SystemNoticeCategoryWire;
+        use beamshift_agent_protocol::SystemNoticeCategoryWire as Wire;
         use beamshift_contracts::ManagerSystemNoticeCategory;
-        use beamshift_core::ledger::SystemNoticeCategory;
+        use beamshift_core::ledger::SystemNoticeCategory as Cat;
 
-        assert_eq!(
-            super::system_notice_category_from_wire(SystemNoticeCategoryWire::VmCpu),
-            SystemNoticeCategory::VmCpu
-        );
-        assert_eq!(
-            super::system_notice_category_from_wire(SystemNoticeCategoryWire::VmMemory),
-            SystemNoticeCategory::VmMemory
-        );
-        assert_eq!(
-            super::system_notice_category_from_wire(SystemNoticeCategoryWire::VmStorage),
-            SystemNoticeCategory::VmStorage
-        );
-        assert_eq!(
-            super::system_notice_category_from_wire(SystemNoticeCategoryWire::VmRescue),
-            SystemNoticeCategory::VmRescue
-        );
-        assert_eq!(
-            super::system_notice_category_from_wire(SystemNoticeCategoryWire::VmCleanup),
-            SystemNoticeCategory::VmCleanup
-        );
-        assert_eq!(
-            super::system_notice_category_from_wire(SystemNoticeCategoryWire::Unknown),
-            SystemNoticeCategory::System
-        );
+        for (wire, expected) in [
+            (Wire::VmCpu, Cat::VmCpu),
+            (Wire::VmMemory, Cat::VmMemory),
+            (Wire::VmStorage, Cat::VmStorage),
+            (Wire::VmRescue, Cat::VmRescue),
+            (Wire::VmCleanup, Cat::VmCleanup),
+            (Wire::Unknown, Cat::System),
+        ] {
+            assert_eq!(super::system_notice_category_from_wire(wire), expected);
+        }
 
         let block = make_block(
             50,
             BlockPayload::SystemNotice {
-                category: SystemNoticeCategory::VmMemory,
+                category: Cat::VmMemory,
                 source: String::from("PreInvocation hook"),
                 content: String::from("Host memory is 91% used."),
             },

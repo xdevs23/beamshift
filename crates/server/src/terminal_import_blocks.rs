@@ -134,27 +134,7 @@ fn append_rich_import_blocks(
 }
 
 const fn is_import_block_frontier_transparent(payload: &BlockPayload<BlockRef>) -> bool {
-    matches!(
-        payload,
-        BlockPayload::Text {
-            role: Role::System,
-            ..
-        } | BlockPayload::Attachment {
-            role: Role::System,
-            ..
-        } | BlockPayload::Thinking { .. }
-            | BlockPayload::GateResponse { .. }
-            | BlockPayload::QueuedUserMessage { .. }
-            | BlockPayload::QueuedRemoved { .. }
-            | BlockPayload::Status {
-                kind: StatusKind::Compacted { .. },
-            }
-            | BlockPayload::ConversationConfig { .. }
-            | BlockPayload::Title { .. }
-            | BlockPayload::SystemPrompt { .. }
-            | BlockPayload::SkillInjection { .. }
-            | BlockPayload::SystemNotice { .. }
-    )
+    payload.is_frontier_transparent()
 }
 
 fn emitted_history_awaits_model(blocks: &[NewBlock]) -> bool {

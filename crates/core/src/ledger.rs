@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod block;
+#[cfg(test)]
+mod block_tests;
 mod conversation;
+mod llm_blocks;
 mod store;
 mod streaming;
 
@@ -18,6 +21,11 @@ pub use conversation::{
     ConversationId, ConversationKind, ConversationKindParseError, ConversationSummary,
     CursorAdvance, DemotedQueuedMessage, ForkContinuation, MovedConversation, ObservedState,
     ParkingReason, StandingGrant, StandingMode, TitleWriteGuard, TitleWriteOutcome,
+};
+pub use llm_blocks::{
+    BlockRequestUsageRecord, CompactionOutcome, CompactionOutcomeParseError,
+    CompactionStructuredState, ContextCompactionBlock, ModelCapabilityBlock, ReasoningRefusalBlock,
+    RequestUsageStore,
 };
 pub use store::LedgerStore;
 pub use streaming::{StreamId, StreamingDelta, StreamingKind, StreamingTail};

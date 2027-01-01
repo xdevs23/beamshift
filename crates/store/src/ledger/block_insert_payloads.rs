@@ -130,6 +130,11 @@ pub(super) fn insert_content(
         | BlockPayload::Title { .. }
         | BlockPayload::SlashCommand { .. }
         | BlockPayload::CommandOutput { .. } => insert_metadata(conn, id, payload),
+        BlockPayload::ModelCapability(_)
+        | BlockPayload::ReasoningRefusal(_)
+        | BlockPayload::ContextCompaction(_) => {
+            crate::ledger::llm_blocks::insert_llm_block(conn, id, payload)
+        }
     }?;
     if inserted != 1 {
         return Err(StoreError::UnexpectedRowCount {

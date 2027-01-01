@@ -108,7 +108,7 @@ struct RawCatalogModelRow {
     default_effort: String,
 }
 
-fn query_catalog_models(tx: &Transaction<'_>) -> Result<Vec<CatalogModel>, StoreError> {
+pub(crate) fn query_catalog_models(tx: &Transaction<'_>) -> Result<Vec<CatalogModel>, StoreError> {
     let mut efforts = query_model_efforts(tx)?;
     let mut stmt = tx
         .prepare(
@@ -199,7 +199,7 @@ fn query_model_efforts(
     Ok(grouped)
 }
 
-fn replace_harness_models_tx(
+pub(crate) fn replace_harness_models_tx(
     tx: &Transaction<'_>,
     harness: &HarnessId,
     models: &[CatalogModel],
@@ -644,7 +644,7 @@ mod tests {
         }
 
         let store = SqliteStore::open(&dir.path)?;
-        assert_eq!(store.status()?.schema_version, SchemaVersion::new(65));
+        assert_eq!(store.status()?.schema_version, SchemaVersion::new(66));
 
         let models = store.list_catalog_models()?;
         let by_key = |harness: &str, id: &str| {

@@ -9,6 +9,9 @@ pub use beamshift_contracts::{
 
 use crate::HarnessId;
 use crate::attachment::StoredAttachment;
+use crate::ledger::llm_blocks::{
+    ContextCompactionBlock, ModelCapabilityBlock, ReasoningRefusalBlock,
+};
 use crate::schedule::ScheduleId;
 use crate::subagent::{SubagentId, SubagentStatus};
 
@@ -335,6 +338,9 @@ pub enum BlockKind {
     SystemPrompt,
     SkillInjection,
     SystemNotice,
+    ModelCapability,
+    ReasoningRefusal,
+    ContextCompaction,
 }
 
 impl BlockKind {
@@ -389,7 +395,10 @@ impl StreamableBlockKind {
             | BlockKind::CommandOutput
             | BlockKind::SystemPrompt
             | BlockKind::SkillInjection
-            | BlockKind::SystemNotice => None,
+            | BlockKind::SystemNotice
+            | BlockKind::ModelCapability
+            | BlockKind::ReasoningRefusal
+            | BlockKind::ContextCompaction => None,
         }
     }
 }
@@ -510,6 +519,9 @@ pub enum BlockPayload<R = BlockId> {
         source: String,
         content: String,
     },
+    ModelCapability(Box<ModelCapabilityBlock>),
+    ReasoningRefusal(ReasoningRefusalBlock),
+    ContextCompaction(ContextCompactionBlock<R>),
 }
 
 impl<R> BlockPayload<R> {
@@ -540,6 +552,9 @@ impl<R> BlockPayload<R> {
             Self::SystemPrompt { .. } => BlockKind::SystemPrompt,
             Self::SkillInjection { .. } => BlockKind::SkillInjection,
             Self::SystemNotice { .. } => BlockKind::SystemNotice,
+            Self::ModelCapability(_) => BlockKind::ModelCapability,
+            Self::ReasoningRefusal(_) => BlockKind::ReasoningRefusal,
+            Self::ContextCompaction(_) => BlockKind::ContextCompaction,
         }
     }
 
@@ -558,6 +573,56 @@ impl<R> BlockPayload<R> {
                 | Self::SubagentNotification { .. }
                 | Self::SlashCommand { .. }
         )
+    }
+
+    #[must_use]
+    pub const fn is_frontier_transparent(&self) -> bool {
+        match self {
+            Self::Text {
+                role: Role::System, ..
+            }
+            | Self::Attachment {
+                role: Role::System, ..
+            }
+            | Self::Thinking { .. }
+            | Self::GateResponse { .. }
+            | Self::QueuedUserMessage { .. }
+            | Self::QueuedRemoved { .. }
+            | Self::Status {
+                kind: StatusKind::Compacted { .. } | StatusKind::ScratchFolderRecreated { .. },
+            }
+            | Self::ConversationConfig { .. }
+            | Self::Title { .. }
+            | Self::SystemPrompt { .. }
+            | Self::SkillInjection { .. }
+            | Self::SystemNotice { .. }
+            | Self::ModelCapability(_)
+            | Self::ReasoningRefusal(_)
+            | Self::ContextCompaction(_) => true,
+            Self::Text {
+                role: Role::User | Role::Assistant | Role::Tool,
+                ..
+            }
+            | Self::Attachment {
+                role: Role::User | Role::Assistant | Role::Tool,
+                ..
+            }
+            | Self::ToolCall { .. }
+            | Self::ToolResult { .. }
+            | Self::ToolError { .. }
+            | Self::ApprovalRequest { .. }
+            | Self::ApprovalDecision { .. }
+            | Self::Status {
+                kind: StatusKind::Interrupted { .. },
+            }
+            | Self::TurnError { .. }
+            | Self::TurnRetry { .. }
+            | Self::ScheduledWake { .. }
+            | Self::BoardNotification { .. }
+            | Self::SubagentNotification { .. }
+            | Self::SlashCommand { .. }
+            | Self::CommandOutput { .. } => false,
+        }
     }
 
     #[must_use]
@@ -705,6 +770,9 @@ fn try_map_linked_refs<R, T, E>(
             source,
             source_block_id: source_block_id.map(&mut resolve).transpose()?,
         },
+        BlockPayload::ContextCompaction(compaction) => {
+            BlockPayload::ContextCompaction(compaction.try_map_ref(resolve)?)
+        }
         other => map_aux_payload(other, resolve)?,
     })
 }
@@ -776,6 +844,8 @@ fn map_aux_payload<R, T, E>(
             source,
             content,
         },
+        BlockPayload::ModelCapability(block) => BlockPayload::ModelCapability(block),
+        BlockPayload::ReasoningRefusal(block) => BlockPayload::ReasoningRefusal(block),
         other => other.try_map_refs(resolve)?,
     })
 }
@@ -809,93 +879,5 @@ impl NewBlock {
             frontend_visible: false,
             payload,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        BlockId, BlockKind, BlockPayload, BlockRef, InjectedContextItem, InjectedItemKind,
-        SkillInjectionPhase, StreamableBlockKind, SystemNoticeCategory, TitleSource,
-    };
-
-    #[test]
-    fn title_source_formats_closed_set() {
-        for source in TitleSource::ALL {
-            assert_eq!(source.to_string(), source.as_str());
-        }
-    }
-
-    #[test]
-    fn system_prompt_and_skill_injection_are_non_streamable_non_trigger_and_ref_free() {
-        assert_eq!(
-            StreamableBlockKind::from_block_kind(BlockKind::SystemPrompt),
-            None
-        );
-        assert_eq!(
-            StreamableBlockKind::from_block_kind(BlockKind::SkillInjection),
-            None
-        );
-
-        let sys: BlockPayload<BlockRef> = BlockPayload::SystemPrompt {
-            content: String::from("base role prompt"),
-        };
-        assert_eq!(sys.kind(), BlockKind::SystemPrompt);
-        assert!(!sys.is_turn_trigger());
-        assert_eq!(sys.referenced_block_id(), None);
-        let mapped_sys: Result<BlockPayload<BlockId>, ()> = sys.try_map_refs(|_| Err(()));
-        assert_eq!(
-            mapped_sys,
-            Ok(BlockPayload::SystemPrompt {
-                content: String::from("base role prompt"),
-            })
-        );
-
-        let items = vec![InjectedContextItem {
-            id: String::from("writing-rust"),
-            title: String::from("Writing Rust"),
-            kind: InjectedItemKind::Skill,
-            content: String::from("Use idiomatic Rust."),
-        }];
-        let inj: BlockPayload<BlockRef> = BlockPayload::SkillInjection {
-            phase: SkillInjectionPhase::SessionStart,
-            items: items.clone(),
-        };
-        assert_eq!(inj.kind(), BlockKind::SkillInjection);
-        assert!(!inj.is_turn_trigger());
-        assert_eq!(inj.referenced_block_id(), None);
-        let mapped_inj: Result<BlockPayload<BlockId>, ()> = inj.try_map_refs(|_| Err(()));
-        assert_eq!(
-            mapped_inj,
-            Ok(BlockPayload::SkillInjection {
-                phase: SkillInjectionPhase::SessionStart,
-                items,
-            })
-        );
-
-        for category in SystemNoticeCategory::ALL {
-            assert_eq!(category.to_string(), category.as_str());
-        }
-        assert_eq!(
-            StreamableBlockKind::from_block_kind(BlockKind::SystemNotice),
-            None
-        );
-        let notice: BlockPayload<BlockRef> = BlockPayload::SystemNotice {
-            category: SystemNoticeCategory::VmMemory,
-            source: String::from("PreInvocation hook"),
-            content: String::from("Host memory is 90% used."),
-        };
-        assert_eq!(notice.kind(), BlockKind::SystemNotice);
-        assert!(!notice.is_turn_trigger());
-        assert_eq!(notice.referenced_block_id(), None);
-        let mapped_notice: Result<BlockPayload<BlockId>, ()> = notice.try_map_refs(|_| Err(()));
-        assert_eq!(
-            mapped_notice,
-            Ok(BlockPayload::SystemNotice {
-                category: SystemNoticeCategory::VmMemory,
-                source: String::from("PreInvocation hook"),
-                content: String::from("Host memory is 90% used."),
-            })
-        );
     }
 }

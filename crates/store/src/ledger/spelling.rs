@@ -2,9 +2,9 @@
 
 use beamshift_core::HarnessId;
 use beamshift_core::ledger::{
-    ApprovalDecisionKind, BlockKind, CompactionCause, ConversationKind, GateOutcome,
-    InjectedItemKind, ReasoningEffort, Role, SkillInjectionPhase, StandingMode, StatusKind,
-    SystemNoticeCategory, TitleSource,
+    ApprovalDecisionKind, BlockKind, CompactionCause, CompactionOutcome, ConversationKind,
+    GateOutcome, InjectedItemKind, ReasoningEffort, Role, SkillInjectionPhase, StandingMode,
+    StatusKind, SystemNoticeCategory, TitleSource,
 };
 
 use crate::ledger::LedgerError;
@@ -54,6 +54,9 @@ impl StoredSpelling for BlockKind {
         Self::SystemPrompt,
         Self::SkillInjection,
         Self::SystemNotice,
+        Self::ModelCapability,
+        Self::ReasoningRefusal,
+        Self::ContextCompaction,
     ];
 
     fn spelling(self) -> &'static str {
@@ -82,6 +85,9 @@ impl StoredSpelling for BlockKind {
             Self::SystemPrompt => "system_prompt",
             Self::SkillInjection => "skill_injection",
             Self::SystemNotice => "system_notice",
+            Self::ModelCapability => "model_capability",
+            Self::ReasoningRefusal => "reasoning_refusal",
+            Self::ContextCompaction => "context_compaction",
         }
     }
 }
@@ -200,7 +206,7 @@ pub(crate) fn decode_status(
     }
 }
 
-fn encode_compaction_cause(cause: &CompactionCause) -> Option<String> {
+pub(crate) fn encode_compaction_cause(cause: &CompactionCause) -> Option<String> {
     match cause {
         CompactionCause::Automatic => Some(String::from(COMPACTION_AUTOMATIC)),
         CompactionCause::Manual => Some(String::from(COMPACTION_MANUAL)),
@@ -212,7 +218,7 @@ fn encode_compaction_cause(cause: &CompactionCause) -> Option<String> {
     }
 }
 
-fn decode_compaction_cause(raw: Option<&str>) -> CompactionCause {
+pub(crate) fn decode_compaction_cause(raw: Option<&str>) -> CompactionCause {
     match raw {
         Some(COMPACTION_AUTOMATIC) => CompactionCause::Automatic,
         Some(COMPACTION_MANUAL) => CompactionCause::Manual,
@@ -276,6 +282,15 @@ impl StoredSpelling for InjectedItemKind {
 
 impl StoredSpelling for SystemNoticeCategory {
     const COLUMN: &'static str = "block_system_notice.category";
+    const ALL: &'static [Self] = Self::ALL;
+
+    fn spelling(self) -> &'static str {
+        self.as_str()
+    }
+}
+
+impl StoredSpelling for CompactionOutcome {
+    const COLUMN: &'static str = "block_context_compaction.outcome";
     const ALL: &'static [Self] = Self::ALL;
 
     fn spelling(self) -> &'static str {

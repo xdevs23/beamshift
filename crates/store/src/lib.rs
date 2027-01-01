@@ -13,9 +13,11 @@ mod board_link_error;
 #[cfg(test)]
 mod board_tests;
 mod board_transition_error;
+mod catalog_metadata;
 mod change_feed;
 mod dashboard;
 mod error;
+mod forward_migrations;
 mod harness_consent;
 mod host_command_error;
 mod host_commands;
@@ -23,6 +25,8 @@ mod host_commands;
 mod implicit_projects_tests;
 mod imported_terminal_sessions;
 mod ledger;
+#[cfg(test)]
+mod llm_foundations_tests;
 mod manager_catalog;
 mod manager_sessions;
 #[cfg(test)]
@@ -34,6 +38,9 @@ mod model_roles;
 mod namespaces;
 mod ownership;
 mod permission_cache;
+mod pragmas;
+mod provider_instance_error;
+mod provider_instances;
 mod schedule;
 mod server_drafts;
 mod subagent;
@@ -43,11 +50,13 @@ mod turn_cursor;
 mod worktrees;
 mod writer;
 
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::str::FromStr;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use beamshift_core::access::{EffectiveRolePermissions, PermissionRegistry, RoleId};
 use beamshift_core::project::{
@@ -73,6 +82,7 @@ pub use error::{
 pub use host_command_error::HostCommandStoreError;
 pub use ledger::{LedgerError, LedgerReadView};
 pub use permission_cache::{PermissionCache, PermissionCacheMode};
+pub use provider_instance_error::ProviderInstanceStoreError;
 pub use schedule::{ScheduleColumnParseError, ScheduleStoreError};
 pub use subagent::{SubagentStoreError, format_terminal_notification_summary};
 pub use task_claims::{
@@ -81,6 +91,7 @@ pub use task_claims::{
 };
 pub use writer::WriterError;
 
+use pragmas::{query_data_version, query_foreign_keys, query_journal_mode, query_schema_version};
 use writer::{SqliteWriter, log_sqlite_store_error};
 
 const DATABASE_FILENAME: &str = "state.db";
@@ -118,12 +129,9 @@ impl SqliteStore {
             .inspect_err(log_sqlite_store_error)?;
 
         configure_connection(&connection).inspect_err(log_sqlite_store_error)?;
-        apply_migrations(
-            &mut connection,
-            migrations::MIGRATIONS,
-            &permission_registry,
-        )
-        .inspect_err(log_sqlite_store_error)?;
+        let all = forward_migrations::all_migrations();
+        apply_migrations(&mut connection, &all, &permission_registry)
+            .inspect_err(log_sqlite_store_error)?;
         access::sync_access_registry(&mut connection, &permission_registry)
             .inspect_err(log_sqlite_store_error)?;
 
@@ -953,48 +961,6 @@ fn verify_foreign_key_check(
         }));
     }
     Ok(())
-}
-
-fn query_journal_mode(connection: &Connection) -> Result<String, StoreError> {
-    connection
-        .query_row("PRAGMA journal_mode;", [], |row| row.get(0))
-        .map_err(|source| StoreError::Query {
-            operation: "journal_mode",
-            source,
-        })
-}
-
-fn query_foreign_keys(connection: &Connection) -> Result<i64, StoreError> {
-    connection
-        .query_row("PRAGMA foreign_keys;", [], |row| row.get(0))
-        .map_err(|source| StoreError::Query {
-            operation: "foreign_keys",
-            source,
-        })
-}
-
-fn query_data_version(connection: &Connection) -> Result<i64, StoreError> {
-    connection
-        .query_row("PRAGMA data_version;", [], |row| row.get(0))
-        .map_err(|source| StoreError::Query {
-            operation: "data_version",
-            source,
-        })
-}
-
-fn query_schema_version(connection: &Connection) -> Result<SchemaVersion, StoreError> {
-    let raw: i64 = connection
-        .query_row(
-            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations;",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|source| StoreError::Query {
-            operation: "schema_version",
-            source,
-        })?;
-    let version = u32::try_from(raw).map_err(|_| StoreError::InvalidSchemaVersion { raw })?;
-    Ok(SchemaVersion::new(version))
 }
 
 fn unix_millis_now() -> Result<i64, StoreError> {

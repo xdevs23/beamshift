@@ -1010,6 +1010,12 @@ impl AccessCtx {
     }
 
     #[must_use]
+    pub fn can_project_vm_read(self, project_id: &str) -> bool {
+        self.with_resolved(|access| access.can_project_vm_read(project_id))
+            .unwrap_or(false)
+    }
+
+    #[must_use]
     pub fn can_project_vm_use(self, project_id: &str) -> bool {
         self.with_resolved(|access| access.can_project_vm_use(project_id))
             .unwrap_or(false)

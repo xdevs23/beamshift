@@ -611,6 +611,8 @@ mod tests {
             track,
             task_type: TaskType::Todo,
             actor_link_id: None,
+            actor_link_label: None,
+            created_by: None,
             created_at: 1,
             updated_at: 1,
         }

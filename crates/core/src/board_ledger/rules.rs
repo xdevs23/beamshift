@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crate::board::{
     FieldPatch, MilestoneDependencyId, MilestoneId, NewMilestoneDependency, NewTask,
-    NewTaskRelation, SnippetWriteGuard, Task, TaskId, TaskPatch, TaskRelation, TaskRelationId,
-    TaskRelationKind, TaskStatus, TaskTrack, TaskType, TaskWriteGuard, derive_effective_status,
-    is_paused_by_parent,
+    NewTaskRelation, SnippetWriteGuard, Task, TaskCreator, TaskCreatorConversation, TaskId,
+    TaskPatch, TaskRelation, TaskRelationId, TaskRelationKind, TaskStatus, TaskTrack, TaskType,
+    TaskWriteGuard, derive_effective_status, is_paused_by_parent,
 };
 use crate::board_comment::TaskCommentId;
 use crate::board_draft::{BoardDraft, DraftId, DraftStatus};
@@ -187,8 +187,10 @@ pub fn plan_create_task(
     input: &NewTask,
     guard: Option<&TaskWriteGuard>,
     actor: &BoardEventActor,
+    creator_conversation: Option<TaskCreatorConversation>,
 ) -> Result<Vec<BoardFact>, BoardRuleError> {
     let resolved = validate_new_task(fold, input, guard)?;
+    let creator = TaskCreator::from_actor(actor, creator_conversation);
     let mut facts = vec![
         BoardFact::TaskTitle {
             task_id,
@@ -210,6 +212,7 @@ pub fn plan_create_task(
             task_id,
             task_type: resolved.task_type,
         },
+        BoardFact::TaskCreator { task_id, creator },
     ];
     if let Some(parent_task_id) = input.parent_task_id {
         facts.push(BoardFact::TaskParent {

@@ -585,6 +585,7 @@ mod tests {
             task_type: TaskTypeWire::Todo,
             claim: None,
             checkout: None,
+            created_by: None,
             created_at: id,
             updated_at: id,
             subtasks: Vec::new(),
@@ -637,6 +638,7 @@ mod tests {
             task_type: TaskTypeWire::Todo,
             claim: None,
             checkout: None,
+            created_by: None,
             created_at: 10,
             updated_at: 10,
         });

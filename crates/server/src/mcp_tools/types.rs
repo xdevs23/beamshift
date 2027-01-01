@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use beamshift_core::board::{
     FieldPatch, Milestone, MilestoneId, Task, TaskId, TaskRelation, TaskRelationKind, TaskStatus,
@@ -11,6 +12,7 @@ use beamshift_core::board_draft::{BoardDraft, DraftId, DraftKind, DraftStatus};
 use beamshift_core::board_event::BoardChangesPage;
 use beamshift_core::board_evidence::{TaskEvidence, TaskEvidenceKind};
 use beamshift_core::board_request::TaskRequest;
+use beamshift_core::ledger::ConversationId;
 use beamshift_core::mcp_auth::McpPrincipal;
 use beamshift_core::task_claim::{
     ClaimIsolationMode, SubjectLiveness, TaskClaim, TaskClaimRevocation,
@@ -404,6 +406,49 @@ impl MilestoneOutput {
 }
 
 #[derive(Serialize)]
+pub(crate) struct TaskCreatorConversationOutput {
+    pub conversation_id: i64,
+    pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub available: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct TaskCreatorOutput {
+    pub author_kind: &'static str,
+    pub author_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<TaskCreatorConversationOutput>,
+}
+
+impl TaskCreatorOutput {
+    pub(crate) fn from_task(
+        task: &Task,
+        conversation_titles: &HashMap<ConversationId, Option<String>>,
+    ) -> Option<Self> {
+        let creator = task.created_by.as_ref()?;
+        let conversation = creator.conversation.map(|conv| {
+            let (title, available) = match conversation_titles.get(&conv.id()) {
+                Some(live_title) => (live_title.clone(), true),
+                None => (None, false),
+            };
+            TaskCreatorConversationOutput {
+                conversation_id: conv.id().as_i64(),
+                kind: conv.kind().as_str(),
+                title,
+                available,
+            }
+        });
+        Some(Self {
+            author_kind: creator.author.kind().as_str(),
+            author_label: creator.author.label().to_owned(),
+            conversation,
+        })
+    }
+}
+
+#[derive(Serialize)]
 pub(crate) struct OverviewTaskOutput {
     pub id: i64,
     pub key: String,
@@ -423,6 +468,8 @@ pub(crate) struct OverviewTaskOutput {
     pub relation_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claim: Option<ClaimOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<TaskCreatorOutput>,
 }
 
 #[derive(Serialize)]
@@ -482,6 +529,8 @@ pub(crate) struct SubtaskOutput {
     pub milestone_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claim: Option<ClaimOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<TaskCreatorOutput>,
 }
 
 #[derive(Serialize)]
@@ -710,6 +759,8 @@ pub(crate) struct TaskDetailOutput {
     pub parent_task_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claim: Option<ClaimOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<TaskCreatorOutput>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub revocations: Vec<ClaimRevocationOutput>,
     pub created_at: i64,
@@ -740,12 +791,21 @@ pub(crate) struct TaskMutationOutput {
     pub task_type: &'static str,
     pub milestone_id: Option<i64>,
     pub parent_task_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<TaskCreatorOutput>,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
 impl TaskMutationOutput {
     pub(crate) fn from_task(task: &Task) -> Self {
+        Self::from_task_with_creators(task, &HashMap::new())
+    }
+
+    pub(crate) fn from_task_with_creators(
+        task: &Task,
+        conversation_titles: &HashMap<ConversationId, Option<String>>,
+    ) -> Self {
         Self {
             id: task.id.as_i64(),
             key: task.display_key(),
@@ -758,6 +818,7 @@ impl TaskMutationOutput {
             task_type: task.task_type.as_str(),
             milestone_id: task.milestone_id.map(MilestoneId::as_i64),
             parent_task_id: task.parent_task_id.map(TaskId::as_i64),
+            created_by: TaskCreatorOutput::from_task(task, conversation_titles),
             created_at: task.created_at,
             updated_at: task.updated_at,
         }

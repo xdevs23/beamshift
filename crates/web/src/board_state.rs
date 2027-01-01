@@ -793,6 +793,7 @@ mod tests {
             task_type: TaskTypeWire::Todo,
             claim: None,
             checkout: None,
+            created_by: None,
             milestone_id,
             parent_task_id: None,
             created_at: 1,

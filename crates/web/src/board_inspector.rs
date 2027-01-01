@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod creator;
+
 use beamshift_contracts::{
     ClaimJumpTargetWire, ClaimLivenessWire, MilestoneRecord, PatchField, ProjectSessionMutexDto,
     ProjectSessionMutexModeWire, StartTaskSessionRequest, TaskCheckoutDto, TaskClaimDto,
@@ -1154,6 +1156,7 @@ fn EditTaskFields(
     let status = read_task(task, |task| task.status);
     let track = read_task(task, |task| task.track);
     let milestone_id = read_task(task, |task| task.milestone_id);
+    let created_by = read_task(task, |task| task.created_by.clone());
     let now_secs = use_minute_clock();
     let title_draft_target = {
         let pid = project_id.clone();
@@ -1436,6 +1439,11 @@ fn EditTaskFields(
                     label_id=format!("board-inspector-milestone-{suffix}")
                     read_only=read_only
                 />
+                <creator::TaskCreatorRow
+                    sidepane=sidepane
+                    project_id=project_id.clone()
+                    creator=created_by
+                />
             </div>
             <AgentSessionForTaskCard
                 sidepane=sidepane
@@ -1696,6 +1704,7 @@ mod tests {
             task_type: TaskTypeWire::Feature,
             claim: None,
             checkout: None,
+            created_by: None,
             created_at: 1,
             updated_at: 1,
             subtasks: Vec::new(),

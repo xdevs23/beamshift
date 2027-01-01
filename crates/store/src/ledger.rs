@@ -147,6 +147,21 @@ impl SqliteStore {
             work(&view)
         })
     }
+
+    pub fn resolve_project_conversation_titles(
+        &self,
+        project_id: &ProjectId,
+        requests: &[(ConversationId, ConversationKind)],
+    ) -> Result<std::collections::HashMap<ConversationId, Option<String>>, StoreError> {
+        if requests.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let project_id = project_id.clone();
+        let requests = requests.to_vec();
+        self.with_connection(move |connection| {
+            block_read::read_project_conversation_titles(connection, &project_id, &requests)
+        })
+    }
 }
 
 use crate::board_ledger::{

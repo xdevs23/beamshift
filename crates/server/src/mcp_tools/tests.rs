@@ -3951,3 +3951,204 @@ async fn manual_session_and_adopted_legacy_jwt_reject_board_create_update_while_
     restarted_creds.shutdown().await;
     Ok(())
 }
+
+fn assert_mcp_creator_conversation(
+    payload: &serde_json::Value,
+    author_label: &str,
+    conv_id: ConversationId,
+    kind: &str,
+    title: Option<&str>,
+    available: bool,
+) {
+    assert_eq!(payload["created_by"]["author_kind"], "agent");
+    assert_eq!(payload["created_by"]["author_label"], author_label);
+    let conv = &payload["created_by"]["conversation"];
+    assert_eq!(conv["conversation_id"], conv_id.as_i64());
+    assert_eq!(conv["kind"], kind);
+    match title {
+        Some(expected) => assert_eq!(conv["title"], expected),
+        None => assert!(conv["title"].is_null()),
+    }
+    assert_eq!(conv["available"], available);
+}
+
+fn setup_mcp_creator_project_and_conversations(
+    store: &SqliteStore,
+    dir: &TempDirGuard,
+) -> Result<(ProjectId, ConversationId, ConversationId), Box<dyn Error>> {
+    use beamshift_core::ledger::{
+        ConversationKind, TitleSource, TitleWriteGuard, TitleWriteOutcome,
+    };
+
+    let project_id = ProjectId::new("proj-mcp-creator");
+    drop(store.create_project(&NewProject {
+        id: project_id.clone(),
+        name: String::from("MCP Creator"),
+        root_path: dir.path.join("repo").to_string_lossy().into_owned(),
+        source_kind: ProjectSourceKind::Local,
+        remote_url: None,
+    })?);
+    let pm_conv = store.create_conversation(&project_id)?;
+    assert!(matches!(
+        store.append_title_block(
+            pm_conv.id,
+            Some(&project_id),
+            "Architecture discussion",
+            TitleSource::Manual,
+            None,
+            TitleWriteGuard::Unconditional,
+        )?,
+        TitleWriteOutcome::Written(_)
+    ));
+    let coding_conv =
+        store.create_conversation_for_kind(&project_id, ConversationKind::Coding, None)?;
+    assert!(matches!(
+        store.append_title_block(
+            coding_conv.id,
+            Some(&project_id),
+            "Fix checkout race",
+            TitleSource::Manual,
+            None,
+            TitleWriteGuard::Unconditional,
+        )?,
+        TitleWriteOutcome::Written(_)
+    ));
+    Ok((project_id, pm_conv.id, coding_conv.id))
+}
+
+fn create_test_subagent_principal(
+    store: &SqliteStore,
+    project_id: &ProjectId,
+    parent_conv_id: ConversationId,
+    parent: &McpPrincipal,
+    role: &str,
+) -> Result<McpPrincipal, Box<dyn Error>> {
+    use beamshift_core::HarnessId;
+    use beamshift_core::ledger::ReasoningEffort;
+    use beamshift_core::subagent::{NewSubagentRun, SubagentAttenuation, SubagentStore};
+
+    let subagent = store.create_subagent(&NewSubagentRun {
+        parent_conversation_id: parent_conv_id,
+        parent_subagent_id: None,
+        project_id: project_id.clone(),
+        role: role.to_owned(),
+        task_prompt: String::from("Break down tasks"),
+        workspace_subdir: String::from("."),
+        harness: HarnessId::parse("codex")?,
+        model: String::from("gpt-5"),
+        reasoning_effort: ReasoningEffort::Medium,
+        depth: 1,
+        review_link: None,
+        invocation: None,
+    })?;
+    Ok(parent.attenuate_for_subagent(
+        String::from("jti-sub"),
+        subagent.id,
+        role,
+        &SubagentAttenuation::default(),
+    )?)
+}
+
+#[tokio::test]
+async fn board_create_task_records_creator_conversation_for_pm_coding_subagent_and_deleted_chat()
+-> Result<(), Box<dyn Error>> {
+    let dir = TempDirGuard::new("beamshift-mcp-task-creator")?;
+    let store = Arc::new(SqliteStore::open(&dir.path)?);
+    let (project_id, pm_conv_id, coding_conv_id) =
+        setup_mcp_creator_project_and_conversations(&store, &dir)?;
+
+    let pm_principal = McpPrincipal::for_role(
+        String::from("jti-pm"),
+        McpSubject::ManagerConversation(pm_conv_id),
+        project_id.clone(),
+        McpRole::ProjectManager,
+        String::from("Project Manager"),
+    );
+    let pm_created: serde_json::Value = call_board_tool_ok(
+        &store,
+        &dir,
+        &pm_principal,
+        BoardTool::CreateTask.as_str(),
+        json!({ "title": "From PM" }),
+    )
+    .await?;
+    let pm_task_id = pm_created["id"].as_i64().ok_or("missing pm task id")?;
+    assert_mcp_creator_conversation(
+        &pm_created,
+        "Project Manager",
+        pm_conv_id,
+        "manager",
+        Some("Architecture discussion"),
+        true,
+    );
+
+    let subagent_principal = create_test_subagent_principal(
+        &store,
+        &project_id,
+        pm_conv_id,
+        &pm_principal,
+        "planner-agent",
+    )?;
+    let sub_created: serde_json::Value = call_board_tool_ok(
+        &store,
+        &dir,
+        &subagent_principal,
+        BoardTool::CreateTask.as_str(),
+        json!({ "title": "From Subagent" }),
+    )
+    .await?;
+    assert_mcp_creator_conversation(
+        &sub_created,
+        "planner-agent",
+        pm_conv_id,
+        "manager",
+        Some("Architecture discussion"),
+        true,
+    );
+
+    let mut coding_principal = McpPrincipal::for_role(
+        String::from("jti-coding"),
+        McpSubject::CodingConversation(coding_conv_id),
+        project_id.clone(),
+        McpRole::ProjectManager,
+        String::from("Coding Session"),
+    );
+    coding_principal
+        .permissions
+        .extend([McpPermission::BoardTasksCreate]);
+    let coding_created: serde_json::Value = call_board_tool_ok(
+        &store,
+        &dir,
+        &coding_principal,
+        BoardTool::CreateTask.as_str(),
+        json!({ "title": "From Coding Chat" }),
+    )
+    .await?;
+    assert_mcp_creator_conversation(
+        &coding_created,
+        "Coding Session",
+        coding_conv_id,
+        "coding",
+        Some("Fix checkout race"),
+        true,
+    );
+
+    assert!(store.delete_conversation(&project_id, pm_conv_id)?);
+    let detail_after_delete: serde_json::Value = call_board_tool_ok(
+        &store,
+        &dir,
+        &pm_principal,
+        BoardTool::GetTask.as_str(),
+        json!({ "task_id": pm_task_id }),
+    )
+    .await?;
+    assert_mcp_creator_conversation(
+        &detail_after_delete,
+        "Project Manager",
+        pm_conv_id,
+        "manager",
+        None,
+        false,
+    );
+    Ok(())
+}

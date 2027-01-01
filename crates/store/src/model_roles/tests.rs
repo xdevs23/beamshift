@@ -88,7 +88,7 @@ fn migration_v54_migrates_existing_title_generation_override_and_enforces_constr
     }
 
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(64));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(65));
 
     let harness_a = HarnessId::parse("harness-a")?;
     let migrated = store.get_model_role_default(ModelRole::TitleGeneration)?;
@@ -263,7 +263,7 @@ fn migration_v58_preserves_existing_roles_and_supports_security_role_constraints
     }
 
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(64));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(65));
 
     let harness_a = HarnessId::parse("harness-a")?;
     let harness_b = HarnessId::parse("harness-b")?;
@@ -343,7 +343,7 @@ fn migration_v63_upgrades_from_v62_and_supports_low_level_engineering_role()
     }
 
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(64));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(65));
     assert_eq!(
         store.get_model_role_default(ModelRole::LowLevelEngineering)?,
         None

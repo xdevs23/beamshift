@@ -1052,7 +1052,7 @@ fn persistence_across_reopen_preserves_sequences_and_folded_state() -> Result<()
     }
 
     let reopened = SqliteStore::open(&dir.path)?;
-    assert_eq!(reopened.status()?.schema_version, SchemaVersion::new(64));
+    assert_eq!(reopened.status()?.schema_version, SchemaVersion::new(65));
     assert_eq!(
         reopened.fold_project(&proj_keep)?.to_project_board(),
         board_before
@@ -1432,7 +1432,7 @@ fn migration_v46_upgrades_from_v45_and_validates_inputs() -> Result<(), Box<dyn 
     }
 
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(64));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(65));
 
     let orphan = NewBoardEntry::new(
         ProjectId::new("does-not-exist"),
@@ -1878,7 +1878,7 @@ fn migration_v47_migrates_legacy_board_data_cursors_and_drops_legacy_tables()
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(64));
+    assert_eq!(status.schema_version, SchemaVersion::new(65));
     assert!(status.foreign_keys_enabled);
     assert_legacy_board_objects_dropped(&store)?;
 
@@ -2599,4 +2599,202 @@ fn board_fold_cache_handles_external_writes_rollbacks_races_multi_project_and_ev
         &proj_b,
         &initial_alpha,
     )
+}
+
+fn seed_v64_legacy_task_db(db_path: &std::path::Path) -> Result<(), Box<dyn Error>> {
+    let mut conn = Connection::open(db_path)?;
+    configure_connection(&conn)?;
+    let pre_v65: Vec<_> = migrations::MIGRATIONS
+        .iter()
+        .copied()
+        .filter(|migration| migration.version < SchemaVersion::new(65))
+        .collect();
+    apply_migrations(&mut conn, &pre_v65, &build_permission_registry()?)?;
+    conn.execute_batch(
+        "INSERT INTO projects (id, name, root_path, source_kind, remote_url, is_implicit, created_at, updated_at)
+         VALUES ('proj-v65', 'V65 Project', '/tmp/proj-v65', 'local', NULL, 0, 100, 100);
+         INSERT INTO board_entries (row_id, project_id, actor_kind, actor_label, actor_subject, actor_link_id, created_at)
+         VALUES (1, 'proj-v65', 'user', 'User', NULL, NULL, 100);
+         INSERT INTO board_entry_facts (entry_row_id, fact_index, fact_kind, entity_kind, entity_id)
+         VALUES
+           (1, 0, 'task_title', 'task', 1),
+           (1, 1, 'task_stored_status', 'task', 1);
+         INSERT INTO board_fact_task_title (entry_row_id, fact_index, task_id, title)
+         VALUES (1, 0, 1, 'Pre-v65 legacy task');
+         INSERT INTO board_fact_task_stored_status (entry_row_id, fact_index, task_id, status)
+         VALUES (1, 1, 1, 'ready');
+         INSERT INTO board_entity_sequences (entity_kind, last_id)
+         VALUES ('task', 1)
+         ON CONFLICT(entity_kind) DO UPDATE SET last_id = excluded.last_id;",
+    )?;
+    Ok(())
+}
+
+fn new_recorded_task(project_id: &ProjectId, title: &str) -> NewTask {
+    NewTask {
+        project_id: project_id.clone(),
+        parent_task_id: None,
+        milestone_id: None,
+        title: title.to_owned(),
+        description: String::new(),
+        status: Some(TaskStatus::Recorded),
+        track: None,
+        task_type: None,
+    }
+}
+
+fn assert_v65_subagent_and_coding_creators(
+    store: &SqliteStore,
+    project_id: &ProjectId,
+    pm_conv_id: ConversationId,
+    coding_conv_id: ConversationId,
+) -> Result<TaskId, Box<dyn Error>> {
+    use beamshift_core::HarnessId;
+    use beamshift_core::board::{TaskCreator, TaskCreatorConversation};
+    use beamshift_core::ledger::ReasoningEffort;
+    use beamshift_core::mcp_auth::McpSubject;
+    use beamshift_core::subagent::{NewSubagentRun, SubagentStore};
+
+    let subagent = store.create_subagent(&NewSubagentRun {
+        parent_conversation_id: pm_conv_id,
+        parent_subagent_id: None,
+        project_id: project_id.clone(),
+        role: String::from("planner"),
+        task_prompt: String::from("Plan tasks"),
+        workspace_subdir: String::from("."),
+        harness: HarnessId::parse("codex")?,
+        model: String::from("gpt-5"),
+        reasoning_effort: ReasoningEffort::Medium,
+        depth: 1,
+        review_link: None,
+        invocation: None,
+    })?;
+    let subagent_actor = BoardEventActor {
+        kind: AuthorKind::Agent,
+        label: String::from("planner"),
+        subject: Some(McpSubject::Subagent(subagent.id).to_string()),
+        link_id: None,
+    };
+    let subagent_task = store.create_task_as(
+        &new_recorded_task(project_id, "Created by subagent"),
+        &subagent_actor,
+    )?;
+    assert_eq!(
+        subagent_task.created_by,
+        Some(TaskCreator {
+            author: BoardAuthor::from_stored(AuthorKind::Agent, String::from("planner")),
+            conversation: Some(TaskCreatorConversation::manager(pm_conv_id)),
+        })
+    );
+
+    let coding_actor = BoardEventActor {
+        kind: AuthorKind::Agent,
+        label: String::from("Coding Session"),
+        subject: Some(McpSubject::CodingConversation(coding_conv_id).to_string()),
+        link_id: None,
+    };
+    let coding_task = store.create_task_as(
+        &new_recorded_task(project_id, "Created by coding chat"),
+        &coding_actor,
+    )?;
+    assert_eq!(
+        coding_task.created_by,
+        Some(TaskCreator {
+            author: BoardAuthor::from_stored(AuthorKind::Agent, String::from("Coding Session")),
+            conversation: Some(TaskCreatorConversation::coding(coding_conv_id)),
+        })
+    );
+    Ok(subagent_task.id)
+}
+
+#[test]
+fn migration_v65_upgrades_from_v64_preserves_legacy_tasks_and_records_task_creators()
+-> Result<(), Box<dyn Error>> {
+    use beamshift_core::board::{TaskCreator, TaskCreatorConversation};
+    use beamshift_core::ledger::{
+        ConversationKind, TitleSource, TitleWriteGuard, TitleWriteOutcome,
+    };
+    use beamshift_core::mcp_auth::{McpPrincipal, McpRole, McpSubject};
+
+    let dir = TempStoreDir::new("migration-v65-task-creator")?;
+    seed_v64_legacy_task_db(&dir.path.join("state.db"))?;
+
+    let store = SqliteStore::open(&dir.path)?;
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(65));
+
+    let project_id = ProjectId::new("proj-v65");
+    let legacy = store
+        .get_task(TaskId::new(1))?
+        .ok_or("legacy pre-v65 task missing after migration")?;
+    assert_eq!(legacy.title, "Pre-v65 legacy task");
+    assert_eq!(legacy.created_by, None);
+
+    let pm_conv = store.create_conversation(&project_id)?;
+    assert!(matches!(
+        store.append_title_block(
+            pm_conv.id,
+            Some(&project_id),
+            "Roadmap planning",
+            TitleSource::Manual,
+            None,
+            TitleWriteGuard::Unconditional,
+        )?,
+        TitleWriteOutcome::Written(_)
+    ));
+    let coding_conv =
+        store.create_conversation_for_kind(&project_id, ConversationKind::Coding, None)?;
+
+    let pm_guard = McpPrincipal::for_role(
+        String::from("jti-pm"),
+        McpSubject::ManagerConversation(pm_conv.id),
+        project_id.clone(),
+        McpRole::ProjectManager,
+        String::from("Project Manager"),
+    )
+    .task_write_guard(false);
+    let pm_task = store.create_task(
+        &new_recorded_task(&project_id, "Created by PM"),
+        Some(&pm_guard),
+    )?;
+    assert_eq!(
+        pm_task.created_by,
+        Some(TaskCreator {
+            author: BoardAuthor::from_stored(AuthorKind::Agent, String::from("Project Manager")),
+            conversation: Some(TaskCreatorConversation::manager(pm_conv.id)),
+        })
+    );
+
+    let subagent_task_id =
+        assert_v65_subagent_and_coding_creators(&store, &project_id, pm_conv.id, coding_conv.id)?;
+
+    let titles = store.resolve_project_conversation_titles(
+        &project_id,
+        &[
+            (pm_conv.id, ConversationKind::Manager),
+            (coding_conv.id, ConversationKind::Coding),
+            (ConversationId::new(999_999), ConversationKind::Manager),
+        ],
+    )?;
+    assert_eq!(
+        titles.get(&pm_conv.id),
+        Some(&Some(String::from("Roadmap planning")))
+    );
+    assert_eq!(titles.get(&coding_conv.id), Some(&None));
+    assert!(!titles.contains_key(&ConversationId::new(999_999)));
+
+    let reopened = SqliteStore::open(&dir.path)?;
+    assert_eq!(
+        reopened.get_task(pm_task.id)?.and_then(|t| t.created_by),
+        pm_task.created_by
+    );
+    assert_eq!(
+        reopened
+            .get_task(subagent_task_id)?
+            .and_then(|t| t.created_by),
+        Some(TaskCreator {
+            author: BoardAuthor::from_stored(AuthorKind::Agent, String::from("planner")),
+            conversation: Some(TaskCreatorConversation::manager(pm_conv.id)),
+        })
+    );
+    Ok(())
 }

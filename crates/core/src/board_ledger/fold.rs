@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry};
 use crate::access::AccessLinkId;
 use crate::board::{
     AuthorKind, BoardAuthor, Milestone, MilestoneDependency, MilestoneDependencyId, MilestoneId,
-    ProjectBoard, Task, TaskId, TaskRelation, TaskRelationId, TaskRelationKind, TaskStatus,
-    TaskTrack, TaskType, derive_effective_status, derive_parent_effective_status,
+    ProjectBoard, Task, TaskCreator, TaskId, TaskRelation, TaskRelationId, TaskRelationKind,
+    TaskStatus, TaskTrack, TaskType, derive_effective_status, derive_parent_effective_status,
     is_paused_by_parent,
 };
 use crate::board_comment::{
@@ -37,6 +37,7 @@ pub(crate) struct RawTaskState {
     pub track: TaskTrack,
     pub task_type: TaskType,
     pub actor_link_id: Option<AccessLinkId>,
+    pub creator: Option<TaskCreator>,
     pub deleted: bool,
     pub created_at: i64,
     pub updated_at: i64,
@@ -55,6 +56,7 @@ impl RawTaskState {
             track: TaskTrack::Manual,
             task_type: TaskType::Todo,
             actor_link_id: None,
+            creator: None,
             deleted: false,
             created_at,
             updated_at: created_at,
@@ -480,6 +482,7 @@ impl BoardFold {
             | BoardFact::TaskTrack { .. }
             | BoardFact::TaskType { .. }
             | BoardFact::TaskActorLink { .. }
+            | BoardFact::TaskCreator { .. }
             | BoardFact::TaskDeleted { .. } => self.apply_task_fact(created_at, fact),
 
             BoardFact::MilestoneTitle { .. }
@@ -697,6 +700,13 @@ impl BoardFold {
                 let task = self.task_entry_mut(*task_id, created_at);
                 task.actor_link_id = *actor_link_id;
                 task.updated_at = created_at;
+            }
+            BoardFact::TaskCreator { task_id, creator } => {
+                let task = self.task_entry_mut(*task_id, created_at);
+                if task.creator.is_none() {
+                    task.creator = Some(creator.clone());
+                    task.updated_at = created_at;
+                }
             }
             BoardFact::TaskDeleted { task_id, deleted } => {
                 let before = self
@@ -1354,6 +1364,8 @@ impl BoardFold {
             track,
             task_type: raw.task_type,
             actor_link_id: raw.actor_link_id,
+            actor_link_label: None,
+            created_by: raw.creator.clone(),
             created_at: raw.created_at,
             updated_at: raw.updated_at,
         }

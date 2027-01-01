@@ -304,6 +304,87 @@ pub fn read_conversation_summaries(
     build_conversation_summaries_from_rows(connection, rows)
 }
 
+pub fn read_project_conversation_titles(
+    connection: &Connection,
+    project_id: &ProjectId,
+    requests: &[(ConversationId, ConversationKind)],
+) -> Result<HashMap<ConversationId, Option<String>>, StoreError> {
+    if requests.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let user_role = Role::User.spelling();
+    let mut conv_stmt = prepare_summary_stmt(
+        connection,
+        "prepare lookup project conversation for title",
+        "SELECT inherited_block_count
+         FROM conversations
+         WHERE id = ?1
+           AND project_id = ?2
+           AND conversation_kind = ?3;",
+    )?;
+    let mut latest_title_stmt = prepare_summary_stmt(
+        connection,
+        "prepare latest conversation title query",
+        LATEST_TITLE_SQL,
+    )?;
+    let mut own_title_stmt = prepare_summary_stmt(
+        connection,
+        "prepare own conversation title query",
+        OWN_TITLE_SQL,
+    )?;
+    let mut inherited_title_stmt = prepare_summary_stmt(
+        connection,
+        "prepare inherited conversation title query",
+        INHERITED_TITLE_SQL,
+    )?;
+
+    let mut titles = HashMap::with_capacity(requests.len());
+    for &(conv_id, kind) in requests {
+        if titles.contains_key(&conv_id) {
+            continue;
+        }
+        let inherited_block_count: Option<i64> = conv_stmt
+            .query_row(
+                params![conv_id.as_i64(), project_id.as_str(), kind.spelling()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|source| StoreError::Query {
+                operation: "lookup project conversation for title",
+                source,
+            })?;
+        let Some(inherited_block_count) = inherited_block_count else {
+            continue;
+        };
+        let id = conv_id.as_i64();
+        let mut title: Option<String> = latest_title_stmt
+            .query_row(params![id], |row| row.get(0))
+            .optional()
+            .map_err(|source| StoreError::Query {
+                operation: "read latest conversation title",
+                source,
+            })?;
+        if title.is_none() {
+            title = find_first_summary(
+                &mut own_title_stmt,
+                "read own conversation title",
+                params![id, inherited_block_count, user_role],
+                SUMMARY_TITLE_MAX_CHARS,
+            )?;
+        }
+        if title.is_none() && inherited_block_count > 0 {
+            title = find_first_summary(
+                &mut inherited_title_stmt,
+                "read inherited conversation title",
+                params![id, inherited_block_count, user_role],
+                SUMMARY_TITLE_MAX_CHARS,
+            )?;
+        }
+        titles.extend([(conv_id, title)]);
+    }
+    Ok(titles)
+}
+
 pub fn read_scratch_conversation_summaries(
     connection: &Connection,
 ) -> Result<Vec<(ConversationSummary, ScratchSession)>, StoreError> {

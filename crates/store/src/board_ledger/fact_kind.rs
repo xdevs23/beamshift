@@ -3,12 +3,14 @@
 use std::str::FromStr;
 
 use beamshift_core::board::{
-    AuthorKind, BoardAuthor, TaskRelationKind, TaskStatus, TaskTrack, TaskType,
+    AuthorKind, BoardAuthor, TaskCreatorConversation, TaskRelationKind, TaskStatus, TaskTrack,
+    TaskType,
 };
 use beamshift_core::board_draft::{DraftKind, DraftSlug, StoredDraftStatus};
 use beamshift_core::board_evidence::TaskEvidenceKind;
 use beamshift_core::board_ledger::{BoardEntityKind, BoardFact};
 use beamshift_core::board_request::TaskRequestStatus;
+use beamshift_core::ledger::{ConversationId, ConversationKind};
 
 use crate::{StoreError, StoredValueError};
 
@@ -24,6 +26,7 @@ pub(super) enum FactKind {
     TaskTrack,
     TaskType,
     TaskActorLink,
+    TaskCreator,
     TaskDeleted,
     MilestoneTitle,
     MilestoneDescription,
@@ -85,6 +88,7 @@ impl FactKind {
             BoardFact::TaskTrack { .. } => Self::TaskTrack,
             BoardFact::TaskType { .. } => Self::TaskType,
             BoardFact::TaskActorLink { .. } => Self::TaskActorLink,
+            BoardFact::TaskCreator { .. } => Self::TaskCreator,
             BoardFact::TaskDeleted { .. } => Self::TaskDeleted,
             BoardFact::MilestoneTitle { .. } => Self::MilestoneTitle,
             BoardFact::MilestoneDescription { .. } => Self::MilestoneDescription,
@@ -146,6 +150,7 @@ impl FactKind {
             Self::TaskTrack => "task_track",
             Self::TaskType => "task_type",
             Self::TaskActorLink => "task_actor_link",
+            Self::TaskCreator => "task_creator",
             Self::TaskDeleted => "task_deleted",
             Self::MilestoneTitle => "milestone_title",
             Self::MilestoneDescription => "milestone_description",
@@ -211,6 +216,7 @@ impl FromStr for FactKind {
             "task_track" => Ok(Self::TaskTrack),
             "task_type" => Ok(Self::TaskType),
             "task_actor_link" => Ok(Self::TaskActorLink),
+            "task_creator" => Ok(Self::TaskCreator),
             "task_deleted" => Ok(Self::TaskDeleted),
             "milestone_title" => Ok(Self::MilestoneTitle),
             "milestone_description" => Ok(Self::MilestoneDescription),
@@ -319,6 +325,28 @@ pub(super) fn parse_board_author(
         parse_author_kind(raw_kind)?,
         label,
     ))
+}
+
+pub(super) fn parse_task_creator_conversation(
+    task_id: i64,
+    conversation_id: Option<i64>,
+    raw_kind: Option<String>,
+) -> Result<Option<TaskCreatorConversation>, StoreError> {
+    match (conversation_id, raw_kind) {
+        (None, None) => Ok(None),
+        (Some(id), Some(raw)) => {
+            let kind = ConversationKind::from_str(&raw).map_err(|_| {
+                StoreError::from(StoredValueError::TaskCreatorConversationKind { raw: raw.clone() })
+            })?;
+            let conv = TaskCreatorConversation::from_parts(ConversationId::new(id), kind).ok_or(
+                StoreError::from(StoredValueError::TaskCreatorConversationKind { raw }),
+            )?;
+            Ok(Some(conv))
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            Err(StoredValueError::TaskCreatorConversation { task_id }.into())
+        }
+    }
 }
 
 const RETIRED_TECHNICAL_DRAFT_KIND: &str = "technical";

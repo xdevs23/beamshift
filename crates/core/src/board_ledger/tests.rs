@@ -1019,6 +1019,7 @@ fn fold_with_active_parent_and_child(proj: &ProjectId) -> Result<BoardFold, Box<
         },
         None,
         &BoardEventActor::user(),
+        None,
     )?;
     fold.apply_entry(&entry(1, proj, 100, create_parent)?)?;
     let create_child = plan_create_task(
@@ -1036,6 +1037,7 @@ fn fold_with_active_parent_and_child(proj: &ProjectId) -> Result<BoardFold, Box<
         },
         None,
         &BoardEventActor::user(),
+        None,
     )?;
     fold.apply_entry(&entry(2, proj, 101, create_child)?)?;
     let start_child = plan_update_task(
@@ -1198,6 +1200,7 @@ fn write_guards_and_nesting_rules_are_enforced() -> Result<(), Box<dyn Error>> {
             },
             None,
             &BoardEventActor::user(),
+            None,
         ),
         Err(BoardRuleError::CannotNestUnderSubtask { parent_id: child })
     );
@@ -2313,5 +2316,179 @@ fn decided_drafts_keep_effective_decision_and_record_superseded_by_lineage()
     for id in [DraftId::new(1), DraftId::new(2), DraftId::new(3), latest_id] {
         assert_eq!(fold.visible_draft(id), by_id.get(&id).cloned());
     }
+    Ok(())
+}
+
+fn plan_creator_test_task(
+    fold: &BoardFold,
+    proj: &ProjectId,
+    task_id: TaskId,
+    title: &str,
+    actor: &BoardEventActor,
+    creator_conversation: Option<crate::board::TaskCreatorConversation>,
+) -> Result<Vec<BoardFact>, Box<dyn Error>> {
+    Ok(plan_create_task(
+        fold,
+        task_id,
+        &NewTask {
+            project_id: proj.clone(),
+            parent_task_id: None,
+            milestone_id: None,
+            title: title.to_owned(),
+            description: String::new(),
+            status: Some(TaskStatus::Recorded),
+            track: None,
+            task_type: None,
+        },
+        None,
+        actor,
+        creator_conversation,
+    )?)
+}
+
+#[test]
+fn task_creator_attribution_folds_immutably_and_preserves_legacy_none() -> Result<(), Box<dyn Error>>
+{
+    use crate::board::{AuthorKind, TaskCreator, TaskCreatorConversation};
+    use crate::ledger::ConversationKind;
+
+    let proj = project("proj-creator");
+    let mut fold = BoardFold::new(proj.clone());
+
+    let legacy_id = TaskId::new(1);
+    fold.apply_entry(&entry(
+        1,
+        &proj,
+        100,
+        vec![
+            BoardFact::TaskTitle {
+                task_id: legacy_id,
+                title: String::from("Legacy task"),
+            },
+            BoardFact::TaskStoredStatus {
+                task_id: legacy_id,
+                status: Some(TaskStatus::Recorded),
+            },
+        ],
+    )?)?;
+    let legacy = fold.visible_task(legacy_id).ok_or("missing legacy task")?;
+    assert_eq!(legacy.created_by, None);
+    assert_eq!(legacy.created_by_conversation_id(), None);
+    assert_eq!(legacy.created_by_conversation_kind(), None);
+
+    let pm_actor = BoardEventActor {
+        kind: AuthorKind::Agent,
+        label: String::from("Project Manager"),
+        subject: Some(String::from("manager:77")),
+        link_id: None,
+    };
+    let pm_task_id = TaskId::new(2);
+    let pm_facts = plan_creator_test_task(&fold, &proj, pm_task_id, "PM task", &pm_actor, None)?;
+    fold.apply_entry(&entry(2, &proj, 200, pm_facts)?)?;
+
+    fold.apply_entry(&entry(
+        3,
+        &proj,
+        300,
+        vec![BoardFact::TaskCreator {
+            task_id: pm_task_id,
+            creator: TaskCreator {
+                author: BoardAuthor::user(),
+                conversation: Some(TaskCreatorConversation::coding(ConversationId::new(999))),
+            },
+        }],
+    )?)?;
+
+    let pm_task = fold.visible_task(pm_task_id).ok_or("missing pm task")?;
+    assert_eq!(
+        pm_task.created_by,
+        Some(TaskCreator {
+            author: BoardAuthor::from_stored(AuthorKind::Agent, String::from("Project Manager")),
+            conversation: Some(TaskCreatorConversation::manager(ConversationId::new(77))),
+        })
+    );
+    assert_eq!(
+        pm_task.created_by_conversation_id(),
+        Some(ConversationId::new(77))
+    );
+    assert_eq!(
+        pm_task.created_by_conversation_kind(),
+        Some(ConversationKind::Manager)
+    );
+    assert_eq!(pm_task.updated_at, 200);
+    Ok(())
+}
+
+#[test]
+fn task_creator_attribution_supports_coding_subagent_and_human_actors() -> Result<(), Box<dyn Error>>
+{
+    use crate::board::{AuthorKind, TaskCreator, TaskCreatorConversation};
+    use crate::ledger::ConversationKind;
+
+    let proj = project("proj-creator-actors");
+    let mut fold = BoardFold::new(proj.clone());
+
+    let coding_actor = BoardEventActor {
+        kind: AuthorKind::Agent,
+        label: String::from("Coding Session"),
+        subject: Some(String::from("coding:88")),
+        link_id: None,
+    };
+    let coding_id = TaskId::new(3);
+    let coding_facts =
+        plan_creator_test_task(&fold, &proj, coding_id, "Coding task", &coding_actor, None)?;
+    fold.apply_entry(&entry(1, &proj, 400, coding_facts)?)?;
+    let coding_task = fold.visible_task(coding_id).ok_or("missing coding task")?;
+    assert_eq!(
+        coding_task.created_by_conversation_id(),
+        Some(ConversationId::new(88))
+    );
+    assert_eq!(
+        coding_task.created_by_conversation_kind(),
+        Some(ConversationKind::Coding)
+    );
+
+    let subagent_actor = BoardEventActor {
+        kind: AuthorKind::Agent,
+        label: String::from("planner-subagent"),
+        subject: Some(String::from("subagent:14")),
+        link_id: None,
+    };
+    let subagent_id = TaskId::new(4);
+    let subagent_facts = plan_creator_test_task(
+        &fold,
+        &proj,
+        subagent_id,
+        "Subagent task",
+        &subagent_actor,
+        Some(TaskCreatorConversation::manager(ConversationId::new(77))),
+    )?;
+    fold.apply_entry(&entry(2, &proj, 500, subagent_facts)?)?;
+    let subagent_task = fold
+        .visible_task(subagent_id)
+        .ok_or("missing subagent task")?;
+    assert_eq!(
+        subagent_task.created_by,
+        Some(TaskCreator {
+            author: BoardAuthor::from_stored(AuthorKind::Agent, String::from("planner-subagent")),
+            conversation: Some(TaskCreatorConversation::manager(ConversationId::new(77))),
+        })
+    );
+
+    let human_link = AccessLinkId::new(5)?;
+    let human_actor = BoardEventActor::user_with_link(human_link);
+    let human_id = TaskId::new(5);
+    let human_facts =
+        plan_creator_test_task(&fold, &proj, human_id, "Human task", &human_actor, None)?;
+    fold.apply_entry(&entry(3, &proj, 600, human_facts)?)?;
+    let human_task = fold.visible_task(human_id).ok_or("missing human task")?;
+    assert_eq!(human_task.actor_link_id, Some(human_link));
+    assert_eq!(
+        human_task.created_by,
+        Some(TaskCreator {
+            author: BoardAuthor::user(),
+            conversation: None,
+        })
+    );
     Ok(())
 }

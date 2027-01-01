@@ -8,13 +8,13 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use beamshift_contracts::{
-    ApiErrorResponse, AuthorKindWire, BoardSnapshot, CreateMilestoneRequest, CreateTaskRequest,
-    MilestoneLane, MilestoneRecord, PatchField, ProjectSessionMutexDto, StatusBuckets,
-    SubTaskRecord, TaskCheckoutDto, TaskClaimDto, TaskEvidenceKindWire, TaskEvidenceRecord,
-    TaskRecord, TaskStatusWire, TaskTrackWire, TaskTypeWire, UpdateMilestoneRequest,
-    UpdateTaskRequest,
+    ApiErrorResponse, AuthorKindWire, BoardSnapshot, ConversationKindWire, CreateMilestoneRequest,
+    CreateTaskRequest, MilestoneLane, MilestoneRecord, PatchField, ProjectSessionMutexDto,
+    StatusBuckets, SubTaskRecord, TaskCheckoutDto, TaskClaimDto, TaskCreatorConversationDto,
+    TaskCreatorDto, TaskEvidenceKindWire, TaskEvidenceRecord, TaskRecord, TaskStatusWire,
+    TaskTrackWire, TaskTypeWire, UpdateMilestoneRequest, UpdateTaskRequest,
 };
-use beamshift_core::access::Permission;
+use beamshift_core::access::{AccessLinkId, Permission};
 use beamshift_core::board::{
     AuthorKind, BoardStore, BoardTextRejection, FieldPatch, Milestone, MilestoneId, MilestonePatch,
     NewMilestone, NewTask, ProjectBoard, Task, TaskId, TaskPatch, TaskStatus, TaskTrack, TaskType,
@@ -24,6 +24,7 @@ use beamshift_core::board::{
 use beamshift_core::board_event::BoardEventActor;
 use beamshift_core::board_evidence::{TaskEvidence, TaskEvidenceKind};
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
+use beamshift_core::ledger::{ConversationId, ConversationKind};
 use beamshift_core::project::{ProjectId, ProjectStore};
 use beamshift_core::server_draft::{DraftScopeKind, ServerDraftStore};
 use beamshift_core::task_checkout::TaskCheckoutStore;
@@ -242,24 +243,30 @@ pub async fn get_board(
     session
         .require_project(Permission::ProjectBoardRead, &pid)
         .map_err(BoardApiError::from)?;
+    let visibility = TaskCreatorVisibility::for_session(&session, &pid);
     let store = Arc::clone(&context.store);
-    let (project, board, claims, checkouts_by_task) = task::spawn_blocking(move || {
-        let project = store
-            .get_explicit_project(&pid)
-            .map_err(|err| BoardApiError::from_store(&err))?
-            .ok_or_else(|| BoardApiError::not_found("project_not_found", "Project not found."))?;
-        let board = store
-            .load_board(&pid)
-            .map_err(|err| BoardApiError::from_store(&err))?;
-        let claims = store
-            .list_project_claims(&pid)
-            .map_err(|err| BoardApiError::from_store(&err))?;
-        let checkouts_by_task =
-            build_project_task_checkout_dtos(&store, &project).map_err(BoardApiError::from)?;
-        Ok::<_, BoardApiError>((project, board, claims, checkouts_by_task))
-    })
-    .await
-    .map_err(|_| BoardApiError::internal("Storage task failed."))??;
+    let (project, board, claims, checkouts_by_task, creator_titles) =
+        task::spawn_blocking(move || {
+            let project = store
+                .get_explicit_project(&pid)
+                .map_err(|err| BoardApiError::from_store(&err))?
+                .ok_or_else(|| {
+                    BoardApiError::not_found("project_not_found", "Project not found.")
+                })?;
+            let board = store
+                .load_board(&pid)
+                .map_err(|err| BoardApiError::from_store(&err))?;
+            let claims = store
+                .list_project_claims(&pid)
+                .map_err(|err| BoardApiError::from_store(&err))?;
+            let checkouts_by_task =
+                build_project_task_checkout_dtos(&store, &project).map_err(BoardApiError::from)?;
+            let creator_titles =
+                resolve_creator_titles_for_tasks(&store, &pid, &board.tasks, visibility)?;
+            Ok::<_, BoardApiError>((project, board, claims, checkouts_by_task, creator_titles))
+        })
+        .await
+        .map_err(|_| BoardApiError::internal("Storage task failed."))??;
 
     let runtime = ClaimRuntime::from_context(&context);
     let claims_by_task = build_project_claim_dtos(&runtime, &claims).await;
@@ -270,6 +277,7 @@ pub async fn get_board(
         claims_by_task,
         checkouts_by_task,
         session_mutex,
+        &TaskCreatorResolver::new(visibility, creator_titles),
     )))
 }
 
@@ -425,14 +433,26 @@ pub async fn create_task(
             "Creating a top-level task outside recorded requires project.board.decide.",
         ));
     }
+    let visibility = TaskCreatorVisibility::for_session(&session, &pid);
     let actor = BoardEventActor::user_with_link(session.session.link_id);
     let store = Arc::clone(&context.store);
-    let created = task::spawn_blocking(move || store.create_task_as(&input, &actor))
-        .await
-        .map_err(|_| BoardApiError::internal("Storage task failed."))?
-        .map_err(|err| BoardApiError::from_store(&err))?;
+    let (created, creator_titles) = task::spawn_blocking(move || {
+        let created = store
+            .create_task_as(&input, &actor)
+            .map_err(|err| BoardApiError::from_store(&err))?;
+        let creator_titles = resolve_creator_titles_for_tasks(
+            &store,
+            &created.project_id,
+            std::slice::from_ref(&created),
+            visibility,
+        )?;
+        Ok::<_, BoardApiError>((created, creator_titles))
+    })
+    .await
+    .map_err(|_| BoardApiError::internal("Storage task failed."))??;
 
-    Ok((StatusCode::CREATED, Json(task_to_record(created))))
+    let creator = TaskCreatorResolver::new(visibility, creator_titles).resolve(&created);
+    Ok((StatusCode::CREATED, Json(task_to_record(created, creator))))
 }
 
 pub async fn update_task(
@@ -454,7 +474,7 @@ pub async fn update_task(
     let actor = BoardEventActor::user_with_link(session.session.link_id);
     let permissions = Arc::clone(&session.permissions);
     let store = Arc::clone(&context.store);
-    let (updated, claim, checkout) = task::spawn_blocking(move || {
+    let (updated, claim, checkout, creator) = task::spawn_blocking(move || {
         let existing = store
             .get_task(task_id)
             .map_err(|err| BoardApiError::from_store(&err))?
@@ -485,7 +505,20 @@ pub async fn update_task(
         } else {
             None
         };
-        Ok::<_, BoardApiError>((updated, claim, checkout))
+        let visibility = TaskCreatorVisibility {
+            can_read_manager: permissions
+                .allows_project(Permission::ProjectManagerRead, &updated.project_id),
+            can_read_coding: permissions
+                .allows_project(Permission::ProjectVmRead, &updated.project_id),
+        };
+        let creator_titles = resolve_creator_titles_for_tasks(
+            &store,
+            &updated.project_id,
+            std::slice::from_ref(&updated),
+            visibility,
+        )?;
+        let creator = TaskCreatorResolver::new(visibility, creator_titles).resolve(&updated);
+        Ok::<_, BoardApiError>((updated, claim, checkout, creator))
     })
     .await
     .map_err(|_| BoardApiError::internal("Storage task failed."))??;
@@ -497,7 +530,7 @@ pub async fn update_task(
         }
         None => None,
     };
-    let mut record = task_to_record(updated);
+    let mut record = task_to_record(updated, creator);
     record.claim = claim_dto;
     record.checkout = checkout;
     Ok(Json(record))
@@ -925,7 +958,104 @@ fn milestone_to_record(milestone: Milestone) -> MilestoneRecord {
     }
 }
 
-fn task_to_record(task: Task) -> TaskRecord {
+#[derive(Clone, Copy, Default)]
+struct TaskCreatorVisibility {
+    can_read_manager: bool,
+    can_read_coding: bool,
+}
+
+impl TaskCreatorVisibility {
+    fn for_session(session: &AuthenticatedSession, project_id: &ProjectId) -> Self {
+        Self {
+            can_read_manager: session.allows_project(Permission::ProjectManagerRead, project_id),
+            can_read_coding: session.allows_project(Permission::ProjectVmRead, project_id),
+        }
+    }
+
+    const fn allows_conversation(self, kind: ConversationKind) -> bool {
+        match kind {
+            ConversationKind::Manager => self.can_read_manager,
+            ConversationKind::Coding => self.can_read_coding,
+            ConversationKind::Subagent | ConversationKind::Scratch => false,
+        }
+    }
+}
+
+struct TaskCreatorResolver {
+    visibility: TaskCreatorVisibility,
+    conversation_titles: HashMap<ConversationId, Option<String>>,
+}
+
+impl TaskCreatorResolver {
+    const fn new(
+        visibility: TaskCreatorVisibility,
+        conversation_titles: HashMap<ConversationId, Option<String>>,
+    ) -> Self {
+        Self {
+            visibility,
+            conversation_titles,
+        }
+    }
+
+    fn resolve(&self, task: &Task) -> Option<TaskCreatorDto> {
+        let creator = task.created_by.as_ref()?;
+        let conversation = creator.conversation.and_then(|conv| {
+            if !self.visibility.allows_conversation(conv.kind()) {
+                return None;
+            }
+            let (title, available) = match self.conversation_titles.get(&conv.id()) {
+                Some(live_title) => (live_title.clone(), true),
+                None => (None, false),
+            };
+            Some(TaskCreatorConversationDto {
+                conversation_id: conv.id().as_i64(),
+                kind: conversation_kind_to_wire(conv.kind()),
+                title,
+                available,
+            })
+        });
+        Some(TaskCreatorDto {
+            author_kind: author_kind_to_wire(creator.author.kind()),
+            author_label: creator.author.label().to_owned(),
+            actor_link_id: task.actor_link_id.map(AccessLinkId::as_i64),
+            actor_link_label: task.actor_link_label.clone(),
+            conversation,
+        })
+    }
+}
+
+const fn conversation_kind_to_wire(kind: ConversationKind) -> ConversationKindWire {
+    match kind {
+        ConversationKind::Manager => ConversationKindWire::Manager,
+        ConversationKind::Coding => ConversationKindWire::Coding,
+        ConversationKind::Subagent => ConversationKindWire::Subagent,
+        ConversationKind::Scratch => ConversationKindWire::Scratch,
+    }
+}
+
+fn resolve_creator_titles_for_tasks(
+    store: &SqliteStore,
+    project_id: &ProjectId,
+    tasks: &[Task],
+    visibility: TaskCreatorVisibility,
+) -> Result<HashMap<ConversationId, Option<String>>, BoardApiError> {
+    let mut requests = Vec::new();
+    for task in tasks {
+        if let Some(conv) = task
+            .created_by
+            .as_ref()
+            .and_then(|creator| creator.conversation)
+            && visibility.allows_conversation(conv.kind())
+        {
+            requests.push((conv.id(), conv.kind()));
+        }
+    }
+    store
+        .resolve_project_conversation_titles(project_id, &requests)
+        .map_err(|err| BoardApiError::from_store(&err))
+}
+
+fn task_to_record(task: Task, created_by: Option<TaskCreatorDto>) -> TaskRecord {
     let key = task.display_key();
     TaskRecord {
         id: task.id.as_i64(),
@@ -942,6 +1072,7 @@ fn task_to_record(task: Task) -> TaskRecord {
         task_type: task_type_to_wire(task.task_type),
         claim: None,
         checkout: None,
+        created_by,
         created_at: task.created_at,
         updated_at: task.updated_at,
         subtasks: Vec::new(),
@@ -953,6 +1084,7 @@ fn subtask_to_record(
     child: Task,
     claim: Option<TaskClaimDto>,
     checkout: Option<TaskCheckoutDto>,
+    created_by: Option<TaskCreatorDto>,
 ) -> SubTaskRecord {
     let key = child.display_key();
     SubTaskRecord {
@@ -970,6 +1102,7 @@ fn subtask_to_record(
         task_type: task_type_to_wire(child.task_type),
         claim,
         checkout,
+        created_by,
         created_at: child.created_at,
         updated_at: child.updated_at,
     }
@@ -977,12 +1110,14 @@ fn subtask_to_record(
 
 #[cfg(test)]
 fn build_board_snapshot(project_id: String, board: ProjectBoard) -> BoardSnapshot {
+    let resolver = TaskCreatorResolver::new(TaskCreatorVisibility::default(), HashMap::new());
     build_board_snapshot_full(
         project_id,
         board,
         HashMap::new(),
         HashMap::new(),
         ProjectSessionMutexDto::default(),
+        &resolver,
     )
 }
 
@@ -992,6 +1127,7 @@ fn build_board_snapshot_full(
     mut claims_by_task: HashMap<TaskId, TaskClaimDto>,
     mut checkouts_by_task: HashMap<TaskId, TaskCheckoutDto>,
     session_mutex: ProjectSessionMutexDto,
+    creator_resolver: &TaskCreatorResolver,
 ) -> BoardSnapshot {
     let task_relations = board
         .task_relations
@@ -1060,7 +1196,8 @@ fn build_board_snapshot_full(
             .map(|child| {
                 let child_claim = claims_by_task.remove(&child.id);
                 let child_checkout = checkouts_by_task.remove(&child.id);
-                subtask_to_record(task.id, child, child_claim, child_checkout)
+                let child_creator = creator_resolver.resolve(&child);
+                subtask_to_record(task.id, child, child_claim, child_checkout, child_creator)
             })
             .collect();
 
@@ -1068,7 +1205,8 @@ fn build_board_snapshot_full(
         let milestone_id = task.milestone_id;
         let task_claim = claims_by_task.remove(&task.id);
         let task_checkout = checkouts_by_task.remove(&task.id);
-        let mut record = task_to_record(task);
+        let task_creator = creator_resolver.resolve(&task);
+        let mut record = task_to_record(task, task_creator);
         record.claim = task_claim;
         record.checkout = task_checkout;
         record.subtasks = subtasks;
@@ -1253,6 +1391,8 @@ mod tests {
                     track: TaskTrack::Manual,
                     task_type: TaskType::Feature,
                     actor_link_id: None,
+                    actor_link_label: None,
+                    created_by: None,
                     created_at: 1,
                     updated_at: 1,
                 },
@@ -1270,6 +1410,8 @@ mod tests {
                     track: TaskTrack::Manual,
                     task_type: TaskType::Bug,
                     actor_link_id: None,
+                    actor_link_label: None,
+                    created_by: None,
                     created_at: 2,
                     updated_at: 2,
                 },
@@ -1539,6 +1681,279 @@ mod tests {
             ]
         );
         drop(std::fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    struct CreatorRbacFixture {
+        dir: std::path::PathBuf,
+        store: beamshift_store::SqliteStore,
+        project_id: beamshift_core::project::ProjectId,
+        pm_live_id: beamshift_core::ledger::ConversationId,
+        pm_deleted_id: beamshift_core::ledger::ConversationId,
+        coding_live_id: beamshift_core::ledger::ConversationId,
+        human_link_id: beamshift_core::access::AccessLinkId,
+        t_pm_live: TaskId,
+        t_pm_deleted: TaskId,
+        t_coding: TaskId,
+        t_human: TaskId,
+    }
+
+    fn create_titled_conv(
+        store: &beamshift_store::SqliteStore,
+        project_id: &beamshift_core::project::ProjectId,
+        kind: beamshift_core::ledger::ConversationKind,
+        title: &str,
+    ) -> Result<beamshift_core::ledger::ConversationId, Box<dyn std::error::Error>> {
+        use beamshift_core::ledger::{
+            LedgerStore, TitleSource, TitleWriteGuard, TitleWriteOutcome,
+        };
+
+        let conv = store.create_conversation_for_kind(project_id, kind, None)?;
+        assert!(matches!(
+            store.append_title_block(
+                conv.id,
+                Some(project_id),
+                title,
+                TitleSource::Manual,
+                None,
+                TitleWriteGuard::Unconditional,
+            )?,
+            TitleWriteOutcome::Written(_)
+        ));
+        Ok(conv.id)
+    }
+
+    fn setup_creator_rbac_fixture() -> Result<CreatorRbacFixture, Box<dyn std::error::Error>> {
+        use beamshift_core::access::{AccessStore, CreateAccessLinkSpec, SEEDED_OWNER_ROLE_NAME};
+        use beamshift_core::board::{AuthorKind, BoardStore, NewTask, TaskStatus, TaskTrack};
+        use beamshift_core::board_event::BoardEventActor;
+        use beamshift_core::ledger::{ConversationKind, LedgerStore};
+        use beamshift_core::mcp_auth::{McpPrincipal, McpRole, McpSubject};
+        use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
+        use beamshift_store::SqliteStore;
+        use uuid::Uuid;
+
+        let dir = std::env::temp_dir().join(format!("beamshift-creator-rbac-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let store = SqliteStore::open(&dir)?;
+        let project_id = ProjectId::new(Uuid::new_v4().to_string());
+        drop(store.create_project(&NewProject {
+            id: project_id.clone(),
+            name: String::from("Creator RBAC"),
+            root_path: dir.join("repo").to_string_lossy().into_owned(),
+            source_kind: ProjectSourceKind::Local,
+            remote_url: None,
+        })?);
+
+        let pm_live_id = create_titled_conv(
+            &store,
+            &project_id,
+            ConversationKind::Manager,
+            "Secret PM Strategy",
+        )?;
+        let pm_deleted_id = create_titled_conv(
+            &store,
+            &project_id,
+            ConversationKind::Manager,
+            "Old Deleted PM",
+        )?;
+        let coding_live_id = create_titled_conv(
+            &store,
+            &project_id,
+            ConversationKind::Coding,
+            "Bugfix Session",
+        )?;
+
+        let owner_role = store
+            .list_roles()?
+            .into_iter()
+            .find(|role| role.name == SEEDED_OWNER_ROLE_NAME)
+            .ok_or("missing owner role")?;
+        let (human_link, _) = store.create_access_link(&CreateAccessLinkSpec {
+            role_id: owner_role.id,
+            label: Some(String::from("Owner Laptop")),
+            single_use: false,
+            ttl_secs: None,
+            created_by_link_id: None,
+        })?;
+
+        let mk = |title: &str| NewTask {
+            project_id: project_id.clone(),
+            parent_task_id: None,
+            milestone_id: None,
+            title: title.to_owned(),
+            description: String::new(),
+            status: Some(TaskStatus::Recorded),
+            track: Some(TaskTrack::Manual),
+            task_type: None,
+        };
+        let pm_guard = |jti: &str, cid| {
+            McpPrincipal::for_role(
+                jti.to_owned(),
+                McpSubject::ManagerConversation(cid),
+                project_id.clone(),
+                McpRole::ProjectManager,
+                String::from("Project Manager"),
+            )
+            .task_write_guard(false)
+        };
+        let t_pm_live = store.create_task(&mk("PM live"), Some(&pm_guard("jti-1", pm_live_id)))?;
+        let t_pm_deleted =
+            store.create_task(&mk("PM deleted"), Some(&pm_guard("jti-2", pm_deleted_id)))?;
+        assert!(store.delete_conversation(&project_id, pm_deleted_id)?);
+        let coding_actor = BoardEventActor {
+            kind: AuthorKind::Agent,
+            label: String::from("Coding Session"),
+            subject: Some(McpSubject::CodingConversation(coding_live_id).to_string()),
+            link_id: None,
+        };
+        let t_coding = store.create_task_as(&mk("Coding task"), &coding_actor)?;
+        let t_human = store.create_task_as(
+            &mk("Human task"),
+            &BoardEventActor::user_with_link(human_link.id),
+        )?;
+
+        Ok(CreatorRbacFixture {
+            dir,
+            store,
+            project_id,
+            pm_live_id,
+            pm_deleted_id,
+            coding_live_id,
+            human_link_id: human_link.id,
+            t_pm_live: t_pm_live.id,
+            t_pm_deleted: t_pm_deleted.id,
+            t_coding: t_coding.id,
+            t_human: t_human.id,
+        })
+    }
+
+    fn build_snapshot_with_visibility(
+        fx: &CreatorRbacFixture,
+        board: ProjectBoard,
+        vis: super::TaskCreatorVisibility,
+    ) -> Result<beamshift_contracts::BoardSnapshot, Box<dyn std::error::Error>> {
+        use std::collections::HashMap;
+
+        use beamshift_contracts::ProjectSessionMutexDto;
+
+        use super::{
+            TaskCreatorResolver, build_board_snapshot_full, resolve_creator_titles_for_tasks,
+        };
+
+        let titles = resolve_creator_titles_for_tasks(&fx.store, &fx.project_id, &board.tasks, vis)
+            .map_err(|err| err.message)?;
+        if !vis.can_read_manager && !vis.can_read_coding {
+            assert!(titles.is_empty());
+        }
+        Ok(build_board_snapshot_full(
+            fx.project_id.as_str().to_owned(),
+            board,
+            HashMap::new(),
+            HashMap::new(),
+            ProjectSessionMutexDto::default(),
+            &TaskCreatorResolver::new(vis, titles),
+        ))
+    }
+
+    #[test]
+    fn board_snapshot_creator_respects_rbac_deleted_chats_and_human_links()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use beamshift_contracts::{
+            AuthorKindWire, ConversationKindWire, TaskCreatorConversationDto, TaskCreatorDto,
+        };
+        use beamshift_core::board::BoardStore;
+
+        use super::TaskCreatorVisibility;
+
+        let fx = setup_creator_rbac_fixture()?;
+        let board = fx.store.load_board(&fx.project_id)?;
+        let full_snap = build_snapshot_with_visibility(
+            &fx,
+            board.clone(),
+            TaskCreatorVisibility {
+                can_read_manager: true,
+                can_read_coding: true,
+            },
+        )?;
+        let find_creator = |snap: &beamshift_contracts::BoardSnapshot, tid: TaskId| {
+            snap.unassigned
+                .recorded
+                .iter()
+                .find(|task| task.id == tid.as_i64())
+                .and_then(|task| task.created_by.clone())
+        };
+
+        assert_eq!(
+            find_creator(&full_snap, fx.t_pm_live),
+            Some(TaskCreatorDto {
+                author_kind: AuthorKindWire::Agent,
+                author_label: String::from("Project Manager"),
+                actor_link_id: None,
+                actor_link_label: None,
+                conversation: Some(TaskCreatorConversationDto {
+                    conversation_id: fx.pm_live_id.as_i64(),
+                    kind: ConversationKindWire::Manager,
+                    title: Some(String::from("Secret PM Strategy")),
+                    available: true,
+                }),
+            })
+        );
+        assert_eq!(
+            find_creator(&full_snap, fx.t_pm_deleted),
+            Some(TaskCreatorDto {
+                author_kind: AuthorKindWire::Agent,
+                author_label: String::from("Project Manager"),
+                actor_link_id: None,
+                actor_link_label: None,
+                conversation: Some(TaskCreatorConversationDto {
+                    conversation_id: fx.pm_deleted_id.as_i64(),
+                    kind: ConversationKindWire::Manager,
+                    title: None,
+                    available: false,
+                }),
+            })
+        );
+        assert_eq!(
+            find_creator(&full_snap, fx.t_coding),
+            Some(TaskCreatorDto {
+                author_kind: AuthorKindWire::Agent,
+                author_label: String::from("Coding Session"),
+                actor_link_id: None,
+                actor_link_label: None,
+                conversation: Some(TaskCreatorConversationDto {
+                    conversation_id: fx.coding_live_id.as_i64(),
+                    kind: ConversationKindWire::Coding,
+                    title: Some(String::from("Bugfix Session")),
+                    available: true,
+                }),
+            })
+        );
+        assert_eq!(
+            find_creator(&full_snap, fx.t_human),
+            Some(TaskCreatorDto {
+                author_kind: AuthorKindWire::User,
+                author_label: String::from("User"),
+                actor_link_id: Some(fx.human_link_id.as_i64()),
+                actor_link_label: Some(String::from("Owner Laptop")),
+                conversation: None,
+            })
+        );
+
+        let restricted_snap = build_snapshot_with_visibility(
+            &fx,
+            board,
+            TaskCreatorVisibility {
+                can_read_manager: false,
+                can_read_coding: false,
+            },
+        )?;
+        for tid in [fx.t_pm_live, fx.t_pm_deleted, fx.t_coding] {
+            let creator = find_creator(&restricted_snap, tid).ok_or("missing creator")?;
+            assert_eq!(creator.conversation, None);
+        }
+
+        drop(std::fs::remove_dir_all(&fx.dir));
         Ok(())
     }
 }

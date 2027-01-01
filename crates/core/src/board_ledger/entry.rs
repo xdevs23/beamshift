@@ -4,8 +4,8 @@ use std::fmt;
 
 use crate::access::AccessLinkId;
 use crate::board::{
-    BoardAuthor, MilestoneDependencyId, MilestoneId, TaskId, TaskRelationId, TaskRelationKind,
-    TaskStatus, TaskTrack, TaskType,
+    BoardAuthor, MilestoneDependencyId, MilestoneId, TaskCreator, TaskId, TaskRelationId,
+    TaskRelationKind, TaskStatus, TaskTrack, TaskType,
 };
 use crate::board_comment::{CommentBlock, TaskCommentId};
 use crate::board_draft::{DraftId, DraftKind, DraftSlug, DraftTarget, StoredDraftStatus};
@@ -130,6 +130,10 @@ pub enum BoardFact {
     TaskActorLink {
         task_id: TaskId,
         actor_link_id: Option<AccessLinkId>,
+    },
+    TaskCreator {
+        task_id: TaskId,
+        creator: TaskCreator,
     },
     TaskDeleted {
         task_id: TaskId,
@@ -346,6 +350,7 @@ impl BoardFact {
             | Self::TaskTrack { task_id, .. }
             | Self::TaskType { task_id, .. }
             | Self::TaskActorLink { task_id, .. }
+            | Self::TaskCreator { task_id, .. }
             | Self::TaskDeleted { task_id, .. } => (BoardEntityKind::Task, task_id.as_i64()),
 
             Self::MilestoneTitle { milestone_id, .. }

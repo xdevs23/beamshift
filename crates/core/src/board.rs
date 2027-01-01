@@ -15,7 +15,8 @@ use crate::board_draft::{
 use crate::board_event::{BoardEvent, BoardEventActor};
 use crate::board_evidence::{NewTaskEvidence, TaskEvidence};
 use crate::board_request::{NewTaskRequest, TaskRequest, TaskRequestId, TaskRequestResolution};
-use crate::ledger::ConversationId;
+use crate::ledger::{ConversationId, ConversationKind};
+use crate::mcp_auth::McpSubject;
 use crate::project::ProjectId;
 use crate::task_snippet::{NewTaskSnippet, TaskSnippet, TaskSnippetId};
 
@@ -564,6 +565,80 @@ pub const fn is_paused_by_parent(
     matches!(parent_stored, Some(TaskStatus::Recorded)) && stored.is_some()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TaskCreatorConversation {
+    id: ConversationId,
+    kind: ConversationKind,
+}
+
+impl TaskCreatorConversation {
+    #[must_use]
+    pub const fn manager(id: ConversationId) -> Self {
+        Self {
+            id,
+            kind: ConversationKind::Manager,
+        }
+    }
+
+    #[must_use]
+    pub const fn coding(id: ConversationId) -> Self {
+        Self {
+            id,
+            kind: ConversationKind::Coding,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_parts(id: ConversationId, kind: ConversationKind) -> Option<Self> {
+        match kind {
+            ConversationKind::Manager | ConversationKind::Coding => Some(Self { id, kind }),
+            ConversationKind::Subagent | ConversationKind::Scratch => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn id(self) -> ConversationId {
+        self.id
+    }
+
+    #[must_use]
+    pub const fn kind(self) -> ConversationKind {
+        self.kind
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskCreator {
+    pub author: BoardAuthor,
+    pub conversation: Option<TaskCreatorConversation>,
+}
+
+impl TaskCreator {
+    #[must_use]
+    pub fn from_actor(
+        actor: &BoardEventActor,
+        resolved_conversation: Option<TaskCreatorConversation>,
+    ) -> Self {
+        let conversation = resolved_conversation.or_else(|| {
+            actor
+                .subject
+                .as_deref()
+                .and_then(|raw| raw.parse::<McpSubject>().ok())
+                .and_then(|subject| match subject {
+                    McpSubject::ManagerConversation(id) => {
+                        Some(TaskCreatorConversation::manager(id))
+                    }
+                    McpSubject::CodingConversation(id) => Some(TaskCreatorConversation::coding(id)),
+                    McpSubject::Subagent(_) | McpSubject::Tab(_) | McpSubject::Vm(_) => None,
+                })
+        });
+        Self {
+            author: BoardAuthor::from_stored(actor.kind, actor.label.clone()),
+            conversation,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {
     pub id: TaskId,
@@ -579,11 +654,35 @@ pub struct Task {
     pub track: TaskTrack,
     pub task_type: TaskType,
     pub actor_link_id: Option<AccessLinkId>,
+    pub actor_link_label: Option<String>,
+    pub created_by: Option<TaskCreator>,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
 impl Task {
+    #[must_use]
+    pub const fn created_by_conversation_id(&self) -> Option<ConversationId> {
+        match &self.created_by {
+            Some(creator) => match creator.conversation {
+                Some(conv) => Some(conv.id()),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn created_by_conversation_kind(&self) -> Option<ConversationKind> {
+        match &self.created_by {
+            Some(creator) => match creator.conversation {
+                Some(conv) => Some(conv.kind()),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
     #[must_use]
     pub const fn is_subtask(&self) -> bool {
         self.parent_task_id.is_some()

@@ -4,7 +4,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 
 use beamshift_core::attachment::StoredAttachment;
-use beamshift_core::board::{MilestoneDependencyId, MilestoneId, TaskId, TaskRelationId};
+use beamshift_core::board::{
+    MilestoneDependencyId, MilestoneId, TaskCreator, TaskId, TaskRelationId,
+};
 use beamshift_core::board_comment::{CommentAttachmentId, CommentBlock, TaskCommentId};
 use beamshift_core::board_draft::{DraftId, DraftTarget};
 use beamshift_core::board_event::BoardEventActor;
@@ -23,8 +25,8 @@ use super::error::BoardLedgerStoreError;
 use super::fact_kind::{
     FactKind, parse_author_kind, parse_board_author, parse_draft_kind, parse_draft_slug,
     parse_draft_status, parse_entity_kind, parse_evidence_kind, parse_request_status,
-    parse_sqlite_flag, parse_task_relation_kind, parse_task_status, parse_task_track,
-    parse_task_type,
+    parse_sqlite_flag, parse_task_creator_conversation, parse_task_relation_kind,
+    parse_task_status, parse_task_track, parse_task_type,
 };
 
 type FactKey = (i64, i64);
@@ -420,6 +422,7 @@ fn read_facts_for_kind(
         FactKind::TaskTrack
         | FactKind::TaskType
         | FactKind::TaskActorLink
+        | FactKind::TaskCreator
         | FactKind::TaskDeleted => read_task_meta_facts(tx, kind, window, out),
         FactKind::MilestoneTitle | FactKind::MilestoneDescription | FactKind::MilestoneDeleted => {
             read_milestone_facts(tx, kind, window, out)
@@ -627,6 +630,7 @@ fn read_task_meta_facts(
             },
             out,
         ),
+        FactKind::TaskCreator => read_task_creator_facts(tx, window, out),
         FactKind::TaskDeleted => read_fact_batch(
             tx,
             "read board_fact_task_deleted",
@@ -646,6 +650,48 @@ fn read_task_meta_facts(
         ),
         _ => Ok(()),
     }
+}
+
+fn read_task_creator_facts(
+    tx: &Transaction<'_>,
+    window: &ReadWindow<'_>,
+    out: &mut FactPayloadMap,
+) -> Result<(), StoreError> {
+    read_fact_batch(
+        tx,
+        "read board_fact_task_creator",
+        "SELECT f.entry_row_id, f.fact_index, f.task_id, f.author_kind, f.author_label,
+                f.conversation_id, f.conversation_kind
+         FROM board_fact_task_creator AS f
+         JOIN board_entries AS e ON e.row_id = f.entry_row_id
+         WHERE e.project_id = ?1 AND f.entry_row_id >= ?2 AND f.entry_row_id <= ?3;",
+        window,
+        |row| {
+            Ok((
+                (row.get(0)?, row.get(1)?),
+                (
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                ),
+            ))
+        },
+        |_, (task_id, author_kind, author_label, conversation_id, conversation_kind)| {
+            let author = parse_board_author(author_kind, author_label)?;
+            let conversation =
+                parse_task_creator_conversation(task_id, conversation_id, conversation_kind)?;
+            Ok(BoardFact::TaskCreator {
+                task_id: TaskId::new(task_id),
+                creator: TaskCreator {
+                    author,
+                    conversation,
+                },
+            })
+        },
+        out,
+    )
 }
 
 fn read_milestone_facts(

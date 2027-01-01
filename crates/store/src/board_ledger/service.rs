@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::{BTreeSet, HashMap};
+use std::str::FromStr;
 use std::sync::Arc;
 
 use beamshift_core::access::AccessLinkId;
 use beamshift_core::board::{
     BoardStore, FieldPatch, Milestone, MilestoneDependency, MilestoneDependencyId, MilestoneId,
     MilestonePatch, NewMilestone, NewMilestoneDependency, NewTask, NewTaskRelation, ProjectBoard,
-    SnippetWriteGuard, Task, TaskId, TaskPatch, TaskRelation, TaskRelationId, TaskWriteGuard,
+    SnippetWriteGuard, Task, TaskCreatorConversation, TaskId, TaskPatch, TaskRelation,
+    TaskRelationId, TaskWriteGuard,
 };
 use beamshift_core::board_comment::{
     CommentAttachmentId, CommentAttachmentRecord, NewTaskComment, TaskComment, TaskCommentId,
@@ -30,7 +32,8 @@ use beamshift_core::board_ledger::{
 use beamshift_core::board_request::{
     NewTaskRequest, TaskRequest, TaskRequestId, TaskRequestResolution, TaskRequestStatus,
 };
-use beamshift_core::ledger::ConversationId;
+use beamshift_core::ledger::{ConversationId, ConversationKind};
+use beamshift_core::mcp_auth::McpSubject;
 use beamshift_core::project::ProjectId;
 use beamshift_core::task_snippet::{NewTaskSnippet, TaskSnippet, TaskSnippetId};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -233,6 +236,7 @@ impl BoardStore for SqliteStore {
             let mut board = fold.to_project_board();
             board.latest_cursor = query_latest_board_event_cursor_i64(tx, &project_id)?;
             enrich_comment_actor_link_labels(tx, &mut board.comments)?;
+            enrich_task_actor_link_labels(tx, &mut board.tasks)?;
             Ok(board)
         })
     }
@@ -393,7 +397,13 @@ impl BoardStore for SqliteStore {
                 return Ok(None);
             };
             let fold = cache.sync_fold_in_tx(tx, &project_id)?;
-            Ok(fold.visible_task(id))
+            let mut task = fold.visible_task(id);
+            if let Some(record) = task.as_mut()
+                && let Some(link_id) = record.actor_link_id
+            {
+                record.actor_link_label = lookup_optional_access_link_label_in_tx(tx, link_id)?;
+            }
+            Ok(task)
         })
     }
 
@@ -1321,9 +1331,12 @@ impl SqliteStore {
                     });
                 }
                 ensure_project_exists(tx, &input.project_id)?;
-                if let Some(link_id) = actor.link_id {
-                    drop(lookup_access_link_label_in_tx(tx, link_id)?);
-                }
+                let actor_link_label = match actor.link_id {
+                    Some(link_id) => lookup_access_link_label_in_tx(tx, link_id)?,
+                    None => None,
+                };
+                let creator_conversation =
+                    resolve_task_creator_conversation_in_tx(tx, &input.project_id, &actor)?;
                 let mut working = cache.checkout_mutable_in_tx(tx, &input.project_id)?;
                 if let Some(active_guard) = guard.as_ref()
                     && let Some(parent_id) = input.parent_task_id
@@ -1340,17 +1353,24 @@ impl SqliteStore {
                     validate_new_task(working.fold(), &input, guard.as_ref())
                         .map_err(map_board_rule_error)?;
                 let task_id = TaskId::new(allocate_entity_id_in_tx(tx, BoardEntityKind::Task)?);
-                let facts =
-                    plan_create_task(working.fold(), task_id, &input, guard.as_ref(), &actor)
-                        .map_err(map_board_rule_error)?;
+                let facts = plan_create_task(
+                    working.fold(),
+                    task_id,
+                    &input,
+                    guard.as_ref(),
+                    &actor,
+                    creator_conversation,
+                )
+                .map_err(map_board_rule_error)?;
                 append_facts_in_tx(tx, &mut working, actor, now, facts)?;
-                let created =
+                let mut created =
                     working
                         .fold()
                         .visible_task(task_id)
                         .ok_or(StoreError::TaskNotFound {
                             id: task_id.as_i64(),
                         })?;
+                created.actor_link_label = actor_link_label;
                 Ok((created, working))
             },
             move |(task, working)| {
@@ -1407,15 +1427,24 @@ impl SqliteStore {
                 let facts = plan_update_task(&fold, id, &patch, guard.as_ref())
                     .map_err(map_board_rule_error)?;
                 if facts.is_empty() {
+                    let mut existing = existing;
+                    if let Some(link_id) = existing.actor_link_id {
+                        existing.actor_link_label =
+                            lookup_optional_access_link_label_in_tx(tx, link_id)?;
+                    }
                     return Ok((existing, project_id, None));
                 }
                 let actor_subject = actor.subject.clone();
                 let mut working = cache.checkout_mutable_in_tx(tx, &project_id)?;
                 append_facts_in_tx(tx, &mut working, actor, now, facts)?;
-                let updated = working
+                let mut updated = working
                     .fold()
                     .visible_task(id)
                     .ok_or(StoreError::TaskNotFound { id: id.as_i64() })?;
+                if let Some(link_id) = updated.actor_link_id {
+                    updated.actor_link_label =
+                        lookup_optional_access_link_label_in_tx(tx, link_id)?;
+                }
                 let subtask_ids: Vec<TaskId> = working
                     .fold()
                     .visible_subtasks(id)
@@ -1906,6 +1935,105 @@ fn is_project_manager_conversation(
     })
 }
 
+fn resolve_task_creator_conversation_in_tx(
+    tx: &Transaction<'_>,
+    project_id: &ProjectId,
+    actor: &BoardEventActor,
+) -> Result<Option<TaskCreatorConversation>, StoreError> {
+    let Some(raw_subject) = actor.subject.as_deref() else {
+        return Ok(None);
+    };
+    let Ok(subject) = raw_subject.parse::<McpSubject>() else {
+        return Ok(None);
+    };
+    match subject {
+        McpSubject::ManagerConversation(id) => Ok(Some(TaskCreatorConversation::manager(id))),
+        McpSubject::CodingConversation(id) => Ok(Some(TaskCreatorConversation::coding(id))),
+        McpSubject::Subagent(subagent_id) => {
+            let row: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT sr.parent_conversation_id, c.conversation_kind
+                     FROM subagents AS sr
+                     JOIN conversations AS c ON c.id = sr.parent_conversation_id
+                     WHERE sr.id = ?1
+                       AND sr.project_id = ?2
+                       AND c.project_id = ?2;",
+                    params![subagent_id.as_i64(), project_id.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|source| StoreError::Query {
+                    operation: "resolve subagent owning conversation for task creator",
+                    source,
+                })?;
+            let Some((parent_conv_id, raw_kind)) = row else {
+                return Ok(None);
+            };
+            let kind = ConversationKind::from_str(&raw_kind).map_err(|_| {
+                StoreError::from(crate::StoredValueError::TaskCreatorConversationKind {
+                    raw: raw_kind,
+                })
+            })?;
+            Ok(TaskCreatorConversation::from_parts(
+                ConversationId::new(parent_conv_id),
+                kind,
+            ))
+        }
+        McpSubject::Tab(_) | McpSubject::Vm(_) => Ok(None),
+    }
+}
+
+fn lookup_optional_access_link_label_in_tx(
+    tx: &Transaction<'_>,
+    link_id: AccessLinkId,
+) -> Result<Option<String>, StoreError> {
+    let mut stmt = tx
+        .prepare_cached("SELECT label FROM access_links WHERE id = ?1;")
+        .map_err(|source| StoreError::Query {
+            operation: "prepare lookup optional actor_link label",
+            source,
+        })?;
+    stmt.query_row(params![link_id.as_i64()], |row| {
+        row.get::<_, Option<String>>(0)
+    })
+    .optional()
+    .map_err(|source| StoreError::Query {
+        operation: "lookup optional actor_link label",
+        source,
+    })
+    .map(Option::flatten)
+}
+
+fn lookup_access_link_labels_batch(
+    tx: &Transaction<'_>,
+    link_ids: &BTreeSet<AccessLinkId>,
+) -> Result<HashMap<AccessLinkId, Option<String>>, StoreError> {
+    if link_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut labels: HashMap<AccessLinkId, Option<String>> = HashMap::with_capacity(link_ids.len());
+    let mut stmt = tx
+        .prepare_cached("SELECT label FROM access_links WHERE id = ?1;")
+        .map_err(|source| StoreError::Query {
+            operation: "prepare lookup actor_link label",
+            source,
+        })?;
+    for &link_id in link_ids {
+        let label = stmt
+            .query_row(params![link_id.as_i64()], |row| {
+                row.get::<_, Option<String>>(0)
+            })
+            .optional()
+            .map_err(|source| StoreError::Query {
+                operation: "lookup actor_link label",
+                source,
+            })?
+            .flatten();
+        labels.extend([(link_id, label)]);
+    }
+    Ok(labels)
+}
+
 fn enrich_comment_actor_link_labels(
     tx: &Transaction<'_>,
     comments: &mut [TaskComment],
@@ -1916,32 +2044,29 @@ fn enrich_comment_actor_link_labels(
             link_ids.extend([link_id]);
         }
     }
-    if link_ids.is_empty() {
-        return Ok(());
-    }
-    let mut labels: HashMap<AccessLinkId, Option<String>> = HashMap::with_capacity(link_ids.len());
-    let mut stmt = tx
-        .prepare_cached("SELECT label FROM access_links WHERE id = ?1;")
-        .map_err(|source| StoreError::Query {
-            operation: "prepare lookup comment actor_link label",
-            source,
-        })?;
-    for link_id in link_ids {
-        let label = stmt
-            .query_row(params![link_id.as_i64()], |row| {
-                row.get::<_, Option<String>>(0)
-            })
-            .optional()
-            .map_err(|source| StoreError::Query {
-                operation: "lookup comment actor_link label",
-                source,
-            })?
-            .flatten();
-        labels.extend([(link_id, label)]);
-    }
+    let labels = lookup_access_link_labels_batch(tx, &link_ids)?;
     for comment in comments {
         if let Some(link_id) = comment.actor_link_id {
             comment.actor_link_label = labels.get(&link_id).cloned().flatten();
+        }
+    }
+    Ok(())
+}
+
+fn enrich_task_actor_link_labels(
+    tx: &Transaction<'_>,
+    tasks: &mut [Task],
+) -> Result<(), StoreError> {
+    let mut link_ids: BTreeSet<AccessLinkId> = BTreeSet::new();
+    for task in tasks.iter() {
+        if let Some(link_id) = task.actor_link_id {
+            link_ids.extend([link_id]);
+        }
+    }
+    let labels = lookup_access_link_labels_batch(tx, &link_ids)?;
+    for task in tasks {
+        if let Some(link_id) = task.actor_link_id {
+            task.actor_link_label = labels.get(&link_id).cloned().flatten();
         }
     }
     Ok(())

@@ -221,6 +221,7 @@ fn insert_fact_payload(
         BoardFact::TaskTrack { .. }
         | BoardFact::TaskType { .. }
         | BoardFact::TaskActorLink { .. }
+        | BoardFact::TaskCreator { .. }
         | BoardFact::TaskDeleted { .. } => {
             insert_task_meta_fact(tx, entry_row_id, fact_index, fact)
         }
@@ -404,6 +405,24 @@ fn insert_task_meta_fact(
                 fact_index,
                 task_id.as_i64(),
                 actor_link_id.map(AccessLinkId::as_i64)
+            ],
+        ),
+        BoardFact::TaskCreator { task_id, creator } => execute_single_row(
+            tx,
+            "insert board_fact_task_creator",
+            "INSERT INTO board_fact_task_creator (
+                 entry_row_id, fact_index, task_id, author_kind, author_label,
+                 conversation_id, conversation_kind
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+            params![
+                entry_row_id,
+                fact_index,
+                task_id.as_i64(),
+                creator.author.kind().as_str(),
+                creator.author.label(),
+                creator.conversation.map(|conv| conv.id().as_i64()),
+                creator.conversation.map(|conv| conv.kind().as_str()),
             ],
         ),
         BoardFact::TaskDeleted { task_id, deleted } => execute_single_row(

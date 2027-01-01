@@ -122,6 +122,8 @@ pub enum StoredValueError {
     TaskTrack { raw: String },
     TaskType { raw: String },
     AuthorKind { raw: String },
+    TaskCreatorConversation { task_id: i64 },
+    TaskCreatorConversationKind { raw: String },
     TaskEvidenceKind { raw: String },
     TaskRequestStatus { raw: String },
     TaskRelationKind { raw: String },
@@ -167,6 +169,15 @@ impl fmt::Display for StoredValueError {
             Self::TaskTrack { raw } => fmt_invalid_str(formatter, "task track", raw),
             Self::TaskType { raw } => fmt_invalid_str(formatter, "task type", raw),
             Self::AuthorKind { raw } => fmt_invalid_str(formatter, "author kind", raw),
+            Self::TaskCreatorConversation { task_id } => {
+                write!(
+                    formatter,
+                    "stored task #{task_id} creator conversation id and kind must both be present or absent"
+                )
+            }
+            Self::TaskCreatorConversationKind { raw } => {
+                fmt_invalid_str(formatter, "task creator conversation kind", raw)
+            }
             Self::TaskEvidenceKind { raw } => fmt_invalid_str(formatter, "task evidence kind", raw),
             Self::TaskRequestStatus { raw } => {
                 fmt_invalid_str(formatter, "task request status", raw)
@@ -272,6 +283,8 @@ impl Error for StoredValueError {
             | Self::TaskTrack { .. }
             | Self::TaskType { .. }
             | Self::AuthorKind { .. }
+            | Self::TaskCreatorConversation { .. }
+            | Self::TaskCreatorConversationKind { .. }
             | Self::TaskEvidenceKind { .. }
             | Self::TaskRequestStatus { .. }
             | Self::TaskRelationKind { .. }

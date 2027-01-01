@@ -355,6 +355,7 @@ mod tests {
             task_type,
             claim: None,
             checkout: None,
+            created_by: None,
             created_at: id,
             updated_at: id,
             subtasks: Vec::new(),

@@ -1259,6 +1259,27 @@ pub struct StartBranchSessionResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskCreatorConversationDto {
+    pub conversation_id: i64,
+    pub kind: ConversationKindWire,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskCreatorDto {
+    pub author_kind: AuthorKindWire,
+    pub author_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_link_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_link_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<TaskCreatorConversationDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubTaskRecord {
     pub id: i64,
     pub key: String,
@@ -1280,6 +1301,8 @@ pub struct SubTaskRecord {
     pub claim: Option<TaskClaimDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkout: Option<TaskCheckoutDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<TaskCreatorDto>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -1306,6 +1329,8 @@ pub struct TaskRecord {
     pub claim: Option<TaskClaimDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkout: Option<TaskCheckoutDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<TaskCreatorDto>,
     pub created_at: i64,
     pub updated_at: i64,
     #[serde(default)]
@@ -2222,6 +2247,49 @@ mod tests {
             )?)?,
             create_with_slug
         );
+        Ok(())
+    }
+
+    #[test]
+    fn task_record_created_by_is_backward_compatible_and_round_trips()
+    -> Result<(), serde_json::Error> {
+        use super::{
+            AuthorKindWire, ConversationKindWire, TaskCreatorConversationDto, TaskCreatorDto,
+        };
+
+        let legacy: TaskRecord = serde_json::from_str(
+            r##"{
+                "id": 12,
+                "key": "#12",
+                "project_id": "p1",
+                "parent_task_id": null,
+                "milestone_id": null,
+                "title": "Legacy",
+                "description": "",
+                "status": "ready",
+                "created_at": 100,
+                "updated_at": 100
+            }"##,
+        )?;
+        assert_eq!(legacy.created_by, None);
+        assert!(!serde_json::to_string(&legacy)?.contains("created_by"));
+
+        let mut with_creator = legacy;
+        with_creator.created_by = Some(TaskCreatorDto {
+            author_kind: AuthorKindWire::Agent,
+            author_label: String::from("Project Manager"),
+            actor_link_id: None,
+            actor_link_label: None,
+            conversation: Some(TaskCreatorConversationDto {
+                conversation_id: 42,
+                kind: ConversationKindWire::Manager,
+                title: Some(String::from("Sprint planning")),
+                available: true,
+            }),
+        });
+        let encoded = serde_json::to_string(&with_creator)?;
+        assert!(encoded.contains(r#""created_by""#));
+        assert_eq!(serde_json::from_str::<TaskRecord>(&encoded)?, with_creator);
         Ok(())
     }
 }

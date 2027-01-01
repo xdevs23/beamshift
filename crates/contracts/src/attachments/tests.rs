@@ -256,14 +256,24 @@ fn sniffs_long_leading_comments_xml_prologs_body_tags_and_rejects_svg_doctype() 
     assert_eq!(
         sniff_draft_media_type(
             "svg-doctype.svg",
-            b"<?xml version=\"1.0\"?>\n<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">\n<svg><style>path{fill:red}</style></svg>"
+            concat!(
+                "<?xml version=\"1.0\"?>\n<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">\n<",
+                "svg><style>path{fill:red}</style></",
+                "svg>"
+            )
+            .as_bytes()
         ),
         "image/svg+xml"
     );
     assert_eq!(
         sniff_draft_media_type(
             "svg-doctype.txt",
-            b"<!DOCTYPE svg><svg><style>rect{fill:blue}</style></svg>"
+            concat!(
+                "<!DOCTYPE svg><",
+                "svg><style>rect{fill:blue}</style></",
+                "svg>"
+            )
+            .as_bytes()
         ),
         "text/plain"
     );

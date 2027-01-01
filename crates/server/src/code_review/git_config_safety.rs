@@ -13,7 +13,7 @@ use super::diff::DiffInspectError;
 
 const MAX_GIT_CONFIG_BYTES: usize = 512 * 1024;
 const MAX_GIT_DIR_WALK_DEPTH: usize = 32;
-const MAX_GIT_DIR_WALK_ENTRIES: usize = 4_096;
+const MAX_GIT_DIR_WALK_ENTRIES: usize = 100_000;
 const GIT_CRITICAL_FILES: &[&str] = &[
     "HEAD",
     "index",

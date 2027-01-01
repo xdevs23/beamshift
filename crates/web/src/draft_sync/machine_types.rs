@@ -35,7 +35,12 @@ pub enum ConflictResolution {
     Stale,
     Synced,
     AdoptRemote,
-    RetryLocal(SaveTicket),
+    DeferredWhileComposing,
+    RetryLater(u64),
+    RetryLocal {
+        ticket: SaveTicket,
+        reconciled_body: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,11 +65,27 @@ pub enum ComposingEndedOutcome {
     AppliedRemote,
     AppliedDictation(DictationBodyOutcome),
     DiscardSentDraft { revision: i64 },
+    FlushLocal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteDraftOutcome {
     Applied,
+    Deferred,
     Ignored,
     DiscardSentDraft { revision: i64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum DeferredRemote {
+    Empty(Option<i64>),
+    Snapshot(DraftSnapshot, Option<i64>),
+}
+
+impl DeferredRemote {
+    pub(super) const fn revision(&self) -> Option<i64> {
+        match self {
+            Self::Empty(rev) | Self::Snapshot(_, rev) => *rev,
+        }
+    }
 }

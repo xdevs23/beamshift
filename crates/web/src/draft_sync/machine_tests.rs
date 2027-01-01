@@ -5,8 +5,8 @@ use beamshift_contracts::DraftScopeKindWire;
 use super::machine::DraftSyncMachine;
 use super::machine_types::{
     ComposingEndedOutcome, ConflictResolution, DRAFT_DEBOUNCE_MS, DRAFT_MAX_WAIT_MS,
-    DictationBodyOutcome, DraftScheduleAction, HandoffAction, RemoteDraftOutcome, SaveAckOutcome,
-    SaveTicket,
+    DRAFT_RETRY_DELAY_MS, DictationBodyOutcome, DraftScheduleAction, HandoffAction,
+    RemoteDraftOutcome, SaveAckOutcome, SaveTicket,
 };
 use super::model::{DraftSnapshot, DraftSyncTarget};
 use super::runs::{
@@ -132,6 +132,7 @@ fn stale_generations_and_save_tickets_drop_structurally() -> Result<(), &'static
             Some(&snap("other")),
             Some(9),
             true,
+            false,
         ),
         ConflictResolution::Stale
     );
@@ -204,7 +205,7 @@ fn sync_machine_defers_remote_and_dictation_updates_during_ime_composition() {
     let remote_v2 = snap("from phone v2");
     assert_eq!(
         machine.apply_remote_snapshot(op_gen, Some(&remote_v2), Some(2)),
-        RemoteDraftOutcome::Ignored
+        RemoteDraftOutcome::Deferred
     );
     assert_eq!(machine.local().body, "from phone");
 
@@ -287,8 +288,9 @@ fn sync_machine_reconciles_conflicts_and_stops_retrying_permanent_4xx_errors()
     );
     let ticket1 = machine.flush_now().ok_or("expected flush ticket")?;
 
-    let ConflictResolution::RetryLocal(ticket2) =
-        machine.on_save_conflict(ticket1.op_gen, ticket1.save_gen, None, Some(4), true)
+    let ConflictResolution::RetryLocal {
+        ticket: ticket2, ..
+    } = machine.on_save_conflict(ticket1.op_gen, ticket1.save_gen, None, Some(4), true, false)
     else {
         return Err("expected retry local");
     };
@@ -324,5 +326,137 @@ fn keepalive_save_advances_the_revision_used_by_the_next_send() -> Result<(), &'
     assert!(!machine.has_unsynced_changes());
     machine.on_keepalive_saved(op_gen, &snap("older"), Some(4));
     assert_eq!(machine.synced(), &snap("ship it"));
+    Ok(())
+}
+
+#[test]
+fn conflict_preserves_newer_base_reconciles_dictation_and_retries_after_budget()
+-> Result<(), &'static str> {
+    let mut stale = synced_machine("Hello world", 5);
+    let stale_ticket = start_put(&mut stale, "Hello world!")?;
+    let ConflictResolution::RetryLocal {
+        ticket: retry,
+        reconciled_body,
+    } = stale.on_save_conflict(
+        stale_ticket.op_gen,
+        stale_ticket.save_gen,
+        Some(&snap("Hello")),
+        Some(3),
+        true,
+        true,
+    )
+    else {
+        return Err("expected retry on stale conflict");
+    };
+    assert_eq!(reconciled_body, None);
+    assert_eq!(retry.payload, snap("Hello world!"));
+    assert_eq!(stale.synced(), &snap("Hello world"));
+    assert_eq!(stale.synced_revision(), Some(5));
+
+    let mut dict = synced_machine("Hello", 1);
+    let dict_ticket = start_put(&mut dict, "Hello!")?;
+    let ConflictResolution::RetryLocal {
+        ticket: merged_ticket,
+        reconciled_body,
+    } = dict.on_save_conflict(
+        dict_ticket.op_gen,
+        dict_ticket.save_gen,
+        Some(&snap("Hello world")),
+        Some(2),
+        true,
+        true,
+    )
+    else {
+        return Err("expected merged retry");
+    };
+    assert_eq!(reconciled_body.as_deref(), Some("Hello world!"));
+    assert_eq!(merged_ticket.payload, snap("Hello world!"));
+    assert_eq!(dict.synced(), &snap("Hello world"));
+    assert_eq!(dict.synced_revision(), Some(2));
+
+    assert_eq!(
+        dict.on_save_conflict(
+            merged_ticket.op_gen,
+            merged_ticket.save_gen,
+            Some(&snap("Hello world again")),
+            Some(3),
+            false,
+            false,
+        ),
+        ConflictResolution::RetryLater(DRAFT_RETRY_DELAY_MS)
+    );
+    Ok(())
+}
+
+#[test]
+fn ime_composition_orders_deferred_revisions_and_defers_conflicts() -> Result<(), &'static str> {
+    let mut ordered = synced_machine("v1", 1);
+    let op_gen = ordered.op_gen();
+    assert_eq!(ordered.set_composing(true), ComposingEndedOutcome::None);
+    assert_eq!(
+        ordered.apply_remote_snapshot(op_gen, Some(&snap("v3")), Some(3)),
+        RemoteDraftOutcome::Deferred
+    );
+    assert_eq!(
+        ordered.apply_remote_snapshot(op_gen, Some(&snap("v2")), Some(2)),
+        RemoteDraftOutcome::Ignored
+    );
+    assert_eq!(
+        ordered.apply_server_dictation_body(String::from("v2 spoken"), 2),
+        None
+    );
+    assert_eq!(
+        ordered.set_composing(false),
+        ComposingEndedOutcome::AppliedRemote
+    );
+    assert_eq!(ordered.local().body, "v3");
+    assert_eq!(ordered.synced_revision(), Some(3));
+
+    let mut composing_conflict = synced_machine("Hello", 1);
+    let ticket = start_put(&mut composing_conflict, "Hello!")?;
+    assert_eq!(
+        composing_conflict.set_composing(true),
+        ComposingEndedOutcome::None
+    );
+    assert_eq!(
+        composing_conflict.on_save_conflict(
+            ticket.op_gen,
+            ticket.save_gen,
+            Some(&snap("Hello world")),
+            Some(2),
+            true,
+            true,
+        ),
+        ConflictResolution::DeferredWhileComposing
+    );
+    assert_eq!(
+        composing_conflict.apply_server_dictation_body(String::from("Hello world"), 2),
+        None
+    );
+    assert_eq!(
+        composing_conflict.set_composing(false),
+        ComposingEndedOutcome::AppliedDictation(DictationBodyOutcome {
+            body: String::from("Hello world!"),
+            has_unsent_local: true,
+        })
+    );
+    assert_eq!(composing_conflict.local().body, "Hello world!");
+    assert_eq!(composing_conflict.synced_revision(), Some(2));
+    Ok(())
+}
+
+#[test]
+fn plan_handoff_chains_when_local_reverts_to_synced_while_put_is_in_flight()
+-> Result<(), &'static str> {
+    let mut machine = synced_machine("base", 1);
+    drop(start_put(&mut machine, "base+")?);
+    assert_eq!(
+        machine.record_local_edit(snap("base"), 10),
+        DraftScheduleAction::WaitForInFlight
+    );
+    assert_eq!(
+        machine.plan_handoff(),
+        HandoffAction::ChainAfterInFlight(snap("base"))
+    );
     Ok(())
 }

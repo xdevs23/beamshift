@@ -210,6 +210,9 @@ impl DraftSyncController {
                     spawn_live_delete(target, Some(revision));
                 }
             }
+            ComposingEndedOutcome::FlushLocal => {
+                self.flush_now();
+            }
         }
     }
 
@@ -245,17 +248,20 @@ impl DraftSyncController {
         };
         let target = self.active_target();
         let now_ms = now_millis_monotonic();
-        let (action, op_gen) = {
+        let (action, target_gen, op_gen) = {
             let mut machine = cell.borrow_mut();
             let action = machine.record_local_edit(next, now_ms);
-            (action, machine.op_gen())
+            (action, machine.target_gen(), machine.op_gen())
         };
         self.sync_signals_from_machine(&cell.borrow());
         let Some(target) = target else {
             return;
         };
         match action {
-            DraftScheduleAction::CancelTimers => self.cancel_timer(),
+            DraftScheduleAction::CancelTimers => {
+                self.cancel_timer();
+                self.drain_pending_push(&target, target_gen, op_gen);
+            }
             DraftScheduleAction::WaitForInFlight => {}
             DraftScheduleAction::ScheduleTimerMs(delay_ms) => {
                 self.arm_timer(delay_ms, target, op_gen);
@@ -341,6 +347,39 @@ impl DraftSyncController {
             && self.synced_title.get_untracked() != next_synced_title
         {
             self.synced_title.set(next_synced_title.to_owned());
+        }
+    }
+
+    pub(super) fn arm_timer(self, delay_ms: u64, target: DraftSyncTarget, op_gen: u64) {
+        if self.timer.is_disposed() {
+            return;
+        }
+        self.timer.update_value(|timer| {
+            timer.arm(delay_ms, move || {
+                let Some(cell) = self.machine.try_with_value(Rc::clone) else {
+                    return;
+                };
+                if let Some(ticket) = cell.borrow_mut().on_timer_fired(op_gen) {
+                    self.spawn_put(target, ticket);
+                }
+            });
+        });
+    }
+
+    pub(super) fn cancel_timer(self) {
+        if !self.timer.is_disposed() {
+            self.timer.update_value(DraftDebounceTimer::cancel);
+        }
+    }
+
+    pub(super) fn wake_flush_waiters(self) {
+        let drained = self
+            .flush_waiters
+            .try_with_value(|waiters| std::mem::take(&mut *waiters.borrow_mut()));
+        if let Some(waiters) = drained {
+            for waker in waiters {
+                waker.wake();
+            }
         }
     }
 }

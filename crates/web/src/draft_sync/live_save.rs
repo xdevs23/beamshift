@@ -17,7 +17,7 @@ use super::model::{
     DraftSnapshot, DraftSyncTarget, RemoteDraftUpdate, build_put_request, saved_revision,
 };
 use super::transport;
-use super::unload::{DraftDebounceTimer, now_millis_monotonic};
+use super::unload::now_millis_monotonic;
 use crate::api::{self, ClientApiError, PutServerDraftOutcome};
 
 impl DraftSyncController {
@@ -211,7 +211,8 @@ impl DraftSyncController {
                     self.handle_put_saved(&ticket, saved_revision(&saved))
                 }
                 Ok(PutServerDraftOutcome::Conflict(conflict)) => {
-                    let retry = self.handle_put_conflict(&ticket, &conflict, conflict_retries);
+                    let retry =
+                        self.handle_put_conflict(&target, &ticket, &conflict, conflict_retries);
                     conflict_retries = conflict_retries.saturating_add(1);
                     retry
                 }
@@ -271,6 +272,10 @@ impl DraftSyncController {
                 PutServerDraftOutcome::Conflict(conflict) => conflict.revision,
             });
             persist_chained_handoff(target, latest, server_revision).await;
+        } else if cleared_by_send.is_none()
+            && let Some(PutServerDraftOutcome::Conflict(conflict)) = outcome
+        {
+            persist_chained_handoff(target, payload.clone(), conflict.revision).await;
         }
         if let Some(token) = cleared_by_send {
             let discard = outcome.and_then(|settled| {
@@ -284,12 +289,17 @@ impl DraftSyncController {
                         PutServerDraftOutcome::Conflict(_) => None,
                     })
             });
-            if let Some(revision) = discard
-                && let Err(err) = transport::delete_live(target, Some(revision)).await
-            {
-                leptos::logging::warn!("post-clear stale draft cleanup failed: {err}");
-            }
-            self.settle_send_clear(|machine| machine.finish_detached_put(token, discard));
+            let cleared_revision = match discard {
+                Some(revision) => match transport::delete_live(target, Some(revision)).await {
+                    Ok(()) => Some(revision),
+                    Err(err) => {
+                        leptos::logging::warn!("post-clear stale draft cleanup failed: {err}");
+                        None
+                    }
+                },
+                None => None,
+            };
+            self.settle_send_clear(|machine| machine.finish_detached_put(token, cleared_revision));
         }
     }
 
@@ -310,6 +320,7 @@ impl DraftSyncController {
 
     fn handle_put_conflict(
         self,
+        target: &DraftSyncTarget,
         ticket: &SaveTicket,
         conflict: &ServerDraftConflictResponse,
         conflict_retries: u8,
@@ -327,29 +338,53 @@ impl DraftSyncController {
                     updated_at: dto.updated_at,
                 });
         let allow_retry = conflict_retries < MAX_CONFLICT_RETRIES;
+        let reconcile_body = self
+            .on_deferred_dictation
+            .try_with_value(Option::is_some)
+            .unwrap_or(false);
         let resolution = cell.borrow_mut().on_save_conflict(
             ticket.op_gen,
             ticket.save_gen,
             remote_snapshot.as_ref(),
             conflict.revision,
             allow_retry,
+            reconcile_body,
         );
         self.sync_signals_from_machine(&cell.borrow());
         match resolution {
-            ConflictResolution::RetryLocal(next) => Some(next),
+            ConflictResolution::RetryLocal {
+                ticket: next,
+                reconciled_body,
+            } => {
+                if let Some(body) = reconciled_body
+                    && let Some(Some(hook)) =
+                        self.on_deferred_dictation.try_with_value(Clone::clone)
+                {
+                    hook(body);
+                }
+                Some(next)
+            }
+            ConflictResolution::RetryLater(delay_ms) => {
+                self.arm_timer(delay_ms, target.clone(), ticket.op_gen);
+                None
+            }
             ConflictResolution::AdoptRemote => {
                 if let Some(Some(hook)) = self.on_remote.try_with_value(Clone::clone) {
                     hook(remote_update);
                 }
                 None
             }
-            ConflictResolution::Synced | ConflictResolution::Stale => None,
+            ConflictResolution::DeferredWhileComposing
+            | ConflictResolution::Synced
+            | ConflictResolution::Stale => None,
         }
     }
 
     fn handle_put_error(self, target: &DraftSyncTarget, ticket: &SaveTicket, err: ClientApiError) {
         let permanent = err.is_permanent_client_error();
-        let message = permanent.then(|| format!("Draft could not be saved: {err}"));
+        let message = permanent.then(|| {
+            format!("Draft could not be saved: {err}. Copy your text or reload before closing.")
+        });
         if !self.last_put_error.is_disposed() {
             self.last_put_error.set_value(Some(err));
         }
@@ -368,28 +403,6 @@ impl DraftSyncController {
             }
         } else if let Some(delay_ms) = retry_delay {
             self.arm_timer(delay_ms, target.clone(), ticket.op_gen);
-        }
-    }
-
-    pub(super) fn arm_timer(self, delay_ms: u64, target: DraftSyncTarget, op_gen: u64) {
-        if self.timer.is_disposed() {
-            return;
-        }
-        self.timer.update_value(|timer| {
-            timer.arm(delay_ms, move || {
-                let Some(cell) = self.machine.try_with_value(Rc::clone) else {
-                    return;
-                };
-                if let Some(ticket) = cell.borrow_mut().on_timer_fired(op_gen) {
-                    self.spawn_put(target, ticket);
-                }
-            });
-        });
-    }
-
-    pub(super) fn cancel_timer(self) {
-        if !self.timer.is_disposed() {
-            self.timer.update_value(DraftDebounceTimer::cancel);
         }
     }
 
@@ -449,16 +462,5 @@ impl DraftSyncController {
             }
         })
         .await;
-    }
-
-    pub(super) fn wake_flush_waiters(self) {
-        let drained = self
-            .flush_waiters
-            .try_with_value(|waiters| std::mem::take(&mut *waiters.borrow_mut()));
-        if let Some(waiters) = drained {
-            for waker in waiters {
-                waker.wake();
-            }
-        }
     }
 }

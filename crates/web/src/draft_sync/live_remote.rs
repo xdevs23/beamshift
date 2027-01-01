@@ -99,21 +99,32 @@ impl DraftSyncController {
         let Some(cell) = self.machine.try_with_value(Rc::clone) else {
             return;
         };
-        let (is_followed, op_gen, is_in_flight, synced_revision) = {
+        let (is_followed, op_gen, is_busy, synced_revision) = {
             let machine = cell.borrow();
             (
                 machine.target_gen() == target_gen && machine.active_target() == Some(target),
                 machine.op_gen(),
-                machine.is_in_flight(),
+                machine.is_in_flight() || machine.has_unsynced_changes(),
                 machine.synced_revision(),
             )
         };
         if !is_followed || is_outdated_push(synced_revision, pushed.revision) {
             return;
         }
-        if is_in_flight {
+        if is_busy {
             if !self.pending_push.is_disposed() {
-                self.pending_push.set_value(Some((op_gen, pushed)));
+                self.pending_push.update_value(|slot| {
+                    let keep_existing = slot.as_ref().is_some_and(|(held_op, held)| {
+                        *held_op == op_gen
+                            && held
+                                .revision
+                                .zip(pushed.revision)
+                                .is_some_and(|(existing, incoming)| incoming < existing)
+                    });
+                    if !keep_existing {
+                        *slot = Some((op_gen, pushed));
+                    }
+                });
             }
             return;
         }
@@ -191,14 +202,12 @@ impl DraftSyncController {
                     hook(update_payload);
                 }
             }
-            RemoteDraftOutcome::Ignored => {
-                if !self.is_composing.is_disposed()
-                    && self.is_composing.get_untracked()
-                    && !self.deferred_remote_attachments.is_disposed()
-                {
+            RemoteDraftOutcome::Deferred => {
+                if !self.deferred_remote_attachments.is_disposed() {
                     self.deferred_remote_attachments.set_value(update_payload);
                 }
             }
+            RemoteDraftOutcome::Ignored => {}
             RemoteDraftOutcome::DiscardSentDraft { revision } => {
                 spawn_live_delete(target, Some(revision));
             }

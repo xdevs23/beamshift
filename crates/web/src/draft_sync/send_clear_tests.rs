@@ -361,12 +361,13 @@ fn save_conflict_against_sent_draft_keeps_local_text_and_never_repastes() -> Res
     let mut restored = synced_machine("sent", 5);
     let restored_send = begin_send(&mut restored)?;
     let ticket = start_put(&mut restored, "sent")?;
-    let ConflictResolution::RetryLocal(retry) = restored.on_save_conflict(
+    let ConflictResolution::RetryLocal { ticket: retry, .. } = restored.on_save_conflict(
         ticket.op_gen,
         ticket.save_gen,
         Some(&snap("sent")),
         Some(6),
         true,
+        false,
     ) else {
         return Err("expected retry local");
     };
@@ -374,6 +375,27 @@ fn save_conflict_against_sent_draft_keeps_local_text_and_never_repastes() -> Res
     assert_eq!(
         restored.finish_send_clear(restored_send, UNCONFIRMED),
         SendClearFollowUp::RefetchActive
+    );
+    Ok(())
+}
+
+#[test]
+fn failed_send_delete_retries_discard_at_same_revision_until_confirmed() -> Result<(), &'static str>
+{
+    let mut machine = synced_machine("ship it", 5);
+    let send = begin_send(&mut machine)?;
+    let op_gen = machine.op_gen();
+    assert_eq!(
+        machine.finish_send_clear(send, UNCONFIRMED),
+        SendClearFollowUp::RefetchActive
+    );
+    assert_eq!(
+        machine.apply_remote_snapshot(op_gen, Some(&snap("ship it")), Some(5)),
+        RemoteDraftOutcome::DiscardSentDraft { revision: 5 }
+    );
+    assert_eq!(
+        machine.apply_remote_snapshot(op_gen, Some(&snap("ship it")), Some(5)),
+        RemoteDraftOutcome::Ignored
     );
     Ok(())
 }

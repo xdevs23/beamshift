@@ -79,15 +79,15 @@ impl SendClearEntry {
             self.last_sent = None;
             return RemoteDraftReview::Accept;
         };
-        if self.was_cleared(revision) {
-            return RemoteDraftReview::Reject;
-        }
         if self.last_sent.as_ref() == Some(remote)
             && let Some(revision) = revision
         {
             self.raise_cleared_through(Some(revision));
             self.last_sent = None;
             return RemoteDraftReview::DiscardSent { revision };
+        }
+        if self.was_cleared(revision) {
+            return RemoteDraftReview::Reject;
         }
         self.last_sent = None;
         RemoteDraftReview::Accept
@@ -177,6 +177,9 @@ impl SendClearLedger {
     ) -> SendClearFollowUp {
         if let Some(entry) = self.entries.get_mut(&token.target) {
             entry.raise_cleared_through(cleared_revision);
+            if cleared_revision.is_some() {
+                entry.last_sent = None;
+            }
         }
         self.settle_pending(token.target)
     }
@@ -329,7 +332,6 @@ impl DraftSyncMachine {
         self.synced = DraftSnapshot::default();
         self.in_flight = None;
         self.dirty_since_ms = None;
-        self.last_edit_ms = None;
         self.deferred_remote = None;
         self.deferred_dictation = None;
         self.initialized = true;

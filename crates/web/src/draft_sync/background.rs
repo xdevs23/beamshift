@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use beamshift_contracts::PutServerDraftRequest;
 use wasm_bindgen_futures::spawn_local;
 
 use super::machine_types::MAX_CONFLICT_RETRIES;
@@ -13,7 +12,7 @@ pub(super) async fn persist_chained_handoff(
     latest: DraftSnapshot,
     saved_revision: Option<i64>,
 ) {
-    put_with_single_conflict_retry(target, latest, saved_revision, "handoff draft").await;
+    put_with_conflict_retries(target, latest, saved_revision, "handoff draft").await;
 }
 
 pub fn persist_server_draft_bg(target: DraftSyncTarget, snapshot: DraftSnapshot) {
@@ -29,8 +28,7 @@ pub(super) fn persist_server_draft_bg_with_rev(
         return;
     }
     spawn_local(async move {
-        put_with_single_conflict_retry(&target, snapshot, expected_revision, "background draft")
-            .await;
+        put_with_conflict_retries(&target, snapshot, expected_revision, "background draft").await;
     });
 }
 
@@ -44,13 +42,16 @@ pub fn merge_and_persist_server_draft_bg(
     }
     let incoming = incoming.normalized();
     spawn_local(async move {
-        merge_and_put_http(
+        if let Err(err) = merge_and_put_http(
             &target,
             &incoming,
             prepend_body,
             "background draft merge save",
         )
-        .await;
+        .await
+        {
+            leptos::logging::warn!("{err}");
+        }
     });
 }
 
@@ -74,20 +75,26 @@ pub fn merge_source_into_target_server_draft_bg(
                         .unwrap_or_default(),
                     resp.revision,
                 ),
-                Err(_) => (DraftSnapshot::default(), None),
+                Err(err) => {
+                    leptos::logging::warn!("background source draft read failed: {err}");
+                    return;
+                }
             }
         } else {
             (DraftSnapshot::default(), None)
         };
         let combined_incoming = merge_draft_snapshots(&source_snap, &extra, prepend_body);
-        if !combined_incoming.is_empty() {
-            merge_and_put_http(
+        if !combined_incoming.is_empty()
+            && let Err(err) = merge_and_put_http(
                 &target,
                 &combined_incoming,
                 prepend_body,
                 "background moved draft save",
             )
-            .await;
+            .await
+        {
+            leptos::logging::warn!("{err}");
+            return;
         }
         if clear_source
             && source.is_valid()
@@ -109,26 +116,29 @@ pub fn delete_server_draft_bg(target: DraftSyncTarget, expected_revision: Option
     });
 }
 
-async fn put_with_single_conflict_retry(
+async fn put_with_conflict_retries(
     target: &DraftSyncTarget,
     snapshot: DraftSnapshot,
-    expected_revision: Option<i64>,
+    mut expected_revision: Option<i64>,
     label: &str,
 ) {
     let normalized = snapshot.normalized();
-    let request = build_put_request(target, &normalized, expected_revision);
-    match transport::save_http(target.project_id.as_deref(), &request).await {
-        Ok(PutServerDraftOutcome::Saved(_)) => {}
-        Ok(PutServerDraftOutcome::Conflict(conflict)) => {
-            let retry = PutServerDraftRequest {
-                expected_revision: conflict.revision,
-                ..request
-            };
-            if let Err(err) = transport::save_http(target.project_id.as_deref(), &retry).await {
-                leptos::logging::warn!("{label} retry failed: {err}");
+    for attempt in 0..=MAX_CONFLICT_RETRIES {
+        let request = build_put_request(target, &normalized, expected_revision);
+        match transport::save_http(target.project_id.as_deref(), &request).await {
+            Ok(PutServerDraftOutcome::Saved(_)) => return,
+            Ok(PutServerDraftOutcome::Conflict(conflict)) if attempt < MAX_CONFLICT_RETRIES => {
+                expected_revision = conflict.revision;
+            }
+            Ok(PutServerDraftOutcome::Conflict(_)) => {
+                leptos::logging::warn!("{label} conflict retries exhausted");
+                return;
+            }
+            Err(err) => {
+                leptos::logging::warn!("{label} save failed: {err}");
+                return;
             }
         }
-        Err(err) => leptos::logging::warn!("{label} save failed: {err}"),
     }
 }
 
@@ -137,7 +147,7 @@ async fn merge_and_put_http(
     incoming: &DraftSnapshot,
     prepend_body: bool,
     label: &str,
-) {
+) -> Result<(), String> {
     let (existing_snap, mut expected_rev) = match transport::fetch_http(target).await {
         Ok(resp) => (
             resp.draft
@@ -146,12 +156,13 @@ async fn merge_and_put_http(
                 .unwrap_or_default(),
             Some(resp.revision.unwrap_or(0)),
         ),
-        Err(_) => (DraftSnapshot::default(), None),
+        Err(err) => return Err(format!("{label} target read failed: {err}")),
     };
     let mut merged = merge_draft_snapshots(&existing_snap, incoming, prepend_body);
     for attempt in 0..=MAX_CONFLICT_RETRIES {
         let request = build_put_request(target, &merged, expected_rev);
         match transport::save_http(target.project_id.as_deref(), &request).await {
+            Ok(PutServerDraftOutcome::Saved(_)) => return Ok(()),
             Ok(PutServerDraftOutcome::Conflict(conflict)) if attempt < MAX_CONFLICT_RETRIES => {
                 let current = conflict
                     .draft
@@ -161,11 +172,11 @@ async fn merge_and_put_http(
                 merged = merge_draft_snapshots(&current, incoming, prepend_body);
                 expected_rev = Some(conflict.revision.unwrap_or(0));
             }
-            Ok(PutServerDraftOutcome::Saved(_) | PutServerDraftOutcome::Conflict(_)) => break,
-            Err(err) => {
-                leptos::logging::warn!("{label} failed: {err}");
-                break;
+            Ok(PutServerDraftOutcome::Conflict(_)) => {
+                return Err(format!("{label} conflict retries exhausted"));
             }
+            Err(err) => return Err(format!("{label} failed: {err}")),
         }
     }
+    Err(format!("{label} conflict retries exhausted"))
 }

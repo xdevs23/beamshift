@@ -2,18 +2,12 @@
 
 use super::machine_types::{
     ComposingEndedOutcome, ConflictResolution, DRAFT_DEBOUNCE_MS, DRAFT_MAX_WAIT_MS,
-    DRAFT_RETRY_DELAY_MS, DictationBodyOutcome, DraftScheduleAction, HandoffAction,
+    DRAFT_RETRY_DELAY_MS, DeferredRemote, DictationBodyOutcome, DraftScheduleAction, HandoffAction,
     RemoteDraftOutcome, SaveAckOutcome, SaveTicket,
 };
 use super::model::{DraftSnapshot, DraftSyncTarget};
 use super::runs::reconcile_dictation_with_unsent_local;
 use super::send_clear::{RemoteDraftReview, SendClearLedger};
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum DeferredRemote {
-    Empty(Option<i64>),
-    Snapshot(DraftSnapshot, Option<i64>),
-}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DraftSyncMachine {
@@ -25,7 +19,6 @@ pub struct DraftSyncMachine {
     pub(super) server_revision: Option<i64>,
     pub(super) in_flight: Option<SaveTicket>,
     pub(super) dirty_since_ms: Option<u64>,
-    pub(super) last_edit_ms: Option<u64>,
     pub(super) is_composing: bool,
     pub(super) initialized: bool,
     pub(super) deferred_remote: Option<DeferredRemote>,
@@ -100,6 +93,14 @@ impl DraftSyncMachine {
         self.local != self.synced
     }
 
+    fn is_stale_revision(&self, incoming: Option<i64>) -> bool {
+        self.initialized
+            && self
+                .server_revision
+                .zip(incoming)
+                .is_some_and(|(cur, inc)| inc < cur)
+    }
+
     fn matches_in_flight(&self, op_gen: u64, save_gen: u64) -> bool {
         self.op_gen == op_gen
             && self
@@ -111,7 +112,6 @@ impl DraftSyncMachine {
     fn start_save(&mut self, payload: DraftSnapshot) -> SaveTicket {
         self.save_gen = self.save_gen.wrapping_add(1);
         self.dirty_since_ms = None;
-        self.last_edit_ms = None;
         let ticket = SaveTicket {
             target_gen: self.target_gen,
             op_gen: self.op_gen,
@@ -122,32 +122,58 @@ impl DraftSyncMachine {
         ticket
     }
 
+    fn apply_deferred_remote(&mut self, deferred: DeferredRemote) -> ComposingEndedOutcome {
+        let op_gen = self.op_gen;
+        let outcome = match deferred {
+            DeferredRemote::Snapshot(snap, rev) => {
+                self.apply_remote_snapshot(op_gen, Some(&snap), rev)
+            }
+            DeferredRemote::Empty(rev) => self.apply_remote_snapshot(op_gen, None, rev),
+        };
+        match outcome {
+            RemoteDraftOutcome::Applied => ComposingEndedOutcome::AppliedRemote,
+            RemoteDraftOutcome::Deferred | RemoteDraftOutcome::Ignored => {
+                ComposingEndedOutcome::None
+            }
+            RemoteDraftOutcome::DiscardSentDraft { revision } => {
+                ComposingEndedOutcome::DiscardSentDraft { revision }
+            }
+        }
+    }
+
     pub fn set_composing(&mut self, composing: bool) -> ComposingEndedOutcome {
         self.is_composing = composing;
         if composing {
             return ComposingEndedOutcome::None;
         }
-        if let Some((body, rev)) = self.deferred_dictation.take() {
-            self.deferred_remote = None;
-            if let Some(outcome) = self.apply_server_dictation_body(body, rev) {
-                return ComposingEndedOutcome::AppliedDictation(outcome);
+        let deferred_dictation = self.deferred_dictation.take();
+        let deferred_remote = self.deferred_remote.take();
+        let remote_is_newer = match (&deferred_dictation, &deferred_remote) {
+            (Some((_, dict_rev)), Some(remote)) => remote
+                .revision()
+                .is_some_and(|remote_rev| remote_rev > *dict_rev),
+            _ => false,
+        };
+        if remote_is_newer
+            && self.in_flight.is_none()
+            && self.local == self.synced
+            && let Some(deferred) = deferred_remote
+        {
+            return self.apply_deferred_remote(deferred);
+        }
+        if let Some((body, rev)) = deferred_dictation
+            && let Some(outcome) = self.apply_server_dictation_body(body, rev)
+        {
+            return ComposingEndedOutcome::AppliedDictation(outcome);
+        }
+        if let Some(deferred) = deferred_remote {
+            let outcome = self.apply_deferred_remote(deferred);
+            if outcome != ComposingEndedOutcome::None {
+                return outcome;
             }
         }
-        if let Some(deferred) = self.deferred_remote.take() {
-            let op_gen = self.op_gen;
-            let outcome = match deferred {
-                DeferredRemote::Snapshot(snap, rev) => {
-                    self.apply_remote_snapshot(op_gen, Some(&snap), rev)
-                }
-                DeferredRemote::Empty(rev) => self.apply_remote_snapshot(op_gen, None, rev),
-            };
-            return match outcome {
-                RemoteDraftOutcome::Applied => ComposingEndedOutcome::AppliedRemote,
-                RemoteDraftOutcome::Ignored => ComposingEndedOutcome::None,
-                RemoteDraftOutcome::DiscardSentDraft { revision } => {
-                    ComposingEndedOutcome::DiscardSentDraft { revision }
-                }
-            };
+        if self.in_flight.is_none() && self.dirty_since_ms.is_none() && self.local != self.synced {
+            return ComposingEndedOutcome::FlushLocal;
         }
         ComposingEndedOutcome::None
     }
@@ -160,7 +186,6 @@ impl DraftSyncMachine {
         self.local = next;
         if self.local == self.synced {
             self.dirty_since_ms = None;
-            self.last_edit_ms = None;
             return if self.in_flight.is_some() {
                 DraftScheduleAction::WaitForInFlight
             } else {
@@ -171,11 +196,9 @@ impl DraftSyncMachine {
             if self.dirty_since_ms.is_none() {
                 self.dirty_since_ms = Some(now_ms);
             }
-            self.last_edit_ms = Some(now_ms);
             return DraftScheduleAction::WaitForInFlight;
         }
         let dirty_since = *self.dirty_since_ms.get_or_insert(now_ms);
-        self.last_edit_ms = Some(now_ms);
         let elapsed = now_ms.saturating_sub(dirty_since);
         if elapsed >= DRAFT_MAX_WAIT_MS {
             let ticket = self.start_save(self.local.clone());
@@ -198,13 +221,13 @@ impl DraftSyncMachine {
 
     #[must_use]
     pub fn plan_handoff(&self) -> HandoffAction {
-        if self.local == self.synced {
-            return HandoffAction::None;
-        }
         if let Some(in_flight) = &self.in_flight {
             if self.local != in_flight.payload {
                 return HandoffAction::ChainAfterInFlight(self.local.clone());
             }
+            return HandoffAction::None;
+        }
+        if self.local == self.synced {
             return HandoffAction::None;
         }
         HandoffAction::SendNow {
@@ -225,12 +248,8 @@ impl DraftSyncMachine {
         let Some(active) = self.in_flight.take() else {
             return SaveAckOutcome::Stale;
         };
-        let stale_rev = self.initialized
-            && self.server_revision.is_some_and(|current_rev| {
-                server_revision.is_some_and(|ack_rev| ack_rev < current_rev)
-            });
         let normalized_sent = active.payload.normalized();
-        if stale_rev {
+        if self.is_stale_revision(server_revision) {
             self.synced.title = normalized_sent.title;
             self.synced.attachment_ids = normalized_sent.attachment_ids;
             self.synced.quotes = normalized_sent.quotes;
@@ -245,7 +264,6 @@ impl DraftSyncMachine {
             return SaveAckOutcome::NextSave(self.start_save(self.local.clone()));
         }
         self.dirty_since_ms = None;
-        self.last_edit_ms = None;
         SaveAckOutcome::Idle
     }
 
@@ -256,43 +274,75 @@ impl DraftSyncMachine {
         server_snapshot: Option<&DraftSnapshot>,
         server_revision: Option<i64>,
         allow_retry: bool,
+        reconcile_body: bool,
     ) -> ConflictResolution {
         if !self.matches_in_flight(op_gen, save_gen) {
             return ConflictResolution::Stale;
         }
         self.in_flight = None;
-        if server_revision.is_some()
-            && self
-                .server_revision
-                .is_none_or(|cur| server_revision.is_some_and(|inc| inc >= cur))
-        {
+        if self.is_stale_revision(server_revision) {
+            return self.retry_conflict_local(allow_retry, None);
+        }
+        let superseded = self.send_clears.withhold_if_superseded(server_revision);
+        let remote = server_snapshot
+            .filter(|_| !superseded)
+            .map(|snap| snap.clone().normalized());
+        if self.is_composing && remote.as_ref().is_some_and(|snap| snap != &self.local) {
+            return ConflictResolution::DeferredWhileComposing;
+        }
+        if server_revision.is_some() {
             self.server_revision = server_revision;
         }
         self.initialized = true;
-        let superseded = self.send_clears.withhold_if_superseded(server_revision);
-        match server_snapshot.filter(|_| !superseded) {
+        match remote {
             None => {
                 self.synced = DraftSnapshot::default();
-                if self.local != self.synced && allow_retry {
-                    ConflictResolution::RetryLocal(self.start_save(self.local.clone()))
-                } else {
-                    ConflictResolution::Synced
-                }
+                self.retry_conflict_local(allow_retry, None)
             }
-            Some(remote) => {
-                let normalized = remote.clone().normalized();
-                self.synced = normalized.clone();
+            Some(normalized) => {
                 if self.local.is_empty() || self.local == normalized {
+                    self.synced = normalized.clone();
                     self.local = normalized;
                     self.dirty_since_ms = None;
-                    self.last_edit_ms = None;
                     ConflictResolution::AdoptRemote
-                } else if allow_retry {
-                    ConflictResolution::RetryLocal(self.start_save(self.local.clone()))
                 } else {
-                    ConflictResolution::Synced
+                    let updated_body = if reconcile_body {
+                        let merged = reconcile_dictation_with_unsent_local(
+                            &self.synced.body,
+                            &self.local.body,
+                            &normalized.body,
+                        );
+                        if merged == self.local.body {
+                            None
+                        } else {
+                            self.local.body.clone_from(&merged);
+                            Some(merged)
+                        }
+                    } else {
+                        None
+                    };
+                    self.synced = normalized;
+                    self.retry_conflict_local(allow_retry, updated_body)
                 }
             }
+        }
+    }
+
+    fn retry_conflict_local(
+        &mut self,
+        allow_retry: bool,
+        reconciled_body: Option<String>,
+    ) -> ConflictResolution {
+        if self.local == self.synced {
+            self.dirty_since_ms = None;
+            ConflictResolution::Synced
+        } else if allow_retry {
+            ConflictResolution::RetryLocal {
+                ticket: self.start_save(self.local.clone()),
+                reconciled_body,
+            }
+        } else {
+            ConflictResolution::RetryLater(DRAFT_RETRY_DELAY_MS)
         }
     }
 
@@ -309,11 +359,9 @@ impl DraftSyncMachine {
         self.in_flight = None;
         if permanent || self.local == self.synced {
             self.dirty_since_ms = None;
-            self.last_edit_ms = None;
             None
         } else {
             self.dirty_since_ms = Some(now_ms);
-            self.last_edit_ms = Some(now_ms);
             Some(DRAFT_RETRY_DELAY_MS)
         }
     }
@@ -323,15 +371,17 @@ impl DraftSyncMachine {
         body: String,
         revision: i64,
     ) -> Option<DictationBodyOutcome> {
-        if self.initialized
-            && self
-                .server_revision
-                .is_some_and(|current_rev| revision < current_rev)
-        {
+        if self.is_stale_revision(Some(revision)) {
             return None;
         }
         if self.is_composing {
-            self.deferred_dictation = Some((body, revision));
+            let stale_deferred = self
+                .deferred_dictation
+                .as_ref()
+                .is_some_and(|(_, existing_rev)| revision < *existing_rev);
+            if !stale_deferred {
+                self.deferred_dictation = Some((body, revision));
+            }
             return None;
         }
         let reconciled =
@@ -344,7 +394,6 @@ impl DraftSyncMachine {
         let has_unsent_local = self.local != self.synced;
         if !has_unsent_local {
             self.dirty_since_ms = None;
-            self.last_edit_ms = None;
         }
         Some(DictationBodyOutcome {
             body: reconciled,
@@ -362,11 +411,19 @@ impl DraftSyncMachine {
             return RemoteDraftOutcome::Ignored;
         }
         if self.is_composing {
+            let stale_deferred = self
+                .deferred_remote
+                .as_ref()
+                .and_then(DeferredRemote::revision)
+                .is_some_and(|existing| revision.is_some_and(|incoming| incoming < existing));
+            if stale_deferred {
+                return RemoteDraftOutcome::Ignored;
+            }
             self.deferred_remote = Some(match remote {
                 Some(snap) => DeferredRemote::Snapshot(snap.clone(), revision),
                 None => DeferredRemote::Empty(revision),
             });
-            return RemoteDraftOutcome::Ignored;
+            return RemoteDraftOutcome::Deferred;
         }
         if self.in_flight.is_some() || self.local != self.synced {
             return RemoteDraftOutcome::Ignored;
@@ -433,7 +490,6 @@ impl DraftSyncMachine {
             self.initialized = true;
             if self.local == self.synced && self.in_flight.is_none() {
                 self.dirty_since_ms = None;
-                self.last_edit_ms = None;
             }
         }
     }

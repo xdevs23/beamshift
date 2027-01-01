@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod manager_files;
+
+pub use manager_files::routes;
+
 use std::collections::HashSet;
 use std::env;
 use std::fs;
@@ -489,13 +493,7 @@ pub async fn serve_project_file(
         "Failed to resolve project file.",
     )));
 
-    let canonical_target = match resolved {
-        Ok(path) => path,
-        Err((status, msg)) => return text_response(status, msg),
-    };
-
-    let force_download = query.download.unwrap_or(0) != 0 || !is_inline_asset(&canonical_target);
-    stream_local_file(canonical_target, force_download, &method, &headers).await
+    stream_resolved_file(resolved, query, &method, &headers).await
 }
 
 pub async fn serve_worktree_file(
@@ -520,13 +518,7 @@ pub async fn serve_worktree_file(
         "Failed to resolve worktree file.",
     )));
 
-    let canonical_target = match resolved {
-        Ok(path) => path,
-        Err((status, msg)) => return text_response(status, msg),
-    };
-
-    let force_download = query.download.unwrap_or(0) != 0 || !is_inline_asset(&canonical_target);
-    stream_local_file(canonical_target, force_download, &method, &headers).await
+    stream_resolved_file(resolved, query, &method, &headers).await
 }
 
 pub async fn serve_scratch_file(
@@ -550,13 +542,21 @@ pub async fn serve_scratch_file(
                 "Failed to resolve scratch file.",
             )));
 
+    stream_resolved_file(resolved, query, &method, &headers).await
+}
+
+pub(super) async fn stream_resolved_file(
+    resolved: Result<PathBuf, (StatusCode, &'static str)>,
+    query: ServeFileQuery,
+    method: &Method,
+    headers: &HeaderMap,
+) -> Response {
     let canonical_target = match resolved {
         Ok(path) => path,
         Err((status, msg)) => return text_response(status, msg),
     };
-
     let force_download = query.download.unwrap_or(0) != 0 || !is_inline_asset(&canonical_target);
-    stream_local_file(canonical_target, force_download, &method, &headers).await
+    stream_local_file(canonical_target, force_download, method, headers).await
 }
 
 pub(crate) async fn stream_local_file(

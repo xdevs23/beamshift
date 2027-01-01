@@ -1153,39 +1153,12 @@ pub async fn stop_code_review_group(
     request_json_within(RequestTimeout::Long, "POST", &url).await
 }
 
-pub fn project_file_url(project_id: &str, relative_path: &str) -> String {
-    let encoded_id = encode_path_segment(project_id);
-    let encoded_path = encode_relative_path(relative_path);
-    format!("/api/projects/{encoded_id}/files/{encoded_path}")
-}
+mod file_urls;
 
-pub fn project_worktree_file_url(
-    project_id: &str,
-    worktree_id: &str,
-    relative_path: &str,
-) -> String {
-    let encoded_id = encode_path_segment(project_id);
-    let encoded_wt = encode_path_segment(worktree_id);
-    let encoded_path = encode_relative_path(relative_path);
-    format!("/api/projects/{encoded_id}/worktrees/{encoded_wt}/files/{encoded_path}")
-}
-
-pub fn scratch_file_url(conv_id: i64, relative_path: &str) -> String {
-    let encoded_path = encode_relative_path(relative_path);
-    format!("/api/scratch/conversations/{conv_id}/files/{encoded_path}")
-}
-
-fn encode_relative_path(relative_path: &str) -> String {
-    relative_path
-        .split('/')
-        .map(encode_path_segment)
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-pub fn draft_content_url(draft_id: i64) -> String {
-    format!("/api/drafts/{draft_id}/content")
-}
+pub use file_urls::{
+    draft_content_url, manager_conversation_file_url, project_file_url, project_worktree_file_url,
+    scratch_file_url,
+};
 
 pub async fn list_project_schedules(
     project_id: &str,

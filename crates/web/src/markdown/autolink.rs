@@ -2,7 +2,7 @@
 
 use crate::links::{DetectedLinkKind, LinkTarget, detect_inline_code_link, scan_text_links};
 
-use super::{MarkdownFileScope, MdNode, resolve_project_file_path};
+use super::{MarkdownFileScope, MdNode, resolve_local_file_target, resolve_project_file_path};
 
 pub(super) fn autolink_nodes(nodes: Vec<MdNode>, scope: MarkdownFileScope<'_>) -> Vec<MdNode> {
     autolink_nodes_with(nodes, true, &|kind| resolve_detected_link(kind, scope))
@@ -154,8 +154,10 @@ where
 fn resolve_detected_link(kind: &DetectedLinkKind, scope: MarkdownFileScope<'_>) -> Option<String> {
     match kind {
         DetectedLinkKind::Url(LinkTarget::ExternalUrl(url)) => Some(url.clone()),
-        DetectedLinkKind::Url(LinkTarget::LocalFile { path, fragment })
-        | DetectedLinkKind::FilePath { path, fragment } => {
+        DetectedLinkKind::Url(LinkTarget::LocalFile { path, fragment }) => {
+            resolve_local_file_target(path, fragment.as_deref(), scope)
+        }
+        DetectedLinkKind::FilePath { path, fragment } => {
             resolve_project_file_path(path, fragment.as_deref(), scope)
         }
     }

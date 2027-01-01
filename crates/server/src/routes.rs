@@ -177,10 +177,6 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
             delete(worktrees_api::delete_worktree),
         )
         .route(
-            "/api/projects/{id}/worktrees/{worktree_id}/files/{*rel_path}",
-            get(files_api::serve_worktree_file),
-        )
-        .route(
             "/api/projects/{id}/branches",
             get(task_sessions_api::list_project_branches),
         )
@@ -192,11 +188,7 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
             "/api/home-terminal/tabs",
             post(home_terminal_api::open_home_terminal_tab),
         )
-        .route(
-            "/api/projects/{id}/files/{*rel_path}",
-            get(files_api::serve_project_file),
-        )
-        .route("/api/files/open", get(files_api::open_project_file))
+        .merge(files_api::routes())
         .route("/api/files/share", post(file_share::create_file_share_link))
         .merge(board_routes())
         .merge(drafts_api::routes())
@@ -217,10 +209,6 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         .route(
             "/api/tabs/{id}/clipboard/stage",
             post(clipboard::stage_browser_clipboard).delete(clipboard::clear_staged_clipboard),
-        )
-        .route(
-            "/api/tabs/{id}/paths/check",
-            post(files_api::check_tab_paths),
         )
         .route("/api/voice/status", get(voice_api::voice_status))
         .route("/api/web/favicon", get(favicon_api::get_favicon))
@@ -690,10 +678,6 @@ fn scratch_routes() -> Router<Arc<ServerContext>> {
         .route(
             "/api/scratch/conversations/{conv_id}/attachments/{name}",
             get(manager_attachments_api::serve_scratch_conversation_attachment),
-        )
-        .route(
-            "/api/scratch/conversations/{conv_id}/files/{*rel_path}",
-            get(files_api::serve_scratch_file),
         )
 }
 

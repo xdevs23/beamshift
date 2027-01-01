@@ -214,6 +214,7 @@ fn manager_overlays_and_expanded_keys_round_trip() -> Result<(), InvalidHarnessI
         selected_item_id: Some(7),
     });
     state.overlays.import = Some(UrlImportOverlay {
+        target: crate::chat_role::ImportTargetKind::Manager,
         harness_filter: Some(HarnessId::parse("cc")?),
         search_query: String::from("fix login & oauth"),
     });
@@ -273,7 +274,6 @@ fn manager_overlays_and_expanded_keys_round_trip() -> Result<(), InvalidHarnessI
         ExpandKey::SystemNotice(118),
     ]);
     state.overlays.expanded_keys = normalize_expanded_keys(&expanded_set);
-
     let encoded = state.to_url();
     assert!(encoded.starts_with("/p/beamshift/chat/58?"));
     assert!(encoded.contains("settings=roles:7"));

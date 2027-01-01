@@ -16,7 +16,7 @@ use wasm_bindgen::JsValue;
 use crate::api::encode_path_segment;
 use crate::board_state::{LaneKey, MilestoneFilter};
 use crate::board_task_type::TypeFilter;
-use crate::chat_role::ChatSurfaceRole;
+use crate::chat_role::{ChatSurfaceRole, ImportTargetKind};
 use crate::dashboard::VmFilter;
 use crate::git_panel::GitFileKey;
 use crate::host_commands::RailTab;
@@ -159,6 +159,7 @@ pub struct UrlGitOverlay {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UrlImportOverlay {
+    pub target: ImportTargetKind,
     pub harness_filter: Option<HarnessId>,
     pub search_query: String,
 }
@@ -413,21 +414,24 @@ impl UrlState {
                 .as_deref()
                 .filter(|value| !value.is_empty())
         {
-            let encoded = encode_segment(edit_id);
-            return format!("/projects/{encoded}/edit");
+            return format!("/projects/{}/edit", encode_path_segment(edit_id));
         }
         match &self.target {
             WorkspaceTarget::None => String::from("/"),
-            WorkspaceTarget::Scratch { tab_id } => format!("/scratch/{}", encode_segment(tab_id)),
+            WorkspaceTarget::Scratch { tab_id } => {
+                format!("/scratch/{}", encode_path_segment(tab_id))
+            }
             WorkspaceTarget::ScratchChat { target } => match target {
                 ChatRouteTarget::Latest => String::from("/scratch"),
                 ChatRouteTarget::Selected(cid) => format!("/scratch/chat/{cid}"),
                 ChatRouteTarget::NewChat => String::from("/scratch/chat/new"),
             },
             WorkspaceTarget::HomeTerminal { tab_id } => {
-                format!("/home-terminal/{}", encode_segment(tab_id))
+                format!("/home-terminal/{}", encode_path_segment(tab_id))
             }
-            WorkspaceTarget::HostLogin { tab_id } => format!("/login/{}", encode_segment(tab_id)),
+            WorkspaceTarget::HostLogin { tab_id } => {
+                format!("/login/{}", encode_path_segment(tab_id))
+            }
             WorkspaceTarget::Project {
                 id,
                 stage,
@@ -435,7 +439,7 @@ impl UrlState {
                 sessions_view,
                 board_item,
             } => {
-                let encoded_project = encode_segment(id);
+                let encoded_project = encode_path_segment(id);
                 match stage {
                     Stage::Manager => match manager_chat {
                         ChatRouteTarget::Latest => format!("/p/{encoded_project}"),
@@ -467,7 +471,7 @@ impl UrlState {
                         SessionsView::Terminal { tab: Some(tab_id) } => {
                             format!(
                                 "/p/{encoded_project}/sessions/terminal/{}",
-                                encode_segment(tab_id)
+                                encode_path_segment(tab_id)
                             )
                         }
                         SessionsView::Terminal { tab: None } => {
@@ -1259,10 +1263,6 @@ fn parse_board_item(segments: &[&str]) -> Option<BoardItem> {
         ["milestone", raw_id] => raw_id.parse().ok().map(BoardItem::Milestone),
         _ => None,
     }
-}
-
-fn encode_segment(value: &str) -> String {
-    encode_path_segment(value)
 }
 
 fn decode_segment(raw: &str) -> Option<String> {

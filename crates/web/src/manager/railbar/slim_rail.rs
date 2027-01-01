@@ -206,9 +206,9 @@ fn SlimRailTopButtons(
 
         <button
             type="button"
-            class="w-[38px] h-[34px] rounded-[9px] bg-dock-key hover:bg-dock-key-hover shadow-[inset_0_1px_0_0_var(--dock-specular),inset_0_0_0_1px_var(--dock-border-strong)] grid place-items-center text-text-strong flex-none transition-colors duration-[130ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+            class="w-[38px] h-[34px] pointer-coarse:min-w-11 pointer-coarse:min-h-11 rounded-[9px] bg-dock-key hover:bg-dock-key-hover shadow-[inset_0_1px_0_0_var(--dock-specular),inset_0_0_0_1px_var(--dock-border-strong)] grid place-items-center text-text-strong flex-none transition-colors duration-[130ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
             aria-label="New chat"
-            title="New chat (N)"
+            title="New chat"
             on:click=move |_| {
                 preview_target.set(None);
                 on_new_chat.run(());
@@ -222,9 +222,9 @@ fn SlimRailTopButtons(
                 view! {
                     <button
                         type="button"
-                        class="w-[38px] h-[34px] rounded-[9px] bg-transparent hover:bg-dock-hover shadow-[inset_0_0_0_1px_var(--dock-border-strong)] grid place-items-center text-text-muted hover:text-text-strong flex-none transition-colors duration-[130ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
-                        aria-label="Import terminal session"
-                        title="Import CLI session"
+                        class="w-[38px] h-[34px] pointer-coarse:min-w-11 pointer-coarse:min-h-11 rounded-[9px] bg-transparent hover:bg-dock-hover shadow-[inset_0_0_0_1px_var(--dock-border-strong)] grid place-items-center text-text-muted hover:text-text-strong flex-none transition-colors duration-[130ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2"
+                        aria-label="Import CLI session"
+                        title="Import a CLI session into headless chat"
                         on:click=move |_| {
                             preview_target.set(None);
                             on_import.run(());

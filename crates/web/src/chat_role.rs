@@ -1,10 +1,46 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use beamshift_contracts::ConversationKindWire;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChatSurfaceRole {
     Manager,
     CodingSession,
     ScratchSession,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ImportTargetKind {
+    #[default]
+    Coding,
+    Manager,
+}
+
+impl ImportTargetKind {
+    #[must_use]
+    pub const fn as_wire(self) -> ConversationKindWire {
+        match self {
+            Self::Coding => ConversationKindWire::Coding,
+            Self::Manager => ConversationKindWire::Manager,
+        }
+    }
+
+    #[must_use]
+    pub const fn query_value(self) -> &'static str {
+        match self {
+            Self::Coding => "coding",
+            Self::Manager => "manager",
+        }
+    }
+
+    #[must_use]
+    pub fn from_query_value(raw: &str) -> Option<Self> {
+        match raw {
+            "coding" => Some(Self::Coding),
+            "manager" => Some(Self::Manager),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -51,6 +87,15 @@ impl ChatSurfaceRole {
     #[must_use]
     pub const fn supports_subagents(self) -> bool {
         matches!(self, Self::Manager | Self::CodingSession)
+    }
+
+    #[must_use]
+    pub const fn import_target_kind(self) -> Option<ImportTargetKind> {
+        match self {
+            Self::CodingSession => Some(ImportTargetKind::Coding),
+            Self::Manager => Some(ImportTargetKind::Manager),
+            Self::ScratchSession => None,
+        }
     }
 
     #[must_use]
@@ -129,7 +174,9 @@ impl ChatSurfaceRole {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChatScope, ChatSurfaceRole};
+    use beamshift_contracts::ConversationKindWire;
+
+    use super::{ChatScope, ChatSurfaceRole, ImportTargetKind};
 
     #[test]
     fn role_capability_flags_separate_manager_coding_and_scratch() {
@@ -138,19 +185,46 @@ mod tests {
         assert!(!ChatSurfaceRole::Manager.supports_worktree_selector());
         assert!(ChatSurfaceRole::Manager.supports_subagents());
         assert!(ChatSurfaceRole::Manager.syncs_url_conversation_id());
+        assert_eq!(
+            ChatSurfaceRole::Manager.import_target_kind(),
+            Some(ImportTargetKind::Manager)
+        );
 
         assert!(!ChatSurfaceRole::CodingSession.supports_board_notifications());
         assert!(!ChatSurfaceRole::CodingSession.supports_transfer());
         assert!(ChatSurfaceRole::CodingSession.supports_worktree_selector());
         assert!(ChatSurfaceRole::CodingSession.supports_subagents());
         assert!(ChatSurfaceRole::CodingSession.syncs_url_conversation_id());
+        assert_eq!(
+            ChatSurfaceRole::CodingSession.import_target_kind(),
+            Some(ImportTargetKind::Coding)
+        );
 
         assert!(!ChatSurfaceRole::ScratchSession.supports_board_notifications());
         assert!(!ChatSurfaceRole::ScratchSession.supports_transfer());
         assert!(!ChatSurfaceRole::ScratchSession.supports_worktree_selector());
         assert!(!ChatSurfaceRole::ScratchSession.supports_subagents());
         assert!(ChatSurfaceRole::ScratchSession.syncs_url_conversation_id());
+        assert_eq!(ChatSurfaceRole::ScratchSession.import_target_kind(), None);
         assert_eq!(ChatSurfaceRole::ScratchSession.route_segment(), "scratch");
+
+        assert_eq!(
+            ImportTargetKind::Manager.as_wire(),
+            ConversationKindWire::Manager
+        );
+        assert_eq!(
+            ImportTargetKind::Coding.as_wire(),
+            ConversationKindWire::Coding
+        );
+        assert_eq!(
+            ImportTargetKind::from_query_value("manager"),
+            Some(ImportTargetKind::Manager)
+        );
+        assert_eq!(
+            ImportTargetKind::from_query_value("coding"),
+            Some(ImportTargetKind::Coding)
+        );
+        assert_eq!(ImportTargetKind::from_query_value("scratch"), None);
 
         assert_eq!(ChatScope::Scratch.project_id(), None);
         assert_eq!(

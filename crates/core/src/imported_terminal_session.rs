@@ -5,7 +5,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::HarnessId;
-use crate::ledger::{Conversation, ConversationId, NewBlock};
+use crate::ledger::{Conversation, ConversationId, ConversationKind, NewBlock};
 use crate::manager_session::{HarnessSessionId, VmId};
 use crate::project::ProjectId;
 use crate::worktree::WorktreeId;
@@ -74,6 +74,7 @@ impl FromStr for TerminalSessionImportMode {
 pub struct ImportedTerminalSessionRecord {
     pub conversation_id: ConversationId,
     pub project_id: ProjectId,
+    pub conversation_kind: ConversationKind,
     pub harness: HarnessId,
     pub source_session_id: HarnessSessionId,
     pub import_mode: TerminalSessionImportMode,
@@ -87,6 +88,7 @@ pub struct ImportedTerminalSessionRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportTerminalSessionTx {
     pub project_id: ProjectId,
+    pub kind: ConversationKind,
     pub worktree_id: Option<WorktreeId>,
     pub in_tree: bool,
     pub harness: HarnessId,

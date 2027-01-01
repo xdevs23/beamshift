@@ -309,6 +309,15 @@ impl RailbarState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RailbarShortcut {
+    OpenSearch,
+}
+
+pub(super) fn classify_railbar_shortcut(key: &str) -> Option<RailbarShortcut> {
+    (key == "/").then_some(RailbarShortcut::OpenSearch)
+}
+
 fn attach_railbar_shortcuts(state: RailbarState, ctx: RailbarCtx) -> Option<ShortcutKeydownGuard> {
     let window = web_sys::window()?;
     let target: EventTarget = window.into();
@@ -350,7 +359,10 @@ fn attach_railbar_shortcuts(state: RailbarState, ctx: RailbarCtx) -> Option<Shor
         if is_editable_target(event.target()) || has_higher_surface {
             return;
         }
-        if key == "/" {
+        if matches!(
+            classify_railbar_shortcut(&key),
+            Some(RailbarShortcut::OpenSearch)
+        ) {
             if media_matches(DESKTOP_DOCK_MEDIA_QUERY) != Some(true) {
                 return;
             }
@@ -359,12 +371,6 @@ fn attach_railbar_shortcuts(state: RailbarState, ctx: RailbarCtx) -> Option<Shor
                 state.set_collapsed(false);
             }
             state.search_open.set(true);
-        } else if key == "n" || key == "N" {
-            event.prevent_default();
-            state.delete_flow.clear_confirm_without_focus();
-            state.close_mobile_drawer(false);
-            ctx.actions().on_new_chat.run(());
-            request_animation_frame(focus_composer_input);
         }
     });
     match target.add_event_listener_with_callback("keydown", callback.as_ref().unchecked_ref()) {
@@ -373,5 +379,20 @@ fn attach_railbar_shortcuts(state: RailbarState, ctx: RailbarCtx) -> Option<Shor
             web_sys::console::warn_2(&"railbar keydown listener attach failed".into(), &err);
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::{RailbarShortcut, classify_railbar_shortcut};
+
+    #[test]
+    fn railbar_shortcut_opens_search_on_slash_and_ignores_new_chat_n_key() {
+        assert_eq!(
+            classify_railbar_shortcut("/"),
+            Some(RailbarShortcut::OpenSearch)
+        );
+        assert_eq!(classify_railbar_shortcut("n"), None);
+        assert_eq!(classify_railbar_shortcut("N"), None);
     }
 }

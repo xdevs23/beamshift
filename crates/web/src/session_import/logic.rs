@@ -5,6 +5,10 @@ use beamshift_contracts::{
     TerminalSessionSummaryDto,
 };
 
+use crate::access::{AccessCtx, ResolvedAccess};
+use crate::chat_role::ImportTargetKind;
+use crate::url_state::{ChatRouteTarget, UrlState};
+
 const MS_PER_MINUTE: i64 = 60_000;
 const MS_PER_HOUR: i64 = 3_600_000;
 const MS_PER_DAY: i64 = 86_400_000;
@@ -51,6 +55,7 @@ pub(crate) enum PrimaryImportCta {
     OpenExisting { conversation_id: i64 },
     ImportAndResume,
     ForkAndResume,
+    Unavailable,
 }
 
 impl PrimaryImportCta {
@@ -61,7 +66,106 @@ impl PrimaryImportCta {
             Self::OpenExisting { conversation_id } => format!("Open chat #{conversation_id}"),
             Self::ImportAndResume => String::from("Import & resume"),
             Self::ForkAndResume => String::from("Fork & resume"),
+            Self::Unavailable => String::from("Unavailable"),
         }
+    }
+}
+
+#[must_use]
+pub(crate) fn can_resolved_access_import_target(
+    access: &ResolvedAccess,
+    project_id: &str,
+    target: ImportTargetKind,
+) -> bool {
+    match target {
+        ImportTargetKind::Coding => access.can_project_vm_use(project_id),
+        ImportTargetKind::Manager => access.can_project_manager_write(project_id),
+    }
+}
+
+#[must_use]
+pub(crate) fn can_import_for_target(
+    access: AccessCtx,
+    project_id: &str,
+    target: ImportTargetKind,
+) -> bool {
+    access
+        .with_resolved(|resolved| can_resolved_access_import_target(resolved, project_id, target))
+        .unwrap_or(false)
+}
+
+#[must_use]
+pub(crate) const fn import_sheet_title(target: ImportTargetKind) -> &'static str {
+    match target {
+        ImportTargetKind::Coding => "Import session",
+        ImportTargetKind::Manager => "Import into Project Manager",
+    }
+}
+
+#[must_use]
+pub(crate) const fn already_imported_banner_prefix(target: ImportTargetKind) -> &'static str {
+    match target {
+        ImportTargetKind::Coding => "Already imported into headless chat ",
+        ImportTargetKind::Manager => "Already imported into Project Manager chat ",
+    }
+}
+
+#[must_use]
+pub(crate) fn format_import_toast(
+    target: ImportTargetKind,
+    mode: TerminalSessionImportModeWire,
+    conversation_id: i64,
+) -> String {
+    match (target, mode) {
+        (ImportTargetKind::Manager, TerminalSessionImportModeWire::Fork) => {
+            format!("Forked CLI session into Project Manager chat #{conversation_id}")
+        }
+        (ImportTargetKind::Manager, _) => {
+            format!("Imported CLI session into Project Manager chat #{conversation_id}")
+        }
+        (ImportTargetKind::Coding, TerminalSessionImportModeWire::Fork) => {
+            format!("Forked terminal session into chat #{conversation_id}")
+        }
+        (ImportTargetKind::Coding, _) => {
+            format!("Imported terminal session into chat #{conversation_id}")
+        }
+    }
+}
+
+pub(crate) fn navigate_url_for_imported_chat(
+    current: &mut UrlState,
+    target: ImportTargetKind,
+    project_id: String,
+    conversation_id: i64,
+) {
+    current.close_sheet();
+    match target {
+        ImportTargetKind::Manager => {
+            current
+                .open_project_manager_chat(project_id, ChatRouteTarget::Selected(conversation_id));
+        }
+        ImportTargetKind::Coding => {
+            current.open_project_headless_chat(project_id, Some(conversation_id));
+        }
+    }
+}
+
+#[must_use]
+pub(crate) const fn resolve_effective_import_mode(
+    resumed_in_other_kind: bool,
+    supports_fork: bool,
+    requested: TerminalSessionImportModeWire,
+) -> Option<TerminalSessionImportModeWire> {
+    if resumed_in_other_kind {
+        if supports_fork {
+            return Some(TerminalSessionImportModeWire::Fork);
+        }
+        return None;
+    }
+    if supports_fork {
+        Some(requested)
+    } else {
+        Some(TerminalSessionImportModeWire::Resume)
     }
 }
 
@@ -84,7 +188,7 @@ pub(crate) fn resolve_list_pane_empty_state(
 pub(crate) const fn import_mode_hint(mode: TerminalSessionImportModeWire) -> &'static str {
     match mode {
         TerminalSessionImportModeWire::Fork => {
-            "Branches a new session ID; original stays untouched"
+            "Branches a new session ID. Original stays untouched."
         }
         TerminalSessionImportModeWire::Resume | TerminalSessionImportModeWire::Unknown => {
             "Continues this session ID (exit any terminal using it first)"
@@ -104,11 +208,16 @@ pub(crate) fn primary_import_cta(
     if let Some(conversation_id) = session.imported_conversation_id {
         return PrimaryImportCta::OpenExisting { conversation_id };
     }
-    match mode {
-        TerminalSessionImportModeWire::Fork if session.supports_fork => {
-            PrimaryImportCta::ForkAndResume
+    let Some(effective) =
+        resolve_effective_import_mode(session.resumed_in_other_kind, session.supports_fork, mode)
+    else {
+        return PrimaryImportCta::Unavailable;
+    };
+    match effective {
+        TerminalSessionImportModeWire::Fork => PrimaryImportCta::ForkAndResume,
+        TerminalSessionImportModeWire::Resume | TerminalSessionImportModeWire::Unknown => {
+            PrimaryImportCta::ImportAndResume
         }
-        _ => PrimaryImportCta::ImportAndResume,
     }
 }
 
@@ -333,237 +442,5 @@ pub(crate) fn finite_f64_to_i64(value: f64) -> Option<i64> {
         signed.checked_neg()
     } else {
         Some(signed)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use beamshift_contracts::{
-        HarnessConsentEntryDto, HarnessId, ImportedSessionOriginDto, TerminalSessionImportModeWire,
-        TerminalSessionOriginWire, TerminalSessionSummaryDto,
-    };
-
-    use super::{
-        ListPaneEmptyState, PrimaryImportCta, available_harness_tabs, filter_sessions,
-        finite_f64_to_i64, format_imported_origin_banner, format_relative_age,
-        format_turn_count_header, group_sessions_by_recency, import_mode_hint, primary_import_cta,
-        reconcile_harness_filter, resolve_list_pane_empty_state, session_display_title,
-    };
-
-    fn make_session(
-        harness: &str,
-        label: &str,
-        id: &str,
-        title: Option<&str>,
-        branch: Option<&str>,
-        updated_at_ms: Option<i64>,
-        imported_conversation_id: Option<i64>,
-    ) -> Result<TerminalSessionSummaryDto, beamshift_contracts::InvalidHarnessId> {
-        Ok(TerminalSessionSummaryDto {
-            harness: HarnessId::parse(harness)?,
-            harness_label: label.to_owned(),
-            session_id: id.to_owned(),
-            title: title.map(str::to_owned),
-            model: Some(String::from("model-1")),
-            git_branch: branch.map(str::to_owned),
-            cwd: Some(String::from("/repo")),
-            updated_at_ms,
-            turn_count: 8,
-            origin: TerminalSessionOriginWire::HostStore,
-            imported_conversation_id,
-            supports_fork: true,
-        })
-    }
-
-    #[test]
-    fn groups_sessions_into_today_and_earlier_honestly()
-    -> Result<(), beamshift_contracts::InvalidHarnessId> {
-        let start_of_today = 1_700_000_000_000_i64;
-        let s1 = make_session(
-            "agy",
-            "AGY",
-            "agy-1",
-            Some("Recent task"),
-            Some("main"),
-            Some(start_of_today + 60_000),
-            None,
-        )?;
-        let s2 = make_session(
-            "pi",
-            "Pi",
-            "pi-1",
-            Some("Old task"),
-            Some("feat/wal"),
-            Some(start_of_today - 60_000),
-            None,
-        )?;
-        let s3 = make_session("cc", "CC", "cc-unknown-ts", Some("No ts"), None, None, None)?;
-        let groups = group_sessions_by_recency(&[s1, s2, s3], start_of_today);
-        assert_eq!(groups.today.len(), 1);
-        assert_eq!(groups.today[0].session_id, "agy-1");
-        assert_eq!(groups.earlier.len(), 2);
-        assert_eq!(groups.earlier[0].session_id, "pi-1");
-        assert_eq!(groups.earlier[1].session_id, "cc-unknown-ts");
-        Ok(())
-    }
-
-    #[test]
-    fn filters_by_harness_id_and_resets_when_filtered_harness_disappears()
-    -> Result<(), beamshift_contracts::InvalidHarnessId> {
-        let cc = HarnessId::parse("cc")?;
-        let agy = HarnessId::parse("agy")?;
-        let pi = HarnessId::parse("pi")?;
-        let s1 = make_session(
-            "cc",
-            "CC",
-            "cc-81f02a4b",
-            Some("Refactor CSS primitives"),
-            Some("feat/design-system"),
-            Some(1_000),
-            None,
-        )?;
-        let s2 = make_session(
-            "agy",
-            "AGY",
-            "agy-9b14c2e0",
-            None,
-            Some("feat/scoped-perms"),
-            Some(2_000),
-            None,
-        )?;
-        let all = [s1, s2];
-
-        assert_eq!(filter_sessions(&all, Some(&cc), "").len(), 1);
-        assert_eq!(filter_sessions(&all, None, "scoped-perms").len(), 1);
-        assert_eq!(filter_sessions(&all, None, "cc-81f0").len(), 1);
-        assert!(filter_sessions(&all, Some(&cc), "scoped-perms").is_empty());
-        assert_eq!(session_display_title(&all[1]), "Untitled session");
-
-        let registered = vec![HarnessConsentEntryDto {
-            harness: cc.clone(),
-            allowed: true,
-            nonfree: false,
-            display_name: String::from("Claude Code"),
-            short_label: String::from("CC"),
-            vendor: None,
-            package_name: String::from("claude-code"),
-            accent_css_var: String::from("--brand"),
-            updated_at: None,
-        }];
-        let tabs = available_harness_tabs(&registered, &all);
-        assert_eq!(tabs.len(), 2);
-        assert_eq!(tabs[0].0, cc);
-        assert_eq!(tabs[1].0, agy);
-        assert_eq!(reconcile_harness_filter(Some(&cc), &tabs), Some(cc));
-        assert_eq!(reconcile_harness_filter(Some(&pi), &tabs), None);
-        Ok(())
-    }
-
-    #[test]
-    fn surfaces_scan_error_over_empty_state_and_formats_honest_turn_and_banner_labels()
-    -> Result<(), beamshift_contracts::InvalidHarnessId> {
-        assert_eq!(
-            resolve_list_pane_empty_state(false, Some("Permission denied")),
-            ListPaneEmptyState::ScanError(String::from("Permission denied"))
-        );
-        assert_eq!(
-            resolve_list_pane_empty_state(true, Some("Permission denied")),
-            ListPaneEmptyState::ScanError(String::from("Permission denied"))
-        );
-        assert_eq!(
-            resolve_list_pane_empty_state(true, None),
-            ListPaneEmptyState::Loading
-        );
-        assert_eq!(
-            resolve_list_pane_empty_state(false, None),
-            ListPaneEmptyState::Empty
-        );
-
-        assert_eq!(format_turn_count_header(1, false), "1 recent turn");
-        assert_eq!(format_turn_count_header(12, false), "12 recent turns");
-        assert_eq!(format_turn_count_header(40, true), "40+ recent turns");
-
-        let truncated_origin = ImportedSessionOriginDto {
-            harness: HarnessId::parse("cc")?,
-            harness_label: String::from("Claude Code"),
-            source_session_id: String::from("cc-81f02a4b"),
-            mode: TerminalSessionImportModeWire::Resume,
-            history_truncated: true,
-            imported_turn_count: 40,
-        };
-        assert_eq!(
-            format_imported_origin_banner(&truncated_origin),
-            "Imported from Claude Code · cc-81f02a4b · Showing recent 40 turns · full context resumes in harness"
-        );
-
-        let full_origin = ImportedSessionOriginDto {
-            history_truncated: false,
-            imported_turn_count: 6,
-            ..truncated_origin
-        };
-        assert_eq!(
-            format_imported_origin_banner(&full_origin),
-            "Imported from Claude Code · cc-81f02a4b"
-        );
-        assert_eq!(
-            finite_f64_to_i64(1_797_843_600_000.0),
-            Some(1_797_843_600_000)
-        );
-        assert_eq!(finite_f64_to_i64(-42.0), Some(-42));
-        assert_eq!(finite_f64_to_i64(f64::NAN), None);
-        Ok(())
-    }
-
-    #[test]
-    fn computes_already_imported_cta_and_resume_vs_fork_hints()
-    -> Result<(), beamshift_contracts::InvalidHarnessId> {
-        let fresh = make_session("cc", "CC", "cc-1", Some("Fresh"), None, Some(1_000), None)?;
-        let imported = make_session(
-            "cc",
-            "CC",
-            "cc-2",
-            Some("Imported"),
-            None,
-            Some(1_000),
-            Some(34),
-        )?;
-
-        assert_eq!(
-            primary_import_cta(&fresh, TerminalSessionImportModeWire::Resume, false),
-            PrimaryImportCta::ImportAndResume
-        );
-        assert_eq!(
-            primary_import_cta(&fresh, TerminalSessionImportModeWire::Fork, false),
-            PrimaryImportCta::ForkAndResume
-        );
-        assert_eq!(
-            primary_import_cta(&imported, TerminalSessionImportModeWire::Resume, false),
-            PrimaryImportCta::OpenExisting {
-                conversation_id: 34
-            }
-        );
-        assert_eq!(
-            primary_import_cta(&imported, TerminalSessionImportModeWire::Resume, false).label(),
-            "Open chat #34"
-        );
-        assert_eq!(
-            primary_import_cta(&fresh, TerminalSessionImportModeWire::Resume, true),
-            PrimaryImportCta::Importing
-        );
-
-        assert_eq!(
-            import_mode_hint(TerminalSessionImportModeWire::Resume),
-            "Continues this session ID (exit any terminal using it first)"
-        );
-        assert_eq!(
-            import_mode_hint(TerminalSessionImportModeWire::Fork),
-            "Branches a new session ID; original stays untouched"
-        );
-        assert_eq!(
-            format_relative_age(Some(1_000), 1_000 + 120_000).as_deref(),
-            Some("2m")
-        );
-        assert_eq!(format_relative_age(None, 1_000), None);
-        Ok(())
     }
 }

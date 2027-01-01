@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod deadline;
+mod terminal_import;
+
+pub use terminal_import::{
+    import_terminal_session, list_terminal_import_sessions, preview_terminal_import_session,
+};
 
 use std::error::Error;
 use std::fmt;
@@ -20,8 +25,7 @@ use beamshift_contracts::{
     GitStatusResponse, GitSyncAction, GitSyncRequest, GitSyncResponse, HarnessAuthCheckRequest,
     HarnessAuthCheckResponse, HarnessAuthRequiredDetails, HarnessConsentResponse, HarnessId,
     HeadlessSessionSummary, HealthStatus, HostCommandRecord, HostCommandSnapshotRecord,
-    HostTlsStatusDto, ImportTerminalSessionRequest, ImportTerminalSessionResponse,
-    ManagerBlocksPageResponse, ManagerBlocksTailResponse, ManagerCatalogResponse,
+    HostTlsStatusDto, ManagerBlocksPageResponse, ManagerBlocksTailResponse, ManagerCatalogResponse,
     ManagerConversationResponse, ManagerConversationSettingsDto, ManagerSubagentDetailResponse,
     MeResponse, MilestoneDependencyRecord, MilestoneRecord, ModelRoleWire, ModelsSettingsResponse,
     MutateRolePermissionRequest, OpenHomeTerminalRequest, OpenScratchTabRequest, OpenTabRequest,
@@ -35,8 +39,7 @@ use beamshift_contracts::{
     StartHarnessLoginRequest, StartTaskSessionRequest, StartTaskSessionResponse,
     StopCodeReviewGroupResponse, StopManagerConversationResponse, StopManagerSubagentResponse,
     StopVmResponse, SupervisionResponse, TabSummary, TaskCommentRecord, TaskRecord,
-    TaskRelationRecord, TaskRequestRecord, TaskSnippetRecord, TerminalSessionListResponse,
-    TerminalSessionPreviewResponse, TransferManagerConversationRequest,
+    TaskRelationRecord, TaskRequestRecord, TaskSnippetRecord, TransferManagerConversationRequest,
     TransferManagerConversationResponse, UpdateAccessLinkRequest, UpdateCustomModelRequest,
     UpdateDiscoveredModelRequest, UpdateManagerSettingsRequest, UpdateMilestoneRequest,
     UpdateModelRoleDefaultRequest, UpdateModelsPolicyRequest, UpdateProjectRequest,
@@ -1493,66 +1496,6 @@ const ENCODE_URI_COMPONENT_CHARS: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'\'')
     .remove(b'(')
     .remove(b')');
-
-pub async fn list_terminal_import_sessions(
-    project_id: &str,
-    worktree_id: Option<&str>,
-    harness: Option<&str>,
-    query: Option<&str>,
-) -> Result<TerminalSessionListResponse, ClientApiError> {
-    let encoded_project = encode_path_segment(project_id);
-    let params = UrlSearchParams::new().map_err(|_| ClientApiError::RequestBuild)?;
-    if let Some(wt) = worktree_id.filter(|v| !v.is_empty()) {
-        params.set("worktree_id", wt);
-    }
-    if let Some(h) = harness.filter(|v| !v.is_empty()) {
-        params.set("harness", h);
-    }
-    if let Some(q) = query.filter(|v| !v.is_empty()) {
-        params.set("q", q);
-    }
-    let qs = params.to_string().as_string().unwrap_or_default();
-    let url = if qs.is_empty() {
-        format!("/api/projects/{encoded_project}/sessions/terminal-imports")
-    } else {
-        format!("/api/projects/{encoded_project}/sessions/terminal-imports?{qs}")
-    };
-    request_json_within(RequestTimeout::Long, "GET", &url).await
-}
-
-pub async fn preview_terminal_import_session(
-    project_id: &str,
-    harness: &str,
-    session_id: &str,
-    worktree_id: Option<&str>,
-) -> Result<TerminalSessionPreviewResponse, ClientApiError> {
-    let encoded_project = encode_path_segment(project_id);
-    let encoded_harness = encode_path_segment(harness);
-    let encoded_session = encode_path_segment(session_id);
-    let url = match worktree_id.filter(|v| !v.is_empty()) {
-        Some(wt) => {
-            let params = UrlSearchParams::new().map_err(|_| ClientApiError::RequestBuild)?;
-            params.set("worktree_id", wt);
-            let qs = params.to_string().as_string().unwrap_or_default();
-            format!(
-                "/api/projects/{encoded_project}/sessions/terminal-imports/{encoded_harness}/{encoded_session}?{qs}"
-            )
-        }
-        None => format!(
-            "/api/projects/{encoded_project}/sessions/terminal-imports/{encoded_harness}/{encoded_session}"
-        ),
-    };
-    request_json_within(RequestTimeout::Long, "GET", &url).await
-}
-
-pub async fn import_terminal_session(
-    project_id: &str,
-    request: &ImportTerminalSessionRequest,
-) -> Result<ImportTerminalSessionResponse, ClientApiError> {
-    let encoded_project = encode_path_segment(project_id);
-    let url = format!("/api/projects/{encoded_project}/sessions/terminal-imports");
-    receive_json_within(RequestTimeout::Long, "POST", &url, request).await
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PutServerDraftOutcome {

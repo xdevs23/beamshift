@@ -2647,12 +2647,12 @@ mod tests {
             remote_url: None,
         })?;
         assert_eq!(created.id, project_id);
-
         let outcome =
             fixture
                 .store
                 .import_terminal_session_conversation(&ImportTerminalSessionTx {
                     project_id,
+                    kind: beamshift_core::ledger::ConversationKind::Coding,
                     worktree_id: None,
                     in_tree: true,
                     harness: harness.clone(),

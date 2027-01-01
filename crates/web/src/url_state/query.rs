@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#[path = "import_query.rs"]
+mod import_query;
+
 use std::collections::{BTreeMap, HashSet};
 
 use beamshift_contracts::{GitFileGroupWire, HarnessId, TaskStatusWire, TaskTypeWire};
@@ -21,8 +24,8 @@ use crate::switcher::SwitcherDialog;
 
 use super::{
     Stage, UrlActivityOverlay, UrlBoardView, UrlDashboardView, UrlDraftOverlay, UrlGitOverlay,
-    UrlImportOverlay, UrlOverlays, UrlSettingsOverlay, UrlSidepaneOverlay, UrlState,
-    UrlSupervisionView, UrlTransferOverlay, WorkspaceTarget,
+    UrlOverlays, UrlSettingsOverlay, UrlSidepaneOverlay, UrlState, UrlSupervisionView,
+    UrlTransferOverlay, WorkspaceTarget,
 };
 
 pub const MAX_URL_EXPANDED_KEYS: usize = 32;
@@ -115,7 +118,7 @@ pub(super) fn parse_query(raw_query: &str, active_project_id: Option<&str>) -> U
     UrlOverlays {
         settings: raw_params.get("settings").and_then(|v| parse_settings(v)),
         git: parse_git(&raw_params),
-        import: parse_import(&raw_params),
+        import: import_query::parse_import(&raw_params),
         transfer: parse_transfer(&raw_params),
         subagent_id,
         subagent_expanded_keys,
@@ -223,13 +226,7 @@ fn serialize_stage_overlays(state: &UrlState, params: &mut Vec<(&'static str, St
     if matches!(state.target, WorkspaceTarget::Project { .. })
         && let Some(import) = overlays.import.as_ref()
     {
-        params.push(("import", String::from("1")));
-        if let Some(harness) = import.harness_filter.as_ref() {
-            params.push(("import_h", encode_query_value(harness.as_str())));
-        }
-        if !import.search_query.is_empty() {
-            params.push(("import_q", encode_query_value(&import.search_query)));
-        }
+        import_query::encode_import(import, params);
     }
     if matches!(
         state.target,
@@ -456,26 +453,6 @@ fn encode_git_file(key: &GitFileKey) -> Option<String> {
         GitFileGroupWire::Unknown => return None,
     };
     Some(format!("{prefix}:{}", encode_query_value(&key.path)))
-}
-
-fn parse_import(params: &BTreeMap<&str, &str>) -> Option<UrlImportOverlay> {
-    let open = params
-        .get("import")
-        .is_some_and(|v| matches!(*v, "1" | "true" | ""));
-    if !open {
-        return None;
-    }
-    let harness_filter = params
-        .get("import_h")
-        .and_then(|v| HarnessId::parse(&decode_query_component(v)).ok());
-    let search_query = params
-        .get("import_q")
-        .map(|v| decode_query_component(v))
-        .unwrap_or_default();
-    Some(UrlImportOverlay {
-        harness_filter,
-        search_query,
-    })
 }
 
 fn parse_transfer(params: &BTreeMap<&str, &str>) -> Option<UrlTransferOverlay> {

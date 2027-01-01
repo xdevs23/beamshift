@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod detail_pane;
+mod header;
 mod list_pane;
 pub(crate) mod logic;
+#[cfg(test)]
+mod tests;
+mod transcript_preview;
 
 use beamshift_contracts::{
     HarnessId, ImportTerminalSessionRequest, TerminalSessionImportModeWire,
@@ -10,46 +14,43 @@ use beamshift_contracts::{
 };
 use leptos::html;
 use leptos::prelude::*;
-use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
-use web_sys::HtmlInputElement;
 
+use crate::access::AccessCtx;
 use crate::api::{
     import_terminal_session, list_terminal_import_sessions, preview_terminal_import_session,
 };
+use crate::chat_role::ImportTargetKind;
 use crate::drawer_shell::setup_modal_drawer_focus_and_keys_with_escape;
 use crate::harness_consent::HarnessConsentCtx;
-use crate::icons::{IconClose, IconRefreshCw, IconSearch, IconTerminal};
 use crate::manager::focus_composer_input;
 use crate::session_import::detail_pane::{DetailPaneProps, SessionImportDetailPane};
+use crate::session_import::header::{HeaderProps, SessionImportHeader};
 use crate::session_import::list_pane::{ListPaneProps, SessionImportListPane};
 use crate::session_import::logic::{
-    SessionKey, available_harness_tabs, filter_sessions, finite_f64_to_i64,
-    reconcile_harness_filter,
+    SessionKey, available_harness_tabs, can_import_for_target, filter_sessions, finite_f64_to_i64,
+    format_import_toast, navigate_url_for_imported_chat, reconcile_harness_filter,
 };
 use crate::styles::{GLASS_SHEET, PROGRESS_BAR_INDETERMINATE, PROGRESS_RAIL};
 use crate::url_state::{UrlImportOverlay, UrlState};
 
-pub(crate) use logic::format_imported_origin_banner;
+pub(crate) use logic::{
+    can_import_for_target as can_railbar_import_target, format_imported_origin_banner,
+};
 
 const MOBILE_MEDIA_QUERY: &str = "(max-width: 767px)";
 const SCRIM: &str = "fixed inset-0 z-[75] bg-[color-mix(in_oklch,var(--canvas)_54%,transparent)] backdrop-blur-[4px] flex items-center justify-center pt-[76px] px-6 pb-7 max-md:p-0 max-md:items-stretch";
 const IMPORT_SHEET: &str = "w-[min(860px,100%)] h-[min(600px,100%)] flex flex-col overflow-hidden max-md:w-full max-md:h-full max-md:!rounded-none";
 const SPLIT: &str =
     "flex-1 min-h-0 grid grid-cols-[356px_minmax(0,1fr)] max-md:grid-cols-1 overflow-hidden";
-const SHEET_HEAD: &str = "px-[14px] py-3 flex items-center gap-2.5 flex-wrap border-b border-divider flex-none max-md:pt-[max(10px,env(safe-area-inset-top,0px))] max-md:px-3 max-md:pb-2.5 max-md:gap-2";
-const HEAD_CONTROLS: &str = "flex items-center gap-2 flex-wrap max-md:w-full";
-const GAUGE_PILL: &str = "inline-flex flex-none items-center justify-center whitespace-nowrap h-[18px] min-w-5 px-[5.5px] rounded-[5.5px] font-mono text-[11px] font-[560] tabular-nums text-text-muted bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--border)]";
 pub(super) const SEG_WELL: &str = "inline-flex items-center gap-0.5 p-[3px] rounded-[10px] bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--border)]";
 pub(super) const SEG_BTN: &str = "inline-flex items-center gap-1.5 h-[26px] px-[9px] rounded-[7.5px] text-[12px] font-medium whitespace-nowrap text-text-muted cursor-pointer hover:text-text-strong hover:bg-dock-hover focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 aria-pressed:bg-dock-active aria-pressed:text-text-strong aria-pressed:font-[580] aria-pressed:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--dock-active-ring)] aria-selected:bg-dock-active aria-selected:text-text-strong aria-selected:font-[580] aria-selected:shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--dock-active-ring)] motion-safe:transition-[background-color,color,box-shadow] motion-safe:duration-150 max-md:min-h-11 max-md:h-auto max-md:px-3 max-md:text-[12.5px] [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:h-auto [@media(pointer:coarse)]:px-3 [@media(pointer:coarse)]:text-[12.5px]";
-const SEARCH_FIELD: &str = "inline-flex items-center gap-1.5 h-[26px] px-2 rounded-[7px] bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--border)] focus-within:shadow-[inset_0_0_0_1px_var(--focus)] motion-safe:transition-shadow motion-safe:duration-150 max-md:flex-1 max-md:min-w-[120px] max-md:min-h-11 max-md:h-auto max-md:px-2.5 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:h-auto [@media(pointer:coarse)]:px-2.5";
-const SEARCH_INPUT: &str = "min-w-0 bg-transparent border-0 text-[12px] text-text-strong placeholder:text-text-faint outline-none max-md:w-full max-md:text-[16px] [@media(pointer:coarse)]:text-[16px]";
-const ICON_BTN: &str = "w-7 h-7 max-md:w-11 max-md:h-11 [@media(pointer:coarse)]:w-11 [@media(pointer:coarse)]:h-11 rounded-[7.5px] grid place-items-center text-text-muted cursor-pointer hover:bg-dock-hover hover:text-text-strong focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 disabled:cursor-default disabled:opacity-45 motion-safe:transition-[background-color,color] motion-safe:duration-[130ms]";
 pub(super) const BTN_QUIET_BASE: &str = "rounded-[8.5px] inline-flex items-center gap-1.5 text-[12.5px] font-[540] text-text bg-surface hover:bg-surface-hi shadow-[inset_0_0_0_1px_var(--border-strong)] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 disabled:cursor-default disabled:opacity-45";
 
 #[derive(Clone, Copy)]
 pub struct SessionImportCtx {
     open: RwSignal<bool>,
+    pub(super) target: RwSignal<ImportTargetKind>,
     project_id: Memo<Option<String>>,
     url_state: ReadSignal<UrlState>,
     set_url_state: WriteSignal<UrlState>,
@@ -68,9 +69,12 @@ impl SessionImportCtx {
         show_toast: Callback<(String, bool)>,
         on_before_open: Callback<()>,
     ) -> Self {
-        let initial_open = url_state.with_untracked(|state| state.overlays.import.is_some());
+        let initial_import = url_state.with_untracked(|state| state.overlays.import.clone());
+        let initial_open = initial_import.is_some();
+        let initial_target = initial_import.map_or(ImportTargetKind::Coding, |cfg| cfg.target);
         Self {
             open: RwSignal::new(initial_open),
+            target: RwSignal::new(initial_target),
             project_id,
             url_state,
             set_url_state,
@@ -80,11 +84,12 @@ impl SessionImportCtx {
         }
     }
 
-    pub fn open_sheet(self) {
+    pub fn open_sheet_for(self, target: ImportTargetKind) {
         if self.project_id.with_untracked(Option::is_none) {
             return;
         }
         self.on_before_open.run(());
+        self.target.set(target);
         self.open.set(true);
     }
 
@@ -94,15 +99,15 @@ impl SessionImportCtx {
 }
 
 #[derive(Clone, Copy)]
-struct SessionImportState {
-    ctx: SessionImportCtx,
+pub(super) struct SessionImportState {
+    pub(super) ctx: SessionImportCtx,
     harness_consent: Option<HarnessConsentCtx>,
     sessions: RwSignal<Vec<TerminalSessionSummaryDto>>,
-    loading: RwSignal<bool>,
+    pub(super) loading: RwSignal<bool>,
     has_scanned: RwSignal<bool>,
-    importing: RwSignal<bool>,
-    harness_filter: RwSignal<Option<HarnessId>>,
-    search_query: RwSignal<String>,
+    pub(super) importing: RwSignal<bool>,
+    pub(super) harness_filter: RwSignal<Option<HarnessId>>,
+    pub(super) search_query: RwSignal<String>,
     selected: RwSignal<Option<SessionKey>>,
     import_mode: RwSignal<TerminalSessionImportModeWire>,
     preview: RwSignal<Option<TerminalSessionPreviewResponse>>,
@@ -118,14 +123,15 @@ struct SessionImportState {
     is_open: Memo<bool>,
     now_ms: Memo<i64>,
     start_of_today_ms: Memo<i64>,
-    harness_tabs: Memo<Vec<(HarnessId, String)>>,
-    filtered: Memo<Vec<TerminalSessionSummaryDto>>,
+    pub(super) harness_tabs: Memo<Vec<(HarnessId, String)>>,
+    pub(super) filtered: Memo<Vec<TerminalSessionSummaryDto>>,
     selected_session: Memo<Option<TerminalSessionSummaryDto>>,
     progress_active: Memo<bool>,
 }
 
 impl SessionImportState {
     fn new(ctx: SessionImportCtx) -> Self {
+        let access = use_context::<AccessCtx>();
         let harness_consent = use_context::<HarnessConsentCtx>();
         let initial_import = ctx
             .url_state
@@ -157,7 +163,16 @@ impl SessionImportState {
         let preview_seq = RwSignal::new(0_u64);
         let clock_tick = RwSignal::new(0_u64);
 
-        let is_open = Memo::new(move |_| ctx.open.get() && ctx.project_id.with(Option::is_some));
+        let is_open = Memo::new(move |_| {
+            if !ctx.open.get() {
+                return false;
+            }
+            let Some(pid) = ctx.project_id.get() else {
+                return false;
+            };
+            let target = ctx.target.get();
+            access.is_none_or(|a| can_import_for_target(a, &pid, target))
+        });
         let now_ms = Memo::new(move |_| {
             clock_tick.track();
             current_epoch_ms()
@@ -231,17 +246,18 @@ impl SessionImportState {
         self.preview.set(None);
     }
 
-    fn trigger_scan(self) {
+    pub(super) fn trigger_scan(self) {
         let Some(project_id) = self.ctx.project_id.get_untracked() else {
             return;
         };
+        let target = self.ctx.target.get_untracked();
         let next_seq = self.scan_seq.get_untracked().wrapping_add(1);
         self.scan_seq.set(next_seq);
         self.clock_tick.update(|n| *n = n.wrapping_add(1));
         self.loading.set(true);
         self.scan_error.set(None);
         spawn_local(async move {
-            let result = list_terminal_import_sessions(&project_id, None, None, None).await;
+            let result = list_terminal_import_sessions(&project_id, None, None, None, target).await;
             if self.scan_seq.is_disposed() || self.scan_seq.get_untracked() != next_seq {
                 return;
             }
@@ -260,13 +276,17 @@ impl SessionImportState {
         });
     }
 
-    fn navigate_to_chat(self, target_project_id: String, conversation_id: i64) {
+    fn navigate_to_chat(
+        self,
+        target: ImportTargetKind,
+        target_project_id: String,
+        conversation_id: i64,
+    ) {
         self.ctx
             .set_ledger_rev
             .update(|rev| *rev = rev.wrapping_add(1));
         self.ctx.set_url_state.update(|current| {
-            current.close_sheet();
-            current.open_project_headless_chat(target_project_id, Some(conversation_id));
+            navigate_url_for_imported_chat(current, target, target_project_id, conversation_id);
         });
         self.mobile_detail.set(false);
         self.ctx.close_sheet();
@@ -284,6 +304,7 @@ impl SessionImportState {
         let Some(captured_project_id) = self.ctx.project_id.get_untracked() else {
             return;
         };
+        let target = self.ctx.target.get_untracked();
         self.importing.set(true);
         self.import_error.set(None);
         let req = ImportTerminalSessionRequest {
@@ -291,6 +312,7 @@ impl SessionImportState {
             session_id: session.session_id,
             mode,
             worktree_id: None,
+            kind: Some(target.as_wire()),
         };
         spawn_local(async move {
             let result = import_terminal_session(&captured_project_id, &req).await;
@@ -300,20 +322,9 @@ impl SessionImportState {
             self.importing.set(false);
             match result {
                 Ok(resp) => {
-                    let toast_msg = match resp.mode {
-                        TerminalSessionImportModeWire::Fork => {
-                            format!(
-                                "Forked terminal session into chat #{}",
-                                resp.conversation_id
-                            )
-                        }
-                        _ => format!(
-                            "Imported terminal session into chat #{}",
-                            resp.conversation_id
-                        ),
-                    };
+                    let toast_msg = format_import_toast(target, resp.mode, resp.conversation_id);
                     self.ctx.show_toast.run((toast_msg, false));
-                    self.navigate_to_chat(captured_project_id, resp.conversation_id);
+                    self.navigate_to_chat(target, captured_project_id, resp.conversation_id);
                 }
                 Err(err) => self.import_error.set(Some(err.to_string())),
             }
@@ -328,28 +339,7 @@ impl SessionImportState {
                 .url_state
                 .with_untracked(|url| url.overlays.import.is_some()),
         );
-        let open_and_project_sync = Effect::new(move |previous: Option<(bool, Option<String>)>| {
-            let open = state.is_open.get();
-            let current_project = state.ctx.project_id.get();
-            if open {
-                let changed = previous.as_ref().is_none_or(|(was_open, prev_project)| {
-                    !*was_open || *prev_project != current_project
-                });
-                if changed {
-                    let consume_initial = initial_url_open.get_value();
-                    if consume_initial {
-                        initial_url_open.set_value(false);
-                        state.has_scanned.set(false);
-                    } else {
-                        state.has_scanned.set(false);
-                        state.reset_sheet_state();
-                    }
-                    state.trigger_scan();
-                }
-            }
-            (open, current_project)
-        });
-
+        let open_and_project_sync = state.wire_open_and_project_sync(initial_url_open);
         let keep_harness_filter_valid = Effect::new(move |_| {
             if !state.has_scanned.get() || state.loading.get() {
                 return;
@@ -380,43 +370,7 @@ impl SessionImportState {
             }
         });
 
-        let load_preview = Effect::new(move |_| {
-            if !state.is_open.get() {
-                return;
-            }
-            let Some(project_id) = state.ctx.project_id.get() else {
-                return;
-            };
-            let Some(sel) = state.selected_session.get() else {
-                state.preview.set(None);
-                state.preview_error.set(None);
-                state.preview_loading.set(false);
-                return;
-            };
-            let next_seq = state.preview_seq.get_untracked().wrapping_add(1);
-            state.preview_seq.set(next_seq);
-            state.preview.set(None);
-            state.preview_error.set(None);
-            state.preview_loading.set(true);
-            let harness = sel.harness.as_str().to_owned();
-            let session_id = sel.session_id.clone();
-            spawn_local(async move {
-                let result =
-                    preview_terminal_import_session(&project_id, &harness, &session_id, None).await;
-                if state.preview_seq.is_disposed() || state.preview_seq.get_untracked() != next_seq
-                {
-                    return;
-                }
-                state.preview_loading.set(false);
-                match result {
-                    Ok(resp) => {
-                        state.preview_error.set(None);
-                        state.preview.set(Some(resp));
-                    }
-                    Err(err) => state.preview_error.set(Some(err.to_string())),
-                }
-            });
-        });
+        let load_preview = state.wire_preview_effect();
 
         on_cleanup(move || {
             open_and_project_sync.stop();
@@ -426,11 +380,95 @@ impl SessionImportState {
         });
     }
 
+    fn wire_open_and_project_sync(
+        self,
+        initial_url_open: StoredValue<bool>,
+    ) -> Effect<LocalStorage> {
+        Effect::new(
+            move |previous: Option<(bool, Option<String>, ImportTargetKind)>| {
+                let open = self.is_open.get();
+                let current_project = self.ctx.project_id.get();
+                let target = self.ctx.target.get();
+                if open {
+                    let changed =
+                        previous
+                            .as_ref()
+                            .is_none_or(|(was_open, prev_project, prev_target)| {
+                                !*was_open
+                                    || *prev_project != current_project
+                                    || *prev_target != target
+                            });
+                    if changed {
+                        let consume_initial = initial_url_open.get_value();
+                        if consume_initial {
+                            initial_url_open.set_value(false);
+                            self.has_scanned.set(false);
+                        } else {
+                            self.has_scanned.set(false);
+                            self.reset_sheet_state();
+                        }
+                        self.trigger_scan();
+                    }
+                }
+                (open, current_project, target)
+            },
+        )
+    }
+
+    fn wire_preview_effect(self) -> Effect<LocalStorage> {
+        Effect::new(move |_| {
+            if !self.is_open.get() {
+                return;
+            }
+            let Some(project_id) = self.ctx.project_id.get() else {
+                return;
+            };
+            let target = self.ctx.target.get();
+            let Some(sel) = self.selected_session.get() else {
+                self.preview.set(None);
+                self.preview_error.set(None);
+                self.preview_loading.set(false);
+                return;
+            };
+            let next_seq = self.preview_seq.get_untracked().wrapping_add(1);
+            self.preview_seq.set(next_seq);
+            self.preview.set(None);
+            self.preview_error.set(None);
+            self.preview_loading.set(true);
+            let harness = sel.harness.as_str().to_owned();
+            let session_id = sel.session_id.clone();
+            spawn_local(async move {
+                let result = preview_terminal_import_session(
+                    &project_id,
+                    &harness,
+                    &session_id,
+                    None,
+                    target,
+                )
+                .await;
+                if self.preview_seq.is_disposed() || self.preview_seq.get_untracked() != next_seq {
+                    return;
+                }
+                self.preview_loading.set(false);
+                match result {
+                    Ok(resp) => {
+                        self.preview_error.set(None);
+                        self.preview.set(Some(resp));
+                    }
+                    Err(err) => self.preview_error.set(Some(err.to_string())),
+                }
+            });
+        })
+    }
+
     fn wire_url_sync(self, initial_url_open: StoredValue<bool>) {
         let inbound_url_sync = Effect::new(move |prev: Option<Option<UrlImportOverlay>>| {
             let current = self.ctx.url_state.with(|url| url.overlays.import.clone());
             if prev.as_ref().is_some_and(|previous| previous != &current) {
                 if let Some(cfg) = &current {
+                    if self.ctx.target.get_untracked() != cfg.target {
+                        self.ctx.target.set(cfg.target);
+                    }
                     if self.harness_filter.get_untracked() != cfg.harness_filter {
                         self.harness_filter.set(cfg.harness_filter.clone());
                     }
@@ -450,6 +488,7 @@ impl SessionImportState {
 
         let outbound_url_sync = Effect::new(move |prev: Option<Option<UrlImportOverlay>>| {
             let current = self.ctx.open.get().then(|| UrlImportOverlay {
+                target: self.ctx.target.get(),
                 harness_filter: self.harness_filter.get(),
                 search_query: self.search_query.get(),
             });
@@ -469,6 +508,26 @@ impl SessionImportState {
             inbound_url_sync.stop();
             outbound_url_sync.stop();
         });
+    }
+
+    fn header_props(
+        &self,
+        close_btn_ref: NodeRef<html::Button>,
+        on_close: Callback<()>,
+    ) -> HeaderProps {
+        let state = *self;
+        HeaderProps {
+            target: state.ctx.target,
+            filtered: state.filtered,
+            harness_filter: state.harness_filter,
+            harness_tabs: state.harness_tabs,
+            search_query: state.search_query,
+            loading: state.loading,
+            importing: state.importing,
+            on_refresh: Callback::new(move |()| state.trigger_scan()),
+            close_btn_ref,
+            on_close,
+        }
     }
 
     fn list_pane_props(&self) -> ListPaneProps {
@@ -499,6 +558,7 @@ impl SessionImportState {
     fn detail_pane_props(&self) -> DetailPaneProps {
         let state = *self;
         DetailPaneProps {
+            target: state.ctx.target,
             selected_session: state.selected_session,
             preview: state.preview,
             preview_loading: state.preview_loading,
@@ -512,7 +572,7 @@ impl SessionImportState {
             on_mobile_back: Callback::new(move |()| state.mobile_detail.set(false)),
             on_open_existing: Callback::new(move |id| {
                 if let Some(project_id) = state.ctx.project_id.get_untracked() {
-                    state.navigate_to_chat(project_id, id);
+                    state.navigate_to_chat(state.ctx.target.get_untracked(), project_id, id);
                 }
             }),
             on_import: Callback::new(move |(session, mode)| {
@@ -591,11 +651,7 @@ pub fn SessionImportModal(ctx: SessionImportCtx) -> impl IntoView {
                     class=format!("{GLASS_SHEET} {IMPORT_SHEET}")
                     on:click=move |event| event.stop_propagation()
                 >
-                    <SessionImportHeader
-                        state=state
-                        close_btn_ref=close_btn_ref
-                        on_close=on_close
-                    />
+                    <SessionImportHeader props=state.header_props(close_btn_ref, on_close) />
 
                     <div
                         class=move || {
@@ -615,129 +671,5 @@ pub fn SessionImportModal(ctx: SessionImportCtx) -> impl IntoView {
                 </aside>
             </div>
         </Show>
-    }
-}
-
-#[component]
-fn SessionImportHeader(
-    state: SessionImportState,
-    close_btn_ref: NodeRef<html::Button>,
-    on_close: Callback<()>,
-) -> impl IntoView {
-    view! {
-        <header class=SHEET_HEAD>
-            <div class="inline-flex items-center gap-2 mr-auto">
-                <IconTerminal class="!w-[15px] !h-[15px] text-info flex-none" />
-                <h1
-                    id="bs-import-sheet-title"
-                    class="font-display text-[14.5px] font-[620] text-text-strong"
-                >
-                    "Import session"
-                </h1>
-                <span class=GAUGE_PILL>
-                    {move || state.filtered.with(Vec::len)}
-                </span>
-            </div>
-
-            <div class=HEAD_CONTROLS>
-                <div
-                    class=SEG_WELL
-                    role="tablist"
-                    aria-label="Filter by harness"
-                >
-                    <button
-                        type="button"
-                        class=SEG_BTN
-                        role="tab"
-                        aria-selected=move || {
-                            if state.harness_filter.with(Option::is_none) {
-                                "true"
-                            } else {
-                                "false"
-                            }
-                        }
-                        disabled=move || state.importing.get()
-                        on:click=move |_| state.harness_filter.set(None)
-                    >
-                        "All"
-                    </button>
-                    <For
-                        each=move || state.harness_tabs.get()
-                        key=|(id, _)| id.clone()
-                        let:tab
-                    >
-                        {
-                            let (id, label) = tab;
-                            let id_for_sel = id.clone();
-                            let id_for_click = id;
-                            view! {
-                                <button
-                                    type="button"
-                                    class=SEG_BTN
-                                    role="tab"
-                                    aria-selected=move || {
-                                        if state.harness_filter
-                                            .with(|cur| cur.as_ref() == Some(&id_for_sel))
-                                        {
-                                            "true"
-                                        } else {
-                                            "false"
-                                        }
-                                    }
-                                    disabled=move || state.importing.get()
-                                    on:click=move |_| {
-                                        state.harness_filter.set(Some(id_for_click.clone()));
-                                    }
-                                >
-                                    {label}
-                                </button>
-                            }
-                        }
-                    </For>
-                </div>
-
-                <div class=SEARCH_FIELD>
-                    <IconSearch class="!w-[13px] !h-[13px] text-text-muted flex-none" />
-                    <input
-                        type="search"
-                        class=SEARCH_INPUT
-                        placeholder="Filter sessions…"
-                        aria-label="Filter sessions"
-                        disabled=move || state.importing.get()
-                        prop:value=move || state.search_query.get()
-                        on:input=move |event| {
-                            if let Some(target) = event
-                                .target()
-                                .and_then(|t| t.dyn_into::<HtmlInputElement>().ok())
-                            {
-                                state.search_query.set(target.value());
-                            }
-                        }
-                    />
-                </div>
-
-                <button
-                    type="button"
-                    class=ICON_BTN
-                    title="Rescan harness session stores"
-                    aria-label="Refresh sessions"
-                    disabled=move || state.loading.get() || state.importing.get()
-                    on:click=move |_| state.trigger_scan()
-                >
-                    <IconRefreshCw class="!w-3.5 !h-3.5" />
-                </button>
-                <button
-                    node_ref=close_btn_ref
-                    type="button"
-                    class=ICON_BTN
-                    title="Close"
-                    aria-label="Close"
-                    disabled=move || state.importing.get()
-                    on:click=move |_| on_close.run(())
-                >
-                    <IconClose class="!w-3.5 !h-3.5" />
-                </button>
-            </div>
-        </header>
     }
 }

@@ -9,6 +9,7 @@ mod service;
 #[cfg(test)]
 mod tests;
 mod write;
+mod write_refusal;
 
 use beamshift_core::board_ledger::{
     BoardEntityIdAllocator, BoardEntityKind, BoardEntry, BoardLedgerAppendResult, BoardLedgerStore,
@@ -25,6 +26,7 @@ pub(crate) use service::{
     load_project_fold_in_tx, map_board_rule_error, query_latest_board_event_cursor_i64,
     query_legacy_cursor_ceiling,
 };
+pub use write_refusal::TaskWriteRefusal;
 
 use crate::{SqliteStore, StoreError};
 

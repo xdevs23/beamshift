@@ -7,7 +7,6 @@ use std::num::TryFromIntError;
 use std::path::{Path, PathBuf};
 use std::time::SystemTimeError;
 
-use beamshift_core::board::{TaskStatus, TaskTrack};
 use beamshift_core::imported_terminal_session::UnknownTerminalSessionImportMode;
 use beamshift_core::manager_session::VmIdError;
 use beamshift_core::mcp_auth::McpSubjectParseError;
@@ -25,10 +24,11 @@ use beamshift_core::task_claim::{
 use beamshift_core::{HarnessId, InvalidHarnessId};
 
 use crate::access_error::AccessStoreError;
-use crate::board_ledger::BoardLedgerStoreError;
+use crate::board_ledger::{BoardLedgerStoreError, TaskWriteRefusal};
 use crate::board_link_error::BoardLinkError;
 use crate::board_transition_error::BoardTransitionError;
 use crate::host_command_error::HostCommandStoreError;
+pub use crate::imported_terminal_sessions::ImportedTerminalSessionError;
 use crate::ledger::LedgerError;
 use crate::schedule::ScheduleStoreError;
 use crate::subagent::SubagentStoreError;
@@ -60,60 +60,6 @@ impl fmt::Display for ForeignKeyViolation {
 }
 
 impl Error for ForeignKeyViolation {}
-
-#[derive(Debug)]
-pub enum TaskWriteRefusal {
-    CreateTrackNotAllowed {
-        track: TaskTrack,
-    },
-    TrackNotAllowed {
-        id: i64,
-        track: TaskTrack,
-    },
-    TrackChangeNotAllowed {
-        id: i64,
-        from: TaskTrack,
-        to: TaskTrack,
-    },
-    StatusNotAllowed {
-        id: i64,
-        status: TaskStatus,
-    },
-    StatusTransitionNotAllowed {
-        id: i64,
-        from: TaskStatus,
-        to: TaskStatus,
-    },
-}
-
-impl fmt::Display for TaskWriteRefusal {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::CreateTrackNotAllowed { track } => write!(
-                formatter,
-                "cannot create tasks on the '{track}' track in this session"
-            ),
-            Self::TrackNotAllowed { id, track } => write!(
-                formatter,
-                "task #{id} on the '{track}' track cannot be modified by this session"
-            ),
-            Self::TrackChangeNotAllowed { id, from, to } => write!(
-                formatter,
-                "task #{id} cannot change track from '{from}' to '{to}' by this session"
-            ),
-            Self::StatusNotAllowed { id, status } => write!(
-                formatter,
-                "task #{id} cannot be modified while in status '{status}' by this session"
-            ),
-            Self::StatusTransitionNotAllowed { id, from, to } => write!(
-                formatter,
-                "task #{id} cannot be moved from '{from}' to '{to}' by this session"
-            ),
-        }
-    }
-}
-
-impl Error for TaskWriteRefusal {}
 
 #[derive(Debug)]
 pub enum StoredValueError {
@@ -595,6 +541,7 @@ pub enum StoreError {
     NamespaceConflict(NamespaceConflictError),
     CorruptNamespaceTree(NamespaceTreeError),
     Access(AccessStoreError),
+    ImportedTerminalSession(ImportedTerminalSessionError),
 }
 
 impl fmt::Display for StoreError {
@@ -696,6 +643,7 @@ impl fmt::Display for StoreError {
             Self::NamespaceConflict(err) => err.fmt(f),
             Self::CorruptNamespaceTree(err) => fmt_corrupt_namespace(f, err),
             Self::Access(err) => err.fmt(f),
+            Self::ImportedTerminalSession(err) => err.fmt(f),
         }
     }
 }
@@ -888,6 +836,7 @@ impl Error for StoreError {
             Self::Namespace(source) | Self::CorruptNamespaceTree(source) => Some(source),
             Self::NamespaceConflict(source) => Some(source),
             Self::Access(source) => Some(source),
+            Self::ImportedTerminalSession(source) => Some(source),
             Self::ForeignKeyViolation(source) => Some(source),
             Self::TaskWriteRefused(source) => Some(source),
             Self::TaskClaimConflict(source) => Some(source),
@@ -1023,5 +972,11 @@ impl From<ModelRoleValidationError> for StoreError {
 impl From<BoardLedgerStoreError> for StoreError {
     fn from(error: BoardLedgerStoreError) -> Self {
         Self::BoardLedger(error)
+    }
+}
+
+impl From<ImportedTerminalSessionError> for StoreError {
+    fn from(error: ImportedTerminalSessionError) -> Self {
+        Self::ImportedTerminalSession(error)
     }
 }

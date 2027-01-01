@@ -100,6 +100,7 @@ impl SchedulesApiError {
             | StoreError::NamespaceConflict(_)
             | StoreError::CorruptNamespaceTree(_)
             | StoreError::Access(_)
+            | StoreError::ImportedTerminalSession(_)
             | StoreError::BlankTurnId { .. }
             | StoreError::ModelRoleValidation(_)
             | StoreError::InvalidDraftScope

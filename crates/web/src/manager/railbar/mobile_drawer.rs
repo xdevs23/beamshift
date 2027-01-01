@@ -88,7 +88,7 @@ pub(super) fn MobileChatDrawer(props: MobileDrawerProps, list: ChatListProps) ->
                 <div class="flex items-center gap-1.5">
                     <button
                         type="button"
-                        class="flex-1 min-w-0 h-10 px-[11px] rounded-[9px] bg-dock-key hover:bg-dock-key-hover active:translate-y-[0.5px] shadow-[inset_0_1px_0_0_var(--dock-specular),inset_0_0_0_1px_var(--dock-border-strong),0_2px_6px_-3px_var(--shade)] flex items-center gap-2 text-[12.8px] font-[560] text-text-strong transition-[background-color,transform] duration-[130ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
+                        class="flex-1 min-w-0 min-h-11 h-11 px-[11px] rounded-[9px] bg-dock-key hover:bg-dock-key-hover active:translate-y-[0.5px] shadow-[inset_0_1px_0_0_var(--dock-specular),inset_0_0_0_1px_var(--dock-border-strong),0_2px_6px_-3px_var(--shade)] flex items-center gap-2 text-[12.8px] font-[560] text-text-strong transition-[background-color,transform] duration-[130ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
                         on:click=move |_| props.on_new_chat.run(())
                     >
                         <IconPlus class="!w-[14px] !h-[14px] flex-none" />
@@ -99,11 +99,12 @@ pub(super) fn MobileChatDrawer(props: MobileDrawerProps, list: ChatListProps) ->
                             view! {
                                 <button
                                     type="button"
-                                    class="h-10 px-3 rounded-[9px] bg-transparent hover:bg-dock-hover shadow-[inset_0_0_0_1px_var(--dock-border-strong)] inline-flex items-center justify-center gap-1.5 text-[12.5px] font-[540] text-text hover:text-text-strong flex-none transition-colors duration-[130ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
+                                    aria-label="Import CLI session"
+                                    title="Import a CLI session into headless chat"
+                                    class="w-11 h-11 min-w-11 min-h-11 rounded-[9px] bg-transparent hover:bg-dock-hover shadow-[inset_0_0_0_1px_var(--dock-border-strong)] grid place-items-center text-text hover:text-text-strong flex-none transition-colors duration-[130ms] cursor-pointer focus-visible:outline-2 focus-visible:outline-focus"
                                     on:click=move |_| on_import.run(())
                                 >
-                                    <IconArrowDown class="!w-3.5 !h-3.5" />
-                                    <span>"Import"</span>
+                                    <IconArrowDown class="!w-4 !h-4" />
                                 </button>
                             }
                         })}

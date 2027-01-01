@@ -4,6 +4,7 @@ mod booting_adoption;
 mod catalog_discovery;
 mod eviction;
 mod hostdo_deny;
+mod imported_mount;
 mod nix_progress;
 mod pressure;
 mod retiring;
@@ -32,7 +33,6 @@ use beamshift_contracts::{
     ManagerRunStatusDto,
 };
 use beamshift_core::access::{AccessLinkId, AccessStore, McpSubjectKind, RoleId};
-use beamshift_core::imported_terminal_session::ImportedTerminalSessionStore;
 use beamshift_core::ledger::{ConversationId, ConversationKind, LedgerStore};
 use beamshift_core::manager_session::{ManagerSessionStore, VmId};
 use beamshift_core::project::{ProjectId, ProjectStore};
@@ -40,10 +40,7 @@ use beamshift_core::schedule::ScheduleId;
 use beamshift_core::subagent::{SubagentRun, SubagentStatus, SubagentStore};
 use beamshift_core::worktree::WorktreeId;
 use beamshift_daemon_protocol::run_dir::RunDirectory;
-use beamshift_harness::{
-    ImportedSessionVmMount, ImportedSessionVmMountRequest, TerminalSessionDiscoveryEnv,
-    resolve_confined_dir,
-};
+use beamshift_harness::{ImportedSessionVmMount, TerminalSessionDiscoveryEnv};
 use beamshift_isolated_vm::{
     LiveVmEntry, VmToolchain, find_running_vms_for_workdir, scan_live_vm_entries, try_is_vm_running,
 };
@@ -522,6 +519,7 @@ enum ValidatedLaunchMode {
     Manager {
         git_dir: Option<PathBuf>,
         project_dir: Option<PathBuf>,
+        imported_mount: Option<ImportedSessionVmMount>,
     },
     Coding {
         worktree_id: Option<WorktreeId>,
@@ -540,6 +538,7 @@ impl ValidatedLaunchMode {
             Self::Manager {
                 git_dir,
                 project_dir,
+                ..
             } => VmLauncherMode::Manager {
                 git_dir: git_dir.as_deref(),
                 project_dir: project_dir.as_deref(),
@@ -565,6 +564,7 @@ impl ValidatedLaunchMode {
             Self::Manager {
                 git_dir,
                 project_dir,
+                ..
             } => ConversationWorkspaceKind::Manager {
                 has_git_mount: git_dir.is_some(),
                 has_project_mount: project_dir.is_some(),
@@ -600,8 +600,10 @@ impl ValidatedLaunchMode {
 
     const fn imported_mount(&self) -> Option<&ImportedSessionVmMount> {
         match self {
-            Self::Coding { imported_mount, .. } => imported_mount.as_ref(),
-            Self::Manager { .. } | Self::Scratch { .. } => None,
+            Self::Manager { imported_mount, .. } | Self::Coding { imported_mount, .. } => {
+                imported_mount.as_ref()
+            }
+            Self::Scratch { .. } => None,
         }
     }
 
@@ -1134,26 +1136,18 @@ impl ManagerVmPool {
             VmLaunchMode::Manager {
                 git_dir,
                 project_dir,
-            } => {
-                let Some(project_id) = project_id.as_ref() else {
-                    return Ok((
-                        ValidatedLaunchMode::Manager {
-                            git_dir: git_dir.as_deref().and_then(validate_git_mount_dir),
-                            project_dir: None,
-                        },
-                        false,
-                    ));
-                };
-                Ok((
-                    ValidatedLaunchMode::Manager {
-                        git_dir: git_dir.as_deref().and_then(validate_git_mount_dir),
-                        project_dir: project_dir
-                            .as_ref()
-                            .and_then(|dir| validate_project_mount(dir, project_id, &data_dir)),
-                    },
-                    false,
-                ))
-            }
+            } => Ok((
+                validate_manager_launch_mode(
+                    &store,
+                    &harnesses,
+                    conv_id,
+                    project_id.as_ref(),
+                    git_dir.as_deref(),
+                    project_dir.as_ref(),
+                    &data_dir,
+                ),
+                false,
+            )),
             VmLaunchMode::Coding {
                 project_dir,
                 git_dir,
@@ -1174,7 +1168,7 @@ impl ManagerVmPool {
                     let conv_session_dir =
                         data_dir.join("sessions").join(conversation_dir_name(cid));
                     let env = TerminalSessionDiscoveryEnv::from_process_env();
-                    resolve_imported_session_mount(
+                    imported_mount::resolve_imported_session_mount(
                         &store,
                         &harnesses,
                         cid,
@@ -4325,108 +4319,41 @@ fn clear_import_launcher_env(mut command: &mut Command) -> &mut Command {
     command
 }
 
-fn is_real_non_symlink_dir(path: &Path) -> bool {
-    path.is_absolute()
-        && !path_has_control_chars(path)
-        && fs::symlink_metadata(path)
-            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
-}
-
-fn is_real_non_symlink_entry(path: &Path) -> bool {
-    path.is_absolute()
-        && !path_has_control_chars(path)
-        && fs::symlink_metadata(path)
-            .is_ok_and(|meta| !meta.file_type().is_symlink() && (meta.is_file() || meta.is_dir()))
-}
-
-fn is_allowed_imported_source_root(
-    harnesses: &HarnessPolicy,
-    harness: &beamshift_contracts::HarnessId,
-    source_root: &Path,
-    coding_project_dir: &Path,
-    conv_session_dir: &Path,
-    env: &TerminalSessionDiscoveryEnv,
-) -> bool {
-    if resolve_confined_dir(conv_session_dir, source_root).is_some() {
-        return true;
-    }
-    let project_paths = [coding_project_dir.to_path_buf()];
-    harnesses
-        .allowed_terminal_session_source_roots(harness, &project_paths, env)
-        .into_iter()
-        .any(|allowed_root| resolve_confined_dir(&allowed_root, source_root).is_some())
-}
-
-fn resolve_imported_session_mount(
+fn validate_manager_launch_mode(
     store: &SqliteStore,
     harnesses: &HarnessPolicy,
-    conv_id: ConversationId,
-    coding_project_dir: &Path,
-    conv_session_dir: &Path,
-    env: &TerminalSessionDiscoveryEnv,
-) -> Option<ImportedSessionVmMount> {
-    let record = match store.get_imported_terminal_session(conv_id) {
-        Ok(record) => record?,
-        Err(err) => {
-            warn!(
-                conversation_id = conv_id.as_i64(),
-                error = &err as &dyn Error,
-                "failed to query imported terminal session record for VM mount"
-            );
-            return None;
-        }
+    conv_id: Option<ConversationId>,
+    project_id: Option<&ProjectId>,
+    git_dir: Option<&Path>,
+    project_dir: Option<&ProjectMountDir>,
+    data_dir: &Path,
+) -> ValidatedLaunchMode {
+    let validated_git_dir = git_dir.and_then(validate_git_mount_dir);
+    let Some(project_id) = project_id else {
+        return ValidatedLaunchMode::Manager {
+            git_dir: validated_git_dir,
+            project_dir: None,
+            imported_mount: None,
+        };
     };
-    let source_root = Path::new(&record.source_root);
-    if !is_real_non_symlink_dir(source_root) {
-        warn!(
-            conversation_id = conv_id.as_i64(),
-            source_root = %source_root.display(),
-            "ignoring invalid, symlinked, or missing imported session source_root"
-        );
-        return None;
-    }
-    if !is_allowed_imported_source_root(
-        harnesses,
-        &record.harness,
-        source_root,
-        coding_project_dir,
-        conv_session_dir,
-        env,
-    ) {
-        warn!(
-            conversation_id = conv_id.as_i64(),
-            source_root = %source_root.display(),
-            "refusing imported session source_root outside allowed harness and conversation roots"
-        );
-        return None;
-    }
-    let mount = harnesses.imported_session_vm_mount(
-        &record.harness,
-        &ImportedSessionVmMountRequest {
-            session_id: record.source_session_id.as_str(),
-            source_root,
-            coding_project_dir,
-            env,
-        },
-    )?;
-    match &mount {
-        ImportedSessionVmMount::ReplaceSessionDir { host_dir } => {
-            is_real_non_symlink_dir(host_dir).then_some(mount)
-        }
-        ImportedSessionVmMount::RwShare {
-            host_src,
-            guest_dst,
-        } => (is_real_non_symlink_dir(host_src)
-            && guest_dst.is_absolute()
-            && !path_has_control_chars(guest_dst))
-        .then_some(mount),
-        ImportedSessionVmMount::RwRules(rules) => (!rules.is_empty()
-            && rules.iter().all(|rule| {
-                rule.namespace_dst.is_absolute()
-                    && !path_has_control_chars(&rule.namespace_dst)
-                    && is_real_non_symlink_entry(&rule.host_src)
-            }))
-        .then_some(mount),
+    let validated_project_dir =
+        project_dir.and_then(|dir| validate_project_mount(dir, project_id, data_dir));
+    let imported_mount = conv_id.and_then(|cid| {
+        let env = TerminalSessionDiscoveryEnv::from_process_env();
+        imported_mount::resolve_manager_imported_session_mount(
+            store,
+            harnesses,
+            cid,
+            project_id,
+            validated_project_dir.as_deref(),
+            data_dir,
+            &env,
+        )
+    });
+    ValidatedLaunchMode::Manager {
+        git_dir: validated_git_dir,
+        project_dir: validated_project_dir,
+        imported_mount,
     }
 }
 
@@ -5840,7 +5767,7 @@ mod launch_mode_tests {
         use beamshift_store::SqliteStore;
         use uuid::Uuid;
 
-        use super::resolve_imported_session_mount;
+        use super::imported_mount::resolve_imported_session_mount;
         use crate::harness_policy::HarnessPolicy;
 
         let base =
@@ -5869,6 +5796,7 @@ mod launch_mode_tests {
             HarnessPolicy::new(Arc::new(beamshift_harnesses::load_harness_layer(manifest)?));
         let agy_outcome = store.import_terminal_session_conversation(&ImportTerminalSessionTx {
             project_id,
+            kind: beamshift_core::ledger::ConversationKind::Coding,
             worktree_id: None,
             in_tree: true,
             harness: HarnessId::parse("agy")?,
@@ -6736,6 +6664,7 @@ mod launch_mode_tests {
             ValidatedLaunchMode::Manager {
                 git_dir: None,
                 project_dir: None,
+                imported_mount: None,
             },
         )
         .await;

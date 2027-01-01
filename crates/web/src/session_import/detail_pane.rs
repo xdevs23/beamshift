@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::{
-    TerminalSessionImportModeWire, TerminalSessionPreviewResponse, TerminalSessionPreviewRoleWire,
-    TerminalSessionSummaryDto,
+    TerminalSessionImportModeWire, TerminalSessionPreviewResponse, TerminalSessionSummaryDto,
 };
 use leptos::html;
 use leptos::prelude::*;
 
+use crate::chat_role::ImportTargetKind;
 use crate::dom_events::update_rim_pointer;
 use crate::drawer_shell::trigger_copy_with_feedback;
 use crate::icons::{
@@ -15,9 +15,11 @@ use crate::icons::{
 };
 use crate::scroll_fade::{install_scroll_fade_observer, sync_scroll_fade_refs};
 use crate::session_import::logic::{
-    PrimaryImportCta, format_turn_count_header, format_updated_phrase, import_mode_hint,
-    primary_import_cta, session_display_title, short_session_id,
+    PrimaryImportCta, already_imported_banner_prefix, format_turn_count_header,
+    format_updated_phrase, import_mode_hint, primary_import_cta, resolve_effective_import_mode,
+    session_display_title, short_session_id,
 };
+use crate::session_import::transcript_preview::TranscriptPreviewList;
 use crate::session_import::{BTN_QUIET_BASE, SEG_BTN, SEG_WELL};
 use crate::styles::{RimTone, SCROLL_FADE, SCROLL_INNER, SCROLL_WELL};
 
@@ -26,12 +28,12 @@ const DETAIL_PANE_HIDDEN_MOBILE: &str = "flex flex-col min-h-0 max-md:hidden";
 const MOBILE_BACK: &str =
     "hidden max-md:flex items-center gap-1.5 px-3 py-2 border-b border-divider flex-none";
 const COPY_ID_BTN: &str = "inline-flex items-center gap-1 px-1.5 py-px rounded-[6px] bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--border)] font-mono text-[11.2px] text-text-muted cursor-pointer hover:text-text-strong hover:bg-dock-hover focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 motion-safe:transition-[color,background-color] motion-safe:duration-[130ms]";
-const TX_TURN: &str = "px-[11px] py-[9px] rounded-[9px] bg-dock-seg-well shadow-[inset_0_0_0_1px_var(--border)] flex flex-col gap-1";
 const DETAIL_FOOTER: &str = "px-[18px] py-[11px] max-md:pb-[max(11px,env(safe-area-inset-bottom,0px))] border-t border-divider flex items-center justify-between gap-2.5 flex-wrap flex-none bg-[color-mix(in_oklch,var(--dock-fill-solid)_65%,transparent)]";
 const BTN_PRIMARY: &str = "h-8 max-md:min-h-11 max-md:h-auto px-[13px] rounded-[8.5px] inline-flex items-center gap-1.5 text-[12.6px] font-semibold bg-brand text-on-brand cursor-pointer hover:opacity-90 focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 disabled:cursor-default disabled:opacity-45 motion-safe:transition-opacity motion-safe:duration-[140ms]";
 
 #[derive(Clone, Copy)]
 pub(super) struct DetailPaneProps {
+    pub(super) target: RwSignal<ImportTargetKind>,
     pub(super) selected_session: Memo<Option<TerminalSessionSummaryDto>>,
     pub(super) preview: RwSignal<Option<TerminalSessionPreviewResponse>>,
     pub(super) preview_loading: RwSignal<bool>,
@@ -90,6 +92,7 @@ fn SelectedSessionDetail(
     let short_id = short_session_id(&session.session_id);
     let updated_phrase = format_updated_phrase(session.updated_at_ms, props.now_ms.get_untracked());
     let imported_chat_id = session.imported_conversation_id;
+    let resumed_in_other_kind = session.resumed_in_other_kind;
     let supports_fork = session.supports_fork;
     let fallback_turn_count = session.turn_count;
 
@@ -101,11 +104,11 @@ fn SelectedSessionDetail(
     });
 
     let effective_mode = Memo::new(move |_| {
-        if supports_fork {
-            props.import_mode.get()
-        } else {
-            TerminalSessionImportModeWire::Resume
-        }
+        resolve_effective_import_mode(
+            resumed_in_other_kind,
+            supports_fork,
+            props.import_mode.get(),
+        )
     });
 
     let session_for_primary = session.clone();
@@ -209,10 +212,35 @@ fn SelectedSessionDetail(
                             >
                                 <IconCircleCheck class="!w-3.5 !h-3.5 text-done flex-none mt-0.5" />
                                 <span>
-                                    "Already imported into headless chat "
+                                    {move || already_imported_banner_prefix(props.target.get())}
                                     <strong class="font-mono text-text-strong">{format!("#{cid}")}</strong>
                                     ". Open it directly or fork a separate copy."
                                 </span>
+                            </div>
+                        }
+                        .into_any()
+                    } else if resumed_in_other_kind {
+                        let (tone, icon_cls, message) = if supports_fork {
+                            (
+                                RimTone::Info,
+                                "!w-3.5 !h-3.5 text-info flex-none mt-0.5",
+                                "Already resumed in another chat. Fork a copy to import it here.",
+                            )
+                        } else {
+                            (
+                                RimTone::Warn,
+                                "!w-3.5 !h-3.5 text-warn flex-none mt-0.5",
+                                "Already resumed in another chat. This harness does not support forking.",
+                            )
+                        };
+                        view! {
+                            <div
+                                class="bs-rim-card px-3 py-2.5 flex items-start gap-2 text-[12.4px] leading-[1.45] text-text"
+                                data-tone=tone.as_data_tone()
+                                on:pointermove=move |event| update_rim_pointer(&event)
+                            >
+                                <IconAlertCircle class=icon_cls />
+                                <span>{message}</span>
                             </div>
                         }
                         .into_any()
@@ -224,7 +252,7 @@ fn SelectedSessionDetail(
                                         type="button"
                                         class=SEG_BTN
                                         aria-pressed=move || {
-                                            if effective_mode.get() == TerminalSessionImportModeWire::Resume {
+                                            if effective_mode.get() == Some(TerminalSessionImportModeWire::Resume) {
                                                 "true"
                                             } else {
                                                 "false"
@@ -243,7 +271,7 @@ fn SelectedSessionDetail(
                                                 type="button"
                                                 class=SEG_BTN
                                                 aria-pressed=move || {
-                                                    if effective_mode.get() == TerminalSessionImportModeWire::Fork {
+                                                    if effective_mode.get() == Some(TerminalSessionImportModeWire::Fork) {
                                                         "true"
                                                     } else {
                                                         "false"
@@ -261,7 +289,13 @@ fn SelectedSessionDetail(
                                     })}
                                 </div>
                                 <span class="text-[11.8px] text-text-muted">
-                                    {move || import_mode_hint(effective_mode.get())}
+                                    {move || {
+                                        import_mode_hint(
+                                            effective_mode
+                                                .get()
+                                                .unwrap_or(TerminalSessionImportModeWire::Resume),
+                                        )
+                                    }}
                                 </span>
                             </div>
                         }
@@ -329,26 +363,31 @@ fn SelectedSessionDetail(
                 <button
                     type="button"
                     class=BTN_PRIMARY
-                    disabled=move || props.importing.get()
+                    disabled=move || {
+                        props.importing.get()
+                            || (imported_chat_id.is_none() && effective_mode.get().is_none())
+                    }
                     on:click=move |_| {
                         if let Some(cid) = imported_chat_id {
                             props.on_open_existing.run(cid);
-                        } else {
-                            props
-                                .on_import
-                                .run((session_for_primary.clone(), effective_mode.get_untracked()));
+                        } else if let Some(mode) = effective_mode.get_untracked() {
+                            props.on_import.run((session_for_primary.clone(), mode));
                         }
                     }
                 >
                     {move || {
                         let cta = primary_import_cta(
                             &session_for_cta,
-                            effective_mode.get(),
+                            effective_mode
+                                .get()
+                                .unwrap_or(TerminalSessionImportModeWire::Resume),
                             props.importing.get(),
                         );
                         let label = cta.label();
                         match cta {
-                            PrimaryImportCta::Importing => view! { <span>{label}</span> }.into_any(),
+                            PrimaryImportCta::Importing | PrimaryImportCta::Unavailable => {
+                                view! { <span>{label}</span> }.into_any()
+                            }
                             PrimaryImportCta::OpenExisting { .. } => view! {
                                 <>
                                     <IconArrowUpRight class="!w-3.5 !h-3.5" />
@@ -405,81 +444,5 @@ fn InlineErrorCallout(
                 </button>
             </div>
         </Show>
-    }
-}
-
-#[component]
-fn TranscriptPreviewList(
-    preview: RwSignal<Option<TerminalSessionPreviewResponse>>,
-    preview_loading: RwSignal<bool>,
-    preview_error: RwSignal<Option<String>>,
-    harness_label: String,
-) -> impl IntoView {
-    view! {
-        <div class="flex flex-col gap-2.5">
-            {move || {
-                if preview_loading.get() && preview.with(Option::is_none) {
-                    return view! {
-                        <div class="text-[12.5px] text-text-muted py-3">
-                            "Loading transcript preview…"
-                        </div>
-                    }
-                    .into_any();
-                }
-                let Some(resp) = preview.get() else {
-                    if preview_error.with(Option::is_some) {
-                        return ().into_any();
-                    }
-                    return view! {
-                        <div class="text-[12.5px] text-text-muted py-3">
-                            "No transcript preview available for this session."
-                        </div>
-                    }
-                    .into_any();
-                };
-                if resp.turns.is_empty() {
-                    return view! {
-                        <div class="text-[12.5px] text-text-muted py-3">
-                            "No readable messages found in this session store."
-                        </div>
-                    }
-                    .into_any();
-                }
-                let assistant_label = harness_label.clone();
-                view! {
-                    <>
-                        {resp.truncated.then(|| {
-                            view! {
-                                <div class="text-[11.5px] text-text-faint">
-                                    "Showing most recent turns · full context resumes in harness"
-                                </div>
-                            }
-                        })}
-                        {resp
-                            .turns
-                            .into_iter()
-                            .map(|turn| {
-                                let role_label = match turn.role {
-                                    TerminalSessionPreviewRoleWire::User => String::from("You"),
-                                    TerminalSessionPreviewRoleWire::Assistant
-                                    | TerminalSessionPreviewRoleWire::Unknown => assistant_label.clone(),
-                                };
-                                view! {
-                                    <div class=TX_TURN>
-                                        <div class="text-[11.2px] font-semibold text-text-muted">
-                                            {role_label}
-                                        </div>
-                                        <div class="text-[12.5px] leading-[1.5] text-text whitespace-pre-wrap break-words">
-                                            {turn.text}
-                                        </div>
-                                    </div>
-                                }
-                            })
-                            .collect_view()}
-                    </>
-                }
-                .into_any()
-            }}
-        </div>
     }
 }

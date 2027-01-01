@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::{HashMap, HashSet, VecDeque};
+#[path = "terminal_import_blocks.rs"]
+mod blocks;
+#[cfg(test)]
+#[path = "terminal_import_pm_tests.rs"]
+mod pm_tests;
+
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -10,39 +16,37 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use beamshift_contracts::{
-    HarnessId, ImportTerminalSessionRequest, ImportTerminalSessionResponse, ReasoningEffortLevel,
-    TerminalSessionImportModeWire, TerminalSessionListResponse, TerminalSessionOriginWire,
-    TerminalSessionPreviewResponse, TerminalSessionPreviewRoleWire, TerminalSessionPreviewTurnDto,
-    TerminalSessionSummaryDto, normalize_auto_conversation_title, normalize_custom_model_slug,
+    ConversationKindWire, HarnessId, ImportTerminalSessionRequest, ImportTerminalSessionResponse,
+    ReasoningEffortLevel, TerminalSessionImportModeWire, TerminalSessionListResponse,
+    TerminalSessionOriginWire, TerminalSessionPreviewResponse, TerminalSessionPreviewRoleWire,
+    TerminalSessionPreviewTurnDto, TerminalSessionSummaryDto, normalize_auto_conversation_title,
+    normalize_custom_model_slug,
 };
 use beamshift_core::access::Permission;
 use beamshift_core::change::{ChangeSignal, ChangeTopic};
 use beamshift_core::imported_terminal_session::{
     ImportTerminalSessionTx, ImportedTerminalSessionStore, TerminalSessionImportMode,
 };
-use beamshift_core::ledger::{
-    BlockPayload, BlockRef, ConversationId, ConversationKind, LedgerStore, NewBlock,
-    ReasoningEffort, RenderVersion, Role, StatusKind, TitleSource,
-};
+use beamshift_core::ledger::{ConversationId, ConversationKind, LedgerStore, ReasoningEffort};
 use beamshift_core::manager_catalog::CatalogModel;
 use beamshift_core::manager_session::HarnessSessionId;
 use beamshift_core::project::{Project, ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_core::worktree::{ProjectWorktree, WorktreeId, WorktreeStore};
 use beamshift_harness::{
-    DiscoveredTerminalSession, TerminalSessionDiscoveryEnv, TerminalSessionImportBlock,
-    TerminalSessionOrigin, TerminalSessionPreviewRole, TerminalSessionPreviewTurn,
-    deduplicate_and_sort_sessions, is_valid_session_id, parse_effort_token, path_matches_targets,
+    DiscoveredTerminalSession, TerminalSessionDiscoveryEnv, TerminalSessionOrigin,
+    TerminalSessionPreviewRole, TerminalSessionPreviewTurn, deduplicate_and_sort_sessions,
+    is_valid_session_id, parse_effort_token, path_matches_targets,
 };
-use beamshift_store::SqliteStore;
+use beamshift_store::{ImportedTerminalSessionError, SqliteStore, StoreError};
 use serde::Deserialize;
 use tokio::task;
 use tracing::{error, warn};
 
+use self::blocks::build_initial_import_blocks;
 use crate::api::ApiError;
 use crate::auth::AuthenticatedSession;
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_catalog::wire_to_effort;
-use crate::manager_runner::static_system_prompt_block_for_kind;
 use crate::manager_vm::ConversationDirScope;
 use crate::routes::ServerContext;
 
@@ -54,12 +58,87 @@ pub struct ListTerminalImportsQuery {
     pub harness: Option<String>,
     #[serde(default)]
     pub q: Option<String>,
+    #[serde(default)]
+    pub kind: Option<ConversationKindWire>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 pub struct PreviewTerminalImportQuery {
     #[serde(default)]
     pub worktree_id: Option<String>,
+    #[serde(default)]
+    pub kind: Option<ConversationKindWire>,
+}
+
+const fn conversation_kind_to_wire(kind: ConversationKind) -> ConversationKindWire {
+    match kind {
+        ConversationKind::Manager => ConversationKindWire::Manager,
+        ConversationKind::Coding => ConversationKindWire::Coding,
+        ConversationKind::Subagent => ConversationKindWire::Subagent,
+        ConversationKind::Scratch => ConversationKindWire::Scratch,
+    }
+}
+
+fn parse_import_target_kind(
+    raw_kind: Option<ConversationKindWire>,
+) -> Result<ConversationKind, ApiError> {
+    match raw_kind {
+        None | Some(ConversationKindWire::Coding) => Ok(ConversationKind::Coding),
+        Some(ConversationKindWire::Manager) => Ok(ConversationKind::Manager),
+        Some(
+            ConversationKindWire::Subagent
+            | ConversationKindWire::Scratch
+            | ConversationKindWire::Unknown,
+        ) => Err(ApiError::bad_request(
+            "invalid_conversation_kind",
+            "Import target kind must be coding or manager.",
+        )),
+    }
+}
+
+fn authorize_import_kind(
+    session: &AuthenticatedSession,
+    project_id: &ProjectId,
+    raw_kind: Option<ConversationKindWire>,
+) -> Result<ConversationKind, ApiError> {
+    let Ok(kind) = parse_import_target_kind(raw_kind) else {
+        if !session.allows_project(Permission::ProjectVmUse, project_id)
+            && !session.allows_project(Permission::ProjectManagerWrite, project_id)
+        {
+            session.require_project(Permission::ProjectVmUse, project_id)?;
+        }
+        return parse_import_target_kind(raw_kind);
+    };
+    let required = match kind {
+        ConversationKind::Coding => Permission::ProjectVmUse,
+        ConversationKind::Manager => Permission::ProjectManagerWrite,
+        ConversationKind::Subagent | ConversationKind::Scratch => {
+            return Err(ApiError::bad_request(
+                "invalid_conversation_kind",
+                "Import target kind must be coding or manager.",
+            ));
+        }
+    };
+    session.require_project(required, project_id)?;
+    Ok(kind)
+}
+
+fn map_import_store_error(err: StoreError) -> ApiError {
+    match err {
+        StoreError::ImportedTerminalSession(
+            ImportedTerminalSessionError::AlreadyResumedInOtherKind { .. },
+        ) => ApiError::conflict(
+            "session_already_resumed_in_other_kind",
+            "This CLI session is already resumed in another chat. Fork a copy to import it here.",
+        ),
+        StoreError::ImportedTerminalSession(
+            ImportedTerminalSessionError::UnsupportedConversationKind { .. },
+        ) => ApiError::bad_request(
+            "invalid_conversation_kind",
+            "Import target kind must be coding or manager.",
+        ),
+        other => ApiError::from_store(other),
+    }
 }
 
 pub async fn list_terminal_imports(
@@ -69,15 +148,16 @@ pub async fn list_terminal_imports(
     Query(query): Query<ListTerminalImportsQuery>,
 ) -> Result<Json<TerminalSessionListResponse>, ApiError> {
     let pid = ProjectId::new(project_id);
-    session.require_project(Permission::ProjectVmUse, &pid)?;
+    let target_kind = authorize_import_kind(&session, &pid, query.kind)?;
     let env = TerminalSessionDiscoveryEnv::from_process_env();
-    let response = list_terminal_imports_with_env(&context, pid, query, env).await?;
+    let response = list_terminal_imports_for_kind(&context, pid, target_kind, query, env).await?;
     Ok(Json(response))
 }
 
-async fn list_terminal_imports_with_env(
+async fn list_terminal_imports_for_kind(
     context: &Arc<ServerContext>,
     project_id: ProjectId,
+    target_kind: ConversationKind,
     query: ListTerminalImportsQuery,
     env: TerminalSessionDiscoveryEnv,
 ) -> Result<TerminalSessionListResponse, ApiError> {
@@ -85,7 +165,9 @@ async fn list_terminal_imports_with_env(
         parse_optional_harness_filter(&context.harnesses, query.harness.as_deref())?;
     let store = Arc::clone(&context.store);
     let harnesses = Arc::clone(&context.harnesses);
-    let worktree_id = normalize_opt_str(query.worktree_id);
+    let worktree_id = (target_kind == ConversationKind::Coding)
+        .then(|| normalize_opt_str(query.worktree_id))
+        .flatten();
     let search_q = normalize_opt_str(query.q).map(|raw| raw.to_ascii_lowercase());
 
     task::spawn_blocking(move || {
@@ -103,7 +185,7 @@ async fn list_terminal_imports_with_env(
             if native_sessions.contains(&(item.harness.clone(), item.session_id.clone())) {
                 continue;
             }
-            let dto = to_summary_dto(&harnesses, &item, &imported_map);
+            let dto = to_summary_dto(&harnesses, &item, &imported_map, target_kind);
             if let Some(needle) = search_q.as_deref()
                 && !matches_search(&dto, needle)
             {
@@ -127,17 +209,25 @@ pub async fn preview_terminal_import(
     Query(query): Query<PreviewTerminalImportQuery>,
 ) -> Result<Json<TerminalSessionPreviewResponse>, ApiError> {
     let pid = ProjectId::new(project_id);
-    session.require_project(Permission::ProjectVmUse, &pid)?;
+    let target_kind = authorize_import_kind(&session, &pid, query.kind)?;
     let env = TerminalSessionDiscoveryEnv::from_process_env();
-    let response =
-        preview_terminal_import_with_env(&context, pid, &raw_harness, &session_id, query, env)
-            .await?;
+    let response = preview_terminal_import_for_kind(
+        &context,
+        pid,
+        target_kind,
+        &raw_harness,
+        &session_id,
+        query,
+        env,
+    )
+    .await?;
     Ok(Json(response))
 }
 
-async fn preview_terminal_import_with_env(
+async fn preview_terminal_import_for_kind(
     context: &Arc<ServerContext>,
     project_id: ProjectId,
+    target_kind: ConversationKind,
     raw_harness: &str,
     session_id: &str,
     query: PreviewTerminalImportQuery,
@@ -152,7 +242,9 @@ async fn preview_terminal_import_with_env(
     }
     let store = Arc::clone(&context.store);
     let harnesses = Arc::clone(&context.harnesses);
-    let worktree_id = normalize_opt_str(query.worktree_id);
+    let worktree_id = (target_kind == ConversationKind::Coding)
+        .then(|| normalize_opt_str(query.worktree_id))
+        .flatten();
     let session_id = session_id.to_owned();
 
     task::spawn_blocking(move || {
@@ -183,7 +275,8 @@ async fn preview_terminal_import_with_env(
                 ApiError::internal("Failed to read session transcript.")
             })?;
         let imported_map = load_resumed_import_map(&store, &project_id)?;
-        let session_dto = to_summary_dto(&harnesses, &transcript.session, &imported_map);
+        let session_dto =
+            to_summary_dto(&harnesses, &transcript.session, &imported_map, target_kind);
         let turns = transcript.turns.into_iter().map(to_turn_dto).collect();
         Ok(TerminalSessionPreviewResponse {
             session: session_dto,
@@ -205,9 +298,9 @@ pub async fn import_terminal_session(
     Json(payload): Json<ImportTerminalSessionRequest>,
 ) -> Result<(StatusCode, Json<ImportTerminalSessionResponse>), ApiError> {
     let pid = ProjectId::new(project_id);
-    session.require_project(Permission::ProjectVmUse, &pid)?;
+    let target_kind = authorize_import_kind(&session, &pid, payload.kind)?;
     let env = TerminalSessionDiscoveryEnv::from_process_env();
-    let result = import_terminal_session_with_env(&context, pid, payload, env).await?;
+    let result = import_terminal_session_for_kind(&context, pid, target_kind, payload, env).await?;
     context
         .manager_vms
         .record_conversation_access_binding(
@@ -261,6 +354,7 @@ fn validate_import_request(
 
 struct ImportTxRequest {
     project_id: ProjectId,
+    kind: ConversationKind,
     harness: HarnessId,
     session_id: String,
     import_mode: TerminalSessionImportMode,
@@ -325,12 +419,16 @@ fn persist_imported_session_tx(
             ApiError::internal("Failed to read session transcript.")
         })?;
 
-    let resolved_worktree_id = resolve_import_worktree_id(
-        &project_scope.project,
-        &project_scope.worktrees,
-        req.requested_worktree_id.as_deref(),
-        transcript.session.cwd.as_deref(),
-    )?;
+    let resolved_worktree_id = if req.kind == ConversationKind::Coding {
+        resolve_import_worktree_id(
+            &project_scope.project,
+            &project_scope.worktrees,
+            req.requested_worktree_id.as_deref(),
+            transcript.session.cwd.as_deref(),
+        )?
+    } else {
+        None
+    };
     let model_and_effort = resolve_import_model_and_effort(
         store,
         &req.harness,
@@ -343,7 +441,7 @@ fn persist_imported_session_tx(
         .as_deref()
         .and_then(|raw| normalize_auto_conversation_title(raw).ok());
     let initial_blocks = build_initial_import_blocks(
-        ConversationKind::Coding,
+        req.kind,
         &req.harness,
         model_and_effort,
         title.as_deref(),
@@ -358,11 +456,13 @@ fn persist_imported_session_tx(
         .to_owned();
     let imported_turn_count = u32::try_from(transcript.turns.len()).unwrap_or(u32::MAX);
 
-    let in_tree = project_scope.project.source_kind == ProjectSourceKind::Local
+    let in_tree = req.kind == ConversationKind::Coding
+        && project_scope.project.source_kind == ProjectSourceKind::Local
         && resolved_worktree_id.is_none();
     let outcome = store
         .import_terminal_session_conversation(&ImportTerminalSessionTx {
             project_id: req.project_id,
+            kind: req.kind,
             worktree_id: resolved_worktree_id,
             in_tree,
             harness: req.harness,
@@ -373,7 +473,7 @@ fn persist_imported_session_tx(
             imported_turn_count,
             initial_blocks,
         })
-        .map_err(ApiError::from_store)?;
+        .map_err(map_import_store_error)?;
 
     Ok((outcome, transcript.session, title))
 }
@@ -381,6 +481,7 @@ fn persist_imported_session_tx(
 async fn seed_and_record_import_fork(
     context: &Arc<ServerContext>,
     project_id: &ProjectId,
+    kind: ConversationKind,
     conv_id: ConversationId,
     discovered_session: DiscoveredTerminalSession,
 ) -> Result<(), ApiError> {
@@ -398,7 +499,7 @@ async fn seed_and_record_import_fork(
                 error = &err as &dyn Error,
                 "failed to seed isolated fork state; rolling back imported conversation"
             );
-            rollback_imported_conversation(context, project_id, conv_id).await;
+            rollback_imported_conversation(context, project_id, kind, conv_id).await;
             return Err(ApiError::internal(
                 "Failed to prepare isolated session copy for fork.",
             ));
@@ -409,7 +510,7 @@ async fn seed_and_record_import_fork(
                 error = %err,
                 "fork preparation task failed; rolling back imported conversation"
             );
-            rollback_imported_conversation(context, project_id, conv_id).await;
+            rollback_imported_conversation(context, project_id, kind, conv_id).await;
             return Err(ApiError::internal(
                 "Failed to prepare isolated session copy for fork.",
             ));
@@ -417,7 +518,7 @@ async fn seed_and_record_import_fork(
     };
 
     let Some(isolated_str) = isolated_root.to_str().map(str::to_owned) else {
-        rollback_imported_conversation(context, project_id, conv_id).await;
+        rollback_imported_conversation(context, project_id, kind, conv_id).await;
         return Err(ApiError::internal("Prepared fork path is not valid UTF-8."));
     };
     let store = Arc::clone(&context.store);
@@ -433,7 +534,7 @@ async fn seed_and_record_import_fork(
                 error = &err as &dyn Error,
                 "failed to persist fork source_root; rolling back"
             );
-            rollback_imported_conversation(context, project_id, conv_id).await;
+            rollback_imported_conversation(context, project_id, kind, conv_id).await;
             Err(ApiError::from_store(err))
         }
         Err(err) => {
@@ -442,15 +543,16 @@ async fn seed_and_record_import_fork(
                 error = %err,
                 "fork source_root update task failed; rolling back"
             );
-            rollback_imported_conversation(context, project_id, conv_id).await;
+            rollback_imported_conversation(context, project_id, kind, conv_id).await;
             Err(ApiError::internal("Failed to record forked session path."))
         }
     }
 }
 
-async fn import_terminal_session_with_env(
+async fn import_terminal_session_for_kind(
     context: &Arc<ServerContext>,
     project_id: ProjectId,
+    target_kind: ConversationKind,
     payload: ImportTerminalSessionRequest,
     env: TerminalSessionDiscoveryEnv,
 ) -> Result<(StatusCode, Json<ImportTerminalSessionResponse>), ApiError> {
@@ -460,10 +562,13 @@ async fn import_terminal_session_with_env(
     let harnesses = Arc::clone(&context.harnesses);
     let req = ImportTxRequest {
         project_id: project_id.clone(),
+        kind: target_kind,
         harness: payload.harness,
         session_id: payload.session_id,
         import_mode,
-        requested_worktree_id: normalize_opt_str(payload.worktree_id),
+        requested_worktree_id: (target_kind == ConversationKind::Coding)
+            .then(|| normalize_opt_str(payload.worktree_id))
+            .flatten(),
     };
 
     let (outcome, discovered_session, title) =
@@ -476,8 +581,14 @@ async fn import_terminal_session_with_env(
 
     let conv_id = outcome.conversation.id;
     if import_mode == TerminalSessionImportMode::Fork && !outcome.reused_existing {
-        let fork_res =
-            seed_and_record_import_fork(context, &project_id, conv_id, discovered_session).await;
+        let fork_res = seed_and_record_import_fork(
+            context,
+            &project_id,
+            target_kind,
+            conv_id,
+            discovered_session,
+        )
+        .await;
         if let Err(err) = fork_res {
             drop(lifecycle_guard);
             return Err(err);
@@ -507,6 +618,7 @@ async fn import_terminal_session_with_env(
             },
             source_session_id: outcome.record.source_session_id.into_inner(),
             title,
+            kind: Some(conversation_kind_to_wire(outcome.conversation.kind)),
         }),
     ))
 }
@@ -514,14 +626,12 @@ async fn import_terminal_session_with_env(
 async fn rollback_imported_conversation(
     context: &Arc<ServerContext>,
     project_id: &ProjectId,
+    kind: ConversationKind,
     conv_id: beamshift_core::ledger::ConversationId,
 ) {
     let store = Arc::clone(&context.store);
     let pid = project_id.clone();
-    match task::spawn_blocking(move || {
-        store.delete_conversation_by_kind(&pid, ConversationKind::Coding, conv_id)
-    })
-    .await
+    match task::spawn_blocking(move || store.delete_conversation_by_kind(&pid, kind, conv_id)).await
     {
         Ok(Ok(_)) => {}
         Ok(Err(err)) => {
@@ -803,231 +913,6 @@ fn resolve_import_model_and_effort_from_catalog(
     .flatten()
 }
 
-fn pair_resolved_tool_blocks(
-    import_blocks: &[TerminalSessionImportBlock],
-) -> (Vec<bool>, Vec<Option<usize>>) {
-    let mut pending_calls: HashMap<&str, VecDeque<usize>> = HashMap::new();
-    let mut resolved_calls = vec![false; import_blocks.len()];
-    let mut result_to_call = vec![None; import_blocks.len()];
-
-    for (idx, block) in import_blocks.iter().enumerate() {
-        match block {
-            TerminalSessionImportBlock::ToolCall { call_id, .. } => {
-                if !call_id.is_empty() {
-                    pending_calls
-                        .entry(call_id.as_str())
-                        .or_default()
-                        .push_back(idx);
-                }
-            }
-            TerminalSessionImportBlock::ToolResult { call_id, .. }
-            | TerminalSessionImportBlock::ToolError { call_id, .. } => {
-                if let Some(call_idx) = pending_calls
-                    .get_mut(call_id.as_str())
-                    .and_then(VecDeque::pop_front)
-                    && let Some(resolved_slot) = resolved_calls.get_mut(call_idx)
-                {
-                    *resolved_slot = true;
-                    if let Some(result_slot) = result_to_call.get_mut(idx) {
-                        *result_slot = Some(call_idx);
-                    }
-                }
-            }
-            TerminalSessionImportBlock::UserText { .. }
-            | TerminalSessionImportBlock::AssistantText { .. }
-            | TerminalSessionImportBlock::Thinking { .. } => {}
-        }
-    }
-
-    (resolved_calls, result_to_call)
-}
-
-fn append_rich_import_blocks(
-    blocks: &mut Vec<NewBlock>,
-    import_blocks: &[TerminalSessionImportBlock],
-) {
-    let (resolved_calls, result_to_call) = pair_resolved_tool_blocks(import_blocks);
-    let mut emitted_call_batch_index = vec![None; import_blocks.len()];
-
-    for (idx, block) in import_blocks.iter().enumerate() {
-        match block {
-            TerminalSessionImportBlock::UserText { content } => {
-                if !content.is_empty() {
-                    blocks.push(NewBlock::visible(BlockPayload::Text {
-                        role: Role::User,
-                        content: content.clone(),
-                        queued_from: None,
-                    }));
-                }
-            }
-            TerminalSessionImportBlock::AssistantText { content } => {
-                if !content.is_empty() {
-                    blocks.push(NewBlock::visible(BlockPayload::Text {
-                        role: Role::Assistant,
-                        content: content.clone(),
-                        queued_from: None,
-                    }));
-                }
-            }
-            TerminalSessionImportBlock::Thinking { content } => {
-                if !content.is_empty() {
-                    blocks.push(NewBlock::visible(BlockPayload::Thinking {
-                        content: content.clone(),
-                    }));
-                }
-            }
-            TerminalSessionImportBlock::ToolCall {
-                call_id,
-                name,
-                input,
-            } => {
-                if resolved_calls.get(idx).copied().unwrap_or(false) {
-                    let batch_idx = blocks.len();
-                    if let Some(slot) = emitted_call_batch_index.get_mut(idx) {
-                        *slot = Some(batch_idx);
-                    }
-                    blocks.push(NewBlock::visible(BlockPayload::ToolCall {
-                        call_id: call_id.clone(),
-                        name: name.clone(),
-                        input: input.clone(),
-                        interactive: false,
-                    }));
-                }
-            }
-            TerminalSessionImportBlock::ToolResult { call_id, content } => {
-                if let Some(call_idx) = result_to_call.get(idx).copied().flatten()
-                    && let Some(batch_idx) =
-                        emitted_call_batch_index.get(call_idx).copied().flatten()
-                {
-                    blocks.push(NewBlock::visible(BlockPayload::ToolResult {
-                        call_id: call_id.clone(),
-                        source_block_id: BlockRef::InBatch(batch_idx),
-                        content: content.clone(),
-                        render_version: RenderVersion::new(1),
-                    }));
-                }
-            }
-            TerminalSessionImportBlock::ToolError { call_id, message } => {
-                if let Some(call_idx) = result_to_call.get(idx).copied().flatten()
-                    && let Some(batch_idx) =
-                        emitted_call_batch_index.get(call_idx).copied().flatten()
-                {
-                    blocks.push(NewBlock::visible(BlockPayload::ToolError {
-                        call_id: call_id.clone(),
-                        source_block_id: BlockRef::InBatch(batch_idx),
-                        message: message.clone(),
-                    }));
-                }
-            }
-        }
-    }
-}
-
-const fn is_import_block_frontier_transparent(payload: &BlockPayload<BlockRef>) -> bool {
-    matches!(
-        payload,
-        BlockPayload::Text {
-            role: Role::System,
-            ..
-        } | BlockPayload::Attachment {
-            role: Role::System,
-            ..
-        } | BlockPayload::Thinking { .. }
-            | BlockPayload::GateResponse { .. }
-            | BlockPayload::QueuedUserMessage { .. }
-            | BlockPayload::QueuedRemoved { .. }
-            | BlockPayload::Status {
-                kind: StatusKind::Compacted { .. },
-            }
-            | BlockPayload::ConversationConfig { .. }
-            | BlockPayload::Title { .. }
-            | BlockPayload::SystemPrompt { .. }
-            | BlockPayload::SkillInjection { .. }
-            | BlockPayload::SystemNotice { .. }
-    )
-}
-
-fn emitted_history_awaits_model(blocks: &[NewBlock]) -> bool {
-    let Some(frontier) = blocks
-        .iter()
-        .rev()
-        .find(|block| !is_import_block_frontier_transparent(&block.payload))
-    else {
-        return false;
-    };
-    matches!(
-        frontier.payload,
-        BlockPayload::Text {
-            role: Role::User | Role::Tool,
-            ..
-        } | BlockPayload::Attachment {
-            role: Role::User | Role::Tool,
-            ..
-        } | BlockPayload::ToolResult { .. }
-            | BlockPayload::ToolError { .. }
-            | BlockPayload::ScheduledWake { .. }
-            | BlockPayload::BoardNotification { .. }
-            | BlockPayload::SubagentNotification { .. }
-            | BlockPayload::TurnRetry { .. }
-            | BlockPayload::SlashCommand { .. }
-    )
-}
-
-fn build_initial_import_blocks(
-    kind: ConversationKind,
-    harness: &HarnessId,
-    model_and_effort: Option<(String, ReasoningEffort)>,
-    title: Option<&str>,
-    import_blocks: &[TerminalSessionImportBlock],
-    turns: &[TerminalSessionPreviewTurn],
-) -> Vec<NewBlock> {
-    let estimated = if import_blocks.is_empty() {
-        turns.len() + 4
-    } else {
-        import_blocks.len() + 4
-    };
-    let mut blocks = Vec::with_capacity(estimated);
-    if let Some((model, effort)) = model_and_effort {
-        blocks.push(NewBlock::hidden(BlockPayload::ConversationConfig {
-            harness: harness.as_str().to_owned(),
-            model,
-            reasoning_effort: effort,
-        }));
-    }
-    if let Some(clean_title) = title.filter(|t| !t.trim().is_empty()) {
-        blocks.push(NewBlock::hidden(BlockPayload::Title {
-            title: clean_title.to_owned(),
-            source: TitleSource::Auto,
-            source_block_id: None,
-        }));
-    }
-    blocks.push(static_system_prompt_block_for_kind(kind));
-
-    if import_blocks.is_empty() {
-        for turn in turns {
-            let role = match turn.role {
-                TerminalSessionPreviewRole::User => Role::User,
-                TerminalSessionPreviewRole::Assistant => Role::Assistant,
-            };
-            blocks.push(NewBlock::visible(BlockPayload::Text {
-                role,
-                content: turn.text.clone(),
-                queued_from: None,
-            }));
-        }
-    } else {
-        append_rich_import_blocks(&mut blocks, import_blocks);
-    }
-
-    if emitted_history_awaits_model(&blocks) {
-        blocks.push(NewBlock::visible(BlockPayload::Status {
-            kind: StatusKind::Interrupted { detail: None },
-        }));
-    }
-
-    blocks
-}
-
 fn load_native_harness_session_set(
     store: &SqliteStore,
     project_id: &ProjectId,
@@ -1041,10 +926,18 @@ fn load_native_harness_session_set(
         .collect())
 }
 
+#[derive(Clone, Copy)]
+struct ResumedImportEntry {
+    conversation_id: i64,
+    kind: ConversationKind,
+}
+
+type ResumedImportMap = HashMap<(HarnessId, String), ResumedImportEntry>;
+
 fn load_resumed_import_map(
     store: &SqliteStore,
     project_id: &ProjectId,
-) -> Result<HashMap<(HarnessId, String), i64>, ApiError> {
+) -> Result<ResumedImportMap, ApiError> {
     let records = store
         .list_imported_terminal_sessions_for_project(project_id)
         .map_err(ApiError::from_store)?;
@@ -1055,7 +948,10 @@ fn load_resumed_import_map(
         .map(|record| {
             (
                 (record.harness, record.source_session_id.into_inner()),
-                record.conversation_id.as_i64(),
+                ResumedImportEntry {
+                    conversation_id: record.conversation_id.as_i64(),
+                    kind: record.conversation_kind,
+                },
             )
         })
         .collect())
@@ -1064,11 +960,17 @@ fn load_resumed_import_map(
 fn to_summary_dto(
     harnesses: &HarnessPolicy,
     item: &DiscoveredTerminalSession,
-    imported_map: &HashMap<(HarnessId, String), i64>,
+    imported_map: &ResumedImportMap,
+    target_kind: ConversationKind,
 ) -> TerminalSessionSummaryDto {
-    let imported_conversation_id = imported_map
+    let (imported_conversation_id, resumed_in_other_kind) = match imported_map
         .get(&(item.harness.clone(), item.session_id.clone()))
-        .copied();
+        .copied()
+    {
+        Some(entry) if entry.kind == target_kind => (Some(entry.conversation_id), false),
+        Some(_) => (None, true),
+        None => (None, false),
+    };
     let origin = match item.origin {
         TerminalSessionOrigin::AgenticVmProjectState => {
             TerminalSessionOriginWire::AgenticVmProjectState
@@ -1087,6 +989,7 @@ fn to_summary_dto(
         turn_count: item.turn_count,
         origin,
         imported_conversation_id,
+        resumed_in_other_kind,
         supports_fork: harnesses.fork_support(&item.harness).supports_native_fork(),
     }
 }
@@ -1176,10 +1079,57 @@ mod tests {
     use beamshift_ledger::agency::ratchet::{self, CursorPosition};
 
     use super::{
-        ListTerminalImportsQuery, PreviewTerminalImportQuery, import_terminal_session_with_env,
-        list_terminal_imports_with_env, preview_terminal_import_with_env,
+        ListTerminalImportsQuery, PreviewTerminalImportQuery, import_terminal_session_for_kind,
+        list_terminal_imports_for_kind, parse_import_target_kind, preview_terminal_import_for_kind,
         resolve_import_model_and_effort_from_catalog,
     };
+
+    pub(super) async fn list_terminal_imports_with_env(
+        context: &Arc<crate::routes::ServerContext>,
+        project_id: ProjectId,
+        query: ListTerminalImportsQuery,
+        env: TerminalSessionDiscoveryEnv,
+    ) -> Result<beamshift_contracts::TerminalSessionListResponse, crate::api::ApiError> {
+        let target_kind = parse_import_target_kind(query.kind)?;
+        list_terminal_imports_for_kind(context, project_id, target_kind, query, env).await
+    }
+
+    pub(super) async fn preview_terminal_import_with_env(
+        context: &Arc<crate::routes::ServerContext>,
+        project_id: ProjectId,
+        raw_harness: &str,
+        session_id: &str,
+        query: PreviewTerminalImportQuery,
+        env: TerminalSessionDiscoveryEnv,
+    ) -> Result<beamshift_contracts::TerminalSessionPreviewResponse, crate::api::ApiError> {
+        let target_kind = parse_import_target_kind(query.kind)?;
+        preview_terminal_import_for_kind(
+            context,
+            project_id,
+            target_kind,
+            raw_harness,
+            session_id,
+            query,
+            env,
+        )
+        .await
+    }
+
+    pub(super) async fn import_terminal_session_with_env(
+        context: &Arc<crate::routes::ServerContext>,
+        project_id: ProjectId,
+        payload: ImportTerminalSessionRequest,
+        env: TerminalSessionDiscoveryEnv,
+    ) -> Result<
+        (
+            StatusCode,
+            Json<beamshift_contracts::ImportTerminalSessionResponse>,
+        ),
+        crate::api::ApiError,
+    > {
+        let target_kind = parse_import_target_kind(payload.kind)?;
+        import_terminal_session_for_kind(context, project_id, target_kind, payload, env).await
+    }
     use crate::api::tests::{ApiTestError, StopVmRouteFixture};
     use crate::harness_policy::HarnessPolicy;
 
@@ -1224,7 +1174,7 @@ mod tests {
         Ok(fixture)
     }
 
-    async fn setup_two_project_import_fixture(
+    pub(super) async fn setup_two_project_import_fixture(
         prefix: &str,
     ) -> Result<(StopVmRouteFixture, ProjectId, TerminalSessionDiscoveryEnv), ApiTestError> {
         let fixture = build_real_harnesses_fixture(prefix).await?;
@@ -1360,6 +1310,7 @@ mod tests {
                 session_id: String::from("cc-alpha"),
                 mode: TerminalSessionImportModeWire::Resume,
                 worktree_id: None,
+                kind: None,
             },
             env.clone(),
         )
@@ -1379,6 +1330,7 @@ mod tests {
                 session_id: String::from("cc-alpha"),
                 mode: TerminalSessionImportModeWire::Resume,
                 worktree_id: None,
+                kind: None,
             },
             env.clone(),
         )
@@ -1406,6 +1358,7 @@ mod tests {
                 session_id: String::from("cc-alpha"),
                 mode: TerminalSessionImportModeWire::Fork,
                 worktree_id: None,
+                kind: None,
             },
             env,
         )
@@ -1505,6 +1458,7 @@ mod tests {
                     session_id: String::from("cc-native-coding"),
                     mode,
                     worktree_id: None,
+                    kind: None,
                 },
                 env.clone(),
             )
@@ -1522,6 +1476,7 @@ mod tests {
                 session_id: String::from("cc-alpha"),
                 mode: TerminalSessionImportModeWire::Resume,
                 worktree_id: None,
+                kind: None,
             },
             env.clone(),
         )
@@ -1773,6 +1728,7 @@ mod tests {
                 session_id: String::from("agy-rich-1"),
                 mode: TerminalSessionImportModeWire::Resume,
                 worktree_id: None,
+                kind: None,
             },
             env,
         )
@@ -1904,6 +1860,7 @@ mod tests {
                     session_id: String::from(session_id),
                     mode: TerminalSessionImportModeWire::Resume,
                     worktree_id: None,
+                    kind: None,
                 },
                 env.clone(),
             )

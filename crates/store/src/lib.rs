@@ -61,14 +61,14 @@ use rusqlite::{
 
 pub use access::RoleSummaryRecord;
 pub use access_error::AccessStoreError;
-pub use board_ledger::BoardLedgerStoreError;
+pub use board_ledger::{BoardLedgerStoreError, TaskWriteRefusal};
 pub use board_link_error::BoardLinkError;
 pub use board_transition_error::BoardTransitionError;
 pub use change_feed::{RowAction, TableChange};
 pub use dashboard::{DashboardStoreData, VmConversationMetadata};
 pub use error::{
-    CatalogStoreError, ForeignKeyViolation, ManagedGitStoreError, NamespaceConflictError,
-    StoreError, StoredValueError, TaskWriteRefusal,
+    CatalogStoreError, ForeignKeyViolation, ImportedTerminalSessionError, ManagedGitStoreError,
+    NamespaceConflictError, StoreError, StoredValueError,
 };
 pub use host_command_error::HostCommandStoreError;
 pub use ledger::{LedgerError, LedgerReadView};

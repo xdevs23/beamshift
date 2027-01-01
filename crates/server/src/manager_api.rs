@@ -1275,7 +1275,7 @@ fn load_imported_origins_map(
     project_id: &ProjectId,
     kind: ConversationKind,
 ) -> Result<HashMap<ConversationId, ImportedSessionOriginDto>, ManagerApiError> {
-    if kind != ConversationKind::Coding {
+    if !matches!(kind, ConversationKind::Coding | ConversationKind::Manager) {
         return Ok(HashMap::new());
     }
     store

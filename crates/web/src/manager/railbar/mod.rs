@@ -36,7 +36,7 @@ use crate::manager::railbar::state::hidden_ids_for_scope;
 use crate::manager::railbar::tree::{FilterMode, build_grouped_tree};
 use crate::manager::schedules::SchedulesControlCtx;
 use crate::manager::session_controls::CodingSessionControlsCtx;
-use crate::session_import::SessionImportCtx;
+use crate::session_import::{SessionImportCtx, can_railbar_import_target};
 
 pub(in crate::manager) fn focus_html_element<E>(
     node_ref: &NodeRef<E>,
@@ -384,24 +384,24 @@ fn derive_session_import_action(
 ) -> (Memo<bool>, Option<Callback<()>>) {
     let access = use_context::<AccessCtx>();
     let session_import = use_context::<SessionImportCtx>();
+    let target = ctx.role.import_target_kind();
     let can_import = Memo::new(move |_| {
-        ctx.role == ChatSurfaceRole::CodingSession
-            && session_import.is_some()
-            && access.is_some_and(|a| a.can_project_vm_use(&ctx.project_id.get()))
+        let Some(kind) = target else {
+            return false;
+        };
+        session_import.is_some()
+            && access.is_some_and(|a| can_railbar_import_target(a, &ctx.project_id.get(), kind))
     });
-    let on_import = (ctx.role == ChatSurfaceRole::CodingSession)
-        .then_some(session_import)
-        .flatten()
-        .map(|import_ctx| {
-            Callback::new(move |()| {
-                if !can_import.get_untracked() {
-                    return;
-                }
-                ctx.actions().on_dismiss_stage_popovers.run(());
-                state.close_mobile_drawer(false);
-                import_ctx.open_sheet();
-            })
-        });
+    let on_import = target.zip(session_import).map(|(kind, import_ctx)| {
+        Callback::new(move |()| {
+            if !can_import.get_untracked() {
+                return;
+            }
+            ctx.actions().on_dismiss_stage_popovers.run(());
+            state.close_mobile_drawer(false);
+            import_ctx.open_sheet_for(kind);
+        })
+    });
     (can_import, on_import)
 }
 

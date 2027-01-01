@@ -493,6 +493,11 @@ fn finalize_cloned_bare_repo(bare_path: &Path) -> Result<PathBuf, GitRepoError> 
     Ok(resolve_or_keep(bare_path.to_path_buf()))
 }
 
+struct MirroredOriginRefs {
+    default_branch_mirrored: bool,
+    has_head_prefix_branch: bool,
+}
+
 fn configure_cloned_bare_repo(bare_path: &Path) -> Result<(), GitRepoError> {
     run_git_checked(
         GitOperation::Config,
@@ -508,55 +513,59 @@ fn configure_cloned_bare_repo(bare_path: &Path) -> Result<(), GitRepoError> {
         },
     )?;
 
-    let mirrored_branches = mirror_heads_to_origin_remotes(bare_path)?;
     let default_branch = read_default_branch(bare_path)?;
+    let mirrored = mirror_heads_to_origin_remotes(bare_path, &default_branch)?;
 
-    if mirrored_branches
-        .iter()
-        .any(|branch| branch.as_slice() == default_branch.as_bytes())
-    {
-        let target_ref = format!("refs/remotes/origin/{default_branch}");
+    if mirrored.default_branch_mirrored {
+        if !mirrored.has_head_prefix_branch {
+            let target_ref = format!("refs/remotes/origin/{default_branch}");
+            run_git_checked(
+                GitOperation::SymbolicRef,
+                ConfigInspectTarget::GitDir(bare_path),
+                GitNetwork::Offline,
+                |cmd| {
+                    cmd.arg("--git-dir").arg(bare_path).args([
+                        "symbolic-ref",
+                        "refs/remotes/origin/HEAD",
+                        &target_ref,
+                    ])
+                },
+            )?;
+        }
+
+        let remote_key = format!("branch.{default_branch}.remote");
+        let merge_key = format!("branch.{default_branch}.merge");
+        let merge_ref = format!("refs/heads/{default_branch}");
         run_git_checked(
-            GitOperation::SymbolicRef,
+            GitOperation::Config,
             ConfigInspectTarget::GitDir(bare_path),
             GitNetwork::Offline,
             |cmd| {
-                cmd.arg("--git-dir").arg(bare_path).args([
-                    "symbolic-ref",
-                    "refs/remotes/origin/HEAD",
-                    &target_ref,
-                ])
+                cmd.arg("--git-dir")
+                    .arg(bare_path)
+                    .args(["config", "--", &remote_key, "origin"])
+            },
+        )?;
+        run_git_checked(
+            GitOperation::Config,
+            ConfigInspectTarget::GitDir(bare_path),
+            GitNetwork::Offline,
+            |cmd| {
+                cmd.arg("--git-dir")
+                    .arg(bare_path)
+                    .args(["config", "--", &merge_key, &merge_ref])
             },
         )?;
     }
 
-    let remote_key = format!("branch.{default_branch}.remote");
-    let merge_key = format!("branch.{default_branch}.merge");
-    let merge_ref = format!("refs/heads/{default_branch}");
-    run_git_checked(
-        GitOperation::Config,
-        ConfigInspectTarget::GitDir(bare_path),
-        GitNetwork::Offline,
-        |cmd| {
-            cmd.arg("--git-dir")
-                .arg(bare_path)
-                .args(["config", "--", &remote_key, "origin"])
-        },
-    )?;
-    run_git_checked(
-        GitOperation::Config,
-        ConfigInspectTarget::GitDir(bare_path),
-        GitNetwork::Offline,
-        |cmd| {
-            cmd.arg("--git-dir")
-                .arg(bare_path)
-                .args(["config", "--", &merge_key, &merge_ref])
-        },
-    )
+    Ok(())
 }
 
-fn mirror_heads_to_origin_remotes(bare_path: &Path) -> Result<Vec<Vec<u8>>, GitRepoError> {
-    let output = run_git_output_checked(
+fn mirror_heads_to_origin_remotes(
+    bare_path: &Path,
+    default_branch: &str,
+) -> Result<MirroredOriginRefs, GitRepoError> {
+    let output = run_git_output_checked_allow_truncation(
         GitOperation::ForEachRef,
         ConfigInspectTarget::GitDir(bare_path),
         GitNetwork::Offline,
@@ -569,43 +578,36 @@ fn mirror_heads_to_origin_remotes(bare_path: &Path) -> Result<Vec<Vec<u8>>, GitR
         },
     )?;
 
-    let mut mirrored = Vec::new();
-    let mut stdin_payload = Vec::new();
-    for line in output.stdout.split(|&byte| byte == b'\n') {
-        if line.is_empty() {
-            continue;
+    let parse_slice = if output.stdout_truncated {
+        match output.stdout.iter().rposition(|&byte| byte == b'\n') {
+            Some(last_nl) => &output.stdout[..last_nl],
+            None => &[],
         }
-        let Some(nul_pos) = line.iter().position(|&byte| byte == 0) else {
-            return Err(GitRepoError::GitCommandFailed {
-                operation: GitOperation::ForEachRef,
-                status: output.status.code(),
-                stderr: String::from("malformed for-each-ref record while mirroring remote refs"),
-            });
-        };
-        let oid = &line[..nul_pos];
-        let branch = &line[nul_pos + 1..];
-        let oid_valid = !oid.is_empty() && oid.iter().all(u8::is_ascii_hexdigit);
-        let branch_valid = !branch.is_empty()
-            && !branch
-                .iter()
-                .any(|&byte| byte == 0 || byte == b'\r' || byte == b'\n');
-        if !oid_valid || !branch_valid {
-            return Err(GitRepoError::GitCommandFailed {
-                operation: GitOperation::ForEachRef,
-                status: output.status.code(),
-                stderr: String::from("invalid ref entry returned while mirroring remote refs"),
-            });
+    } else {
+        &output.stdout
+    };
+
+    let (mut mirrored, mirrored_count, mut stdin_payload) = collect_mirrored_origin_ref_updates(
+        parse_slice,
+        default_branch.as_bytes(),
+        output.status.code(),
+    )?;
+
+    if output.stdout_truncated {
+        warn!(
+            repo = %bare_path.display(),
+            max_bytes = MAX_REPO_STDOUT_BYTES,
+            mirrored_count,
+            "git for-each-ref exceeded output cap while mirroring origin refs; continuing with partial mirror"
+        );
+        if !mirrored.default_branch_mirrored && default_branch != "HEAD" {
+            mirror_default_branch_after_truncation(
+                bare_path,
+                default_branch,
+                &mut mirrored,
+                &mut stdin_payload,
+            )?;
         }
-        if branch == b"HEAD" {
-            continue;
-        }
-        stdin_payload.extend_from_slice(b"update refs/remotes/origin/");
-        stdin_payload.extend_from_slice(branch);
-        stdin_payload.push(0);
-        stdin_payload.extend_from_slice(oid);
-        stdin_payload.push(0);
-        stdin_payload.push(0);
-        mirrored.push(branch.to_vec());
     }
 
     if !stdin_payload.is_empty() {
@@ -626,6 +628,105 @@ fn mirror_heads_to_origin_remotes(bare_path: &Path) -> Result<Vec<Vec<u8>>, GitR
     }
 
     Ok(mirrored)
+}
+
+fn collect_mirrored_origin_ref_updates(
+    parse_slice: &[u8],
+    default_branch: &[u8],
+    status_code: Option<i32>,
+) -> Result<(MirroredOriginRefs, usize, Vec<u8>), GitRepoError> {
+    let mut default_branch_mirrored = false;
+    let mut has_head_prefix_branch = false;
+    let mut mirrored_count = 0_usize;
+    let mut stdin_payload = Vec::new();
+    for line in parse_slice.split(|&byte| byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let Some(nul_pos) = line.iter().position(|&byte| byte == 0) else {
+            return Err(GitRepoError::GitCommandFailed {
+                operation: GitOperation::ForEachRef,
+                status: status_code,
+                stderr: String::from("malformed for-each-ref record while mirroring remote refs"),
+            });
+        };
+        let oid = &line[..nul_pos];
+        let branch = &line[nul_pos + 1..];
+        let oid_valid = !oid.is_empty() && oid.iter().all(u8::is_ascii_hexdigit);
+        let branch_valid = !branch.is_empty()
+            && !branch
+                .iter()
+                .any(|&byte| byte == 0 || byte == b'\r' || byte == b'\n');
+        if !oid_valid || !branch_valid {
+            return Err(GitRepoError::GitCommandFailed {
+                operation: GitOperation::ForEachRef,
+                status: status_code,
+                stderr: String::from("invalid ref entry returned while mirroring remote refs"),
+            });
+        }
+        if branch == b"HEAD" {
+            continue;
+        }
+        if branch.starts_with(b"HEAD/") {
+            has_head_prefix_branch = true;
+        }
+        if branch == default_branch {
+            default_branch_mirrored = true;
+        }
+        append_origin_ref_update(&mut stdin_payload, branch, oid);
+        mirrored_count += 1;
+    }
+
+    Ok((
+        MirroredOriginRefs {
+            default_branch_mirrored,
+            has_head_prefix_branch,
+        },
+        mirrored_count,
+        stdin_payload,
+    ))
+}
+
+fn mirror_default_branch_after_truncation(
+    bare_path: &Path,
+    default_branch: &str,
+    mirrored: &mut MirroredOriginRefs,
+    stdin_payload: &mut Vec<u8>,
+) -> Result<(), GitRepoError> {
+    let full_ref = format!("refs/heads/{default_branch}");
+    let rev = run_git_raw(
+        GitOperation::RevParse,
+        ConfigInspectTarget::GitDir(bare_path),
+        GitNetwork::Offline,
+        |cmd| {
+            cmd.arg("--git-dir").arg(bare_path).args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &full_ref,
+            ])
+        },
+    )?;
+    if rev.status.success()
+        && let Some(oid) = non_empty_trimmed_stdout(&rev.stdout)
+        && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        if default_branch.starts_with("HEAD/") {
+            mirrored.has_head_prefix_branch = true;
+        }
+        append_origin_ref_update(stdin_payload, default_branch.as_bytes(), oid.as_bytes());
+        mirrored.default_branch_mirrored = true;
+    }
+    Ok(())
+}
+
+fn append_origin_ref_update(stdin_payload: &mut Vec<u8>, branch: &[u8], oid: &[u8]) {
+    stdin_payload.extend_from_slice(b"update refs/remotes/origin/");
+    stdin_payload.extend_from_slice(branch);
+    stdin_payload.push(0);
+    stdin_payload.extend_from_slice(oid);
+    stdin_payload.push(0);
+    stdin_payload.push(0);
 }
 
 fn run_git_clone_checked(
@@ -1721,11 +1822,12 @@ fn map_hardened_exec_error(operation: GitOperation, err: HardenedGitExecError) -
     }
 }
 
-fn run_git_raw_with_timeout(
+fn run_git_raw_with_options(
     operation: GitOperation,
     target: ConfigInspectTarget<'_>,
     network: GitNetwork,
     timeout: Duration,
+    allow_stdout_truncation: bool,
     configure: impl FnOnce(&mut Command) -> &mut Command,
 ) -> Result<CapturedGitOutput, GitRepoError> {
     let profile = match network {
@@ -1742,7 +1844,7 @@ fn run_git_raw_with_timeout(
         GitExecLimits {
             max_stdout_bytes: MAX_REPO_STDOUT_BYTES,
             max_stderr_bytes: MAX_STDERR_BYTES,
-            allow_stdout_truncation: false,
+            allow_stdout_truncation,
             timeout,
         },
         move |cmd| {
@@ -1754,6 +1856,38 @@ fn run_git_raw_with_timeout(
         },
     )
     .map_err(|err| map_hardened_exec_error(operation, err))
+}
+
+fn run_git_raw_with_timeout(
+    operation: GitOperation,
+    target: ConfigInspectTarget<'_>,
+    network: GitNetwork,
+    timeout: Duration,
+    configure: impl FnOnce(&mut Command) -> &mut Command,
+) -> Result<CapturedGitOutput, GitRepoError> {
+    run_git_raw_with_options(operation, target, network, timeout, false, configure)
+}
+
+fn run_git_output_checked_allow_truncation(
+    operation: GitOperation,
+    target: ConfigInspectTarget<'_>,
+    network: GitNetwork,
+    configure: impl FnOnce(&mut Command) -> &mut Command,
+) -> Result<CapturedGitOutput, GitRepoError> {
+    let timeout = match network {
+        GitNetwork::Offline => OFFLINE_GIT_TIMEOUT,
+        GitNetwork::CloneRemote => NETWORK_GIT_TIMEOUT,
+    };
+    let output = run_git_raw_with_options(operation, target, network, timeout, true, configure)?;
+    if output.stdout_truncated || output.status.success() {
+        return Ok(output);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    Err(GitRepoError::GitCommandFailed {
+        operation,
+        status: output.status.code(),
+        stderr,
+    })
 }
 
 fn run_git_raw(

@@ -136,6 +136,8 @@ fn parse_branch_header(parsed: &mut ParsedPorcelainStatus, header: &str) {
         if head == "(detached)" {
             parsed.detached_head = true;
             parsed.branch = None;
+        } else if head.is_empty() || matches!(head, "(unknown)" | "(null)") {
+            parsed.branch = None;
         } else {
             parsed.branch = Some(head.to_owned());
         }

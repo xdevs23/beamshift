@@ -20,7 +20,7 @@ use beamshift_core::worktree::{NewProjectWorktree, WorktreeId, WorktreeStore};
 use beamshift_store::{SqliteStore, StoreError};
 use uuid::Uuid;
 
-use super::parse::parse_unified_diff;
+use super::parse::{parse_porcelain_v2_z, parse_unified_diff};
 use super::process::{
     CappedGitOutput, PRODUCTION_ALLOWED_PROTOCOLS, build_batch_ssh_command,
     is_dubious_ownership_error, map_hardened_error, redact_url_credentials,
@@ -1444,5 +1444,198 @@ fn push_without_upstream_handles_single_and_ambiguous_non_origin_remotes_and_edg
             action: GitSyncAction::Push
         })
     ));
+    Ok(())
+}
+
+#[test]
+fn unknown_branch_head_sentinel_maps_to_unknown_and_blocks_push() -> Result<(), TestError> {
+    let parsed_unknown = parse_porcelain_v2_z(
+        b"# branch.oid 0123456789abcdef0123456789abcdef01234567\0# branch.head (unknown)\0",
+    );
+    let (head_unknown, _, _, _, _) = parsed_unknown.into_head_state();
+    assert_eq!(head_unknown, GitHeadState::Unknown);
+
+    let parsed_unborn_unknown =
+        parse_porcelain_v2_z(b"# branch.oid (initial)\0# branch.head (unknown)\0");
+    let (head_unborn, _, _, _, _) = parsed_unborn_unknown.into_head_state();
+    assert_eq!(head_unborn, GitHeadState::Unborn { branch: None });
+
+    let bare = TempDir::new("beamshift-session-git-unknown-head-bare")?;
+    let work = TempDir::new("beamshift-session-git-unknown-head-work")?;
+    run_git(&bare.path, &["init", "--bare", "-b", "main"])?;
+    let bare_url = bare.path.to_string_lossy().into_owned();
+
+    init_repo(&work.path, "main")?;
+    run_git(&work.path, &["remote", "add", "origin", &bare_url])?;
+    fs::write(work.path.join("a.txt"), "hello\n")?;
+    run_git(&work.path, &["add", "a.txt"])?;
+    run_git(&work.path, &["commit", "-m", "init"])?;
+    run_git(&work.path, &["tag", "v1.0"])?;
+    run_git(&work.path, &["symbolic-ref", "HEAD", "refs/tags/v1.0"])?;
+
+    let status = read_status(&work.path, false)?;
+    let repo = status
+        .as_repo()
+        .ok_or(TestError::Assertion("expected repo snapshot"))?;
+    assert_eq!(repo.head, GitHeadState::Unknown);
+    assert!(repo.has_remote);
+
+    assert!(matches!(
+        run_sync(&work.path, GitSyncAction::Push, false, None),
+        Err(SessionGitError::NoUpstream {
+            action: GitSyncAction::Push
+        })
+    ));
+    assert!(matches!(
+        run_sync(&work.path, GitSyncAction::Pull, false, None),
+        Err(SessionGitError::NoUpstream {
+            action: GitSyncAction::Pull
+        })
+    ));
+    assert!(git_output(&bare.path, &["for-each-ref", "refs/heads"])?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn push_without_porcelain_upstream_preserves_explicit_branch_tracking_config()
+-> Result<(), TestError> {
+    let origin = TempDir::new("beamshift-session-git-fork-origin")?;
+    let fork = TempDir::new("beamshift-session-git-fork-remote")?;
+    let work = TempDir::new("beamshift-session-git-fork-work")?;
+
+    run_git(&origin.path, &["init", "--bare", "-b", "main"])?;
+    run_git(&fork.path, &["init", "--bare", "-b", "main"])?;
+    let origin_url = format!("file://{}", origin.path.display());
+    let fork_url = format!("file://{}", fork.path.display());
+
+    init_repo(&work.path, "main")?;
+    run_git(&work.path, &["remote", "add", "origin", &origin_url])?;
+    fs::write(work.path.join("base.txt"), "base\n")?;
+    run_git(&work.path, &["add", "base.txt"])?;
+    run_git(&work.path, &["commit", "-m", "base"])?;
+    run_git(&work.path, &["push", "-u", "origin", "main"])?;
+
+    run_git(&work.path, &["checkout", "-b", "pr-branch"])?;
+    run_git(
+        &work.path,
+        &["config", "branch.pr-branch.remote", &fork_url],
+    )?;
+    run_git(
+        &work.path,
+        &["config", "branch.pr-branch.merge", "refs/heads/fork-pr"],
+    )?;
+    fs::write(work.path.join("pr.txt"), "fork pr change\n")?;
+    run_git(&work.path, &["add", "pr.txt"])?;
+    run_git(&work.path, &["commit", "-m", "fork pr commit"])?;
+    let pr_oid = git_output(&work.path, &["rev-parse", "HEAD"])?;
+
+    let status_before = read_status(&work.path, false)?;
+    let repo_before = status_before
+        .as_repo()
+        .ok_or(TestError::Assertion("expected repo snapshot"))?;
+    assert_eq!(
+        repo_before.head,
+        GitHeadState::Branch {
+            name: String::from("pr-branch"),
+            upstream: None,
+            ahead: 0,
+            behind: 0,
+        }
+    );
+
+    let push_res = run_sync(&work.path, GitSyncAction::Push, false, None)?;
+    assert_eq!(push_res.action, GitSyncActionWire::Push);
+    assert_eq!(
+        git_output(&fork.path, &["rev-parse", "refs/heads/fork-pr"])?,
+        pr_oid
+    );
+    assert_eq!(
+        git_output(
+            &origin.path,
+            &["for-each-ref", "--format=%(refname:short)", "refs/heads"]
+        )?,
+        "main"
+    );
+    assert_eq!(
+        git_output(&work.path, &["config", "--get", "branch.pr-branch.remote"])?,
+        fork_url
+    );
+    assert_eq!(
+        git_output(&work.path, &["config", "--get", "branch.pr-branch.merge"])?,
+        "refs/heads/fork-pr"
+    );
+    Ok(())
+}
+
+#[test]
+fn push_without_porcelain_upstream_handles_partial_branch_tracking_config() -> Result<(), TestError>
+{
+    let origin = TempDir::new("beamshift-session-git-partial-origin")?;
+    let fork = TempDir::new("beamshift-session-git-partial-fork")?;
+    let work = TempDir::new("beamshift-session-git-partial-work")?;
+
+    run_git(&origin.path, &["init", "--bare", "-b", "main"])?;
+    run_git(&fork.path, &["init", "--bare", "-b", "main"])?;
+    let origin_url = format!("file://{}", origin.path.display());
+    let fork_url = format!("file://{}", fork.path.display());
+
+    init_repo(&work.path, "main")?;
+    run_git(&work.path, &["remote", "add", "origin", &origin_url])?;
+    fs::write(work.path.join("base.txt"), "base\n")?;
+    run_git(&work.path, &["add", "base.txt"])?;
+    run_git(&work.path, &["commit", "-m", "base"])?;
+    run_git(&work.path, &["push", "-u", "origin", "main"])?;
+
+    run_git(&work.path, &["checkout", "-b", "remote-only", "main"])?;
+    run_git(
+        &work.path,
+        &["config", "branch.remote-only.remote", &fork_url],
+    )?;
+    fs::write(work.path.join("remote-only.txt"), "remote only\n")?;
+    run_git(&work.path, &["add", "remote-only.txt"])?;
+    run_git(&work.path, &["commit", "-m", "remote only"])?;
+    let remote_only_oid = git_output(&work.path, &["rev-parse", "HEAD"])?;
+
+    let remote_only_push = run_sync(&work.path, GitSyncAction::Push, false, None)?;
+    assert_eq!(remote_only_push.action, GitSyncActionWire::Push);
+    assert_eq!(
+        git_output(&fork.path, &["rev-parse", "refs/heads/remote-only"])?,
+        remote_only_oid
+    );
+    assert_eq!(
+        git_output(
+            &origin.path,
+            &["for-each-ref", "--format=%(refname:short)", "refs/heads"]
+        )?,
+        "main"
+    );
+    assert_eq!(
+        git_output(
+            &work.path,
+            &["config", "--get", "branch.remote-only.remote"]
+        )?,
+        fork_url
+    );
+    assert_eq!(
+        git_output(&work.path, &["config", "--get", "branch.remote-only.merge"])?,
+        "refs/heads/remote-only"
+    );
+
+    run_git(&work.path, &["checkout", "-b", "merge-only", "main"])?;
+    run_git(
+        &work.path,
+        &["config", "branch.merge-only.merge", "refs/heads/custom"],
+    )?;
+    let merge_only_err = run_sync(&work.path, GitSyncAction::Push, false, None);
+    assert!(matches!(
+        merge_only_err,
+        Err(SessionGitError::NoUpstream {
+            action: GitSyncAction::Push
+        })
+    ));
+    assert_eq!(
+        git_output(&work.path, &["config", "--get", "branch.merge-only.merge"])?,
+        "refs/heads/custom"
+    );
     Ok(())
 }

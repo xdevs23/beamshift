@@ -511,30 +511,18 @@ pub(crate) fn run_sync(
             GitHeadState::Unknown => {
                 return Err(SessionGitError::NoUpstream { action });
             }
-            GitHeadState::Branch {
-                name,
-                upstream: Some(_),
-                ..
-            } => {
-                let (remote, refspec) = resolve_push_target(repo_dir, name)?;
+            GitHeadState::Branch { name, upstream, .. } => {
+                let plan = resolve_push_plan(repo_dir, name, upstream.is_some())?;
                 run_git_network_checked(repo_dir, SessionGitOperation::Push, prompt_ctx, |cmd| {
-                    cmd.args(["push", "--"]).arg(&remote).arg(&refspec)
-                })?
-            }
-            GitHeadState::Branch {
-                name,
-                upstream: None,
-                ..
-            } => {
-                if name.is_empty() {
-                    return Err(SessionGitError::NoUpstream { action });
-                }
-                let remote = resolve_push_remote_without_upstream(repo_dir)?;
-                let refspec = format!("refs/heads/{name}:refs/heads/{name}");
-                run_git_network_checked(repo_dir, SessionGitOperation::Push, prompt_ctx, |cmd| {
-                    cmd.args(["push", "--set-upstream", "--"])
-                        .arg(&remote)
-                        .arg(&refspec)
+                    if plan.set_upstream {
+                        cmd.args(["push", "--set-upstream", "--"])
+                            .arg(&plan.remote)
+                            .arg(&plan.refspec)
+                    } else {
+                        cmd.args(["push", "--"])
+                            .arg(&plan.remote)
+                            .arg(&plan.refspec)
+                    }
                 })?
             }
         },
@@ -751,23 +739,61 @@ fn read_git_local_config(repo_dir: &Path, key: &str) -> Result<Option<String>, S
     })
 }
 
-fn resolve_push_target(repo_dir: &Path, branch: &str) -> Result<(String, String), SessionGitError> {
-    let remote_key = format!("branch.{branch}.remote");
-    let merge_key = format!("branch.{branch}.merge");
-    let remote =
-        read_git_local_config(repo_dir, &remote_key)?.ok_or(SessionGitError::NoUpstream {
-            action: GitSyncAction::Push,
-        })?;
-    let merge_ref =
-        read_git_local_config(repo_dir, &merge_key)?.ok_or(SessionGitError::NoUpstream {
-            action: GitSyncAction::Push,
-        })?;
-    let dest_ref = if merge_ref.starts_with("refs/") {
+struct PushPlan {
+    remote: String,
+    refspec: String,
+    set_upstream: bool,
+}
+
+fn format_merge_dest_ref(merge_ref: String) -> String {
+    if merge_ref.starts_with("refs/") {
         merge_ref
     } else {
         format!("refs/heads/{merge_ref}")
-    };
-    Ok((remote, format!("HEAD:{dest_ref}")))
+    }
+}
+
+fn resolve_push_plan(
+    repo_dir: &Path,
+    branch: &str,
+    has_upstream: bool,
+) -> Result<PushPlan, SessionGitError> {
+    if branch.is_empty() {
+        return Err(SessionGitError::NoUpstream {
+            action: GitSyncAction::Push,
+        });
+    }
+    let remote_key = format!("branch.{branch}.remote");
+    let merge_key = format!("branch.{branch}.merge");
+    let configured_remote = read_git_local_config(repo_dir, &remote_key)?;
+    let configured_merge = read_git_local_config(repo_dir, &merge_key)?;
+
+    match (configured_remote, configured_merge) {
+        (Some(remote), Some(merge_ref)) => {
+            let dest_ref = format_merge_dest_ref(merge_ref);
+            Ok(PushPlan {
+                remote,
+                refspec: format!("HEAD:{dest_ref}"),
+                set_upstream: false,
+            })
+        }
+        (Some(remote), None) if !has_upstream => Ok(PushPlan {
+            remote,
+            refspec: format!("refs/heads/{branch}:refs/heads/{branch}"),
+            set_upstream: true,
+        }),
+        (None, None) if !has_upstream => {
+            let remote = resolve_push_remote_without_upstream(repo_dir)?;
+            Ok(PushPlan {
+                remote,
+                refspec: format!("refs/heads/{branch}:refs/heads/{branch}"),
+                set_upstream: true,
+            })
+        }
+        (Some(_) | None, None) | (None, Some(_)) => Err(SessionGitError::NoUpstream {
+            action: GitSyncAction::Push,
+        }),
+    }
 }
 
 fn is_git_worktree_root(repo_dir: &Path) -> Result<bool, SessionGitError> {

@@ -226,9 +226,22 @@ async fn commit_task_claim(
                 &outcome.claim.owner_subject,
             )
             .await;
+            let store_creators = Arc::clone(ctx.store);
+            let project_id = principal.project_id.clone();
+            let role_id = principal.role_id;
+            let task_for_creators = outcome.task.clone();
+            let creators = run_store(move || {
+                super::resolve_mcp_creators(
+                    &store_creators,
+                    &project_id,
+                    role_id,
+                    &[&task_for_creators],
+                )
+            })
+            .await?;
             encode_json_result(&ClaimTaskOutput {
                 claim: ClaimOutput::from_claim(&outcome.claim, caller_liveness),
-                task: TaskMutationOutput::from_task(&outcome.task),
+                task: TaskMutationOutput::from_task_with_creators(&outcome.task, &creators),
                 replaced_owner_label: outcome.replaced_claim.map(|prev| prev.owner_label),
             })
         }
@@ -278,13 +291,32 @@ pub(super) async fn handle_release_claim(
         ChangeTopic::Board,
         principal.project_id.clone(),
     ));
+    let task_output = match released.task.as_ref() {
+        Some(task) => {
+            let store_creators = Arc::clone(ctx.store);
+            let project_id = principal.project_id.clone();
+            let role_id = principal.role_id;
+            let task_for_creators = task.clone();
+            let creators = run_store(move || {
+                super::resolve_mcp_creators(
+                    &store_creators,
+                    &project_id,
+                    role_id,
+                    &[&task_for_creators],
+                )
+            })
+            .await?;
+            Some(TaskMutationOutput::from_task_with_creators(task, &creators))
+        }
+        None => None,
+    };
     encode_json_result(&ReleaseClaimOutput {
         released: true,
         task_id: args.task_id,
         returned_to_ready: released.returned_to_ready,
         status_note: released.status_note,
         previous_owner_label: Some(released.released_claim.owner_label),
-        task: released.task.as_ref().map(TaskMutationOutput::from_task),
+        task: task_output,
     })
 }
 
@@ -361,13 +393,32 @@ pub(super) async fn handle_force_unclaim_task(
         ChangeTopic::Board,
         principal.project_id.clone(),
     ));
+    let task_output = match released.task.as_ref() {
+        Some(task) => {
+            let store_creators = Arc::clone(ctx.store);
+            let project_id = principal.project_id.clone();
+            let role_id = principal.role_id;
+            let task_for_creators = task.clone();
+            let creators = run_store(move || {
+                super::resolve_mcp_creators(
+                    &store_creators,
+                    &project_id,
+                    role_id,
+                    &[&task_for_creators],
+                )
+            })
+            .await?;
+            Some(TaskMutationOutput::from_task_with_creators(task, &creators))
+        }
+        None => None,
+    };
     encode_json_result(&ReleaseClaimOutput {
         released: true,
         task_id: args.task_id,
         returned_to_ready: released.returned_to_ready,
         status_note: released.status_note,
         previous_owner_label: Some(released.released_claim.owner_label),
-        task: released.task.as_ref().map(TaskMutationOutput::from_task),
+        task: task_output,
     })
 }
 

@@ -81,8 +81,8 @@ fn live_pm_and_coding_creators_resolve_to_jump_targets_and_navigate_url_state() 
             target: TaskCreatorJumpTarget::CodingChat {
                 conversation_id: 55,
             },
-            label: String::from("Coding chat #55"),
-            title: String::from("Open coding chat #55"),
+            label: String::from("Session #55"),
+            title: String::from("Open session #55"),
             secondary_label: None,
         }
     );
@@ -120,7 +120,7 @@ fn live_pm_and_coding_creators_resolve_to_jump_targets_and_navigate_url_state() 
         TaskCreatorPresentation::Jump {
             target: TaskCreatorJumpTarget::ManagerChat { conversation_id: 7 },
             label: String::from("Board overhaul"),
-            title: String::from("Open PM chat: Board overhaul"),
+            title: String::from("Open PM chat: Board overhaul (planner-1)"),
             secondary_label: Some(String::from("planner-1")),
         }
     );
@@ -137,8 +137,8 @@ fn deleted_unpermitted_and_human_creators_never_render_dead_or_private_jumps() {
     );
     assert_eq!(
         resolve_task_creator_presentation(&deleted_pm, true, true, None),
-        TaskCreatorPresentation::DeletedConversation {
-            label: "Deleted PM chat",
+        TaskCreatorPresentation::UnavailableConversation {
+            label: "PM chat unavailable",
         }
     );
 
@@ -151,8 +151,8 @@ fn deleted_unpermitted_and_human_creators_never_render_dead_or_private_jumps() {
     );
     assert_eq!(
         resolve_task_creator_presentation(&deleted_coding, true, true, None),
-        TaskCreatorPresentation::DeletedConversation {
-            label: "Deleted coding chat",
+        TaskCreatorPresentation::UnavailableConversation {
+            label: "Session unavailable",
         }
     );
 

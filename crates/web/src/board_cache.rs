@@ -132,23 +132,28 @@ pub struct BoardDemand {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SessionRevs {
-    tabs: u64,
-    ledger: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BoardRevs {
     board: u64,
     projects: u64,
-    sessions: Option<SessionRevs>,
+    tabs: Option<u64>,
+    ledger: Option<u64>,
 }
 
 impl BoardRevs {
     fn satisfies(self, needed: Self) -> bool {
         self.board == needed.board
             && self.projects == needed.projects
-            && (needed.sessions.is_none() || self.sessions == needed.sessions)
+            && (needed.tabs.is_none() || self.tabs == needed.tabs)
+            && (needed.ledger.is_none() || self.ledger == needed.ledger)
+    }
+
+    fn merge(self, other: Self) -> Self {
+        Self {
+            board: self.board,
+            projects: self.projects,
+            tabs: self.tabs.or(other.tabs),
+            ledger: self.ledger.or(other.ledger),
+        }
     }
 }
 
@@ -158,20 +163,27 @@ fn boards_to_keep_fresh(
     sidepane_projects: Vec<String>,
     current: BoardRevs,
 ) -> BTreeMap<String, BoardRevs> {
-    let without_sessions = BoardRevs {
-        sessions: None,
+    let base = BoardRevs {
+        tabs: None,
+        ledger: None,
+        ..current
+    };
+    let sidepane_revs = BoardRevs {
+        tabs: None,
         ..current
     };
     let mut wanted: BTreeMap<String, BoardRevs> = sidepane_projects
         .into_iter()
-        .map(|project_id| (project_id, without_sessions))
+        .map(|project_id| (project_id, sidepane_revs))
         .collect();
-    let active_revs = if is_board_visible {
-        current
-    } else {
-        without_sessions
-    };
-    wanted.extend(active_project.map(|project_id| (project_id.to_owned(), active_revs)));
+    if let Some(project_id) = active_project {
+        let active_revs = if is_board_visible { current } else { base };
+        let merged = wanted
+            .get(project_id)
+            .copied()
+            .map_or(active_revs, |existing| existing.merge(active_revs));
+        wanted.extend([(project_id.to_owned(), merged)]);
+    }
     wanted
 }
 
@@ -187,16 +199,15 @@ pub fn setup_board_cache_loader(
 
     let loader = Effect::new(move |_| {
         let is_board_visible = demand.is_board_visible.get();
+        let sidepane_projects = demand.sidepane_projects.get();
+        let track_ledger = is_board_visible || !sidepane_projects.is_empty();
         let current_revs = BoardRevs {
             board: signals.board.get(),
             projects: signals.projects.get(),
-            sessions: is_board_visible.then(|| SessionRevs {
-                tabs: signals.tabs.get(),
-                ledger: signals.ledger.get(),
-            }),
+            tabs: is_board_visible.then(|| signals.tabs.get()),
+            ledger: track_ledger.then(|| signals.ledger.get()),
         };
         let active = demand.active_project_id.get();
-        let sidepane_projects = demand.sidepane_projects.get();
         if !access.is_loaded() {
             return;
         }
@@ -560,9 +571,7 @@ mod tests {
     use crate::board_state::{LaneKey, MilestoneFilter, build_cards, build_layout};
     use crate::board_task_type::TypeFilter;
 
-    use super::{
-        BoardCache, BoardRevs, SessionRevs, boards_to_keep_fresh, upsert_task_in_snapshot,
-    };
+    use super::{BoardCache, BoardRevs, boards_to_keep_fresh, upsert_task_in_snapshot};
 
     fn sample_task(
         id: i64,
@@ -696,7 +705,8 @@ mod tests {
         BoardRevs {
             board,
             projects: 1,
-            sessions: Some(SessionRevs { tabs: 1, ledger }),
+            tabs: Some(1),
+            ledger: Some(ledger),
         }
     }
 
@@ -746,6 +756,28 @@ mod tests {
         );
         assert_eq!(needed_revs(true, current), Some(current));
         assert!(boards_to_keep_fresh(None, false, Vec::new(), current).is_empty());
+
+        let sidepane_only =
+            boards_to_keep_fresh(Some("p1"), false, vec![String::from("p2")], revs(1, 2));
+        let p2_revs = sidepane_only.get("p2").copied();
+        assert_eq!(
+            p2_revs,
+            Some(BoardRevs {
+                board: 1,
+                projects: 1,
+                tabs: None,
+                ledger: Some(2),
+            })
+        );
+        assert_eq!(
+            p2_revs.map(|have| have.satisfies(BoardRevs {
+                board: 1,
+                projects: 1,
+                tabs: None,
+                ledger: Some(3),
+            })),
+            Some(false)
+        );
     }
 
     fn sample_draft(

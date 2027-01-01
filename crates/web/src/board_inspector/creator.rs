@@ -24,7 +24,7 @@ pub(crate) enum TaskCreatorPresentation {
         title: String,
         secondary_label: Option<String>,
     },
-    DeletedConversation {
+    UnavailableConversation {
         label: &'static str,
     },
     StaticUser {
@@ -75,11 +75,11 @@ fn resolve_conversation_presentation(
 ) -> TaskCreatorPresentation {
     if !conv.available {
         let label = match conv.kind {
-            ConversationKindWire::Manager => "Deleted PM chat",
-            ConversationKindWire::Coding => "Deleted coding chat",
-            _ => "Deleted chat",
+            ConversationKindWire::Manager => "PM chat unavailable",
+            ConversationKindWire::Coding => "Session unavailable",
+            _ => "Chat unavailable",
         };
-        return TaskCreatorPresentation::DeletedConversation { label };
+        return TaskCreatorPresentation::UnavailableConversation { label };
     }
     let raw_title = conv.title.as_deref().map_or("", str::trim);
     let (target, fallback_label, open_prefix) = match conv.kind {
@@ -94,12 +94,12 @@ fn resolve_conversation_presentation(
             TaskCreatorJumpTarget::CodingChat {
                 conversation_id: conv.conversation_id,
             },
-            format!("Coding chat #{}", conv.conversation_id),
-            "Open coding chat",
+            format!("Session #{}", conv.conversation_id),
+            "Open session",
         ),
         _ => {
-            return TaskCreatorPresentation::DeletedConversation {
-                label: "Deleted chat",
+            return TaskCreatorPresentation::UnavailableConversation {
+                label: "Chat unavailable",
             };
         }
     };
@@ -108,16 +108,21 @@ fn resolve_conversation_presentation(
     } else {
         raw_title.to_owned()
     };
-    let title = if raw_title.is_empty() {
+    let secondary_label = creator_secondary_label(author_label, conv.kind);
+    let base_title = if raw_title.is_empty() {
         format!("{open_prefix} #{}", conv.conversation_id)
     } else {
         format!("{open_prefix}: {raw_title}")
+    };
+    let title = match secondary_label.as_deref() {
+        Some(sub) => format!("{base_title} ({sub})"),
+        None => base_title,
     };
     TaskCreatorPresentation::Jump {
         target,
         label,
         title,
-        secondary_label: creator_secondary_label(author_label, conv.kind),
+        secondary_label,
     }
 }
 
@@ -218,7 +223,7 @@ fn render_creator_value(
             }
             .into_any()
         }
-        TaskCreatorPresentation::DeletedConversation { label } => view! {
+        TaskCreatorPresentation::UnavailableConversation { label } => view! {
             <div class="inline-flex items-center gap-2 min-h-8 text-[13px] text-text-muted">
                 <IconMessageSquare class="!w-3.5 !h-3.5 flex-none text-text-muted" />
                 <span class="truncate">{label}</span>

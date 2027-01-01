@@ -3980,11 +3980,13 @@ fn setup_mcp_creator_project_and_conversations(
         ConversationKind, TitleSource, TitleWriteGuard, TitleWriteOutcome,
     };
 
+    let repo_dir = dir.path.join("repo");
+    fs::create_dir_all(&repo_dir)?;
     let project_id = ProjectId::new("proj-mcp-creator");
     drop(store.create_project(&NewProject {
         id: project_id.clone(),
         name: String::from("MCP Creator"),
-        root_path: dir.path.join("repo").to_string_lossy().into_owned(),
+        root_path: repo_dir.to_string_lossy().into_owned(),
         source_kind: ProjectSourceKind::Local,
         remote_url: None,
     })?);
@@ -4049,6 +4051,18 @@ fn create_test_subagent_principal(
     )?)
 }
 
+fn seeded_owner_role_id(
+    store: &SqliteStore,
+) -> Result<beamshift_core::access::RoleId, Box<dyn Error>> {
+    use beamshift_core::access::{AccessStore, SEEDED_OWNER_ROLE_NAME};
+    let owner_role = store
+        .list_roles()?
+        .into_iter()
+        .find(|role| role.name == SEEDED_OWNER_ROLE_NAME)
+        .ok_or("missing seeded owner role")?;
+    Ok(owner_role.id)
+}
+
 #[tokio::test]
 async fn board_create_task_records_creator_conversation_for_pm_coding_subagent_and_deleted_chat()
 -> Result<(), Box<dyn Error>> {
@@ -4056,14 +4070,16 @@ async fn board_create_task_records_creator_conversation_for_pm_coding_subagent_a
     let store = Arc::new(SqliteStore::open(&dir.path)?);
     let (project_id, pm_conv_id, coding_conv_id) =
         setup_mcp_creator_project_and_conversations(&store, &dir)?;
+    let owner_role_id = seeded_owner_role_id(&store)?;
 
-    let pm_principal = McpPrincipal::for_role(
+    let mut pm_principal = McpPrincipal::for_role(
         String::from("jti-pm"),
         McpSubject::ManagerConversation(pm_conv_id),
         project_id.clone(),
         McpRole::ProjectManager,
         String::from("Project Manager"),
     );
+    pm_principal.role_id = Some(owner_role_id);
     let pm_created: serde_json::Value = call_board_tool_ok(
         &store,
         &dir,
@@ -4113,6 +4129,7 @@ async fn board_create_task_records_creator_conversation_for_pm_coding_subagent_a
         McpRole::ProjectManager,
         String::from("Coding Session"),
     );
+    coding_principal.role_id = Some(owner_role_id);
     coding_principal
         .permissions
         .extend([McpPermission::BoardTasksCreate]);
@@ -4150,5 +4167,169 @@ async fn board_create_task_records_creator_conversation_for_pm_coding_subagent_a
         None,
         false,
     );
+    Ok(())
+}
+
+fn owner_creator_principals(
+    store: &SqliteStore,
+    project_id: &ProjectId,
+    pm_conv_id: beamshift_core::ledger::ConversationId,
+    coding_conv_id: beamshift_core::ledger::ConversationId,
+) -> Result<(McpPrincipal, McpPrincipal, McpPrincipal), Box<dyn Error>> {
+    let owner_role_id = seeded_owner_role_id(store)?;
+    let mut pm = McpPrincipal::for_role(
+        String::from("jti-pm"),
+        McpSubject::ManagerConversation(pm_conv_id),
+        project_id.clone(),
+        McpRole::ProjectManager,
+        String::from("Project Manager"),
+    );
+    pm.role_id = Some(owner_role_id);
+
+    let mut coding = McpPrincipal::for_role(
+        String::from("jti-coding"),
+        McpSubject::CodingConversation(coding_conv_id),
+        project_id.clone(),
+        McpRole::ProjectManager,
+        String::from("Coding Session"),
+    );
+    coding.role_id = Some(owner_role_id);
+    coding.permissions.extend([McpPermission::BoardTasksCreate]);
+
+    let mut claim = McpPrincipal::for_role(
+        String::from("jti-claim"),
+        McpSubject::CodingConversation(coding_conv_id),
+        project_id.clone(),
+        McpRole::ManualSession,
+        String::from("Coding Session"),
+    );
+    claim.role_id = Some(owner_role_id);
+    Ok((pm, coding, claim))
+}
+
+fn create_board_only_principal(
+    store: &SqliteStore,
+    project_id: &ProjectId,
+    coding_conv_id: beamshift_core::ledger::ConversationId,
+) -> Result<McpPrincipal, Box<dyn Error>> {
+    use beamshift_core::access::{
+        AccessStore, AppendPermissionEventSpec, LedgerEventType, Permission, PermissionScope,
+    };
+    let board_only_role = store.create_role("mcp-board-only")?;
+    drop(store.append_permission_event(&AppendPermissionEventSpec {
+        role_id: board_only_role.id,
+        scope: PermissionScope::Project(project_id.clone()),
+        permission: Permission::ProjectBoardRead,
+        event_type: LedgerEventType::Granted,
+        actor_link_id: None,
+    })?);
+    let mut principal = McpPrincipal::for_role(
+        String::from("jti-board-only"),
+        McpSubject::CodingConversation(coding_conv_id),
+        project_id.clone(),
+        McpRole::ManualSession,
+        String::from("Board Only"),
+    );
+    principal.role_id = Some(board_only_role.id);
+    Ok(principal)
+}
+
+#[tokio::test]
+async fn mcp_creator_visibility_gates_by_role_and_resolves_claims() -> Result<(), Box<dyn Error>> {
+    let dir = TempDirGuard::new("beamshift-mcp-task-creator-rbac")?;
+    let store = Arc::new(SqliteStore::open(&dir.path)?);
+    let (project_id, pm_conv_id, coding_conv_id) =
+        setup_mcp_creator_project_and_conversations(&store, &dir)?;
+    let (pm_principal, coding_principal, claim_principal) =
+        owner_creator_principals(&store, &project_id, pm_conv_id, coding_conv_id)?;
+
+    let pm_created: serde_json::Value = call_board_tool_ok(
+        &store,
+        &dir,
+        &pm_principal,
+        BoardTool::CreateTask.as_str(),
+        json!({ "title": "From PM" }),
+    )
+    .await?;
+    let pm_task_id = pm_created["id"].as_i64().ok_or("missing pm task id")?;
+    let coding_created: serde_json::Value = call_board_tool_ok(
+        &store,
+        &dir,
+        &coding_principal,
+        BoardTool::CreateTask.as_str(),
+        json!({ "title": "From Coding Chat" }),
+    )
+    .await?;
+    let coding_task_id = coding_created["id"]
+        .as_i64()
+        .ok_or("missing coding task id")?;
+    drop(store.update_task(
+        TaskId::new(pm_task_id),
+        &TaskPatch {
+            status: Some(TaskStatus::Ready),
+            ..TaskPatch::default()
+        },
+        None,
+    )?);
+
+    let claimed: serde_json::Value = call_board_tool_ok(
+        &store,
+        &dir,
+        &claim_principal,
+        BoardTool::ClaimTask.as_str(),
+        json!({ "task_id": pm_task_id, "isolation_mode": "in_tree" }),
+    )
+    .await?;
+    assert_mcp_creator_conversation(
+        &claimed["task"],
+        "Project Manager",
+        pm_conv_id,
+        "manager",
+        Some("Architecture discussion"),
+        true,
+    );
+    let released: serde_json::Value = call_board_tool_ok(
+        &store,
+        &dir,
+        &claim_principal,
+        BoardTool::ReleaseClaim.as_str(),
+        json!({ "task_id": pm_task_id, "return_to_ready": true }),
+    )
+    .await?;
+    assert_mcp_creator_conversation(
+        &released["task"],
+        "Project Manager",
+        pm_conv_id,
+        "manager",
+        Some("Architecture discussion"),
+        true,
+    );
+
+    let board_only_principal = create_board_only_principal(&store, &project_id, coding_conv_id)?;
+    for task_id in [pm_task_id, coding_task_id] {
+        let detail: serde_json::Value = call_board_tool_ok(
+            &store,
+            &dir,
+            &board_only_principal,
+            BoardTool::GetTask.as_str(),
+            json!({ "task_id": task_id }),
+        )
+        .await?;
+        assert!(detail["created_by"].get("conversation").is_none());
+    }
+    let overview: serde_json::Value = call_board_tool_ok(
+        &store,
+        &dir,
+        &board_only_principal,
+        BoardTool::GetOverview.as_str(),
+        json!({}),
+    )
+    .await?;
+    for task in overview["tasks"]
+        .as_array()
+        .ok_or("missing overview tasks")?
+    {
+        assert!(task["created_by"].get("conversation").is_none());
+    }
     Ok(())
 }

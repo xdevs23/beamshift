@@ -39,6 +39,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use beamshift_core::access::Permission;
 use beamshift_core::board::{
     AuthorKind, AuthorLabelRejection, BoardAuthor, BoardStore, BoardTextRejection, FieldPatch,
     MilestoneId, MilestonePatch, NewMilestone, NewTask, NewTaskRelation, ProjectBoard, Task,
@@ -1477,10 +1478,12 @@ async fn handle_get_overview_with_liveness(
 
     let store = Arc::clone(claim_runtime.store());
     let project_id = principal.project_id.clone();
-    let (board, creator_titles) = run_store(move || {
+    let role_id = principal.role_id;
+    let (board, creators) = run_store(move || {
         let board = store.load_board(&project_id)?;
-        let creator_titles = resolve_mcp_creator_titles(&store, &project_id, &board.tasks)?;
-        Ok((board, creator_titles))
+        let task_refs: Vec<&Task> = board.tasks.iter().collect();
+        let creators = resolve_mcp_creators(&store, &project_id, role_id, &task_refs)?;
+        Ok((board, creators))
     })
     .await?;
     let latest_cursor = board.latest_cursor;
@@ -1542,7 +1545,7 @@ async fn handle_get_overview_with_liveness(
                 open_request_count: count.open_requests,
                 relation_count: count.relations,
                 claim: claims_by_task.remove(&task.id),
-                created_by: types::TaskCreatorOutput::from_task(task, &creator_titles),
+                created_by: types::TaskCreatorOutput::from_task(task, &creators),
             }
         })
         .collect();
@@ -1593,7 +1596,7 @@ fn build_subtask_output(
     child: &Task,
     keys: &HashMap<TaskId, String>,
     claim: Option<ClaimOutput>,
-    creator_titles: &HashMap<beamshift_core::ledger::ConversationId, Option<String>>,
+    creators: &types::McpCreatorContext,
 ) -> SubtaskOutput {
     SubtaskOutput {
         id: child.id.as_i64(),
@@ -1609,25 +1612,45 @@ fn build_subtask_output(
         task_type: child.task_type.as_str(),
         milestone_id: child.milestone_id.map(MilestoneId::as_i64),
         claim,
-        created_by: types::TaskCreatorOutput::from_task(child, creator_titles),
+        created_by: types::TaskCreatorOutput::from_task(child, creators),
     }
 }
 
-fn resolve_mcp_creator_titles(
+pub(super) fn resolve_mcp_creators(
     store: &SqliteStore,
     project_id: &beamshift_core::project::ProjectId,
-    tasks: &[Task],
-) -> Result<HashMap<beamshift_core::ledger::ConversationId, Option<String>>, StoreError> {
+    role_id: Option<beamshift_core::access::RoleId>,
+    tasks: &[&Task],
+) -> Result<types::McpCreatorContext, StoreError> {
+    let visibility = match role_id {
+        Some(role_id) => match store.effective_role_permissions(role_id)? {
+            Some(effective) => types::McpCreatorVisibility {
+                can_read_manager: effective
+                    .allows_project(Permission::ProjectManagerRead, project_id),
+                can_read_coding: effective.allows_project(Permission::ProjectVmRead, project_id),
+            },
+            None => types::McpCreatorVisibility::default(),
+        },
+        None => types::McpCreatorVisibility::default(),
+    };
+    if !visibility.can_read_manager && !visibility.can_read_coding {
+        return Ok(types::McpCreatorContext {
+            visibility,
+            titles: HashMap::new(),
+        });
+    }
     let requests: Vec<_> = tasks
         .iter()
         .filter_map(|task| {
             task.created_by
                 .as_ref()
                 .and_then(|creator| creator.conversation)
+                .filter(|conv| visibility.allows(conv.kind()))
                 .map(|conv| (conv.id(), conv.kind()))
         })
         .collect();
-    store.resolve_project_conversation_titles(project_id, &requests)
+    let titles = store.resolve_project_conversation_titles(project_id, &requests)?;
+    Ok(types::McpCreatorContext { visibility, titles })
 }
 
 fn build_relation_output_from_keys(
@@ -1677,10 +1700,18 @@ async fn handle_get_task_with_liveness(
 
     let store = Arc::clone(claim_runtime.store());
     let project_id = principal.project_id.clone();
-    let (board, creator_titles) = run_store(move || {
+    let role_id = principal.role_id;
+    let (board, creators) = run_store(move || {
         let board = store.load_board(&project_id)?;
-        let creator_titles = resolve_mcp_creator_titles(&store, &project_id, &board.tasks)?;
-        Ok((board, creator_titles))
+        let relevant_tasks: Vec<&Task> = board
+            .tasks
+            .iter()
+            .filter(|candidate| {
+                candidate.id == task_id || candidate.parent_task_id == Some(task_id)
+            })
+            .collect();
+        let creators = resolve_mcp_creators(&store, &project_id, role_id, &relevant_tasks)?;
+        Ok((board, creators))
     })
     .await?;
     let keys = compute_task_keys(&board.tasks);
@@ -1707,7 +1738,7 @@ async fn handle_get_task_with_liveness(
         principal,
         &keys,
         claims_by_task,
-        &creator_titles,
+        &creators,
         revocations,
     );
     encode_json_result(&detail)
@@ -1719,7 +1750,7 @@ fn build_task_detail_output(
     principal: &McpPrincipal,
     keys: &HashMap<TaskId, String>,
     mut claims_by_task: HashMap<TaskId, ClaimOutput>,
-    creator_titles: &HashMap<beamshift_core::ledger::ConversationId, Option<String>>,
+    creators: &types::McpCreatorContext,
     revocations: Vec<types::ClaimRevocationOutput>,
 ) -> TaskDetailOutput {
     let task_id = task.id;
@@ -1727,14 +1758,7 @@ fn build_task_detail_output(
         .tasks
         .iter()
         .filter(|candidate| candidate.parent_task_id == Some(task_id))
-        .map(|child| {
-            build_subtask_output(
-                child,
-                keys,
-                claims_by_task.remove(&child.id),
-                creator_titles,
-            )
-        })
+        .map(|child| build_subtask_output(child, keys, claims_by_task.remove(&child.id), creators))
         .collect();
     let relations = board
         .task_relations
@@ -1796,7 +1820,7 @@ fn build_task_detail_output(
         milestone_id: task.milestone_id.map(MilestoneId::as_i64),
         parent_task_id: task.parent_task_id.map(TaskId::as_i64),
         claim: claims_by_task.remove(&task.id),
-        created_by: types::TaskCreatorOutput::from_task(task, creator_titles),
+        created_by: types::TaskCreatorOutput::from_task(task, creators),
         revocations,
         created_at: task.created_at,
         updated_at: task.updated_at,
@@ -1864,17 +1888,16 @@ async fn handle_create_task(
     };
     let store = Arc::clone(store);
     let project_id = principal.project_id.clone();
-    let (created, creator_titles) = run_store(move || {
+    let role_id = principal.role_id;
+    let (created, creators) = run_store(move || {
         let created = store.create_task(&input, Some(&guard))?;
-        let creator_titles =
-            resolve_mcp_creator_titles(&store, &project_id, std::slice::from_ref(&created))?;
-        Ok((created, creator_titles))
+        let creators = resolve_mcp_creators(&store, &project_id, role_id, &[&created])?;
+        Ok((created, creators))
     })
     .await?;
 
     encode_json_result(&TaskMutationOutput::from_task_with_creators(
-        &created,
-        &creator_titles,
+        &created, &creators,
     ))
 }
 
@@ -1967,17 +1990,16 @@ async fn handle_update_task_with_liveness(
     };
     let store = Arc::clone(claim_runtime.store());
     let project_id = principal.project_id.clone();
-    let (updated, creator_titles) = run_store(move || {
+    let role_id = principal.role_id;
+    let (updated, creators) = run_store(move || {
         let updated = store.update_task(task_id, &patch, Some(&guard))?;
-        let creator_titles =
-            resolve_mcp_creator_titles(&store, &project_id, std::slice::from_ref(&updated))?;
-        Ok((updated, creator_titles))
+        let creators = resolve_mcp_creators(&store, &project_id, role_id, &[&updated])?;
+        Ok((updated, creators))
     })
     .await?;
 
     encode_json_result(&TaskMutationOutput::from_task_with_creators(
-        &updated,
-        &creator_titles,
+        &updated, &creators,
     ))
 }
 
@@ -2029,17 +2051,16 @@ async fn handle_move_task_status_with_liveness(
     };
     let store = Arc::clone(claim_runtime.store());
     let project_id = principal.project_id.clone();
-    let (updated, creator_titles) = run_store(move || {
+    let role_id = principal.role_id;
+    let (updated, creators) = run_store(move || {
         let updated = store.update_task(task_id, &patch, Some(&guard))?;
-        let creator_titles =
-            resolve_mcp_creator_titles(&store, &project_id, std::slice::from_ref(&updated))?;
-        Ok((updated, creator_titles))
+        let creators = resolve_mcp_creators(&store, &project_id, role_id, &[&updated])?;
+        Ok((updated, creators))
     })
     .await?;
 
     encode_json_result(&TaskMutationOutput::from_task_with_creators(
-        &updated,
-        &creator_titles,
+        &updated, &creators,
     ))
 }
 

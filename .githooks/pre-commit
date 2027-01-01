@@ -5,7 +5,8 @@ set -eu
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 TARGET="crates/store/src/migrations.rs"
 
-if ! git diff --cached --name-only -- "$TARGET" | grep -Fxq "$TARGET"; then
+staged="$(git -C "$REPO_ROOT" diff --cached --no-renames --name-only -- "$TARGET")"
+if [ -z "$staged" ]; then
     exit 0
 fi
 
@@ -14,4 +15,4 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 1
 fi
 
-PYTHONDONTWRITEBYTECODE=1 exec python3 "$REPO_ROOT/scripts/check_migration_immutability.py" --staged
+PYTHONDONTWRITEBYTECODE=1 exec python3 -BsE "$REPO_ROOT/scripts/check_migration_immutability.py" --staged

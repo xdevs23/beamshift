@@ -259,8 +259,14 @@ def tokenize_rust(source: str) -> list[Token]:
             while idx < length and (normalized[idx].isdigit() or normalized[idx] == "_"):
                 idx += 1
             digits = normalized[start:idx].replace("_", "")
+            suffix_start = idx
             while idx < length and (normalized[idx].isalnum() or normalized[idx] == "_"):
                 idx += 1
+            suffix = normalized[suffix_start:idx]
+            if suffix not in ("", "u32"):
+                raise ParseError(
+                    f"unsupported integer literal suffix {suffix!r} at line {line}"
+                )
             tokens.append(Token(TokenKind.INT, digits, line))
             continue
         raise ParseError(f"unexpected character {ch!r} at line {line}")
@@ -288,6 +294,59 @@ class MigrationsParser:
             )
         self._pos += 1
         return token
+
+    def _expect_ident(self, expected: str) -> Token:
+        token = self._expect(TokenKind.IDENT)
+        if token.value != expected:
+            raise ParseError(
+                f"expected `{expected}` at line {token.line}, got {token.value!r}"
+            )
+        return token
+
+    def _parse_use_group(self) -> None:
+        self._expect(TokenKind.LBRACE)
+        while (tok := self._peek()) is not None and tok.kind is not TokenKind.RBRACE:
+            self._parse_use_tree()
+            if (sep := self._peek()) is not None and sep.kind is TokenKind.COMMA:
+                self._pos += 1
+            else:
+                break
+        self._expect(TokenKind.RBRACE)
+
+    def _parse_use_tree(self) -> None:
+        tok = self._peek()
+        if tok is None:
+            raise ParseError("unexpected end of file while parsing use item")
+        if tok.kind is TokenKind.DOUBLE_COLON:
+            self._pos += 1
+            tok = self._peek()
+            if tok is None:
+                raise ParseError("unexpected end of file after '::' in use item")
+        if tok.kind is TokenKind.LBRACE:
+            self._parse_use_group()
+            return
+        self._expect(TokenKind.IDENT)
+        while (next_tok := self._peek()) is not None:
+            if next_tok.kind is TokenKind.DOUBLE_COLON:
+                self._pos += 1
+                after = self._peek()
+                if after is None:
+                    raise ParseError("unexpected end of file after '::' in use item")
+                if after.kind is TokenKind.LBRACE:
+                    self._parse_use_group()
+                    return
+                self._expect(TokenKind.IDENT)
+            elif next_tok.kind is TokenKind.IDENT and next_tok.value == "as":
+                self._pos += 1
+                self._expect(TokenKind.IDENT)
+                return
+            else:
+                return
+
+    def _parse_use_item(self) -> None:
+        self._expect_ident("use")
+        self._parse_use_tree()
+        self._expect(TokenKind.SEMI)
 
     def _parse_path(self) -> list[str]:
         parts = [self._expect(TokenKind.IDENT).value]
@@ -380,28 +439,40 @@ class MigrationsParser:
         )
 
     def parse_migrations_const(self) -> tuple[MigrationEntry, ...]:
-        found_positions = [
-            idx
-            for idx in range(len(self._tokens) - 1)
-            if self._tokens[idx].kind is TokenKind.IDENT
-            and self._tokens[idx].value == "const"
-            and self._tokens[idx + 1].kind is TokenKind.IDENT
-            and self._tokens[idx + 1].value == "MIGRATIONS"
-        ]
-        if not found_positions:
-            raise ParseError("could not find `const MIGRATIONS` declaration")
-        if len(found_positions) > 1:
-            raise ParseError("found multiple `const MIGRATIONS` declarations")
-        self._pos = found_positions[0] + 2
+        while (tok := self._peek()) is not None:
+            if tok.kind is TokenKind.IDENT and tok.value == "use":
+                self._parse_use_item()
+                continue
+            if tok.kind is TokenKind.HASH:
+                raise ParseError(
+                    f"attributes are not allowed in migrations.rs (found '#' at line {tok.line})"
+                )
+            break
+
+        tok = self._peek()
+        if tok is None:
+            raise ParseError("could not find top-level `pub const MIGRATIONS` declaration")
+        if not (tok.kind is TokenKind.IDENT and tok.value == "pub"):
+            raise ParseError(
+                f"expected top-level `use` or `pub const MIGRATIONS` at line {tok.line}, got {tok.value!r}"
+            )
+        self._expect_ident("pub")
+        self._expect_ident("const")
+        self._expect_ident("MIGRATIONS")
         self._expect(TokenKind.COLON)
-        while (tok := self._peek()) is not None and tok.kind is not TokenKind.EQ:
-            self._pos += 1
+        self._expect(TokenKind.AMP)
+        self._expect(TokenKind.LBRACKET)
+        type_path = self._parse_path()
+        if type_path[-1] != "Migration":
+            raise ParseError(
+                f"expected `&[Migration]` slice type for MIGRATIONS, got `&[{'::'.join(type_path)}]`"
+            )
+        self._expect(TokenKind.RBRACKET)
         self._expect(TokenKind.EQ)
-        if (tok := self._peek()) is not None and tok.kind is TokenKind.AMP:
-            self._pos += 1
+        self._expect(TokenKind.AMP)
         self._expect(TokenKind.LBRACKET)
         entries: list[MigrationEntry] = []
-        while (tok := self._peek()) is not None and tok.kind is not TokenKind.RBRACKET:
+        while (cur := self._peek()) is not None and cur.kind is not TokenKind.RBRACKET:
             entries.append(self._parse_migration_struct())
             if (sep := self._peek()) is not None and sep.kind is TokenKind.COMMA:
                 self._pos += 1
@@ -409,6 +480,11 @@ class MigrationsParser:
                 break
         self._expect(TokenKind.RBRACKET)
         self._expect(TokenKind.SEMI)
+        trailing = self._peek()
+        if trailing is not None:
+            raise ParseError(
+                f"unexpected trailing token {trailing.value!r} at line {trailing.line} after `MIGRATIONS` declaration"
+            )
         return tuple(entries)
 
 

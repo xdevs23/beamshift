@@ -124,20 +124,50 @@ impl Drop for SqliteWriter {
     }
 }
 
+pub(crate) fn log_sqlite_store_error(err: &StoreError) {
+    match err {
+        StoreError::OpenDatabase { path, source } => {
+            error!(
+                path = %path.display(),
+                sqlite_error = %source,
+                "SQLite database open failed"
+            );
+        }
+        StoreError::ConfigurePragma { pragma, source } => {
+            error!(
+                pragma,
+                sqlite_error = %source,
+                "SQLite pragma configuration failed"
+            );
+        }
+        StoreError::Migration {
+            version,
+            name,
+            source,
+        } => {
+            error!(
+                version,
+                name,
+                sqlite_error = %source,
+                "SQLite migration failed"
+            );
+        }
+        StoreError::Query { operation, source } => {
+            error!(operation, sqlite_error = %source, "SQLite query failed");
+        }
+        StoreError::BeginTransaction { source } => {
+            error!(sqlite_error = %source, "SQLite begin transaction failed");
+        }
+        StoreError::CommitTransaction { source } => {
+            error!(sqlite_error = %source, "SQLite commit transaction failed");
+        }
+        _ => {}
+    }
+}
+
 fn log_sqlite_failure<T>(result: &Result<T, StoreError>) {
     if let Err(err) = result {
-        match err {
-            StoreError::Query { operation, source } => {
-                error!(operation, sqlite_error = %source, "SQLite query failed");
-            }
-            StoreError::BeginTransaction { source } => {
-                error!(sqlite_error = %source, "SQLite begin transaction failed");
-            }
-            StoreError::CommitTransaction { source } => {
-                error!(sqlite_error = %source, "SQLite commit transaction failed");
-            }
-            _ => {}
-        }
+        log_sqlite_store_error(err);
     }
 }
 

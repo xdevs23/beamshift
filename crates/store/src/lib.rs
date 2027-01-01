@@ -81,7 +81,7 @@ pub use task_claims::{
 };
 pub use writer::WriterError;
 
-use writer::SqliteWriter;
+use writer::{SqliteWriter, log_sqlite_store_error};
 
 const DATABASE_FILENAME: &str = "state.db";
 
@@ -110,39 +110,22 @@ impl SqliteStore {
 
         let permission_registry = Arc::new(build_permission_registry()?);
         let path = data_dir.join(DATABASE_FILENAME);
-        let mut connection =
-            Connection::open(&path).map_err(|source| StoreError::OpenDatabase {
+        let mut connection = Connection::open(&path)
+            .map_err(|source| StoreError::OpenDatabase {
                 path: path.clone(),
                 source,
-            })?;
+            })
+            .inspect_err(log_sqlite_store_error)?;
 
-        configure_connection(&connection)?;
-        if let Err(err) = apply_migrations(
+        configure_connection(&connection).inspect_err(log_sqlite_store_error)?;
+        apply_migrations(
             &mut connection,
             migrations::MIGRATIONS,
             &permission_registry,
-        ) {
-            match &err {
-                StoreError::Migration {
-                    version,
-                    name,
-                    source,
-                } => {
-                    tracing::error!(
-                        version,
-                        name,
-                        sqlite_error = %source,
-                        "SQLite migration failed"
-                    );
-                }
-                StoreError::Query { operation, source } => {
-                    tracing::error!(operation, sqlite_error = %source, "SQLite query failed");
-                }
-                _ => {}
-            }
-            return Err(err);
-        }
-        access::sync_access_registry(&mut connection, &permission_registry)?;
+        )
+        .inspect_err(log_sqlite_store_error)?;
+        access::sync_access_registry(&mut connection, &permission_registry)
+            .inspect_err(log_sqlite_store_error)?;
 
         let change_log = ChangeLog::new();
         change_feed::install_change_hooks(&mut connection, change_log.clone())?;

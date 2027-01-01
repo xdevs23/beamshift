@@ -1597,9 +1597,35 @@ font.save(sys.argv[2])
           mkdir -p "$out"
         '';
 
+      beamshiftGitHooksFor = pkgs:
+        pkgs.runCommand "beamshift-githooks" { } ''
+          mkdir -p "$out"
+          cp ${./scripts/migration_parser.py} "$out/migration_parser.py"
+          cp ${./scripts/check_migration_immutability.py} "$out/check_migration_immutability.py"
+          chmod 0644 "$out/migration_parser.py" "$out/check_migration_immutability.py"
+          cat > "$out/pre-commit" <<'EOF'
+          #!/bin/sh
+          # SPDX-License-Identifier: AGPL-3.0-only
+          set -eu
+
+          REPO_ROOT="$(git rev-parse --show-toplevel)"
+          TARGET="crates/store/src/migrations.rs"
+
+          staged="$(git -C "$REPO_ROOT" diff --cached --no-renames --name-only -- "$TARGET")"
+          if [ -z "$staged" ]; then
+              exit 0
+          fi
+
+          PYTHONDONTWRITEBYTECODE=1 exec ${pkgs.python3}/bin/python3 -BsE "@out@/check_migration_immutability.py" --staged
+          EOF
+          substituteInPlace "$out/pre-commit" --replace-fail '@out@' "$out"
+          chmod 0755 "$out/pre-commit"
+        '';
+
       migrationImmutabilityCheckFor = pkgs:
         let
           fs = pkgs.lib.fileset;
+          gitHooks = beamshiftGitHooksFor pkgs;
           migrationCheckSrc = fs.toSource {
             root = ./.;
             fileset = fs.unions [
@@ -1618,9 +1644,11 @@ font.save(sys.argv[2])
           ];
         } ''
           export PYTHONDONTWRITEBYTECODE=1
-          python3 ${migrationCheckSrc}/scripts/check_migration_immutability.py \
+          export BEAMSHIFT_NIX_GITHOOKS_DIR="${gitHooks}"
+          test -x "${gitHooks}/pre-commit"
+          python3 -BsE ${migrationCheckSrc}/scripts/check_migration_immutability.py \
             --file ${migrationCheckSrc}/crates/store/src/migrations.rs
-          python3 ${migrationCheckSrc}/scripts/test_migration_immutability.py -v
+          python3 -BsE ${migrationCheckSrc}/scripts/test_migration_immutability.py -v
           mkdir -p "$out"
         '';
 
@@ -2071,12 +2099,17 @@ font.save(sys.argv[2])
             SHERPA_ONNX_LIB_DIR = "${sherpaOnnxLibDirFor pkgs}/lib";
             shellHook = ''
               if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-                _repo_root="$(git rev-parse --show-toplevel)"
-                if [ -d "$_repo_root/.githooks" ]; then
+                _repo_root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+                if [ -n "$_repo_root" ] && [ -d "$_repo_root/.githooks" ]; then
+                  _hooks_path="${beamshiftGitHooksFor pkgs}"
                   _current_hooks="$(git config --get core.hooksPath 2>/dev/null || true)"
-                  if [ -z "$_current_hooks" ]; then
-                    git config core.hooksPath .githooks 2>/dev/null || true
-                  fi
+                  case "$_current_hooks" in
+                    ""|.githooks|/nix/store/*-beamshift-githooks)
+                      if [ "$_current_hooks" != "$_hooks_path" ]; then
+                        git config core.hooksPath "$_hooks_path" 2>/dev/null || true
+                      fi
+                      ;;
+                  esac
                 fi
               fi
             '';

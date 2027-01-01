@@ -3,6 +3,10 @@
 mod settled_digests;
 mod verifier;
 
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
 use beamshift_core::store::{Migration, SchemaVersion};
 
 use crate::migrations::MIGRATIONS;
@@ -50,6 +54,55 @@ fn production_migrations_satisfy_structure_and_pinned_immutability() {
         pinned.is_ok(),
         "production MIGRATIONS failed pinned digest check: {pinned:?}"
     );
+}
+
+#[test]
+fn production_migrations_match_settled_git_baseline_when_in_git_checkout()
+-> Result<(), Box<dyn std::error::Error>> {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let inside_work_tree = match Command::new("git")
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .current_dir(manifest_dir)
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            String::from_utf8_lossy(&output.stdout).trim() == "true"
+        }
+        Ok(_) => false,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err.into()),
+    };
+    if !inside_work_tree {
+        return Ok(());
+    }
+
+    let top_level_output = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(manifest_dir)
+        .output()?;
+    if !top_level_output.status.success() {
+        return Err(format!(
+            "git rev-parse --show-toplevel failed: {}",
+            String::from_utf8_lossy(&top_level_output.stderr)
+        )
+        .into());
+    }
+    let repo_root = PathBuf::from(String::from_utf8(top_level_output.stdout)?.trim());
+    let checker_script = repo_root.join("scripts/check_migration_immutability.py");
+    let check_output = Command::new("python3")
+        .args(["-BsE"])
+        .arg(&checker_script)
+        .arg("--working-tree")
+        .current_dir(&repo_root)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()?;
+    assert!(
+        check_output.status.success(),
+        "working-tree SQLite migration immutability check against settled Git baseline failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&check_output.stdout),
+        String::from_utf8_lossy(&check_output.stderr),
+    );
+    Ok(())
 }
 
 #[test]

@@ -226,6 +226,7 @@ mod tests {
             mounts: SubagentPromptMounts::Coding,
             can_spawn_nested: false,
             read_only: false,
+            vcs_summary: None,
         });
         assert!(prompt.contains("Focus strictly on implementing the specified low-level details"));
         assert!(prompt.contains("Do not redesign architecture"));
@@ -236,6 +237,7 @@ mod tests {
     fn subagent_system_prompt_includes_workspace_vcs_summary_when_present() {
         let prompt = build_subagent_system_prompt(&SubagentSystemPromptInput {
             role: "explorer",
+            skill_role: SkillRole::Reviewer,
             workspace_subdir: "",
             mounts: SubagentPromptMounts::Coding,
             can_spawn_nested: false,

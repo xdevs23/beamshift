@@ -592,6 +592,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "beamshift-llm-provider"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "beamshift-contracts",
+ "beamshift-core",
+ "beamshift-ledger",
+ "bytes",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "httpdate",
+ "hyper",
+ "hyper-util",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
+ "webpki-roots 1.0.12",
+]
+
+[[package]]
 name = "beamshift-pty"
 version = "0.1.0"
 dependencies = [

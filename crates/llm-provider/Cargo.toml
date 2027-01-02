@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "beamshift-llm-provider"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+beamshift-contracts.workspace = true
+beamshift-core.workspace = true
+beamshift-ledger.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+httpdate.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["http1", "tokio"] }
+rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { workspace = true, features = ["ring", "tls12"] }
+tokio-util = { workspace = true, features = ["rt"] }
+tracing.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

@@ -20,6 +20,7 @@ members = [
     "crates/http-range",
     "crates/isolated-vm",
     "crates/ledger",
+    "crates/llm-provider",
     "crates/store",
     "crates/host-memory",
     "crates/pty",
@@ -57,6 +58,7 @@ beamshift-harnesses = { path = "crates/harnesses" }
 beamshift-http-range = { path = "crates/http-range" }
 beamshift-isolated-vm = { path = "crates/isolated-vm" }
 beamshift-ledger = { path = "crates/ledger" }
+beamshift-llm-provider = { path = "crates/llm-provider" }
 beamshift-store = { path = "crates/store" }
 beamshift-host-memory = { path = "crates/host-memory" }
 beamshift-pty = { path = "crates/pty" }

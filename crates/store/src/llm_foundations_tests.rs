@@ -147,7 +147,7 @@ fn migration_v66_upgrades_v65_database_and_preserves_existing_rows() -> Result<(
     }
 
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(66));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(67));
 
     let models = store.list_catalog_models()?;
     assert_eq!(models.len(), 1);
@@ -425,7 +425,7 @@ fn block_request_usage_round_trips_and_enforces_conversation_membership()
     };
     store.attach_block_request_usage(conv.id, &usage_record)?;
     assert_eq!(
-        store.get_block_request_usage(placed[0])?,
+        store.get_block_request_usage(conv.id, placed[0])?,
         Some(usage_record.clone())
     );
     assert_eq!(
@@ -434,6 +434,10 @@ fn block_request_usage_round_trips_and_enforces_conversation_membership()
     );
 
     let other_conv = store.create_conversation(&project.id)?;
+    assert_eq!(
+        store.get_block_request_usage(other_conv.id, placed[0])?,
+        None
+    );
     let cross_conv_err = store.attach_block_request_usage(
         other_conv.id,
         &BlockRequestUsageRecord {
@@ -443,6 +447,9 @@ fn block_request_usage_round_trips_and_enforces_conversation_membership()
         },
     );
     assert!(cross_conv_err.is_err());
-    assert_eq!(store.get_block_request_usage(BlockId::new(999_999))?, None);
+    assert_eq!(
+        store.get_block_request_usage(conv.id, BlockId::new(999_999))?,
+        None
+    );
     Ok(())
 }

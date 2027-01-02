@@ -41,6 +41,7 @@ impl TableChange {
             | "standing_grants"
             | "subagents"
             | "imported_terminal_sessions" => Some(ChangeTopic::Ledger),
+            "provider_instance_secrets" => None,
             "manager_catalog_models"
             | "manager_catalog_model_efforts"
             | "catalog_model_metadata"
@@ -51,7 +52,7 @@ impl TableChange {
             | "provider_instances"
             | "provider_instance_headers"
             | "provider_instance_declared_capabilities"
-            | "provider_instance_secrets"
+            | "provider_instance_declared_sets"
             | "harness_model_aliases"
             | "harness_consent"
             | "model_curation_settings"

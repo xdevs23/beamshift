@@ -307,9 +307,9 @@ impl ModelCapabilities {
 
     pub fn set_feature(&mut self, feature: CapabilityFeature, enabled: bool) {
         if enabled {
-            let _inserted: bool = self.features.insert(feature);
+            self.features.extend([feature]);
         } else {
-            let _removed: bool = self.features.remove(&feature);
+            self.features.retain(|existing| *existing != feature);
         }
     }
 

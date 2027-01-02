@@ -132,6 +132,7 @@ impl SchedulesApiError {
             | LedgerError::ForwardBatchReference { .. }
             | LedgerError::ReferenceOutsideConversation { .. }
             | LedgerError::BlockAlreadyAnswered { .. }
+            | LedgerError::BlockRequestUsageAlreadyRecorded { .. }
             | LedgerError::BlockNotStreamable { .. }
             | LedgerError::UnsettledForkPrefix { .. }
             | LedgerError::ConversationBusy { .. }

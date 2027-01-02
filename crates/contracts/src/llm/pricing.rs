@@ -157,6 +157,10 @@ fn calculate_input_cost(
     let cached_total = usage.cached_input.unwrap_or(0);
     let cache_write_total = usage.cache_write.unwrap_or(0);
 
+    if cache_write_total > 0 && (audio_total > 0 || image_total > 0) {
+        return Ok(None);
+    }
+
     if cached_total > 0
         && ((audio_total > 0 && usage.cached_audio_input.is_none())
             || (image_total > 0 && usage.cached_image_input.is_none()))
@@ -219,6 +223,13 @@ fn calculate_output_cost(
     rates: &EffectiveRates,
 ) -> Result<Option<MoneyAmount>, PricingMathError> {
     let audio_output = usage.audio_output.unwrap_or(0);
+    let reasoning_tokens = usage.reasoning_tokens.unwrap_or(0);
+    let Some(non_visible_output) = reasoning_tokens.checked_add(audio_output) else {
+        return Ok(None);
+    };
+    if non_visible_output > usage.output_tokens {
+        return Ok(None);
+    }
     let Some(text_output) = usage.output_tokens.checked_sub(audio_output) else {
         return Ok(None);
     };
@@ -250,6 +261,13 @@ pub fn calculate_request_spend(
         totals.incomplete = true;
         return Ok(totals);
     };
+
+    if let Some(expected_version) = usage.price_version.as_deref()
+        && expected_version != pricing.price_version
+    {
+        totals.incomplete = true;
+        return Ok(totals);
+    }
 
     let rates = select_effective_rates(pricing, usage.input_tokens);
     let mut accumulated = MoneyAmount::ZERO;

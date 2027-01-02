@@ -5,20 +5,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import stat
 import subprocess
 import sys
 
-from migration_parser import MigrationEntry, ParseError, parse_migrations_source
+from migration_parser import MigrationEntry, ParseError, parse_forward_migration_source, parse_migrations_source
 
 MIGRATIONS_REL_PATH = "crates/store/src/migrations.rs"
-BASE_BRANCH_REFS = (
-    "refs/heads/main",
-    "refs/remotes/origin/main",
-    "refs/heads/master",
-    "refs/remotes/origin/master",
-)
+FORWARD_MIGRATIONS_DIR_NAME = "forward_migrations"
+BASE_BRANCH_REFS = ("refs/heads/main", "refs/remotes/origin/main", "refs/heads/master", "refs/remotes/origin/master")
 SETTLED_BRANCH_NAMES = frozenset({"main", "master"})
 REGULAR_FILE_MODES = frozenset({"100644", "100755"})
 MAX_MIGRATIONS_FILE_BYTES = 16 * 1024 * 1024
@@ -60,18 +56,12 @@ class BaselineSnapshot:
     entries: tuple[MigrationEntry, ...]
 
 
-@dataclass(frozen=True)
-class GitOutput:
-    returncode: int
-    stdout: str
-    stderr: str
+def is_forward_migration_filename(filename: str) -> bool:
+    return filename.startswith("v") and filename.endswith(".rs") and filename != "v.rs"
 
 
-@dataclass(frozen=True)
-class GitBytesOutput:
-    returncode: int
-    stdout: bytes
-    stderr: str
+def forward_dir_rel_for(rel_path: str) -> str:
+    return str(PurePosixPath(rel_path).parent / FORWARD_MIGRATIONS_DIR_NAME)
 
 
 def validate_structure(candidate: tuple[MigrationEntry, ...]) -> list[Violation]:
@@ -103,10 +93,7 @@ def validate_structure(candidate: tuple[MigrationEntry, ...]) -> list[Violation]
     return violations
 
 
-def verify_immutability(
-    baseline: tuple[MigrationEntry, ...] | None,
-    candidate: tuple[MigrationEntry, ...],
-) -> list[Violation]:
+def verify_immutability(baseline: tuple[MigrationEntry, ...] | None, candidate: tuple[MigrationEntry, ...]) -> list[Violation]:
     violations: list[Violation] = []
     if baseline is not None:
         by_version: dict[int, list[tuple[int, MigrationEntry]]] = {}
@@ -126,8 +113,7 @@ def verify_immutability(
             if cand.name != name:
                 violations.append(Violation(ViolationKind.MODIFIED_NAME, ver, f"v{ver}: name changed from {name!r} to {cand.name!r}"))
             if cand.disables_foreign_keys != base.disables_foreign_keys:
-                old_fk = str(base.disables_foreign_keys).lower()
-                new_fk = str(cand.disables_foreign_keys).lower()
+                old_fk, new_fk = str(base.disables_foreign_keys).lower(), str(cand.disables_foreign_keys).lower()
                 violations.append(
                     Violation(ViolationKind.MODIFIED_FOREIGN_KEYS_FLAG, ver, f"v{ver} ({name}): disables_foreign_keys changed from {old_fk} to {new_fk}")
                 )
@@ -150,8 +136,7 @@ def read_regular_text_file(path: Path) -> str:
         raise UnsafeFileError(f"{path}: must be a regular file")
     _check_size_limit(st.st_size, str(path))
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    fd = os.open(path, flags)
-    with os.fdopen(fd, "rb") as handle:
+    with os.fdopen(os.open(path, flags), "rb") as handle:
         fst = os.fstat(handle.fileno())
         if not stat.S_ISREG(fst.st_mode):
             raise UnsafeFileError(f"{path}: must be a regular file")
@@ -161,18 +146,15 @@ def read_regular_text_file(path: Path) -> str:
     return raw.decode("utf-8")
 
 
-def run_git(args: list[str], cwd: Path | None = None) -> GitOutput:
-    completed = subprocess.run(
-        ["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", check=False
-    )
-    return GitOutput(completed.returncode, completed.stdout, completed.stderr)
+def run_git(args: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", check=False)
 
 
-def run_git_bytes(args: list[str], cwd: Path | None = None) -> GitBytesOutput:
-    completed = subprocess.run(["git", *args], cwd=cwd, capture_output=True, check=False)
-    return GitBytesOutput(
-        completed.returncode, completed.stdout, completed.stderr.decode("utf-8", errors="replace")
-    )
+def run_git_checked(args: list[str], label: str, cwd: Path | None = None) -> str:
+    res = run_git(args, cwd=cwd)
+    if res.returncode != 0:
+        raise GitCommandError(f"{label} failed: {res.stderr.strip()}")
+    return res.stdout
 
 
 def run_git_optional(args: list[str], cwd: Path | None = None) -> str | None:
@@ -198,72 +180,122 @@ def resolve_commit_oid(rev: str, cwd: Path | None = None) -> str | None:
 
 
 def read_git_blob(oid: str, label: str, cwd: Path | None = None) -> str:
-    size_res = run_git(["cat-file", "-s", oid], cwd=cwd)
-    if size_res.returncode != 0:
-        raise GitCommandError(f"git cat-file -s {oid} ({label}) failed: {size_res.stderr.strip()}")
+    size_out = run_git_checked(["cat-file", "-s", oid], f"git cat-file -s {oid} ({label})", cwd=cwd)
     try:
-        blob_size = int(size_res.stdout.strip())
+        blob_size = int(size_out.strip())
     except ValueError as err:
-        raise GitCommandError(f"git cat-file -s {oid} ({label}) returned invalid size {size_res.stdout!r}") from err
+        raise GitCommandError(f"git cat-file -s {oid} ({label}) returned invalid size {size_out!r}") from err
     _check_size_limit(blob_size, label)
-    blob_res = run_git_bytes(["cat-file", "blob", oid], cwd=cwd)
+    blob_res = subprocess.run(["git", "cat-file", "blob", oid], cwd=cwd, capture_output=True, check=False)
     if blob_res.returncode != 0:
-        raise GitCommandError(f"git cat-file blob {oid} ({label}) failed: {blob_res.stderr.strip()}")
+        raise GitCommandError(f"git cat-file blob {oid} ({label}) failed: {blob_res.stderr.decode('utf-8', errors='replace').strip()}")
     _check_size_limit(len(blob_res.stdout), label)
     return blob_res.stdout.decode("utf-8")
 
 
-def parse_single_nul_record(stdout: str, rel_path: str, label: str) -> tuple[str, str, str] | None:
-    if not stdout:
-        return None
-    records = [record for record in stdout.split("\0") if record]
-    if len(records) != 1:
-        raise UnsafeFileError(f"{label}: expected single Git entry, got {len(records)}")
-    meta, _, entry_path = records[0].partition("\t")
-    if entry_path != rel_path:
-        raise UnsafeFileError(f"{label}: unexpected Git path {entry_path!r}")
-    parts = meta.split(" ")
-    if len(parts) != 3:
-        raise GitCommandError(f"{label}: malformed Git metadata {meta!r}")
-    return parts[0], parts[1], parts[2]
+def parse_nul_records(stdout: str, label: str) -> list[tuple[str, str, str, str]]:
+    parsed: list[tuple[str, str, str, str]] = []
+    for record in stdout.split("\0"):
+        if not record:
+            continue
+        meta, sep, entry_path = record.partition("\t")
+        parts = meta.split(" ")
+        if not sep or len(parts) != 3:
+            raise GitCommandError(f"{label}: malformed Git metadata {record!r}")
+        parsed.append((parts[0], parts[1], parts[2], entry_path))
+    return parsed
+
+
+def _check_regular_tree_blob(mode: str, obj_type: str, label: str) -> None:
+    if obj_type != "blob" or mode not in REGULAR_FILE_MODES:
+        raise UnsafeFileError(f"{label}: expected regular file blob (100644/100755), got {obj_type} mode {mode}")
+
+
+def _check_regular_staged_blob(mode: str, stage: str, label: str) -> None:
+    if stage != "0":
+        raise UnsafeFileError(f"{label}: unmerged index stage {stage}")
+    if mode not in REGULAR_FILE_MODES:
+        raise UnsafeFileError(f"{label}: unsupported Git mode {mode}; only regular files (100644/100755) are allowed")
 
 
 def git_show_file(rev: str, rel_path: str, cwd: Path | None = None) -> str | None:
-    tree_res = run_git(["ls-tree", "-z", rev, "--", rel_path], cwd=cwd)
-    if tree_res.returncode != 0:
-        raise GitCommandError(f"git ls-tree {rev} -- {rel_path} failed: {tree_res.stderr.strip()}")
-    parsed = parse_single_nul_record(tree_res.stdout, rel_path, f"{rev}:{rel_path}")
-    if parsed is None:
+    stdout = run_git_checked(["ls-tree", "-z", rev, "--", rel_path], f"git ls-tree {rev} -- {rel_path}", cwd=cwd)
+    records = parse_nul_records(stdout, f"{rev}:{rel_path}")
+    if not records:
         return None
-    mode, obj_type, oid = parsed
-    if obj_type != "blob" or mode not in REGULAR_FILE_MODES:
-        raise UnsafeFileError(
-            f"{rev}:{rel_path}: expected regular file blob (100644/100755), got {obj_type} mode {mode}"
-        )
+    if len(records) != 1 or records[0][3] != rel_path:
+        raise UnsafeFileError(f"{rev}:{rel_path}: unexpected Git tree entry")
+    mode, obj_type, oid, _ = records[0]
+    _check_regular_tree_blob(mode, obj_type, f"{rev}:{rel_path}")
     return read_git_blob(oid, f"{rev}:{rel_path}", cwd=cwd)
 
 
+def read_git_forward_migrations(rev: str, dir_rel: str, cwd: Path | None = None) -> tuple[MigrationEntry, ...]:
+    dir_out = run_git_checked(["ls-tree", "-z", rev, "--", dir_rel], f"git ls-tree {rev} -- {dir_rel}", cwd=cwd)
+    dir_records = parse_nul_records(dir_out, f"{rev}:{dir_rel}")
+    if not dir_records:
+        return ()
+    if len(dir_records) != 1 or dir_records[0][1] != "tree":
+        raise UnsafeFileError(f"{rev}:{dir_rel}: expected directory tree, got {dir_records[0][1]} mode {dir_records[0][0]}")
+    list_out = run_git_checked(["ls-tree", "-z", rev, "--", f"{dir_rel}/"], f"git ls-tree {rev} -- {dir_rel}/", cwd=cwd)
+    prefix = f"{dir_rel}/"
+    entries: list[MigrationEntry] = []
+    for mode, obj_type, oid, entry_path in sorted(parse_nul_records(list_out, f"{rev}:{dir_rel}"), key=lambda item: item[3]):
+        if not entry_path.startswith(prefix):
+            raise UnsafeFileError(f"{rev}:{dir_rel}: unexpected entry path {entry_path!r}")
+        if not is_forward_migration_filename(entry_path[len(prefix) :]):
+            continue
+        _check_regular_tree_blob(mode, obj_type, f"{rev}:{entry_path}")
+        entries.append(parse_forward_migration_source(read_git_blob(oid, f"{rev}:{entry_path}", cwd=cwd)))
+    return tuple(entries)
+
+
 def read_staged_file(rel_path: str, cwd: Path) -> str | None:
-    index_res = run_git(["ls-files", "-s", "-z", "--", rel_path], cwd=cwd)
-    if index_res.returncode != 0:
-        raise GitCommandError(f"git ls-files -s -- {rel_path} failed: {index_res.stderr.strip()}")
-    parsed = parse_single_nul_record(index_res.stdout, rel_path, f"staged {rel_path}")
-    if parsed is None:
+    stdout = run_git_checked(["ls-files", "-s", "-z", "--", rel_path], f"git ls-files -s -- {rel_path}", cwd=cwd)
+    records = parse_nul_records(stdout, f"staged {rel_path}")
+    if not records:
         return None
-    mode, oid, stage = parsed
-    if stage != "0":
-        raise UnsafeFileError(f"staged {rel_path}: unmerged index stage {stage}")
-    if mode not in REGULAR_FILE_MODES:
-        raise UnsafeFileError(
-            f"staged {rel_path}: unsupported Git mode {mode}; only regular files (100644/100755) are allowed"
-        )
+    if len(records) != 1 or records[0][3] != rel_path:
+        raise UnsafeFileError(f"staged {rel_path}: unexpected Git index entry")
+    mode, oid, stage, _ = records[0]
+    _check_regular_staged_blob(mode, stage, f"staged {rel_path}")
     return read_git_blob(oid, f":{rel_path}", cwd=cwd)
 
 
+def read_staged_forward_migrations(dir_rel: str, cwd: Path) -> tuple[MigrationEntry, ...]:
+    stdout = run_git_checked(["ls-files", "-s", "-z", "--", dir_rel], f"git ls-files -s -- {dir_rel}", cwd=cwd)
+    prefix = f"{dir_rel}/"
+    entries: list[MigrationEntry] = []
+    for mode, oid, stage, entry_path in sorted(parse_nul_records(stdout, f"staged {dir_rel}"), key=lambda item: item[3]):
+        if entry_path == dir_rel:
+            raise UnsafeFileError(f"staged {dir_rel}: expected directory, found file mode {mode}")
+        if not entry_path.startswith(prefix):
+            continue
+        rel_name = entry_path[len(prefix) :]
+        if "/" in rel_name or not is_forward_migration_filename(rel_name):
+            continue
+        _check_regular_staged_blob(mode, stage, f"staged {entry_path}")
+        entries.append(parse_forward_migration_source(read_git_blob(oid, f":{entry_path}", cwd=cwd)))
+    return tuple(entries)
+
+
+def read_working_tree_forward_migrations(dir_path: Path) -> tuple[MigrationEntry, ...]:
+    try:
+        st = os.lstat(dir_path)
+    except FileNotFoundError:
+        return ()
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise UnsafeFileError(f"{dir_path}: must be a regular directory")
+    with os.scandir(dir_path) as iterator:
+        names = sorted(entry.name for entry in iterator if is_forward_migration_filename(entry.name))
+    return tuple(parse_forward_migration_source(read_regular_text_file(dir_path / name)) for name in names)
+
+
 def prune_dominated_baselines(snapshots: list[BaselineSnapshot]) -> list[BaselineSnapshot]:
-    result: list[BaselineSnapshot] = []
-    for idx, snap in enumerate(snapshots):
-        dominated = any(
+    return [
+        snap
+        for idx, snap in enumerate(snapshots)
+        if not any(
             idx != other_idx
             and (
                 (len(other.entries) > len(snap.entries) and other.entries[: len(snap.entries)] == snap.entries)
@@ -271,9 +303,7 @@ def prune_dominated_baselines(snapshots: list[BaselineSnapshot]) -> list[Baselin
             )
             for other_idx, other in enumerate(snapshots)
         )
-        if not dominated:
-            result.append(snap)
-    return result
+    ]
 
 
 def resolve_baselines(rel_path: str, cwd: Path | None = None) -> list[BaselineSnapshot]:
@@ -282,15 +312,13 @@ def resolve_baselines(rel_path: str, cwd: Path | None = None) -> list[BaselineSn
     existing_base_refs = [
         ref for ref in BASE_BRANCH_REFS if run_git_optional(["show-ref", "--verify", "--quiet", ref], cwd=cwd) is not None
     ]
-
     candidate_revs: list[tuple[str, str]] = []
     seen_oids: set[str] = set()
 
     def add_candidate(label: str, oid: str | None) -> None:
-        if oid is None or oid in seen_oids:
-            return
-        seen_oids.add(oid)
-        candidate_revs.append((label, oid))
+        if oid is not None and oid not in seen_oids:
+            seen_oids.add(oid)
+            candidate_revs.append((label, oid))
 
     def add_merge_bases(prefix: str, tip_oid: str) -> bool:
         found = False
@@ -326,11 +354,14 @@ def resolve_baselines(rel_path: str, cwd: Path | None = None) -> list[BaselineSn
                     add_candidate(ref, resolve_commit_oid(ref, cwd=cwd))
                 add_candidate("HEAD", head_oid)
 
+    forward_dir = forward_dir_rel_for(rel_path)
     snapshots: list[BaselineSnapshot] = []
     for label, oid in candidate_revs:
         source = git_show_file(oid, rel_path, cwd=cwd)
         if source is not None:
-            snapshots.append(BaselineSnapshot(label, parse_migrations_source(source)))
+            base = parse_migrations_source(source)
+            forward = read_git_forward_migrations(oid, forward_dir, cwd=cwd)
+            snapshots.append(BaselineSnapshot(label, (*base, *forward)))
     return prune_dominated_baselines(snapshots)
 
 
@@ -346,10 +377,7 @@ def format_violations(violations: list[Violation], baseline: BaselineSnapshot | 
     return "\n".join(lines) + "\n"
 
 
-def check_against_baselines(
-    baselines: list[BaselineSnapshot],
-    candidate_entries: tuple[MigrationEntry, ...],
-) -> int:
+def check_against_baselines(baselines: list[BaselineSnapshot], candidate_entries: tuple[MigrationEntry, ...]) -> int:
     targets: list[BaselineSnapshot | None] = list(baselines) if baselines else [None]
     failed = False
     for baseline in targets:
@@ -370,17 +398,11 @@ def check_missing_file(baselines: list[BaselineSnapshot], rel_path: str, locatio
     return 1
 
 
-def parse_source_or_report(source: str, label: str) -> tuple[MigrationEntry, ...] | None:
+def parse_file_with_forward_or_report(path: Path, label: str) -> tuple[MigrationEntry, ...] | None:
     try:
-        return parse_migrations_source(source)
-    except ParseError as err:
-        sys.stderr.write(f"error: failed to parse {label}: {err}\n")
-        return None
-
-
-def parse_file_or_report(path: Path, label: str) -> tuple[MigrationEntry, ...] | None:
-    try:
-        return parse_migrations_source(read_regular_text_file(path))
+        base = parse_migrations_source(read_regular_text_file(path))
+        forward = read_working_tree_forward_migrations(path.parent / FORWARD_MIGRATIONS_DIR_NAME)
+        return (*base, *forward)
     except (OSError, UnsafeFileError, UnicodeDecodeError, ParseError) as err:
         sys.stderr.write(f"error: failed to parse {label}: {err}\n")
         return None
@@ -392,11 +414,10 @@ def resolve_repo_and_baselines(rel_path: str, cwd: Path | None) -> tuple[Path, l
         sys.stderr.write("error: not inside a Git repository\n")
         return None
     try:
-        baselines = resolve_baselines(rel_path, cwd=repo_root)
+        return repo_root, resolve_baselines(rel_path, cwd=repo_root)
     except (GitCommandError, UnsafeFileError, UnicodeDecodeError, ParseError) as err:
         sys.stderr.write(f"error: failed to resolve baseline {rel_path}: {err}\n")
         return None
-    return repo_root, baselines
 
 
 def check_staged(rel_path: str = MIGRATIONS_REL_PATH, cwd: Path | None = None) -> int:
@@ -406,13 +427,13 @@ def check_staged(rel_path: str = MIGRATIONS_REL_PATH, cwd: Path | None = None) -
     repo_root, baselines = resolved
     try:
         staged_source = read_staged_file(rel_path, cwd=repo_root)
-    except (GitCommandError, UnsafeFileError, UnicodeDecodeError) as err:
+        if staged_source is None:
+            return check_missing_file(baselines, rel_path, "the staged index")
+        entries = (*parse_migrations_source(staged_source), *read_staged_forward_migrations(forward_dir_rel_for(rel_path), cwd=repo_root))
+    except (GitCommandError, UnsafeFileError, UnicodeDecodeError, ParseError) as err:
         sys.stderr.write(f"error: failed to read staged {rel_path}: {err}\n")
         return 1
-    if staged_source is None:
-        return check_missing_file(baselines, rel_path, "the staged index")
-    staged_entries = parse_source_or_report(staged_source, f"staged {rel_path}")
-    return 1 if staged_entries is None else check_against_baselines(baselines, staged_entries)
+    return check_against_baselines(baselines, entries)
 
 
 def check_working_tree(rel_path: str = MIGRATIONS_REL_PATH, cwd: Path | None = None) -> int:
@@ -422,23 +443,25 @@ def check_working_tree(rel_path: str = MIGRATIONS_REL_PATH, cwd: Path | None = N
     repo_root, baselines = resolved
     target_path = repo_root / rel_path
     try:
-        source = read_regular_text_file(target_path)
+        entries = (
+            *parse_migrations_source(read_regular_text_file(target_path)),
+            *read_working_tree_forward_migrations(repo_root / forward_dir_rel_for(rel_path)),
+        )
     except FileNotFoundError:
         return check_missing_file(baselines, rel_path, "the working tree")
-    except (OSError, UnsafeFileError, UnicodeDecodeError) as err:
+    except (OSError, UnsafeFileError, UnicodeDecodeError, ParseError) as err:
         sys.stderr.write(f"error: failed to read {target_path}: {err}\n")
         return 1
-    candidate_entries = parse_source_or_report(source, str(target_path))
-    return 1 if candidate_entries is None else check_against_baselines(baselines, candidate_entries)
+    return check_against_baselines(baselines, entries)
 
 
 def check_file(candidate_path: Path, baseline_path: Path | None) -> int:
-    candidate_entries = parse_file_or_report(candidate_path, str(candidate_path))
+    candidate_entries = parse_file_with_forward_or_report(candidate_path, str(candidate_path))
     if candidate_entries is None:
         return 1
     baselines: list[BaselineSnapshot] = []
     if baseline_path is not None:
-        baseline_entries = parse_file_or_report(baseline_path, f"baseline {baseline_path}")
+        baseline_entries = parse_file_with_forward_or_report(baseline_path, f"baseline {baseline_path}")
         if baseline_entries is None:
             return 1
         baselines.append(BaselineSnapshot(str(baseline_path), baseline_entries))
@@ -446,7 +469,7 @@ def check_file(candidate_path: Path, baseline_path: Path | None) -> int:
 
 
 def print_digests(path: Path) -> int:
-    entries = parse_file_or_report(path, str(path))
+    entries = parse_file_with_forward_or_report(path, str(path))
     if entries is None:
         return 1
     for entry in entries:
@@ -465,9 +488,7 @@ def main(argv: list[str]) -> int:
         return check_file(Path(argv[2]), Path(argv[4]))
     if len(argv) == 3 and argv[1] == "--print-digests":
         return print_digests(Path(argv[2]))
-    sys.stderr.write(
-        "usage: check_migration_immutability.py (--staged | --working-tree | --file <path> [--baseline-file <path>] | --print-digests <path>)\n"
-    )
+    sys.stderr.write("usage: check_migration_immutability.py (--staged | --working-tree | --file <path> [--baseline-file <path>] | --print-digests <path>)\n")
     return 2
 
 

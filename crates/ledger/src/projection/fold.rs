@@ -114,18 +114,21 @@ enum MessageSlot {
 struct HistoryScan {
     stripped_origins: HashSet<ReasoningOrigin>,
     latest_announcement: HashMap<String, usize>,
-    active_compaction: Option<(BlockId, String)>,
+    active_compaction: Option<(BlockId, i64, String)>,
 }
 
-fn scan_history(projected: &[(BlockId, LlmProjection)]) -> HistoryScan {
+fn scan_history(
+    projected: &[(i64, LlmProjection)],
+    block_positions: &HashMap<BlockId, i64>,
+) -> HistoryScan {
     let mut stripped_origins: HashSet<ReasoningOrigin> = HashSet::new();
     let mut latest_announcement: HashMap<String, usize> = HashMap::new();
-    let mut active_compaction: Option<(BlockId, String)> = None;
+    let mut active_compaction: Option<(BlockId, i64, String)> = None;
 
     for (idx, (_, item)) in projected.iter().enumerate() {
         match item {
             LlmProjection::HistoryPartFilter(HistoryPartFilter::StripReasoningOrigin(origin)) => {
-                let _inserted: bool = stripped_origins.insert(origin.clone());
+                stripped_origins.extend([origin.clone()]);
             }
             LlmProjection::SystemPrefixContribution {
                 announced_state: Some(state_key),
@@ -135,14 +138,18 @@ fn scan_history(projected: &[(BlockId, LlmProjection)]) -> HistoryScan {
                 announced_state: Some(state_key),
                 ..
             } => {
-                let _prev: Option<usize> = latest_announcement.insert(state_key.clone(), idx);
+                latest_announcement.extend([(state_key.clone(), idx)]);
             }
             LlmProjection::HistoryCompaction { cut, summary } => {
+                let cut_pos = block_positions
+                    .get(cut)
+                    .copied()
+                    .unwrap_or_else(|| cut.as_i64());
                 let replace = active_compaction
                     .as_ref()
-                    .is_none_or(|(prev_cut, _)| *cut >= *prev_cut);
+                    .is_none_or(|(_, prev_cut_pos, _)| cut_pos >= *prev_cut_pos);
                 if replace {
-                    active_compaction = Some((*cut, summary.clone()));
+                    active_compaction = Some((*cut, cut_pos, summary.clone()));
                 }
             }
             LlmProjection::SystemPrefixContribution {
@@ -176,7 +183,7 @@ fn should_strip_part(part: &ContentPart, stripped_origins: &HashSet<ReasoningOri
 }
 
 fn emit_compaction_summary_if_pending(
-    active_compaction: Option<(BlockId, &str)>,
+    active_compaction: Option<(i64, &str)>,
     compaction_emitted: &mut bool,
     slots: &mut Vec<MessageSlot>,
 ) {
@@ -237,9 +244,6 @@ fn append_turn_contribution(
             (pos, seq, item.part)
         })
         .collect();
-    if surviving.is_empty() {
-        return;
-    }
     if let Some(&slot_index) = turn_slots.get(&response_id) {
         if let Some(MessageSlot::Turn(existing)) = slots.get_mut(slot_index) {
             existing.extend(surviving);
@@ -247,13 +251,13 @@ fn append_turn_contribution(
     } else {
         let slot_index = slots.len();
         slots.push(MessageSlot::Turn(surviving));
-        let _prev: Option<usize> = turn_slots.insert(response_id, slot_index);
+        turn_slots.extend([(response_id, slot_index)]);
     }
 }
 
 struct FoldState<'a> {
     scan: &'a HistoryScan,
-    compaction_ref: Option<(BlockId, &'a str)>,
+    compaction_ref: Option<(i64, &'a str)>,
     system_prefix: Vec<String>,
     slots: Vec<MessageSlot>,
     turn_slots: HashMap<String, usize>,
@@ -267,7 +271,7 @@ impl<'a> FoldState<'a> {
         let compaction_ref = scan
             .active_compaction
             .as_ref()
-            .map(|(cut, summary)| (*cut, summary.as_str()));
+            .map(|(_, cut_pos, summary)| (*cut_pos, summary.as_str()));
         Self {
             scan,
             compaction_ref,
@@ -280,8 +284,10 @@ impl<'a> FoldState<'a> {
         }
     }
 
-    fn apply_item(&mut self, idx: usize, block_id: BlockId, item: LlmProjection) {
-        let is_pre_cut = self.compaction_ref.is_some_and(|(cut, _)| block_id <= cut);
+    fn apply_item(&mut self, idx: usize, effective_pos: i64, item: LlmProjection) {
+        let is_pre_cut = self
+            .compaction_ref
+            .is_some_and(|(cut_pos, _)| effective_pos <= cut_pos);
         match item {
             LlmProjection::HistoryPartFilter(_) | LlmProjection::HistoryCompaction { .. } => {}
             LlmProjection::SystemPrefixContribution {
@@ -331,6 +337,12 @@ impl<'a> FoldState<'a> {
         announced_state: Option<&str>,
     ) {
         if !self.prefix_sealed {
+            if is_pre_cut
+                && announced_state.is_some()
+                && !should_retain_pre_cut(idx, announced_state, &self.scan.latest_announcement)
+            {
+                return;
+            }
             self.system_prefix.push(content);
             return;
         }
@@ -390,17 +402,22 @@ pub fn fold_history<B: ProjectionBlock>(
     project: impl Fn(&B) -> Option<LlmProjection>,
 ) -> FoldedHistory {
     let ordered = projection_order(blocks);
-    let mut projected: Vec<(BlockId, LlmProjection)> = Vec::with_capacity(ordered.len());
+    let mut block_positions: HashMap<BlockId, i64> = HashMap::with_capacity(ordered.len());
+    let mut projected: Vec<(i64, LlmProjection)> = Vec::with_capacity(ordered.len());
     for block in ordered {
+        let effective_pos = block
+            .projection_position()
+            .unwrap_or_else(|| block.block_id().as_i64());
+        block_positions.extend([(block.block_id(), effective_pos)]);
         if let Some(item) = project(block) {
-            projected.push((block.block_id(), item));
+            projected.push((effective_pos, item));
         }
     }
 
-    let scan = scan_history(&projected);
+    let scan = scan_history(&projected, &block_positions);
     let mut state = FoldState::new(&scan);
-    for (idx, (block_id, item)) in projected.into_iter().enumerate() {
-        state.apply_item(idx, block_id, item);
+    for (idx, (effective_pos, item)) in projected.into_iter().enumerate() {
+        state.apply_item(idx, effective_pos, item);
     }
     emit_compaction_summary_if_pending(
         state.compaction_ref,
@@ -411,6 +428,6 @@ pub fn fold_history<B: ProjectionBlock>(
     FoldedHistory {
         system_prefix: state.system_prefix,
         messages: finalize_slots(state.slots),
-        active_compaction_cut: scan.active_compaction.map(|(cut, _)| cut),
+        active_compaction_cut: scan.active_compaction.map(|(cut, _, _)| cut),
     }
 }

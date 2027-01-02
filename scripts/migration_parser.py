@@ -227,16 +227,14 @@ def tokenize_rust(source: str) -> list[Token]:
         if ch == '"':
             value, next_idx, next_line = decode_rust_string(normalized, idx, line)
             tokens.append(Token(TokenKind.STRING, value, line))
-            idx = next_idx
-            line = next_line
+            idx, line = next_idx, next_line
             continue
         if ch == "r":
             raw_res = decode_rust_raw_string(normalized, idx, line)
             if raw_res is not None:
                 value, next_idx, next_line = raw_res
                 tokens.append(Token(TokenKind.STRING, value, line))
-                idx = next_idx
-                line = next_line
+                idx, line = next_idx, next_line
                 continue
         if ch == ":" and idx + 1 < length and normalized[idx + 1] == ":":
             tokens.append(Token(TokenKind.DOUBLE_COLON, "::", line))
@@ -264,9 +262,7 @@ def tokenize_rust(source: str) -> list[Token]:
                 idx += 1
             suffix = normalized[suffix_start:idx]
             if suffix not in ("", "u32"):
-                raise ParseError(
-                    f"unsupported integer literal suffix {suffix!r} at line {line}"
-                )
+                raise ParseError(f"unsupported integer literal suffix {suffix!r} at line {line}")
             tokens.append(Token(TokenKind.INT, digits, line))
             continue
         raise ParseError(f"unexpected character {ch!r} at line {line}")
@@ -280,9 +276,7 @@ class MigrationsParser:
 
     def _peek(self, offset: int = 0) -> Token | None:
         target = self._pos + offset
-        if 0 <= target < len(self._tokens):
-            return self._tokens[target]
-        return None
+        return self._tokens[target] if 0 <= target < len(self._tokens) else None
 
     def _expect(self, kind: TokenKind) -> Token:
         token = self._peek()
@@ -298,9 +292,7 @@ class MigrationsParser:
     def _expect_ident(self, expected: str) -> Token:
         token = self._expect(TokenKind.IDENT)
         if token.value != expected:
-            raise ParseError(
-                f"expected `{expected}` at line {token.line}, got {token.value!r}"
-            )
+            raise ParseError(f"expected `{expected}` at line {token.line}, got {token.value!r}")
         return token
 
     def _parse_use_group(self) -> None:
@@ -431,42 +423,39 @@ class MigrationsParser:
         if version is None or name is None or sql is None or disables_foreign_keys is None:
             missing = sorted(EXPECTED_FIELDS - seen_fields)
             raise ParseError(f"Migration at line {struct_line} missing field(s): {', '.join(missing)}")
-        return MigrationEntry(
-            version=version,
-            name=name,
-            sql=sql,
-            disables_foreign_keys=disables_foreign_keys,
-        )
+        return MigrationEntry(version=version, name=name, sql=sql, disables_foreign_keys=disables_foreign_keys)
 
-    def parse_migrations_const(self) -> tuple[MigrationEntry, ...]:
+    def _parse_const_header(self, expected_name: str | None) -> str:
         while (tok := self._peek()) is not None:
             if tok.kind is TokenKind.IDENT and tok.value == "use":
                 self._parse_use_item()
                 continue
             if tok.kind is TokenKind.HASH:
-                raise ParseError(
-                    f"attributes are not allowed in migrations.rs (found '#' at line {tok.line})"
-                )
+                raise ParseError(f"attributes are not allowed in migration files (found '#' at line {tok.line})")
             break
-
         tok = self._peek()
         if tok is None:
-            raise ParseError("could not find top-level `pub const MIGRATIONS` declaration")
+            raise ParseError("could not find top-level `pub const` migration declaration")
         if not (tok.kind is TokenKind.IDENT and tok.value == "pub"):
-            raise ParseError(
-                f"expected top-level `use` or `pub const MIGRATIONS` at line {tok.line}, got {tok.value!r}"
-            )
+            raise ParseError(f"expected top-level `use` or `pub const` at line {tok.line}, got {tok.value!r}")
         self._expect_ident("pub")
         self._expect_ident("const")
-        self._expect_ident("MIGRATIONS")
+        const_name = self._expect_ident(expected_name).value if expected_name is not None else self._expect(TokenKind.IDENT).value
         self._expect(TokenKind.COLON)
+        return const_name
+
+    def _ensure_eof(self, label: str) -> None:
+        trailing = self._peek()
+        if trailing is not None:
+            raise ParseError(f"unexpected trailing token {trailing.value!r} at line {trailing.line} after `{label}` declaration")
+
+    def parse_migrations_const(self) -> tuple[MigrationEntry, ...]:
+        self._parse_const_header("MIGRATIONS")
         self._expect(TokenKind.AMP)
         self._expect(TokenKind.LBRACKET)
         type_path = self._parse_path()
         if type_path[-1] != "Migration":
-            raise ParseError(
-                f"expected `&[Migration]` slice type for MIGRATIONS, got `&[{'::'.join(type_path)}]`"
-            )
+            raise ParseError(f"expected `&[Migration]` slice type for MIGRATIONS, got `&[{'::'.join(type_path)}]`")
         self._expect(TokenKind.RBRACKET)
         self._expect(TokenKind.EQ)
         self._expect(TokenKind.AMP)
@@ -480,13 +469,24 @@ class MigrationsParser:
                 break
         self._expect(TokenKind.RBRACKET)
         self._expect(TokenKind.SEMI)
-        trailing = self._peek()
-        if trailing is not None:
-            raise ParseError(
-                f"unexpected trailing token {trailing.value!r} at line {trailing.line} after `MIGRATIONS` declaration"
-            )
+        self._ensure_eof("MIGRATIONS")
         return tuple(entries)
+
+    def parse_forward_migration_const(self) -> MigrationEntry:
+        const_name = self._parse_const_header(None)
+        type_path = self._parse_path()
+        if type_path[-1] != "Migration":
+            raise ParseError(f"expected `Migration` type for {const_name}, got `{'::'.join(type_path)}`")
+        self._expect(TokenKind.EQ)
+        entry = self._parse_migration_struct()
+        self._expect(TokenKind.SEMI)
+        self._ensure_eof(const_name)
+        return entry
 
 
 def parse_migrations_source(source: str) -> tuple[MigrationEntry, ...]:
     return MigrationsParser(tokenize_rust(source)).parse_migrations_const()
+
+
+def parse_forward_migration_source(source: str) -> MigrationEntry:
+    return MigrationsParser(tokenize_rust(source)).parse_forward_migration_const()

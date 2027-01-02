@@ -30,8 +30,10 @@ CHECKER_MOD = load_script_module("check_migration_immutability")
 MigrationEntry = PARSER_MOD.MigrationEntry
 ParseError = PARSER_MOD.ParseError
 parse_migrations_source = PARSER_MOD.parse_migrations_source
+parse_forward_migration_source = PARSER_MOD.parse_forward_migration_source
 
 MIGRATIONS_REL_PATH = CHECKER_MOD.MIGRATIONS_REL_PATH
+FORWARD_DIR_REL = CHECKER_MOD.forward_dir_rel_for(MIGRATIONS_REL_PATH)
 GitCommandError = CHECKER_MOD.GitCommandError
 UnsafeFileError = CHECKER_MOD.UnsafeFileError
 ViolationKind = CHECKER_MOD.ViolationKind
@@ -39,6 +41,22 @@ validate_structure = CHECKER_MOD.validate_structure
 verify_immutability = CHECKER_MOD.verify_immutability
 git_show_file = CHECKER_MOD.git_show_file
 read_regular_text_file = CHECKER_MOD.read_regular_text_file
+read_working_tree_forward_migrations = CHECKER_MOD.read_working_tree_forward_migrations
+
+
+def render_forward_migration_rs(const_name: str, entry: MigrationEntry) -> str:
+    fk = "true" if entry.disables_foreign_keys else "false"
+    escaped = entry.sql.replace("\\", "\\\\").replace('"', '\\"')
+    return (
+        "// SPDX-License-Identifier: AGPL-3.0-only\n\n"
+        "use beamshift_core::store::{Migration, SchemaVersion};\n\n"
+        f"pub const {const_name}: Migration = Migration {{\n"
+        f"    version: SchemaVersion::new({entry.version}),\n"
+        f'    name: "{entry.name}",\n'
+        f'    sql: "{escaped}",\n'
+        f"    disables_foreign_keys: {fk},\n"
+        "};\n"
+    )
 
 
 def render_migrations_rs(entries: list[MigrationEntry], raw_sql: bool = False) -> str:
@@ -119,15 +137,21 @@ def init_temp_repo(base_dir: Path, initial_entries: list[MigrationEntry], hooks_
 
 
 class MigrationParserTests(unittest.TestCase):
-    def test_parses_real_migrations_file(self) -> None:
+    def test_parses_real_migrations_and_forward_migrations_files(self) -> None:
         real_path = REPO_ROOT / MIGRATIONS_REL_PATH
-        entries = parse_migrations_source(real_path.read_text(encoding="utf-8"))
-        self.assertGreaterEqual(len(entries), 65)
+        base_entries = parse_migrations_source(real_path.read_text(encoding="utf-8"))
+        forward_entries = read_working_tree_forward_migrations(REPO_ROOT / FORWARD_DIR_REL)
+        entries = (*base_entries, *forward_entries)
+        self.assertGreaterEqual(len(entries), 67)
         self.assertEqual(validate_structure(entries), [])
         self.assertEqual(entries[0].version, 1)
         self.assertEqual(entries[0].name, "init_schema_migrations")
         self.assertEqual(entries[64].version, 65)
         self.assertEqual(entries[64].name, "add_board_task_creator")
+        self.assertEqual(entries[65].version, 66)
+        self.assertEqual(entries[65].name, "create_llm_foundations_tables")
+        self.assertEqual(entries[66].version, 67)
+        self.assertEqual(entries[66].name, "harden_llm_foundations_tables")
 
     def test_parses_raw_strings_escapes_concat_comments_and_reordered_fields(self) -> None:
         source = r'''
@@ -383,6 +407,47 @@ class PreCommitHookIntegrationTests(unittest.TestCase):
         )
         self.assertNotEqual(res_main.returncode, 0)
         self.assertIn("v4 (add_t4): SQL was modified", res_main.stderr)
+
+    def test_forward_migration_files_are_locked_on_main_and_editable_when_unmerged(self) -> None:
+        fwd_dir = self.repo / FORWARD_DIR_REL
+        fwd_dir.mkdir(parents=True, exist_ok=True)
+        v4 = MigrationEntry(4, "add_t4", "CREATE TABLE t4 (id INTEGER PRIMARY KEY) STRICT;", False)
+        v4_rel = f"{FORWARD_DIR_REL}/v004_add_t4.rs"
+        (self.repo / v4_rel).write_text(render_forward_migration_rs("V004_ADD_T4", v4), encoding="utf-8")
+        run_git_checked(self.repo, ["add", v4_rel])
+        self.assertEqual(run_git_raw(self.repo, ["commit", "-m", "Add forward v4"]).returncode, 0)
+
+        mutated_v4 = MigrationEntry(4, "add_t4", "CREATE TABLE t4 (id INTEGER PRIMARY KEY, x TEXT) STRICT;", False)
+        (self.repo / v4_rel).write_text(render_forward_migration_rs("V004_ADD_T4", mutated_v4), encoding="utf-8")
+        run_git_checked(self.repo, ["add", v4_rel])
+        res_mut = run_git_raw(self.repo, ["commit", "-m", "Mutate settled forward v4"])
+        self.assertNotEqual(res_mut.returncode, 0)
+        self.assertIn("v4 (add_t4): SQL was modified", res_mut.stderr)
+
+        run_git_checked(self.repo, ["reset", "--hard", "HEAD"])
+        run_git_checked(self.repo, ["rm", v4_rel])
+        res_del = run_git_raw(self.repo, ["commit", "-m", "Delete settled forward v4"])
+        self.assertNotEqual(res_del.returncode, 0)
+        self.assertIn("v4 (add_t4): settled migration was deleted", res_del.stderr)
+        run_git_checked(self.repo, ["reset", "--hard", "HEAD"])
+
+        run_git_checked(self.repo, ["checkout", "-b", "feat/fwd-v5"])
+        v5_rel = f"{FORWARD_DIR_REL}/v005_add_t5.rs"
+        v5_a = MigrationEntry(5, "add_t5", "CREATE TABLE t5 (id INTEGER PRIMARY KEY) STRICT;", False)
+        (self.repo / v5_rel).write_text(render_forward_migration_rs("V005_ADD_T5", v5_a), encoding="utf-8")
+        run_git_checked(self.repo, ["add", v5_rel])
+        self.assertEqual(run_git_raw(self.repo, ["commit", "-m", "Draft forward v5"]).returncode, 0)
+
+        v5_b = MigrationEntry(5, "add_t5", "CREATE TABLE t5 (id INTEGER PRIMARY KEY, y TEXT) STRICT;", False)
+        (self.repo / v5_rel).write_text(render_forward_migration_rs("V005_ADD_T5", v5_b), encoding="utf-8")
+        run_git_checked(self.repo, ["add", v5_rel])
+        self.assertEqual(run_git_raw(self.repo, ["commit", "-m", "Revise unmerged forward v5"]).returncode, 0)
+
+        (self.repo / v4_rel).write_text(render_forward_migration_rs("V004_ADD_T4", mutated_v4), encoding="utf-8")
+        run_git_checked(self.repo, ["add", v4_rel])
+        res_branch_mut = run_git_raw(self.repo, ["commit", "-m", "Mutate settled forward v4 from feature"])
+        self.assertNotEqual(res_branch_mut.returncode, 0)
+        self.assertIn("v4 (add_t4): SQL was modified", res_branch_mut.stderr)
 
     def test_nix_store_hook_executes_when_provided(self) -> None:
         nix_hooks_env = os.environ.get("BEAMSHIFT_NIX_GITHOOKS_DIR")

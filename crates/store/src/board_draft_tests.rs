@@ -231,7 +231,7 @@ fn migration_30_backfills_matching_manager_drafts_and_ignores_invalid_or_cross_p
 
     let store = SqliteStore::open(&dir.path)?;
     let status = store.status()?;
-    assert_eq!(status.schema_version, SchemaVersion::new(66));
+    assert_eq!(status.schema_version, SchemaVersion::new(67));
     assert!(status.foreign_keys_enabled);
 
     let expected = [
@@ -902,7 +902,7 @@ fn migration_v64_upgrades_from_v63_and_derives_draft_superseding_without_mutatin
     seed_v63_legacy_draft_db(&db_path)?;
 
     let store = SqliteStore::open(&dir.path)?;
-    assert_eq!(store.status()?.schema_version, SchemaVersion::new(66));
+    assert_eq!(store.status()?.schema_version, SchemaVersion::new(67));
 
     let legacy = store
         .get_board_draft(DraftId::new(1))?

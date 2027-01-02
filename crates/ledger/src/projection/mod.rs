@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod fold;
+#[cfg(test)]
+mod fold_tests;
 mod parts;
 #[cfg(test)]
 mod tests;

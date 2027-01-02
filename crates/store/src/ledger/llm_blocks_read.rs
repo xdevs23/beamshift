@@ -84,7 +84,7 @@ fn read_feature_set(
     ];
     for (col, feature) in pairs {
         if row.get::<_, bool>(col)? {
-            let _inserted: bool = set.insert(feature);
+            set.extend([feature]);
         }
     }
     Ok(set)
@@ -203,42 +203,42 @@ fn apply_set_entry(
                 column: "block_model_capability_sets.value",
                 raw: value.to_owned(),
             })?;
-            let _inserted: bool = caps.input_modalities.insert(m);
+            caps.input_modalities.extend([m]);
         }
         "output_modality" => {
             let m = Modality::from_str(value).map_err(|_| LedgerError::InvalidStoredValue {
                 column: "block_model_capability_sets.value",
                 raw: value.to_owned(),
             })?;
-            let _inserted: bool = caps.output_modalities.insert(m);
+            caps.output_modalities.extend([m]);
         }
         "excluded_input_modality" => {
             let m = Modality::from_str(value).map_err(|_| LedgerError::InvalidStoredValue {
                 column: "block_model_capability_sets.value",
                 raw: value.to_owned(),
             })?;
-            let _inserted: bool = learned.excluded_input_modalities.insert(m);
+            learned.excluded_input_modalities.extend([m]);
         }
         "excluded_output_modality" => {
             let m = Modality::from_str(value).map_err(|_| LedgerError::InvalidStoredValue {
                 column: "block_model_capability_sets.value",
                 raw: value.to_owned(),
             })?;
-            let _inserted: bool = learned.excluded_output_modalities.insert(m);
+            learned.excluded_output_modalities.extend([m]);
         }
         "request_kind" => {
             let k = RequestKind::from_str(value).map_err(|_| LedgerError::InvalidStoredValue {
                 column: "block_model_capability_sets.value",
                 raw: value.to_owned(),
             })?;
-            let _inserted: bool = caps.request_kinds.insert(k);
+            caps.request_kinds.extend([k]);
         }
         "wire_format" => {
             let f = WireFormat::from_str(value).map_err(|_| LedgerError::InvalidStoredValue {
                 column: "block_model_capability_sets.value",
                 raw: value.to_owned(),
             })?;
-            let _inserted: bool = caps.supported_wire_formats.insert(f);
+            caps.supported_wire_formats.extend([f]);
         }
         "specialization" => {
             let s = ModelSpecialization::from_str(value).map_err(|_| {
@@ -247,7 +247,7 @@ fn apply_set_entry(
                     raw: value.to_owned(),
                 }
             })?;
-            let _inserted: bool = caps.specializations.insert(s);
+            caps.specializations.extend([s]);
         }
         other => {
             return Err(LedgerError::InvalidStoredValue {

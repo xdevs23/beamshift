@@ -79,7 +79,7 @@ fn read_features(row: &Row<'_>, start_col: usize) -> rusqlite::Result<BTreeSet<C
     ];
     for (col, feature) in pairs {
         if row.get::<_, bool>(col)? {
-            let _inserted: bool = features.insert(feature);
+            features.extend([feature]);
         }
     }
     Ok(features)
@@ -241,7 +241,7 @@ fn query_parsed_set<T: Ord + FromStr>(
         })?;
         let parsed =
             T::from_str(&raw).map_err(|_| LedgerError::InvalidStoredValue { column, raw })?;
-        let _inserted: bool = out.insert(parsed);
+        out.extend([parsed]);
     }
     Ok(out)
 }

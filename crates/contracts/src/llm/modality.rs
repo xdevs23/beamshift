@@ -285,6 +285,14 @@ impl WireFormat {
             Self::Decisions => "decisions",
         }
     }
+
+    #[must_use]
+    pub const fn supports_request_kind(self, kind: RequestKind) -> bool {
+        match self {
+            Self::ChatCompletions | Self::Responses => matches!(kind, RequestKind::Chat),
+            Self::Decisions => matches!(kind, RequestKind::Decision),
+        }
+    }
 }
 
 impl fmt::Display for WireFormat {

@@ -232,6 +232,15 @@ fn resolve_single_table_change(
         ))),
         "manager_catalog_models"
         | "manager_catalog_model_efforts"
+        | "catalog_model_metadata"
+        | "catalog_model_modalities"
+        | "catalog_model_request_kinds"
+        | "catalog_model_wire_formats"
+        | "catalog_model_specializations"
+        | "provider_instances"
+        | "provider_instance_headers"
+        | "provider_instance_declared_capabilities"
+        | "provider_instance_declared_sets"
         | "harness_model_aliases"
         | "harness_consent"
         | "model_curation_settings"
@@ -411,6 +420,30 @@ fn ledger_table_scope_sql(table: &str) -> Option<&'static str> {
         "block_skill_injection_items" => {
             "SELECT c.project_id, c.conversation_kind
              FROM block_skill_injection_items AS i
+             JOIN conversation_blocks AS cb ON cb.block_id = i.block_id
+             JOIN conversations AS c ON c.id = cb.conversation_id
+             WHERE i.rowid = ?1
+             LIMIT 1;"
+        }
+        "block_model_capability_sets" => {
+            "SELECT c.project_id, c.conversation_kind
+             FROM block_model_capability_sets AS s
+             JOIN conversation_blocks AS cb ON cb.block_id = s.block_id
+             JOIN conversations AS c ON c.id = cb.conversation_id
+             WHERE s.rowid = ?1
+             LIMIT 1;"
+        }
+        "block_model_capability_sources" => {
+            "SELECT c.project_id, c.conversation_kind
+             FROM block_model_capability_sources AS s
+             JOIN conversation_blocks AS cb ON cb.block_id = s.block_id
+             JOIN conversations AS c ON c.id = cb.conversation_id
+             WHERE s.rowid = ?1
+             LIMIT 1;"
+        }
+        "block_context_compaction_items" => {
+            "SELECT c.project_id, c.conversation_kind
+             FROM block_context_compaction_items AS i
              JOIN conversation_blocks AS cb ON cb.block_id = i.block_id
              JOIN conversations AS c ON c.id = cb.conversation_id
              WHERE i.rowid = ?1

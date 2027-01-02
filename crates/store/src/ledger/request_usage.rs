@@ -4,7 +4,7 @@ use std::str::FromStr;
 
 use beamshift_core::ledger::{BlockId, BlockRequestUsageRecord, ConversationId, RequestUsageStore};
 use beamshift_core::llm::{Currency, MoneyAmount, ReportedCost, RequestUsage};
-use rusqlite::{OptionalExtension, Row, Transaction, params};
+use rusqlite::{ErrorCode, OptionalExtension, Row, Transaction, params};
 
 use crate::ledger::LedgerError;
 use crate::{SqliteStore, StoreError};
@@ -157,19 +157,21 @@ impl RequestUsageStore for SqliteStore {
 
     fn get_block_request_usage(
         &self,
+        conversation_id: ConversationId,
         block_id: BlockId,
     ) -> Result<Option<BlockRequestUsageRecord>, Self::Error> {
         self.transact(move |tx| {
             let raw = tx
                 .query_row(
-                    "SELECT block_id, response_id, input_tokens, output_tokens, reasoning_tokens,
-                            cached_input, cache_write, audio_input, image_input,
-                            cached_audio_input, cached_image_input, audio_output,
-                            reported_cost_currency, reported_cost_picos, history_characters,
-                            price_version, input_modality_incomplete
-                     FROM block_request_usage
-                     WHERE block_id = ?1;",
-                    params![block_id.as_i64()],
+                    "SELECT u.block_id, u.response_id, u.input_tokens, u.output_tokens,
+                            u.reasoning_tokens, u.cached_input, u.cache_write, u.audio_input,
+                            u.image_input, u.cached_audio_input, u.cached_image_input,
+                            u.audio_output, u.reported_cost_currency, u.reported_cost_picos,
+                            u.history_characters, u.price_version, u.input_modality_incomplete
+                     FROM block_request_usage AS u
+                     JOIN conversation_blocks AS cb ON cb.block_id = u.block_id
+                     WHERE cb.conversation_id = ?1 AND u.block_id = ?2;",
+                    params![conversation_id.as_i64(), block_id.as_i64()],
                     map_raw_usage_row,
                 )
                 .optional()
@@ -244,31 +246,14 @@ fn encode_reported_cost(
     Ok((Some(reported.currency.as_str()), Some(stored)))
 }
 
-const UPSERT_REQUEST_USAGE_SQL: &str = "INSERT INTO block_request_usage (
+const INSERT_REQUEST_USAGE_SQL: &str = "INSERT INTO block_request_usage (
         block_id, response_id, input_tokens, output_tokens, reasoning_tokens,
         cached_input, cache_write, audio_input, image_input, cached_audio_input,
         cached_image_input, audio_output, reported_cost_currency, reported_cost_picos,
         history_characters, price_version, input_modality_incomplete
     ) VALUES (
         ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17
-    )
-    ON CONFLICT(block_id) DO UPDATE SET
-        response_id = excluded.response_id,
-        input_tokens = excluded.input_tokens,
-        output_tokens = excluded.output_tokens,
-        reasoning_tokens = excluded.reasoning_tokens,
-        cached_input = excluded.cached_input,
-        cache_write = excluded.cache_write,
-        audio_input = excluded.audio_input,
-        image_input = excluded.image_input,
-        cached_audio_input = excluded.cached_audio_input,
-        cached_image_input = excluded.cached_image_input,
-        audio_output = excluded.audio_output,
-        reported_cost_currency = excluded.reported_cost_currency,
-        reported_cost_picos = excluded.reported_cost_picos,
-        history_characters = excluded.history_characters,
-        price_version = excluded.price_version,
-        input_modality_incomplete = excluded.input_modality_incomplete;";
+    );";
 
 fn attach_usage_tx(
     tx: &Transaction<'_>,
@@ -300,7 +285,7 @@ fn attach_usage_tx(
 
     let affected = tx
         .execute(
-            UPSERT_REQUEST_USAGE_SQL,
+            INSERT_REQUEST_USAGE_SQL,
             params![
                 record.block_id.as_i64(),
                 record.response_id.as_deref(),
@@ -345,13 +330,27 @@ fn attach_usage_tx(
                 record.usage.input_modality_incomplete,
             ],
         )
-        .map_err(|source| StoreError::Query {
-            operation: "upsert block_request_usage",
-            source,
+        .map_err(|source| {
+            if let rusqlite::Error::SqliteFailure(err, _) = &source
+                && err.code == ErrorCode::ConstraintViolation
+                && matches!(
+                    err.extended_code,
+                    rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
+                        | rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                )
+            {
+                return StoreError::from(LedgerError::BlockRequestUsageAlreadyRecorded {
+                    block_id: record.block_id.as_i64(),
+                });
+            }
+            StoreError::Query {
+                operation: "insert block_request_usage",
+                source,
+            }
         })?;
     if affected != 1 {
         return Err(StoreError::UnexpectedRowCount {
-            operation: "upsert block_request_usage",
+            operation: "insert block_request_usage",
             expected: 1,
             actual: affected,
         });

@@ -3,15 +3,16 @@
 set -eu
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
-TARGET="crates/store/src/migrations.rs"
+MIGRATIONS_FILE="crates/store/src/migrations.rs"
+FORWARD_DIR="crates/store/src/forward_migrations"
 
-staged="$(git -C "$REPO_ROOT" diff --cached --no-renames --name-only -- "$TARGET")"
+staged="$(git -C "$REPO_ROOT" diff --cached --no-renames --name-only -- "$MIGRATIONS_FILE" "$FORWARD_DIR")"
 if [ -z "$staged" ]; then
     exit 0
 fi
 
 if ! command -v python3 >/dev/null 2>&1; then
-    echo "error: python3 is required to verify SQLite migration immutability for $TARGET" >&2
+    echo "error: python3 is required to verify SQLite migration immutability for $MIGRATIONS_FILE and $FORWARD_DIR" >&2
     exit 1
 fi
 

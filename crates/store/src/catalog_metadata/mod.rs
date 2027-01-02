@@ -357,86 +357,104 @@ fn upsert_catalog_metadata_tx(
     replace_catalog_metadata_sets_tx(tx, harness_str, model_id, metadata)
 }
 
+fn insert_catalog_set_row(
+    tx: &Transaction<'_>,
+    operation: &'static str,
+    sql: &str,
+    harness: &str,
+    model_id: &str,
+    value: &str,
+) -> Result<(), StoreError> {
+    let inserted = tx
+        .execute(sql, params![harness, model_id, value])
+        .map_err(|source| StoreError::Query { operation, source })?;
+    if inserted != 1 {
+        return Err(StoreError::UnexpectedRowCount {
+            operation,
+            expected: 1,
+            actual: inserted,
+        });
+    }
+    Ok(())
+}
+
 fn replace_catalog_metadata_sets_tx(
     tx: &Transaction<'_>,
     harness: &str,
     model_id: &str,
     metadata: &CatalogModelMetadata,
 ) -> Result<(), StoreError> {
+    let mut cleared: usize = 0;
     for sql in [
         "DELETE FROM catalog_model_modalities WHERE harness = ?1 AND model_id = ?2;",
         "DELETE FROM catalog_model_request_kinds WHERE harness = ?1 AND model_id = ?2;",
         "DELETE FROM catalog_model_wire_formats WHERE harness = ?1 AND model_id = ?2;",
         "DELETE FROM catalog_model_specializations WHERE harness = ?1 AND model_id = ?2;",
     ] {
-        let _deleted: usize = tx
+        cleared += tx
             .execute(sql, params![harness, model_id])
             .map_err(|source| StoreError::Query {
                 operation: "clear catalog metadata sets",
                 source,
             })?;
     }
+    tracing::debug!(harness, model_id, cleared, "cleared catalog metadata sets");
 
     let caps = &metadata.capabilities;
     for modality in &caps.input_modalities {
-        let _n: usize = tx
-            .execute(
-                "INSERT INTO catalog_model_modalities (harness, model_id, direction, modality)
-                 VALUES (?1, ?2, 'input', ?3);",
-                params![harness, model_id, modality.as_str()],
-            )
-            .map_err(|source| StoreError::Query {
-                operation: "insert catalog input modality",
-                source,
-            })?;
+        insert_catalog_set_row(
+            tx,
+            "insert catalog input modality",
+            "INSERT INTO catalog_model_modalities (harness, model_id, direction, modality)
+             VALUES (?1, ?2, 'input', ?3);",
+            harness,
+            model_id,
+            modality.as_str(),
+        )?;
     }
     for modality in &caps.output_modalities {
-        let _n: usize = tx
-            .execute(
-                "INSERT INTO catalog_model_modalities (harness, model_id, direction, modality)
-                 VALUES (?1, ?2, 'output', ?3);",
-                params![harness, model_id, modality.as_str()],
-            )
-            .map_err(|source| StoreError::Query {
-                operation: "insert catalog output modality",
-                source,
-            })?;
+        insert_catalog_set_row(
+            tx,
+            "insert catalog output modality",
+            "INSERT INTO catalog_model_modalities (harness, model_id, direction, modality)
+             VALUES (?1, ?2, 'output', ?3);",
+            harness,
+            model_id,
+            modality.as_str(),
+        )?;
     }
     for kind in &caps.request_kinds {
-        let _n: usize = tx
-            .execute(
-                "INSERT INTO catalog_model_request_kinds (harness, model_id, request_kind)
-                 VALUES (?1, ?2, ?3);",
-                params![harness, model_id, kind.as_str()],
-            )
-            .map_err(|source| StoreError::Query {
-                operation: "insert catalog request kind",
-                source,
-            })?;
+        insert_catalog_set_row(
+            tx,
+            "insert catalog request kind",
+            "INSERT INTO catalog_model_request_kinds (harness, model_id, request_kind)
+             VALUES (?1, ?2, ?3);",
+            harness,
+            model_id,
+            kind.as_str(),
+        )?;
     }
     for format in &caps.supported_wire_formats {
-        let _n: usize = tx
-            .execute(
-                "INSERT INTO catalog_model_wire_formats (harness, model_id, wire_format)
-                 VALUES (?1, ?2, ?3);",
-                params![harness, model_id, format.as_str()],
-            )
-            .map_err(|source| StoreError::Query {
-                operation: "insert catalog wire format",
-                source,
-            })?;
+        insert_catalog_set_row(
+            tx,
+            "insert catalog wire format",
+            "INSERT INTO catalog_model_wire_formats (harness, model_id, wire_format)
+             VALUES (?1, ?2, ?3);",
+            harness,
+            model_id,
+            format.as_str(),
+        )?;
     }
     for spec in &caps.specializations {
-        let _n: usize = tx
-            .execute(
-                "INSERT INTO catalog_model_specializations (harness, model_id, specialization)
-                 VALUES (?1, ?2, ?3);",
-                params![harness, model_id, spec.as_str()],
-            )
-            .map_err(|source| StoreError::Query {
-                operation: "insert catalog specialization",
-                source,
-            })?;
+        insert_catalog_set_row(
+            tx,
+            "insert catalog specialization",
+            "INSERT INTO catalog_model_specializations (harness, model_id, specialization)
+             VALUES (?1, ?2, ?3);",
+            harness,
+            model_id,
+            spec.as_str(),
+        )?;
     }
     Ok(())
 }

@@ -43,6 +43,9 @@ pub enum LedgerError {
     BlockAlreadyAnswered {
         conversation_id: i64,
     },
+    BlockRequestUsageAlreadyRecorded {
+        block_id: i64,
+    },
     BlockNotStreamable {
         block_type: &'static str,
     },
@@ -117,6 +120,10 @@ impl fmt::Display for LedgerError {
             Self::BlockAlreadyAnswered { conversation_id } => write!(
                 formatter,
                 "conversation {conversation_id} already holds an answer to that block"
+            ),
+            Self::BlockRequestUsageAlreadyRecorded { block_id } => write!(
+                formatter,
+                "block {block_id} already has recorded request usage"
             ),
             Self::BlockNotStreamable { block_type } => {
                 write!(formatter, "{block_type} blocks are not streamed")

@@ -302,7 +302,7 @@ fn pricing_carves_out_modalities_and_supports_long_context_and_reported_cost()
         output_tokens: 200,
         reasoning_tokens: Some(50),
         cached_input: Some(300),
-        cache_write: Some(100),
+        cache_write: None,
         audio_input: Some(100),
         image_input: Some(200),
         cached_audio_input: Some(40),
@@ -318,7 +318,22 @@ fn pricing_carves_out_modalities_and_supports_long_context_and_reported_cost()
     assert!(!totals.incomplete);
     assert_eq!(
         totals.by_currency.get(&Currency::Usd),
-        Some(&MoneyAmount::from_decimal_str("0.004077")?)
+        Some(&MoneyAmount::from_decimal_str("0.004052")?)
+    );
+
+    let text_cache_write_usage = RequestUsage {
+        input_tokens: 1000,
+        output_tokens: 100,
+        cached_input: Some(200),
+        cache_write: Some(100),
+        price_version: Some(String::from("2027-01-01")),
+        ..RequestUsage::default()
+    };
+    let text_cache_write_totals = calculate_request_spend(&text_cache_write_usage, Some(&pricing))?;
+    assert!(!text_cache_write_totals.incomplete);
+    assert_eq!(
+        text_cache_write_totals.by_currency.get(&Currency::Usd),
+        Some(&MoneyAmount::from_decimal_str("0.002245")?)
     );
 
     let reported_usage = RequestUsage {

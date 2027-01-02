@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::{HashMap, HashSet};
+mod models_write;
+
+use std::collections::HashMap;
 
 use beamshift_core::HarnessId;
 use beamshift_core::ledger::ReasoningEffort;
@@ -11,9 +13,11 @@ use beamshift_core::manager_catalog::{
 use rusqlite::{Transaction, params};
 use tracing::debug;
 
-use crate::error::{CatalogStoreError, StoredValueError};
+use crate::error::StoredValueError;
 use crate::ledger::StoredSpelling;
 use crate::{SqliteStore, StoreError, unix_millis_now};
+
+pub(crate) use models_write::replace_harness_models_tx;
 
 impl ManagerCatalogStore for SqliteStore {
     type Error = StoreError;
@@ -197,173 +201,6 @@ fn query_model_efforts(
         grouped.entry((harness, model_id)).or_default().push(effort);
     }
     Ok(grouped)
-}
-
-pub(crate) fn replace_harness_models_tx(
-    tx: &Transaction<'_>,
-    harness: &HarnessId,
-    models: &[CatalogModel],
-    now: i64,
-) -> Result<(), StoreError> {
-    let harness_str = harness.as_str();
-    let deleted = tx
-        .execute(
-            "DELETE FROM manager_catalog_models WHERE harness = ?1;",
-            params![harness_str],
-        )
-        .map_err(|source| StoreError::Query {
-            operation: "delete harness catalog models",
-            source,
-        })?;
-    debug!(
-        harness = harness_str,
-        deleted, "cleared prior harness catalog models"
-    );
-
-    let mut insert_model = tx
-        .prepare(
-            "INSERT INTO manager_catalog_models
-                (harness, model_id, name, provider, context, default_effort, sort_order, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
-        )
-        .map_err(|source| StoreError::Query {
-            operation: "prepare insert catalog model",
-            source,
-        })?;
-    let mut insert_effort = tx
-        .prepare(
-            "INSERT INTO manager_catalog_model_efforts
-                (harness, model_id, effort, sort_order)
-             VALUES (?1, ?2, ?3, ?4);",
-        )
-        .map_err(|source| StoreError::Query {
-            operation: "prepare insert catalog model effort",
-            source,
-        })?;
-
-    let mut seen_models = HashSet::new();
-    for (sort_order, model) in (0_i64..).zip(models.iter()) {
-        let (model_id, name) = validate_catalog_model(harness, model, &mut seen_models)?;
-        let provider = model
-            .provider
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
-        let context = model
-            .context
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
-        let inserted = insert_model
-            .execute(params![
-                harness_str,
-                model_id,
-                name,
-                provider,
-                context,
-                model.default_effort.spelling(),
-                sort_order,
-                now,
-            ])
-            .map_err(|source| StoreError::Query {
-                operation: "insert catalog model",
-                source,
-            })?;
-        if inserted != 1 {
-            return Err(StoreError::UnexpectedRowCount {
-                operation: "insert catalog model",
-                expected: 1,
-                actual: inserted,
-            });
-        }
-        insert_model_efforts(
-            &mut insert_effort,
-            harness_str,
-            model_id,
-            &model.supported_efforts,
-        )?;
-    }
-    Ok(())
-}
-
-fn validate_catalog_model<'a>(
-    harness: &HarnessId,
-    model: &'a CatalogModel,
-    seen_models: &mut HashSet<String>,
-) -> Result<(&'a str, &'a str), StoreError> {
-    let model_id = model.id.trim();
-    let name = model.name.trim();
-    if model.harness != *harness {
-        return Err(CatalogStoreError::HarnessMismatch {
-            expected: harness.clone(),
-            actual: model.harness.clone(),
-            model_id: model_id.to_owned(),
-        }
-        .into());
-    }
-    if model_id.is_empty() {
-        return Err(CatalogStoreError::BlankModelId {
-            harness: harness.clone(),
-        }
-        .into());
-    }
-    if name.is_empty() {
-        return Err(CatalogStoreError::BlankModelName {
-            harness: harness.clone(),
-            model_id: model_id.to_owned(),
-        }
-        .into());
-    }
-    if !seen_models.insert(model_id.to_owned()) {
-        return Err(CatalogStoreError::DuplicateModelId {
-            harness: harness.clone(),
-            model_id: model_id.to_owned(),
-        }
-        .into());
-    }
-    if model.supported_efforts.is_empty() {
-        return Err(CatalogStoreError::EmptySupportedEfforts {
-            harness: harness.clone(),
-            model_id: model_id.to_owned(),
-        }
-        .into());
-    }
-    Ok((model_id, name))
-}
-
-fn insert_model_efforts(
-    insert_effort: &mut rusqlite::Statement<'_>,
-    harness_str: &str,
-    model_id: &str,
-    supported_efforts: &[ReasoningEffort],
-) -> Result<(), StoreError> {
-    let mut seen_efforts = HashSet::new();
-    let mut effort_order: i64 = 0;
-    for &effort in supported_efforts {
-        if !seen_efforts.insert(effort) {
-            continue;
-        }
-        let effort_inserted = insert_effort
-            .execute(params![
-                harness_str,
-                model_id,
-                effort.spelling(),
-                effort_order
-            ])
-            .map_err(|source| StoreError::Query {
-                operation: "insert catalog model effort",
-                source,
-            })?;
-        if effort_inserted != 1 {
-            return Err(StoreError::UnexpectedRowCount {
-                operation: "insert catalog model effort",
-                expected: 1,
-                actual: effort_inserted,
-            });
-        }
-        effort_order += 1;
-    }
-    Ok(())
 }
 
 fn query_catalog_commands(tx: &Transaction<'_>) -> Result<Vec<CatalogCommand>, StoreError> {
@@ -644,7 +481,7 @@ mod tests {
         }
 
         let store = SqliteStore::open(&dir.path)?;
-        assert_eq!(store.status()?.schema_version, SchemaVersion::new(66));
+        assert_eq!(store.status()?.schema_version, SchemaVersion::new(67));
 
         let models = store.list_catalog_models()?;
         let by_key = |harness: &str, id: &str| {

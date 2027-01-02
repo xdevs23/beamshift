@@ -140,6 +140,7 @@ pub trait RequestUsageStore: Send + Sync {
 
     fn get_block_request_usage(
         &self,
+        conversation_id: ConversationId,
         block_id: BlockId,
     ) -> Result<Option<BlockRequestUsageRecord>, Self::Error>;
 

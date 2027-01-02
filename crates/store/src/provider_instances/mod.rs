@@ -189,7 +189,7 @@ fn upsert_provider_instance_tx(
         .into());
     }
 
-    let _deleted_headers: usize = tx
+    let deleted_headers = tx
         .execute(
             "DELETE FROM provider_instance_headers WHERE provider_instance_id = ?1;",
             params![id],
@@ -198,6 +198,11 @@ fn upsert_provider_instance_tx(
             operation: "clear provider instance headers",
             source,
         })?;
+    tracing::debug!(
+        provider_instance_id = id,
+        deleted_headers,
+        "cleared provider instance headers"
+    );
     for (idx, header) in instance.config.custom_headers.iter().enumerate() {
         let sort_order =
             i64::try_from(idx).map_err(|_| ProviderInstanceStoreError::IntegerOverflow {
@@ -227,7 +232,15 @@ fn upsert_provider_instance_tx(
     upsert_declared_capabilities_tx(tx, id, instance.config.declared_capabilities.as_ref())?;
 
     if let Some(secret) = &instance.api_key {
-        let _updated: bool = set_provider_instance_secret_tx(tx, &instance.id, Some(secret), now)?;
+        let updated = set_provider_instance_secret_tx(tx, &instance.id, Some(secret), now)?;
+        if !updated {
+            return Err(StoreError::UnexpectedRowCount {
+                operation: "update upserted provider instance secret",
+                expected: 1,
+                actual: 0,
+            }
+            .into());
+        }
     }
 
     query_provider_instance(tx, &instance.id)?.ok_or_else(|| {
@@ -240,12 +253,39 @@ fn upsert_provider_instance_tx(
     })
 }
 
+fn insert_declared_set_item(
+    tx: &Transaction<'_>,
+    id: &str,
+    set_kind: &str,
+    value: &str,
+) -> Result<(), ProviderInstanceStoreError> {
+    let inserted = tx
+        .execute(
+            "INSERT INTO provider_instance_declared_sets (provider_instance_id, set_kind, value)
+             VALUES (?1, ?2, ?3);",
+            params![id, set_kind, value],
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "insert provider declared capability set item",
+            source,
+        })?;
+    if inserted != 1 {
+        return Err(StoreError::UnexpectedRowCount {
+            operation: "insert provider declared capability set item",
+            expected: 1,
+            actual: inserted,
+        }
+        .into());
+    }
+    Ok(())
+}
+
 fn upsert_declared_capabilities_tx(
     tx: &Transaction<'_>,
     id: &str,
     declared: Option<&DeclaredCapabilities>,
 ) -> Result<(), ProviderInstanceStoreError> {
-    let _deleted: usize = tx
+    let deleted = tx
         .execute(
             "DELETE FROM provider_instance_declared_capabilities WHERE provider_instance_id = ?1;",
             params![id],
@@ -254,6 +294,11 @@ fn upsert_declared_capabilities_tx(
             operation: "clear provider declared capabilities",
             source,
         })?;
+    tracing::debug!(
+        provider_instance_id = id,
+        deleted,
+        "cleared provider declared capabilities"
+    );
     let Some(caps) = declared else {
         return Ok(());
     };
@@ -270,8 +315,13 @@ fn upsert_declared_capabilities_tx(
                 context_window, max_output_tokens, max_images_per_request,
                 max_images_and_documents_per_request, max_image_bytes, max_pdf_bytes,
                 max_pdf_pages, max_request_media_bytes, max_message_text_value,
-                max_message_text_unit
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17);",
+                max_message_text_unit,
+                has_input_modalities, has_output_modalities, has_request_kinds,
+                has_supported_wire_formats, has_specializations
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
+                ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22
+            );",
             params![
                 id,
                 caps.supports_tool_calls,
@@ -290,6 +340,11 @@ fn upsert_declared_capabilities_tx(
                 opt_u64_to_i64("max_request_media_bytes", caps.max_request_media_bytes)?,
                 text_value,
                 text_unit,
+                caps.input_modalities.is_some(),
+                caps.output_modalities.is_some(),
+                caps.request_kinds.is_some(),
+                caps.supported_wire_formats.is_some(),
+                caps.specializations.is_some(),
             ],
         )
         .map_err(|source| StoreError::Query {
@@ -303,6 +358,31 @@ fn upsert_declared_capabilities_tx(
             actual: inserted,
         }
         .into());
+    }
+    if let Some(modalities) = &caps.input_modalities {
+        for modality in modalities {
+            insert_declared_set_item(tx, id, "input_modality", modality.as_str())?;
+        }
+    }
+    if let Some(modalities) = &caps.output_modalities {
+        for modality in modalities {
+            insert_declared_set_item(tx, id, "output_modality", modality.as_str())?;
+        }
+    }
+    if let Some(kinds) = &caps.request_kinds {
+        for kind in kinds {
+            insert_declared_set_item(tx, id, "request_kind", kind.as_str())?;
+        }
+    }
+    if let Some(formats) = &caps.supported_wire_formats {
+        for format in formats {
+            insert_declared_set_item(tx, id, "wire_format", format.as_str())?;
+        }
+    }
+    if let Some(specializations) = &caps.specializations {
+        for spec in specializations {
+            insert_declared_set_item(tx, id, "specialization", spec.as_str())?;
+        }
     }
     Ok(())
 }
@@ -326,44 +406,67 @@ fn set_provider_instance_secret_tx(
     if !exists {
         return Ok(false);
     }
-    match secret {
-        Some(secret) => {
-            if secret.is_empty() {
-                return Err(ProviderConfigError::EmptySecret.into());
-            }
-            let affected = tx
-                .execute(
-                    "INSERT INTO provider_instance_secrets (provider_instance_id, api_key, updated_at)
-                     VALUES (?1, ?2, ?3)
-                     ON CONFLICT(provider_instance_id) DO UPDATE SET
-                        api_key = excluded.api_key,
-                        updated_at = excluded.updated_at;",
-                    params![id.as_str(), secret.expose_secret(), now],
-                )
-                .map_err(|source| StoreError::Query {
-                    operation: "upsert provider instance secret",
-                    source,
-                })?;
-            if affected != 1 {
-                return Err(StoreError::UnexpectedRowCount {
-                    operation: "upsert provider instance secret",
-                    expected: 1,
-                    actual: affected,
-                }
-                .into());
-            }
+    let preview = if let Some(secret) = secret {
+        if secret.is_empty() {
+            return Err(ProviderConfigError::EmptySecret.into());
         }
-        None => {
-            let _deleted: usize = tx
-                .execute(
-                    "DELETE FROM provider_instance_secrets WHERE provider_instance_id = ?1;",
-                    params![id.as_str()],
-                )
-                .map_err(|source| StoreError::Query {
-                    operation: "delete provider instance secret",
-                    source,
-                })?;
+        let affected = tx
+            .execute(
+                "INSERT INTO provider_instance_secrets (provider_instance_id, api_key, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(provider_instance_id) DO UPDATE SET
+                    api_key = excluded.api_key,
+                    updated_at = excluded.updated_at;",
+                params![id.as_str(), secret.expose_secret(), now],
+            )
+            .map_err(|source| StoreError::Query {
+                operation: "upsert provider instance secret",
+                source,
+            })?;
+        if affected != 1 {
+            return Err(StoreError::UnexpectedRowCount {
+                operation: "upsert provider instance secret",
+                expected: 1,
+                actual: affected,
+            }
+            .into());
         }
+        Some(secret.masked_preview())
+    } else {
+        let deleted = tx
+            .execute(
+                "DELETE FROM provider_instance_secrets WHERE provider_instance_id = ?1;",
+                params![id.as_str()],
+            )
+            .map_err(|source| StoreError::Query {
+                operation: "delete provider instance secret",
+                source,
+            })?;
+        tracing::debug!(
+            provider_instance_id = id.as_str(),
+            deleted,
+            "deleted provider instance secret"
+        );
+        None
+    };
+    let updated = tx
+        .execute(
+            "UPDATE provider_instances
+             SET api_key_preview = ?2, updated_at = ?3
+             WHERE id = ?1;",
+            params![id.as_str(), preview.as_deref(), now],
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "update provider instance api_key_preview",
+            source,
+        })?;
+    if updated != 1 {
+        return Err(StoreError::UnexpectedRowCount {
+            operation: "update provider instance api_key_preview",
+            expected: 1,
+            actual: updated,
+        }
+        .into());
     }
     Ok(true)
 }

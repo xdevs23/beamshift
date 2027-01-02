@@ -2,6 +2,8 @@
 
 mod capabilities;
 mod capability_resolution;
+#[cfg(test)]
+mod hardening_tests;
 mod modality;
 mod money;
 mod pricing;
@@ -136,9 +138,10 @@ impl fmt::Display for ProviderKindParseError {
 impl Error for ProviderKindParseError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
+    #[serde(rename = "openai_compatible")]
     OpenAiCompatible,
+    #[serde(rename = "openrouter")]
     OpenRouter,
 }
 
@@ -193,10 +196,25 @@ impl fmt::Display for ReasoningOriginError {
 
 impl Error for ReasoningOriginError {}
 
+#[derive(Deserialize)]
+struct RawReasoningOrigin {
+    provider: String,
+    model: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "RawReasoningOrigin")]
 pub struct ReasoningOrigin {
     provider: String,
     model: String,
+}
+
+impl TryFrom<RawReasoningOrigin> for ReasoningOrigin {
+    type Error = ReasoningOriginError;
+
+    fn try_from(raw: RawReasoningOrigin) -> Result<Self, Self::Error> {
+        Self::try_new(raw.provider, raw.model)
+    }
 }
 
 impl ReasoningOrigin {
@@ -204,15 +222,20 @@ impl ReasoningOrigin {
         provider: impl Into<String>,
         model: impl Into<String>,
     ) -> Result<Self, ReasoningOriginError> {
-        let provider = provider.into();
-        if provider.trim().is_empty() {
+        let provider_raw = provider.into();
+        let provider = provider_raw.trim();
+        if provider.is_empty() {
             return Err(ReasoningOriginError::EmptyProvider);
         }
-        let model = model.into();
-        if model.trim().is_empty() {
+        let model_raw = model.into();
+        let model = model_raw.trim();
+        if model.is_empty() {
             return Err(ReasoningOriginError::EmptyModel);
         }
-        Ok(Self { provider, model })
+        Ok(Self {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+        })
     }
 
     #[must_use]

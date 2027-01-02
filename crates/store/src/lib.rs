@@ -26,6 +26,8 @@ mod implicit_projects_tests;
 mod imported_terminal_sessions;
 mod ledger;
 #[cfg(test)]
+mod llm_foundations_hardening_tests;
+#[cfg(test)]
 mod llm_foundations_tests;
 mod manager_catalog;
 mod manager_sessions;

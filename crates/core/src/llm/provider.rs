@@ -27,19 +27,8 @@ impl SecretString {
     #[must_use]
     pub fn masked_preview(&self) -> String {
         let count = self.0.chars().count();
-        if count <= 4 {
+        if count <= 12 {
             return String::from("****");
-        }
-        if count <= 8 {
-            let mut preview = String::new();
-            if let Some(first) = self.0.chars().next() {
-                preview.push(first);
-            }
-            preview.push_str("****");
-            if let Some(last) = self.0.chars().last() {
-                preview.push(last);
-            }
-            return preview;
         }
         let prefix: String = self.0.chars().take(3).collect();
         let suffix: String = self.0.chars().skip(count - 4).collect();
@@ -63,10 +52,14 @@ impl fmt::Display for SecretString {
 pub enum ProviderConfigError {
     EmptyDisplayName,
     EmptyBaseUrl,
-    UnsupportedBaseUrlScheme { url: String },
-    InvalidBaseUrlCharacter { url: String },
+    UnsupportedBaseUrlScheme,
+    InvalidBaseUrlCharacter,
+    MissingBaseUrlHost,
+    BaseUrlContainsUserinfo,
+    BaseUrlContainsQueryOrFragment,
     EmptyHeaderName,
     InvalidHeaderName { name: String },
+    ReservedHeaderName { name: String },
     InvalidHeaderValue { name: String },
     DuplicateHeaderName { name: String },
     EmptySecret,
@@ -79,18 +72,30 @@ impl fmt::Display for ProviderConfigError {
                 formatter.write_str("provider instance display name must not be empty")
             }
             Self::EmptyBaseUrl => formatter.write_str("provider base URL must not be empty"),
-            Self::UnsupportedBaseUrlScheme { url } => {
-                write!(formatter, "provider base URL must use http or https: {url}")
+            Self::UnsupportedBaseUrlScheme => {
+                formatter.write_str("provider base URL must use http or https")
             }
-            Self::InvalidBaseUrlCharacter { url } => {
-                write!(
-                    formatter,
-                    "provider base URL contains invalid characters: {url}"
-                )
+            Self::InvalidBaseUrlCharacter => {
+                formatter.write_str("provider base URL contains invalid characters")
+            }
+            Self::MissingBaseUrlHost => {
+                formatter.write_str("provider base URL must include a non-empty host")
+            }
+            Self::BaseUrlContainsUserinfo => {
+                formatter.write_str("provider base URL must not contain userinfo credentials")
+            }
+            Self::BaseUrlContainsQueryOrFragment => {
+                formatter.write_str("provider base URL must not contain a query string or fragment")
             }
             Self::EmptyHeaderName => formatter.write_str("provider header name must not be empty"),
             Self::InvalidHeaderName { name } => {
                 write!(formatter, "invalid provider header name: {name}")
+            }
+            Self::ReservedHeaderName { name } => {
+                write!(
+                    formatter,
+                    "credential or auth header is not allowed as a custom header: {name}"
+                )
             }
             Self::InvalidHeaderValue { name } => {
                 write!(
@@ -108,6 +113,51 @@ impl fmt::Display for ProviderConfigError {
 
 impl Error for ProviderConfigError {}
 
+fn validate_authority(authority: &str) -> Result<(), ProviderConfigError> {
+    if authority.is_empty() {
+        return Err(ProviderConfigError::MissingBaseUrlHost);
+    }
+    if authority.contains('@') {
+        return Err(ProviderConfigError::BaseUrlContainsUserinfo);
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some(close_idx) = after_open.find(']') else {
+            return Err(ProviderConfigError::InvalidBaseUrlCharacter);
+        };
+        let host = &after_open[..close_idx];
+        if host.is_empty() {
+            return Err(ProviderConfigError::MissingBaseUrlHost);
+        }
+        let remainder = &after_open[close_idx + 1..];
+        if !remainder.is_empty() {
+            let Some(port) = remainder.strip_prefix(':') else {
+                return Err(ProviderConfigError::InvalidBaseUrlCharacter);
+            };
+            if port.is_empty()
+                || !port.bytes().all(|byte| byte.is_ascii_digit())
+                || port.parse::<u16>().is_err()
+            {
+                return Err(ProviderConfigError::InvalidBaseUrlCharacter);
+            }
+        }
+        return Ok(());
+    }
+    let mut parts = authority.split(':');
+    let host = parts.next().unwrap_or("");
+    if host.is_empty() {
+        return Err(ProviderConfigError::MissingBaseUrlHost);
+    }
+    if let Some(port) = parts.next()
+        && (parts.next().is_some()
+            || port.is_empty()
+            || !port.bytes().all(|byte| byte.is_ascii_digit())
+            || port.parse::<u16>().is_err())
+    {
+        return Err(ProviderConfigError::InvalidBaseUrlCharacter);
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NormalizedBaseUrl(String);
 
@@ -122,19 +172,20 @@ impl NormalizedBaseUrl {
         } else if let Some(after_http) = trimmed.strip_prefix("http://") {
             after_http
         } else {
-            return Err(ProviderConfigError::UnsupportedBaseUrlScheme {
-                url: trimmed.to_owned(),
-            });
+            return Err(ProviderConfigError::UnsupportedBaseUrlScheme);
         };
-        if rest.is_empty()
-            || trimmed
-                .chars()
-                .any(|ch| ch.is_whitespace() || ch.is_control())
+        if trimmed
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+            || rest.contains('\\')
         {
-            return Err(ProviderConfigError::InvalidBaseUrlCharacter {
-                url: trimmed.to_owned(),
-            });
+            return Err(ProviderConfigError::InvalidBaseUrlCharacter);
         }
+        if rest.contains('?') || rest.contains('#') {
+            return Err(ProviderConfigError::BaseUrlContainsQueryOrFragment);
+        }
+        let authority = rest.split('/').next().unwrap_or("");
+        validate_authority(authority)?;
         let normalized = trimmed.trim_end_matches('/').to_owned();
         Ok(Self(normalized))
     }
@@ -151,10 +202,29 @@ impl fmt::Display for NormalizedBaseUrl {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+const RESERVED_HEADER_NAMES: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "x-api-key",
+    "api-key",
+    "cookie",
+    "set-cookie",
+];
+
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct ProviderHeader {
     name: String,
     value: String,
+}
+
+impl fmt::Debug for ProviderHeader {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProviderHeader")
+            .field("name", &self.name)
+            .field("value", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl ProviderHeader {
@@ -175,11 +245,16 @@ impl ProviderHeader {
                 name: trimmed_name.to_owned(),
             });
         }
-        let value = value.into();
-        if value
-            .bytes()
-            .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0)
+        if RESERVED_HEADER_NAMES
+            .iter()
+            .any(|reserved| trimmed_name.eq_ignore_ascii_case(reserved))
         {
+            return Err(ProviderConfigError::ReservedHeaderName {
+                name: trimmed_name.to_owned(),
+            });
+        }
+        let value = value.into();
+        if value.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
             return Err(ProviderConfigError::InvalidHeaderValue {
                 name: trimmed_name.to_owned(),
             });

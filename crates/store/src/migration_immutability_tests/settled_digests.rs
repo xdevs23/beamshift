@@ -326,4 +326,9 @@ pub(super) const SETTLED_MIGRATION_DIGESTS: &[(u32, &str, &str)] = &[
         "add_board_task_creator",
         "cc85df21e9c8923356c5ff4c0c0bdf629f7bbc686b0dde5f2d31a78f3f1aa591",
     ),
+    (
+        66,
+        "create_llm_foundations_tables",
+        "683e386a5866d3efaf16f3387594df17b3846ddb92052c428216817128fae784",
+    ),
 ];

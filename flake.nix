@@ -1609,9 +1609,10 @@ font.save(sys.argv[2])
           set -eu
 
           REPO_ROOT="$(git rev-parse --show-toplevel)"
-          TARGET="crates/store/src/migrations.rs"
+          MIGRATIONS_FILE="crates/store/src/migrations.rs"
+          FORWARD_DIR="crates/store/src/forward_migrations"
 
-          staged="$(git -C "$REPO_ROOT" diff --cached --no-renames --name-only -- "$TARGET")"
+          staged="$(git -C "$REPO_ROOT" diff --cached --no-renames --name-only -- "$MIGRATIONS_FILE" "$FORWARD_DIR")"
           if [ -z "$staged" ]; then
               exit 0
           fi
@@ -1634,6 +1635,7 @@ font.save(sys.argv[2])
               ./scripts/check_migration_immutability.py
               ./scripts/test_migration_immutability.py
               ./crates/store/src/migrations.rs
+              ./crates/store/src/forward_migrations
             ];
           };
         in

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::BTreeSet;
 use std::str::FromStr;
 
 use beamshift_core::llm::{
-    DeclaredCapabilities, MessageTextLimit, NormalizedBaseUrl, ProviderHeader,
-    ProviderInstanceConfig, ProviderInstanceId, ProviderInstanceRecord, ProviderKind, SecretString,
-    TextUnit, WireFormat,
+    DeclaredCapabilities, MessageTextLimit, Modality, ModelSpecialization, NormalizedBaseUrl,
+    ProviderHeader, ProviderInstanceConfig, ProviderInstanceId, ProviderInstanceRecord,
+    ProviderKind, RequestKind, TextUnit, WireFormat,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 
@@ -21,7 +22,7 @@ struct RawInstanceRow {
     default_wire_format: Option<String>,
     created_at: i64,
     updated_at: i64,
-    secret_raw: Option<String>,
+    api_key_preview: Option<String>,
 }
 
 fn opt_i64_to_u64(
@@ -51,11 +52,10 @@ pub(super) fn query_provider_instances(
 ) -> Result<Vec<ProviderInstanceRecord>, ProviderInstanceStoreError> {
     let mut stmt = tx
         .prepare(
-            "SELECT p.id, p.kind, p.display_name, p.enabled, p.base_url,
-                    p.default_wire_format, p.created_at, p.updated_at, s.api_key
-             FROM provider_instances AS p
-             LEFT JOIN provider_instance_secrets AS s ON s.provider_instance_id = p.id
-             ORDER BY p.id ASC;",
+            "SELECT id, kind, display_name, enabled, base_url,
+                    default_wire_format, created_at, updated_at, api_key_preview
+             FROM provider_instances
+             ORDER BY id ASC;",
         )
         .map_err(|source| StoreError::Query {
             operation: "prepare list provider instances",
@@ -86,11 +86,10 @@ pub(super) fn query_provider_instance(
 ) -> Result<Option<ProviderInstanceRecord>, ProviderInstanceStoreError> {
     let raw = tx
         .query_row(
-            "SELECT p.id, p.kind, p.display_name, p.enabled, p.base_url,
-                    p.default_wire_format, p.created_at, p.updated_at, s.api_key
-             FROM provider_instances AS p
-             LEFT JOIN provider_instance_secrets AS s ON s.provider_instance_id = p.id
-             WHERE p.id = ?1;",
+            "SELECT id, kind, display_name, enabled, base_url,
+                    default_wire_format, created_at, updated_at, api_key_preview
+             FROM provider_instances
+             WHERE id = ?1;",
             params![id.as_str()],
             map_raw_instance_row,
         )
@@ -113,7 +112,7 @@ fn map_raw_instance_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawInstance
         default_wire_format: row.get(5)?,
         created_at: row.get(6)?,
         updated_at: row.get(7)?,
-        secret_raw: row.get(8)?,
+        api_key_preview: row.get(8)?,
     })
 }
 
@@ -143,10 +142,7 @@ fn hydrate_provider_instance(
         .transpose()?;
     let custom_headers = query_provider_headers(tx, id.as_str())?;
     let declared_capabilities = query_declared_capabilities(tx, id.as_str())?;
-    let api_key_preview = raw
-        .secret_raw
-        .map(|secret| SecretString::new(secret).masked_preview());
-    let has_api_key = api_key_preview.is_some();
+    let has_api_key = raw.api_key_preview.is_some();
 
     Ok(ProviderInstanceRecord {
         id,
@@ -160,7 +156,7 @@ fn hydrate_provider_instance(
             declared_capabilities,
         },
         has_api_key,
-        api_key_preview,
+        api_key_preview: raw.api_key_preview,
         created_at: raw.created_at,
         updated_at: raw.updated_at,
     })
@@ -200,6 +196,15 @@ fn query_provider_headers(
     Ok(headers)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DeclaredSetKind {
+    InputModalities,
+    OutputModalities,
+    RequestKinds,
+    SupportedWireFormats,
+    Specializations,
+}
+
 struct RawDeclaredRow {
     supports_tool_calls: Option<bool>,
     supports_structured_output: Option<bool>,
@@ -217,9 +222,22 @@ struct RawDeclaredRow {
     max_request_media_bytes: Option<i64>,
     text_val: Option<i64>,
     text_unit_raw: Option<String>,
+    present_sets: BTreeSet<DeclaredSetKind>,
 }
 
 fn map_raw_declared_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawDeclaredRow> {
+    let mut present_sets = BTreeSet::new();
+    for (col, kind) in [
+        (16, DeclaredSetKind::InputModalities),
+        (17, DeclaredSetKind::OutputModalities),
+        (18, DeclaredSetKind::RequestKinds),
+        (19, DeclaredSetKind::SupportedWireFormats),
+        (20, DeclaredSetKind::Specializations),
+    ] {
+        if row.get::<_, bool>(col)? {
+            present_sets.extend([kind]);
+        }
+    }
     Ok(RawDeclaredRow {
         supports_tool_calls: row.get(0)?,
         supports_structured_output: row.get(1)?,
@@ -237,7 +255,107 @@ fn map_raw_declared_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawDeclared
         max_request_media_bytes: row.get(13)?,
         text_val: row.get(14)?,
         text_unit_raw: row.get(15)?,
+        present_sets,
     })
+}
+
+struct DeclaredSets {
+    input_modalities: BTreeSet<Modality>,
+    output_modalities: BTreeSet<Modality>,
+    request_kinds: BTreeSet<RequestKind>,
+    supported_wire_formats: BTreeSet<WireFormat>,
+    specializations: BTreeSet<ModelSpecialization>,
+}
+
+fn query_declared_sets(
+    tx: &Transaction<'_>,
+    id: &str,
+) -> Result<DeclaredSets, ProviderInstanceStoreError> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT set_kind, value
+             FROM provider_instance_declared_sets
+             WHERE provider_instance_id = ?1;",
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "prepare list provider declared sets",
+            source,
+        })?;
+    let rows = stmt
+        .query_map(params![id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|source| StoreError::Query {
+            operation: "list provider declared sets",
+            source,
+        })?;
+    let mut sets = DeclaredSets {
+        input_modalities: BTreeSet::new(),
+        output_modalities: BTreeSet::new(),
+        request_kinds: BTreeSet::new(),
+        supported_wire_formats: BTreeSet::new(),
+        specializations: BTreeSet::new(),
+    };
+    for row in rows {
+        let (set_kind, value) = row.map_err(|source| StoreError::Query {
+            operation: "read provider declared set row",
+            source,
+        })?;
+        match set_kind.as_str() {
+            "input_modality" => {
+                let parsed = Modality::from_str(&value).map_err(|_| {
+                    ProviderInstanceStoreError::InvalidStoredValue {
+                        column: "provider_instance_declared_sets.value",
+                        raw: value,
+                    }
+                })?;
+                sets.input_modalities.extend([parsed]);
+            }
+            "output_modality" => {
+                let parsed = Modality::from_str(&value).map_err(|_| {
+                    ProviderInstanceStoreError::InvalidStoredValue {
+                        column: "provider_instance_declared_sets.value",
+                        raw: value,
+                    }
+                })?;
+                sets.output_modalities.extend([parsed]);
+            }
+            "request_kind" => {
+                let parsed = RequestKind::from_str(&value).map_err(|_| {
+                    ProviderInstanceStoreError::InvalidStoredValue {
+                        column: "provider_instance_declared_sets.value",
+                        raw: value,
+                    }
+                })?;
+                sets.request_kinds.extend([parsed]);
+            }
+            "wire_format" => {
+                let parsed = WireFormat::from_str(&value).map_err(|_| {
+                    ProviderInstanceStoreError::InvalidStoredValue {
+                        column: "provider_instance_declared_sets.value",
+                        raw: value,
+                    }
+                })?;
+                sets.supported_wire_formats.extend([parsed]);
+            }
+            "specialization" => {
+                let parsed = ModelSpecialization::from_str(&value).map_err(|_| {
+                    ProviderInstanceStoreError::InvalidStoredValue {
+                        column: "provider_instance_declared_sets.value",
+                        raw: value,
+                    }
+                })?;
+                sets.specializations.extend([parsed]);
+            }
+            other => {
+                return Err(ProviderInstanceStoreError::InvalidStoredValue {
+                    column: "provider_instance_declared_sets.set_kind",
+                    raw: other.to_owned(),
+                });
+            }
+        }
+    }
+    Ok(sets)
 }
 
 fn query_declared_capabilities(
@@ -251,7 +369,9 @@ fn query_declared_capabilities(
                     context_window, max_output_tokens, max_images_per_request,
                     max_images_and_documents_per_request, max_image_bytes, max_pdf_bytes,
                     max_pdf_pages, max_request_media_bytes, max_message_text_value,
-                    max_message_text_unit
+                    max_message_text_unit,
+                    has_input_modalities, has_output_modalities, has_request_kinds,
+                    has_supported_wire_formats, has_specializations
              FROM provider_instance_declared_capabilities
              WHERE provider_instance_id = ?1;",
             params![id],
@@ -267,6 +387,7 @@ fn query_declared_capabilities(
         return Ok(None);
     };
 
+    let sets = query_declared_sets(tx, id)?;
     let max_message_text = match (raw.text_val, raw.text_unit_raw) {
         (Some(raw_val), Some(raw_unit)) => {
             let value = opt_i64_to_u64("max_message_text_value", Some(raw_val))?.unwrap_or(0);
@@ -288,17 +409,32 @@ fn query_declared_capabilities(
     };
 
     Ok(Some(DeclaredCapabilities {
-        input_modalities: None,
-        output_modalities: None,
-        request_kinds: None,
-        supported_wire_formats: None,
+        input_modalities: raw
+            .present_sets
+            .contains(&DeclaredSetKind::InputModalities)
+            .then_some(sets.input_modalities),
+        output_modalities: raw
+            .present_sets
+            .contains(&DeclaredSetKind::OutputModalities)
+            .then_some(sets.output_modalities),
+        request_kinds: raw
+            .present_sets
+            .contains(&DeclaredSetKind::RequestKinds)
+            .then_some(sets.request_kinds),
+        supported_wire_formats: raw
+            .present_sets
+            .contains(&DeclaredSetKind::SupportedWireFormats)
+            .then_some(sets.supported_wire_formats),
         supports_tool_calls: raw.supports_tool_calls,
         supports_structured_output: raw.supports_structured_output,
         supports_reasoning: raw.supports_reasoning,
         supports_native_pdf: raw.supports_native_pdf,
         supports_prompt_caching: raw.supports_prompt_caching,
         priced: raw.priced,
-        specializations: None,
+        specializations: raw
+            .present_sets
+            .contains(&DeclaredSetKind::Specializations)
+            .then_some(sets.specializations),
         context_window: opt_i64_to_u64("context_window", raw.context_window)?,
         max_output_tokens: opt_i64_to_u64("max_output_tokens", raw.max_output_tokens)?,
         max_images_per_request: opt_i64_to_u32(

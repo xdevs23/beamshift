@@ -3,7 +3,7 @@
 use super::capabilities::{
     CapabilityFeature, CapabilitySource, CapabilitySources, CatalogCapabilityRecord,
     DeclaredCapabilities, LearnedCapabilityLimits, MessageTextLimit, ModelCapabilities,
-    ResolvedCapabilities,
+    ResolvedCapabilities, TextUnit,
 };
 use super::modality::WireFormat;
 
@@ -35,6 +35,18 @@ fn tighten_limit<T: Copy + Ord>(
     }
 }
 
+const fn is_tighter_text_limit(current: MessageTextLimit, candidate: MessageTextLimit) -> bool {
+    match (current.unit, candidate.unit) {
+        (TextUnit::Characters, TextUnit::Characters)
+        | (TextUnit::Bytes, TextUnit::Bytes)
+        | (TextUnit::Tokens, TextUnit::Tokens) => candidate.value < current.value,
+        (TextUnit::Characters, TextUnit::Bytes) => candidate.value <= current.value,
+        (TextUnit::Characters, TextUnit::Tokens)
+        | (TextUnit::Bytes, TextUnit::Characters | TextUnit::Tokens)
+        | (TextUnit::Tokens, TextUnit::Characters | TextUnit::Bytes) => false,
+    }
+}
+
 fn tighten_text_limit(
     target: &mut Option<MessageTextLimit>,
     source: &mut Option<CapabilitySource>,
@@ -46,7 +58,7 @@ fn tighten_text_limit(
                 *target = Some(candidate);
                 *source = Some(CapabilitySource::Learned);
             }
-            Some(current) if current.unit == candidate.unit && candidate.value < current.value => {
+            Some(current) if is_tighter_text_limit(current, candidate) => {
                 *target = Some(candidate);
                 *source = Some(CapabilitySource::Learned);
             }
@@ -341,6 +353,14 @@ pub fn resolve_capabilities(
     }
     if let Some(learned_layer) = learned_limits {
         apply_learned_layer(&mut capabilities, &mut sources, learned_layer);
+    }
+
+    let before_request_kinds = capabilities.request_kinds.len();
+    capabilities
+        .request_kinds
+        .retain(|kind| wire_format.supports_request_kind(*kind));
+    if capabilities.request_kinds.len() != before_request_kinds {
+        sources.request_kinds = CapabilitySource::WireFormat;
     }
 
     let effective_native_pdf =

@@ -117,7 +117,7 @@ async fn manager_workspace_files_enforces_sandbox_csp_cache_headers_attachment_s
     fs::write(ws.join("report.html"), "<html><script>1</script></html>")?;
     fs::write(
         ws.join("diagram.svg"),
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" onload=\"alert(1)\"></svg>",
+        "\x3csvg xmlns=\"http://www.w3.org/2000/svg\" onload=\"alert(1)\"\x3e\x3c/svg\x3e",
     )?;
     fs::write(
         ws.join("attachments/payload.html"),
@@ -125,7 +125,7 @@ async fn manager_workspace_files_enforces_sandbox_csp_cache_headers_attachment_s
     )?;
     fs::write(
         ws.join("attachments/evil.svg"),
-        "<svg onload=\"alert(1)\"></svg>",
+        "\x3csvg onload=\"alert(1)\"\x3e\x3c/svg\x3e",
     )?;
     fs::write(
         ws.join("attachments/spoofed.png"),

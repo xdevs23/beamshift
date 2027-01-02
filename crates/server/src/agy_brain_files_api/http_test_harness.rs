@@ -153,7 +153,7 @@ impl AgyBrainHttpServer {
         )?;
         write_file_with_parents(
             &brain_dir.join("scratch/diagram.svg"),
-            b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>",
+            b"\x3csvg xmlns=\"http://www.w3.org/2000/svg\"\x3e<script>alert(1)</script>\x3c/svg\x3e",
         )?;
         write_file_with_parents(
             &brain_dir.join(".system_generated/logs/transcript.jsonl"),

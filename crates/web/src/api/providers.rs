@@ -7,7 +7,7 @@ use beamshift_contracts::{
 
 use super::{
     ClientApiError, RequestTimeout, encode_path_segment, get_json, receive_json,
-    receive_json_within, request_json_within, send_json,
+    receive_json_within, send_json,
 };
 
 pub async fn list_providers() -> Result<ProvidersSettingsResponse, ClientApiError> {
@@ -38,7 +38,7 @@ pub async fn delete_provider(id: &str) -> Result<(), ClientApiError> {
 pub async fn test_provider(id: &str) -> Result<ProviderActionResponse, ClientApiError> {
     let encoded = encode_path_segment(id);
     let url = format!("/api/settings/providers/{encoded}/test");
-    request_json_within(RequestTimeout::Long, "POST", &url).await
+    receive_json_within(RequestTimeout::Long, "POST", &url, &serde_json::json!({})).await
 }
 
 pub async fn refresh_provider(id: &str) -> Result<ProviderActionResponse, ClientApiError> {

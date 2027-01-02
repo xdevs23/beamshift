@@ -6,6 +6,7 @@ use beamshift_contracts::{
 };
 
 use super::ThreadTarget;
+use super::picker_capabilities::model_satisfies_chat_picker;
 use super::pickers::derive_harness_efforts;
 use crate::chat_role::ChatScope;
 
@@ -64,6 +65,9 @@ pub(super) fn resolve_candidate_selection(
             .iter()
             .find(|model| model.harness == candidate.harness && model.id == candidate.model)
         {
+            if !model_satisfies_chat_picker(matched) {
+                return None;
+            }
             let reasoning_effort = resolve_effort_for_supported(
                 candidate.reasoning_effort,
                 matched.default_effort,
@@ -111,10 +115,10 @@ pub(super) fn pick_allowed_catalog_fallback(
     consent_allows: impl Fn(&HarnessId) -> Option<bool>,
     preferred_effort: Option<ReasoningEffortLevel>,
 ) -> Option<ManagerConversationSettingsDto> {
-    let first = loaded
-        .models
-        .iter()
-        .find(|model| is_harness_allowed(Some(loaded), &consent_allows, &model.harness))?;
+    let first = loaded.models.iter().find(|model| {
+        model_satisfies_chat_picker(model)
+            && is_harness_allowed(Some(loaded), &consent_allows, &model.harness)
+    })?;
     let reasoning_effort = preferred_effort.map_or(first.default_effort, |effort| {
         resolve_effort_for_supported(effort, first.default_effort, &first.supported_efforts)
     });
@@ -165,7 +169,10 @@ pub(super) fn reconcile_catalog_selection(
             }
         }
         if is_harness_allowed(Some(loaded), &consent_allows, harness)
-            && let Some(same_harness) = loaded.models.iter().find(|model| model.harness == *harness)
+            && let Some(same_harness) = loaded
+                .models
+                .iter()
+                .find(|model| model.harness == *harness && model_satisfies_chat_picker(model))
         {
             let reasoning_effort = resolve_effort_for_supported(
                 current_effort,
@@ -847,46 +854,38 @@ mod tests {
                 clear_selection: false,
             }
         );
-
-        let mut empty_allowlist = allowlist_catalog.clone();
+        let mut empty_allowlist = allowlist_catalog;
         empty_allowlist.models.clear();
-        let empty_plan = plan_snapshot_selection(
-            ThreadTarget::Selected(1),
-            &sample_snapshot("proj-a", Some(hidden_cc.clone()), None),
-            None,
-            ReasoningEffortLevel::High,
-            Some(&empty_allowlist),
-            |_| None,
-        );
         assert_eq!(
-            empty_plan,
+            plan_snapshot_selection(
+                ThreadTarget::Selected(1),
+                &sample_snapshot("proj-a", Some(hidden_cc.clone()), None),
+                None,
+                ReasoningEffortLevel::High,
+                Some(&empty_allowlist),
+                |_| None,
+            ),
             SnapshotSelectionPlan {
                 selection: None,
                 persist_to_project: false,
                 clear_selection: true,
             }
         );
-
-        let mut open_disabled_catalog = sample_catalog(true, true)?;
-        open_disabled_catalog
-            .models
-            .retain(|model| model.id != "claude-opus-4-6");
-        open_disabled_catalog
-            .disabled_models
-            .push(DisabledCatalogModelDto {
-                harness: cc,
-                id: String::from("claude-opus-4-6"),
-            });
-        let open_reconciled = reconcile_catalog_selection(
-            Some(&hidden_cc.harness),
-            &hidden_cc.model,
-            hidden_cc.reasoning_effort,
-            Some(&hidden_cc),
-            &open_disabled_catalog,
-            |_| None,
-        );
+        let mut open_disabled = sample_catalog(true, true)?;
+        open_disabled.models.retain(|m| m.id != "claude-opus-4-6");
+        open_disabled.disabled_models.push(DisabledCatalogModelDto {
+            harness: cc,
+            id: String::from("claude-opus-4-6"),
+        });
         assert_eq!(
-            open_reconciled,
+            reconcile_catalog_selection(
+                Some(&hidden_cc.harness),
+                &hidden_cc.model,
+                hidden_cc.reasoning_effort,
+                Some(&hidden_cc),
+                &open_disabled,
+                |_| None,
+            ),
             Some(ManagerConversationSettingsDto {
                 harness: pi,
                 model: String::from("kimi-k3"),

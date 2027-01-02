@@ -5,22 +5,23 @@ use std::str::FromStr;
 
 use beamshift_contracts::llm::{
     CatalogCapabilityRecord, CatalogModelMetadata, GenerationNeeds, Modality, ProviderInstanceId,
-    ProviderKind, RequestKind, WireFormat, resolve_capabilities,
+    ProviderKind, RequestKind, WireFormat, resolve_capabilities, wire_format_for,
 };
 use beamshift_contracts::{
     HarnessId, ManagerCatalogResponse, ManagerHarnessDto, ModelCapabilitiesDto,
     ModelPricingSummaryDto, ModelsSettingsHarnessDto, ModelsSettingsResponse,
-    format_context_window, role_generation_needs,
+    chat_generation_needs, format_context_window, role_generation_needs,
 };
 use beamshift_core::ledger::ReasoningEffort;
 use beamshift_core::llm::{ProviderInstanceRecord, ProviderInstanceStore};
 use beamshift_core::manager_catalog::{CatalogModel, CatalogModelMetadataStore};
 use beamshift_core::model_roles::ModelRole;
-use beamshift_store::{SqliteStore, StoreError};
+use beamshift_store::{ProviderInstanceStoreError, SqliteStore};
 use serde::Deserialize;
 
 use crate::api::ApiError;
 use crate::harness_policy::HarnessPolicy;
+use crate::model_execution::target::default_native_chat_capabilities;
 
 #[derive(Debug, Default, Deserialize)]
 pub struct CatalogQueryParams {
@@ -98,23 +99,33 @@ where
     Ok(set)
 }
 
+#[derive(Default)]
 pub struct CatalogMetadataLookup {
     metadata: HashMap<(HarnessId, String), CatalogModelMetadata>,
     providers: Vec<ProviderInstanceRecord>,
 }
 
 impl CatalogMetadataLookup {
-    pub fn load(store: &SqliteStore) -> Result<Self, StoreError> {
+    pub fn load(store: &SqliteStore) -> Result<Self, ProviderInstanceStoreError> {
         let metadata_records = store.list_catalog_model_metadata()?;
         let metadata = metadata_records
             .into_iter()
             .map(|rec| ((rec.harness, rec.model_id), rec.metadata))
             .collect();
-        let providers = store.list_provider_instances().unwrap_or_default();
+        let providers = store.list_provider_instances()?;
         Ok(Self {
             metadata,
             providers,
         })
+    }
+
+    #[must_use]
+    pub fn disabled_provider_ids(&self) -> Vec<&str> {
+        self.providers
+            .iter()
+            .filter(|record| !record.enabled)
+            .map(|record| record.id.as_str())
+            .collect()
     }
 
     #[must_use]
@@ -156,26 +167,45 @@ impl CatalogMetadataLookup {
             .map(|rec| rec.id.clone())
             .or_else(|| ProviderInstanceId::parse(harness.as_str()).ok());
         let declared = provider.and_then(|rec| rec.config.declared_capabilities.as_ref());
-        let wire_format = stored
-            .and_then(|meta| {
-                meta.capabilities
-                    .supported_wire_formats
-                    .iter()
-                    .next()
-                    .copied()
-            })
-            .or_else(|| provider.and_then(|rec| rec.config.default_wire_format))
-            .unwrap_or(WireFormat::ChatCompletions);
-        let catalog_record = stored.map(|meta| CatalogCapabilityRecord {
-            source: meta.capability_source,
-            capabilities: meta.capabilities.clone(),
-        });
-        let resolved = resolve_capabilities(wire_format, declared, catalog_record.as_ref(), None);
+        let wire_format = resolve_catalog_wire_format(provider, stored);
+        let catalog_record = match stored {
+            Some(meta) => CatalogCapabilityRecord {
+                source: meta.capability_source,
+                capabilities: meta.capabilities.clone(),
+            },
+            None => default_native_chat_capabilities(wire_format),
+        };
+        let resolved = resolve_capabilities(wire_format, declared, Some(&catalog_record), None);
         let dto = ModelCapabilitiesDto::from_model_capabilities(&resolved.capabilities);
         let pricing = stored
             .and_then(|meta| meta.pricing.as_ref())
             .map(ModelPricingSummaryDto::from_model_pricing);
         (dto, pricing, provider_id)
+    }
+
+    #[must_use]
+    pub fn satisfies_chat_needs(
+        &self,
+        harnesses: &HarnessPolicy,
+        harness: &HarnessId,
+        model_id: &str,
+        supported_efforts: &[ReasoningEffort],
+    ) -> bool {
+        let has_metadata = self
+            .metadata
+            .contains_key(&(harness.clone(), model_id.to_owned()));
+        if harnesses.is_registered(harness) && !has_metadata {
+            return true;
+        }
+        let has_declared = self
+            .provider_by_harness(harness)
+            .and_then(|rec| rec.config.declared_capabilities.as_ref())
+            .is_some();
+        if !has_metadata && !has_declared {
+            return true;
+        }
+        let (caps, _, _) = self.capabilities_for(harnesses, harness, model_id, supported_efforts);
+        caps.satisfies(&chat_generation_needs())
     }
 
     pub fn enrich_manager_catalog(
@@ -284,7 +314,11 @@ impl CatalogMetadataLookup {
         let has_metadata = self
             .metadata
             .contains_key(&(harness.clone(), model_id.to_owned()));
-        if catalog_model.is_none() && !has_metadata {
+        let has_declared = self
+            .provider_by_harness(harness)
+            .and_then(|rec| rec.config.declared_capabilities.as_ref())
+            .is_some();
+        if catalog_model.is_none() && !has_metadata && !has_declared {
             return Ok(());
         }
         let efforts = catalog_model.map_or(&[][..], |m| m.supported_efforts.as_slice());
@@ -300,6 +334,60 @@ impl CatalogMetadataLookup {
         }
         Ok(())
     }
+}
+
+fn resolve_catalog_wire_format(
+    provider: Option<&ProviderInstanceRecord>,
+    stored: Option<&CatalogModelMetadata>,
+) -> WireFormat {
+    let declared = provider.and_then(|rec| rec.config.declared_capabilities.as_ref());
+    let effective_kinds = declared
+        .and_then(|caps| caps.request_kinds.as_ref())
+        .or_else(|| {
+            stored
+                .map(|meta| &meta.capabilities.request_kinds)
+                .filter(|kinds| !kinds.is_empty())
+        });
+    let primary_kind = if let Some(kinds) = effective_kinds {
+        if kinds.contains(&RequestKind::Chat) {
+            RequestKind::Chat
+        } else if kinds.contains(&RequestKind::Decision) {
+            RequestKind::Decision
+        } else {
+            kinds.iter().next().copied().unwrap_or(RequestKind::Chat)
+        }
+    } else {
+        RequestKind::Chat
+    };
+
+    let mut supported: Vec<WireFormat> = declared
+        .and_then(|caps| caps.supported_wire_formats.as_ref())
+        .map_or_else(
+            || {
+                stored
+                    .map(|meta| {
+                        meta.capabilities
+                            .supported_wire_formats
+                            .iter()
+                            .copied()
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            },
+            |formats| formats.iter().copied().collect(),
+        );
+    if supported.is_empty() {
+        supported = match primary_kind {
+            RequestKind::Chat => vec![WireFormat::ChatCompletions, WireFormat::Responses],
+            RequestKind::Decision => vec![WireFormat::Decisions],
+            RequestKind::Embedding
+            | RequestKind::Speech
+            | RequestKind::Transcription
+            | RequestKind::VoiceCall => Vec::new(),
+        };
+    }
+    let preferred = provider.and_then(|rec| rec.config.default_wire_format);
+    wire_format_for(primary_kind, &supported, preferred).unwrap_or(WireFormat::ChatCompletions)
 }
 
 #[must_use]

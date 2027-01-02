@@ -45,6 +45,7 @@ use crate::model_roles::{
     wire_to_entry,
 };
 use crate::models_settings_snapshot::assemble_settings_models;
+use crate::providers_api::map_provider_store_error;
 use crate::routes::ServerContext;
 
 pub fn routes() -> Router<Arc<ServerContext>> {
@@ -190,7 +191,7 @@ fn validate_role_entries_against_catalog(
         allowed_harnesses_with_providers(store, harnesses).map_err(ApiError::from_store)?;
     let data = load_catalog_curation_data(store).map_err(ApiError::from_store)?;
     let aliases = ModelAliasIndex::load(store).map_err(ApiError::from_store)?;
-    let metadata_lookup = CatalogMetadataLookup::load(store).map_err(ApiError::from_store)?;
+    let metadata_lookup = CatalogMetadataLookup::load(store).map_err(map_provider_store_error)?;
     let existing_keys: HashSet<(HarnessId, String)> = store
         .get_model_role_default(role)
         .map_err(ApiError::from_store)?
@@ -320,7 +321,6 @@ pub async fn delete_discovered_model_override(
     session.require_untargeted(Permission::HostHarnessesManage)?;
     let harnesses = Arc::clone(&context.harnesses);
     let snapshot = run_storage(&context.store, move |store| {
-        require_known_harness(store, &harnesses, &payload.harness)?;
         let model_id = require_non_empty_model_id(&payload.model_id)?;
         let deleted = store
             .delete_discovered_model_override(&payload.harness, model_id)
@@ -453,7 +453,6 @@ pub async fn delete_custom_model(
     session.require_untargeted(Permission::HostHarnessesManage)?;
     let harnesses = Arc::clone(&context.harnesses);
     let snapshot = run_storage(&context.store, move |store| {
-        require_known_harness(store, &harnesses, &payload.harness)?;
         let model_id = require_non_empty_model_id(&payload.model_id)?;
         let deleted = store
             .delete_custom_model_entry(&payload.harness, model_id)
@@ -576,8 +575,23 @@ fn build_snapshot_with_curation(
         })
         .collect();
 
-    let metadata_lookup = CatalogMetadataLookup::load(store).map_err(ApiError::from_store)?;
-    let models = assemble_settings_models(harnesses, &discovered, curation);
+    let metadata_lookup = CatalogMetadataLookup::load(store).map_err(map_provider_store_error)?;
+    let disabled_providers = metadata_lookup.disabled_provider_ids();
+    let visible_discovered: Vec<_> = discovered
+        .iter()
+        .filter(|model| !disabled_providers.contains(&model.harness.as_str()))
+        .cloned()
+        .collect();
+    let visible_curation = ModelCurationConfig {
+        enforce_allowlist: curation.enforce_allowlist,
+        entries: curation
+            .entries
+            .iter()
+            .filter(|entry| !disabled_providers.contains(&entry.harness.as_str()))
+            .cloned()
+            .collect(),
+    };
+    let models = assemble_settings_models(harnesses, &visible_discovered, &visible_curation);
     let role_defaults = build_role_default_dtos(&stored_roles, &allowed_models);
     let response = ModelsSettingsResponse {
         enforce_allowlist: curation.enforce_allowlist,

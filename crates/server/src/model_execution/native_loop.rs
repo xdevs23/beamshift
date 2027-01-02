@@ -31,7 +31,7 @@ use super::native_tool_round::{
     finalize_and_persist_spend,
 };
 use super::projection::fold_native_history;
-use super::registry::{NativeProviderBackend, ProviderRegistry, TurnMetadataStore};
+use super::registry::{ProviderRegistry, TurnMetadataStore};
 use super::spend::RequestSpendGuard;
 use super::target::{
     ResolvedNativeModelInfo, latest_learned_limits_from_blocks, resolve_native_model_info,
@@ -334,11 +334,23 @@ async fn try_compact_on_overflow(
 
 async fn run_single_round(
     ctx: &NativeTurnContext,
-    backend: &Arc<dyn NativeProviderBackend>,
     current_origin: &ReasoningOrigin,
     state: &mut LoopState,
     cancel: &CancellationToken,
 ) -> Result<RoundControl, NativeLoopError> {
+    let providers = Arc::clone(&ctx.providers);
+    let store = Arc::clone(&ctx.store);
+    let provider_id = ctx.provider_instance_id.clone();
+    let backend = task::spawn_blocking(move || providers.resolve_backend(&store, &provider_id))
+        .await
+        .map_err(|source| NativeLoopError::BlockingTask {
+            operation: "resolve native provider backend",
+            source,
+        })?
+        .map_err(NativeLoopError::ProviderBuild)?
+        .ok_or_else(|| NativeLoopError::MissingProviderBackend {
+            provider_instance_id: ctx.provider_instance_id.clone(),
+        })?;
     let prepared =
         prepare_round_request(ctx, backend.provider_kind(), current_origin, state).await?;
     state.last_folded_block_id = prepared.last_block_id;
@@ -421,19 +433,6 @@ pub async fn run_native_turn(
     ctx: &NativeTurnContext,
     cancel: CancellationToken,
 ) -> Result<NativeTurnOutcome, NativeLoopError> {
-    let providers = Arc::clone(&ctx.providers);
-    let store = Arc::clone(&ctx.store);
-    let provider_id = ctx.provider_instance_id.clone();
-    let backend = task::spawn_blocking(move || providers.resolve_backend(&store, &provider_id))
-        .await
-        .map_err(|source| NativeLoopError::BlockingTask {
-            operation: "resolve native provider backend",
-            source,
-        })?
-        .map_err(NativeLoopError::ProviderBuild)?
-        .ok_or_else(|| NativeLoopError::MissingProviderBackend {
-            provider_instance_id: ctx.provider_instance_id.clone(),
-        })?;
     let current_origin = ReasoningOrigin::try_new(ctx.provider_instance_id.as_str(), &ctx.model_id)
         .map_err(|_| NativeLoopError::InvalidOrigin {
             provider_instance_id: ctx.provider_instance_id.clone(),
@@ -466,7 +465,7 @@ pub async fn run_native_turn(
             clear_tails(ctx).await;
             return Ok(state.snapshot_outcome(false, true, None));
         }
-        match run_single_round(ctx, &backend, &current_origin, &mut state, &cancel).await? {
+        match run_single_round(ctx, &current_origin, &mut state, &cancel).await? {
             RoundControl::Retry => {}
             RoundControl::Finish(outcome) => return Ok(*outcome),
             RoundControl::ExecuteTools(calls) => {

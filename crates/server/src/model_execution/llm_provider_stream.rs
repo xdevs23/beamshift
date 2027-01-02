@@ -210,6 +210,15 @@ impl StreamBridgeState {
         if !self.flush_text(tx).await {
             return false;
         }
+        let boundary_changed = self.thinking.as_ref().is_some_and(|active| {
+            (active.id.is_some() && delta.id.is_some() && active.id != delta.id)
+                || (active.output_position.is_some()
+                    && delta.output_position.is_some()
+                    && active.output_position != delta.output_position)
+        });
+        if boundary_changed && !self.flush_thinking(tx).await {
+            return false;
+        }
         if self.thinking.is_none() {
             let stream_id = self.next_stream_id("thinking");
             if tx
@@ -396,4 +405,77 @@ pub(super) fn spawn_stream_bridge(
     });
     drop(handle);
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use beamshift_contracts::llm::ReasoningOrigin;
+    use beamshift_llm_provider::{FinishReason, ReasoningDelta, StreamEvent};
+    use tokio::sync::mpsc;
+
+    use super::{StreamBridgeState, forward_stream_item};
+    use crate::model_execution::types::NativeStreamEvent;
+
+    #[tokio::test]
+    async fn consecutive_reasoning_items_flush_into_distinct_parts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let origin = ReasoningOrigin::try_new("openrouter", "openai/o3")?;
+        let mut state = StreamBridgeState::new(origin);
+        let (tx, mut rx) = mpsc::channel(32);
+
+        let items = vec![
+            StreamEvent::ReasoningDelta(ReasoningDelta {
+                id: Some(String::from("rs_1")),
+                text: Some(String::from("first thought")),
+                summary: None,
+                encrypted: Some(String::from("enc_1")),
+                signature: None,
+                scheme: None,
+                output_position: Some(0),
+            }),
+            StreamEvent::ReasoningDelta(ReasoningDelta {
+                id: Some(String::from("rs_2")),
+                text: Some(String::from("second thought")),
+                summary: None,
+                encrypted: Some(String::from("enc_2")),
+                signature: None,
+                scheme: None,
+                output_position: Some(1),
+            }),
+            StreamEvent::Finish {
+                reason: FinishReason::Stop,
+                response_id: Some(String::from("resp_1")),
+                usage: None,
+            },
+        ];
+        for item in items {
+            let keep_going = forward_stream_item(Ok(item), &mut state, &tx).await;
+            if !keep_going {
+                break;
+            }
+        }
+        drop(tx);
+
+        let mut ended_parts = Vec::new();
+        let mut start_ids = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            match ev? {
+                NativeStreamEvent::ThinkingStart { stream_id, .. } => start_ids.push(stream_id),
+                NativeStreamEvent::ThinkingEnd { part, .. } => ended_parts.push(part),
+                _ => {}
+            }
+        }
+        assert_eq!(start_ids.len(), 2);
+        assert_ne!(start_ids[0], start_ids[1]);
+        assert_eq!(ended_parts.len(), 2);
+        assert_eq!(ended_parts[0].id(), Some("rs_1"));
+        assert_eq!(ended_parts[0].text(), Some("first thought"));
+        assert_eq!(ended_parts[0].encrypted(), Some("enc_1"));
+        assert_eq!(ended_parts[0].output_position(), Some(0));
+        assert_eq!(ended_parts[1].id(), Some("rs_2"));
+        assert_eq!(ended_parts[1].text(), Some("second thought"));
+        assert_eq!(ended_parts[1].encrypted(), Some("enc_2"));
+        assert_eq!(ended_parts[1].output_position(), Some(1));
+        Ok(())
+    }
 }

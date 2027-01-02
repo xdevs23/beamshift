@@ -10,6 +10,7 @@ use beamshift_contracts::{
 };
 use leptos::prelude::*;
 
+use crate::manager::picker_capabilities::model_satisfies_chat_picker;
 use crate::manager::schedules::format::{
     IntervalParseError, IntervalUnit, MaxFiresParseError, parse_interval_secs,
     parse_local_datetime_millis, parse_optional_max_fires,
@@ -144,9 +145,10 @@ pub(super) fn derive_override_options(
         .models
         .iter()
         .filter(|model| {
-            allowed_harnesses
-                .iter()
-                .any(|harness| harness.id == model.harness)
+            model_satisfies_chat_picker(model)
+                && allowed_harnesses
+                    .iter()
+                    .any(|harness| harness.id == model.harness)
                 && (selected_harness.is_empty() || model.harness.as_str() == selected_harness)
         })
         .cloned()

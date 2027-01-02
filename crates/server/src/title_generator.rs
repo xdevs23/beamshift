@@ -1185,6 +1185,7 @@ fn resolve_default_conversation_title_target(
         models: allowed_models,
         uncurated_models: catalog.discovered_models,
         curation,
+        metadata: None,
     };
 
     if let Some(active) = active_conversation_config(blocks) {
@@ -1291,7 +1292,9 @@ fn map_service_error(err: ConversationServiceError) -> TitleRegenerateError {
         ConversationServiceError::InvalidSelection(selection) => {
             TitleRegenerateError::InvalidSelection(selection)
         }
-        ConversationServiceError::ShuttingDown => TitleRegenerateError::ShuttingDown,
+        ConversationServiceError::ShuttingDown | ConversationServiceError::ProviderStore(_) => {
+            TitleRegenerateError::ShuttingDown
+        }
         ConversationServiceError::Store(source) => TitleRegenerateError::Store(source),
         ConversationServiceError::Task(source) => TitleRegenerateError::Task(source),
     }

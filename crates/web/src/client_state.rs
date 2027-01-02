@@ -677,6 +677,8 @@ pub struct PersistedStagedAttachment {
     pub server_id: String,
     pub file_name: String,
     pub server_name: String,
+    #[serde(default)]
+    pub media_type: String,
     pub size_bytes: u64,
     pub is_image: bool,
 }
@@ -922,14 +924,11 @@ mod tests {
             parsed_selected.chat_target(ChatSurfaceRole::Manager),
             PersistedManagerTarget::Selected(17)
         );
-
-        let legacy_empty = r#"{"stage":"board"}"#;
-        let parsed_empty: ProjectUiState = serde_json::from_str(legacy_empty)?;
+        let parsed_empty: ProjectUiState = serde_json::from_str(r#"{"stage":"board"}"#)?;
         assert_eq!(
             parsed_empty.chat_target(ChatSurfaceRole::Manager),
             PersistedManagerTarget::Latest
         );
-
         let malformed_flag =
             r#"{"stage":"manager","manager_conversation_id":9,"manager_new_chat":"nope"}"#;
         let parsed_malformed: ProjectUiState = serde_json::from_str(malformed_flag)?;

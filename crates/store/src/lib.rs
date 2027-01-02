@@ -17,6 +17,7 @@ mod catalog_metadata;
 mod change_feed;
 mod dashboard;
 mod error;
+mod file_permissions;
 mod forward_migrations;
 mod harness_consent;
 mod host_command_error;
@@ -85,6 +86,7 @@ pub use host_command_error::HostCommandStoreError;
 pub use ledger::{LedgerError, LedgerReadView};
 pub use permission_cache::{PermissionCache, PermissionCacheMode};
 pub use provider_instance_error::ProviderInstanceStoreError;
+pub use provider_instances::{ProviderInstanceAtomicUpdate, ProviderSecretAction};
 pub use schedule::{ScheduleColumnParseError, ScheduleStoreError};
 pub use subagent::{SubagentStoreError, format_terminal_notification_summary};
 pub use task_claims::{
@@ -120,9 +122,11 @@ impl SqliteStore {
             path: data_dir.to_path_buf(),
             source,
         })?;
+        file_permissions::enforce_owner_only_dir(data_dir)?;
 
         let permission_registry = Arc::new(build_permission_registry()?);
         let path = data_dir.join(DATABASE_FILENAME);
+        file_permissions::prepare_owner_only_db_file(&path)?;
         let mut connection = Connection::open(&path)
             .map_err(|source| StoreError::OpenDatabase {
                 path: path.clone(),
@@ -131,6 +135,7 @@ impl SqliteStore {
             .inspect_err(log_sqlite_store_error)?;
 
         configure_connection(&connection).inspect_err(log_sqlite_store_error)?;
+        file_permissions::tighten_db_sidecar_permissions(&path)?;
         let all = forward_migrations::all_migrations();
         apply_migrations(&mut connection, &all, &permission_registry)
             .inspect_err(log_sqlite_store_error)?;

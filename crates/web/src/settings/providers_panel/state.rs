@@ -22,6 +22,7 @@ struct ProvidersPanelData {
     status_notice: RwSignal<Option<String>>,
     providers: RwSignal<Vec<ProviderInstanceSummaryDto>>,
     form: RwSignal<Option<ProviderFormDraft>>,
+    form_focus_tick: RwSignal<u64>,
     confirm_delete: RwSignal<Option<ProviderInstanceId>>,
     req_seq: RwSignal<u64>,
     retry_rev: RwSignal<u64>,
@@ -44,6 +45,7 @@ impl ProvidersPanelState {
             status_notice: RwSignal::new(None),
             providers: RwSignal::new(Vec::new()),
             form: RwSignal::new(None),
+            form_focus_tick: RwSignal::new(0_u64),
             confirm_delete: RwSignal::new(None),
             req_seq: RwSignal::new(0_u64),
             retry_rev: RwSignal::new(0_u64),
@@ -90,6 +92,10 @@ impl ProvidersPanelState {
         self.0.with_value(|d| d.form)
     }
 
+    pub(super) fn form_focus_tick(self) -> RwSignal<u64> {
+        self.0.with_value(|d| d.form_focus_tick)
+    }
+
     pub(super) fn confirm_delete(self) -> RwSignal<Option<ProviderInstanceId>> {
         self.0.with_value(|d| d.confirm_delete)
     }
@@ -108,17 +114,29 @@ impl ProvidersPanelState {
     pub(super) fn register_escape_handler(self) {
         self.ctx()
             .set_section_escape_handler(Some(Callback::new(move |()| {
-                if self.confirm_delete().with_untracked(Option::is_some) {
+                if self.0.is_disposed() {
+                    return false;
+                }
+                let has_confirm = self.confirm_delete().with_untracked(Option::is_some);
+                let has_form = self.form().with_untracked(Option::is_some);
+                if self.mutating().get_untracked() {
+                    return has_confirm || has_form;
+                }
+                if has_confirm {
                     self.confirm_delete().set(None);
                     return true;
                 }
-                if self.form().with_untracked(Option::is_some) {
+                if has_form {
                     self.form().set(None);
                     return true;
                 }
                 false
             })));
-        on_cleanup(move || self.ctx().set_section_escape_handler(None));
+        on_cleanup(move || {
+            if !self.0.is_disposed() {
+                self.ctx().set_section_escape_handler(None);
+            }
+        });
     }
 
     pub(super) fn retry(self) {
@@ -134,6 +152,9 @@ impl ProvidersPanelState {
         self.loading().set(true);
         spawn_local(async move {
             let result = api::list_providers().await;
+            if self.0.is_disposed() {
+                return;
+            }
             if req_seq.try_get_untracked() != Some(seq) {
                 return;
             }
@@ -157,16 +178,33 @@ impl ProvidersPanelState {
         });
     }
 
+    async fn refresh_rows_preserving_error(self) {
+        let result = api::list_providers().await;
+        if self.0.is_disposed() {
+            return;
+        }
+        if let Ok(resp) = result
+            && !self.providers().is_disposed()
+        {
+            self.providers().set(resp.providers);
+            self.has_loaded().set(true);
+        }
+    }
+
     pub(super) fn open_create_form(self, kind: ProviderKind) {
         self.confirm_delete().set(None);
         self.error().set(None);
         self.form().set(Some(ProviderFormDraft::new_create(kind)));
+        self.form_focus_tick()
+            .update(|tick| *tick = tick.wrapping_add(1));
     }
 
     pub(super) fn open_edit_form(self, item: &ProviderInstanceSummaryDto) {
         self.confirm_delete().set(None);
         self.error().set(None);
         self.form().set(Some(ProviderFormDraft::from_summary(item)));
+        self.form_focus_tick()
+            .update(|tick| *tick = tick.wrapping_add(1));
     }
 
     pub(super) fn submit_form(self) {
@@ -181,6 +219,9 @@ impl ProvidersPanelState {
                     self.mutating().set(true);
                     spawn_local(async move {
                         let res = api::create_provider(&req).await;
+                        if self.0.is_disposed() {
+                            return;
+                        }
                         if !self.mutating().is_disposed() {
                             self.mutating().set(false);
                         }
@@ -204,6 +245,9 @@ impl ProvidersPanelState {
                     self.mutating().set(true);
                     spawn_local(async move {
                         let res = api::update_provider(id.as_str(), &req).await;
+                        if self.0.is_disposed() {
+                            return;
+                        }
                         if !self.mutating().is_disposed() {
                             self.mutating().set(false);
                         }
@@ -235,6 +279,9 @@ impl ProvidersPanelState {
                 ..UpdateProviderInstanceRequest::default()
             };
             let res = api::update_provider(id.as_str(), &req).await;
+            if self.0.is_disposed() {
+                return;
+            }
             self.finish_busy();
             match res {
                 Ok(updated) => self.upsert_local(updated),
@@ -250,13 +297,22 @@ impl ProvidersPanelState {
         self.busy_provider().set(Some(id.clone()));
         spawn_local(async move {
             let res = api::test_provider(id.as_str()).await;
-            self.finish_busy();
+            if self.0.is_disposed() {
+                return;
+            }
             match res {
                 Ok(action) => {
+                    self.finish_busy();
                     self.upsert_local(action.provider);
                     self.status_notice().set(Some(action.message));
                 }
-                Err(err) => self.error().set(Some(err.to_string())),
+                Err(err) => {
+                    self.error().set(Some(err.to_string()));
+                    self.refresh_rows_preserving_error().await;
+                    if !self.0.is_disposed() {
+                        self.finish_busy();
+                    }
+                }
             }
         });
     }
@@ -268,13 +324,22 @@ impl ProvidersPanelState {
         self.busy_provider().set(Some(id.clone()));
         spawn_local(async move {
             let res = api::refresh_provider(id.as_str()).await;
-            self.finish_busy();
+            if self.0.is_disposed() {
+                return;
+            }
             match res {
                 Ok(action) => {
+                    self.finish_busy();
                     self.upsert_local(action.provider);
                     self.status_notice().set(Some(action.message));
                 }
-                Err(err) => self.error().set(Some(err.to_string())),
+                Err(err) => {
+                    self.error().set(Some(err.to_string()));
+                    self.refresh_rows_preserving_error().await;
+                    if !self.0.is_disposed() {
+                        self.finish_busy();
+                    }
+                }
             }
         });
     }
@@ -287,6 +352,9 @@ impl ProvidersPanelState {
         self.busy_provider().set(Some(id.clone()));
         spawn_local(async move {
             let res = api::delete_provider(id.as_str()).await;
+            if self.0.is_disposed() {
+                return;
+            }
             self.finish_busy();
             match res {
                 Ok(()) => {

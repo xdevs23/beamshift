@@ -198,6 +198,7 @@ impl StagedAttachmentBucketStore {
             .push(PendingStagedAttachment {
                 local_id,
                 file_name,
+                media_type: String::new(),
                 size_bytes,
                 is_image,
                 preview_url,
@@ -214,6 +215,17 @@ impl StagedAttachmentBucketStore {
                 ..BucketMutationEffects::default()
             },
         ))
+    }
+
+    pub(super) fn set_media_type(&mut self, local_id: u64, media_type: String) {
+        if let Some(bucket) = self
+            .pending_upload_bucket
+            .get(&local_id)
+            .and_then(|key| self.buckets.get_mut(key))
+            && let Some(item) = bucket.iter_mut().find(|entry| entry.local_id == local_id)
+        {
+            item.media_type = media_type;
+        }
     }
 
     pub(super) fn start_next_upload(&mut self) -> Option<(u64, BucketMutationEffects)> {
@@ -911,7 +923,7 @@ mod tests {
     use crate::chat_role::ChatSurfaceRole;
     use crate::client_state::ChatDraftKey;
 
-    use super::{AttachmentBucketKey, StagedAttachmentBucketStore};
+    use super::{AttachmentBucketKey, BucketMutationEffects, StagedAttachmentBucketStore};
     use crate::staged_attachments::{
         AttachmentPreviewUrl, StagedAttachmentEndpoint, StagedAttachmentStatus,
     };
@@ -947,6 +959,25 @@ mod tests {
         ChatDraftKey::new(ChatSurfaceRole::Manager, Some(project_id), conversation_id)
     }
 
+    fn blob_preview(url: &str) -> AttachmentPreviewUrl {
+        AttachmentPreviewUrl::ObjectBlob(String::from(url))
+    }
+
+    fn queue_img(
+        store: &mut StagedAttachmentBucketStore,
+        name: &str,
+        bytes: u32,
+        blob: &str,
+    ) -> Option<(u64, BucketMutationEffects)> {
+        store.queue_upload(
+            String::from(name),
+            u64::from(bytes),
+            f64::from(bytes),
+            true,
+            Some(blob_preview(blob)),
+        )
+    }
+
     #[test]
     fn switching_chats_isolates_attachments_and_restores_chat_a_with_live_blob()
     -> Result<(), &'static str> {
@@ -955,22 +986,11 @@ mod tests {
         let chat_b = chat_key("proj-1", Some(2));
 
         let sw_a = store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_a.clone())));
-        assert!(sw_a.active_items_changed);
-        assert!(store.active_items().is_empty());
+        assert!(sw_a.active_items_changed && store.active_items().is_empty());
 
-        let (local_id, begin_fx) = store
-            .queue_upload(
-                String::from("shot.png"),
-                1024,
-                1024.0,
-                true,
-                Some(AttachmentPreviewUrl::ObjectBlob(String::from(
-                    "blob:chat-a-shot",
-                ))),
-            )
+        let (local_id, begin_fx) = queue_img(&mut store, "shot.png", 1024, "blob:chat-a-shot")
             .ok_or("upload should begin for active chat A")?;
-        assert!(begin_fx.active_items_changed);
-        assert_eq!(store.active_items().len(), 1);
+        assert!(begin_fx.active_items_changed && store.active_items().len() == 1);
 
         let done = store.finish_upload(
             local_id,
@@ -981,25 +1001,19 @@ mod tests {
                 size_bytes: 1024,
             }),
         );
-        assert!(done.attached);
-        assert!(done.is_active);
-        assert!(done.effects.active_items_changed);
+        assert!(done.attached && done.is_active && done.effects.active_items_changed);
 
         let sw_b = store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_b)));
         assert!(sw_b.active_items_changed);
-        assert!(sw_b.delete_server_urls.is_empty());
-        assert!(sw_b.revoke_blob_urls.is_empty());
+        assert!(sw_b.delete_server_urls.is_empty() && sw_b.revoke_blob_urls.is_empty());
         assert!(store.active_items().is_empty());
 
         let sw_back = store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_a)));
-        assert!(sw_back.active_items_changed);
-        assert_eq!(store.active_items().len(), 1);
+        assert!(sw_back.active_items_changed && store.active_items().len() == 1);
         assert_eq!(store.active_items()[0].file_name, "shot.png");
         assert_eq!(
             store.active_items()[0].preview_url,
-            Some(AttachmentPreviewUrl::ObjectBlob(String::from(
-                "blob:chat-a-shot"
-            )))
+            Some(blob_preview("blob:chat-a-shot"))
         );
         Ok(())
     }
@@ -1012,15 +1026,8 @@ mod tests {
         let chat_b = chat_key("proj-1", Some(2));
 
         drop(store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_a.clone()))));
-        let (local_id, _) = store
-            .queue_upload(
-                String::from("delayed.png"),
-                2048,
-                2048.0,
-                true,
-                Some(AttachmentPreviewUrl::ObjectBlob(String::from("blob:a"))),
-            )
-            .ok_or("upload should begin")?;
+        let (local_id, _) =
+            queue_img(&mut store, "delayed.png", 2048, "blob:a").ok_or("upload should begin")?;
 
         drop(store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_b))));
         assert!(store.active_items().is_empty());
@@ -1038,9 +1045,7 @@ mod tests {
                 size_bytes: 2048,
             }),
         );
-        assert!(done.attached);
-        assert!(!done.is_active);
-        assert!(!done.effects.active_items_changed);
+        assert!(done.attached && !done.is_active && !done.effects.active_items_changed);
         assert!(store.active_items().is_empty());
 
         drop(store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_a))));
@@ -1061,15 +1066,8 @@ mod tests {
         let bucket_a = AttachmentBucketKey::Chat(chat_a.clone());
 
         drop(store.switch_bucket(Some(bucket_a.clone())));
-        let (ready_id, _) = store
-            .queue_upload(
-                String::from("ready.png"),
-                512,
-                512.0,
-                true,
-                Some(AttachmentPreviewUrl::ObjectBlob(String::from("blob:ready"))),
-            )
-            .ok_or("upload should begin")?;
+        let (ready_id, _) =
+            queue_img(&mut store, "ready.png", 512, "blob:ready").ok_or("upload should begin")?;
         drop(store.finish_upload(
             ready_id,
             Some("proj-1"),
@@ -1079,25 +1077,18 @@ mod tests {
                 size_bytes: 512,
             }),
         ));
-        let (inflight_id, _) = store
-            .queue_upload(
-                String::from("pending.png"),
-                999,
-                999.0,
-                true,
-                Some(AttachmentPreviewUrl::ObjectBlob(String::from(
-                    "blob:pending",
-                ))),
-            )
+        let (inflight_id, _) = queue_img(&mut store, "pending.png", 999, "blob:pending")
             .ok_or("second upload should begin")?;
 
         let reset_fx = store.reset_for_project_switch(Some(&crate::chat_role::ChatScope::Project(
             String::from("proj-2"),
         )));
         assert_eq!(reset_fx.abort_local_ids, vec![inflight_id]);
-        assert_eq!(reset_fx.revoke_blob_urls.len(), 2);
-        assert!(reset_fx.delete_server_urls.is_empty());
-        assert!(store.active_items().is_empty());
+        assert!(
+            reset_fx.revoke_blob_urls.len() == 2
+                && reset_fx.delete_server_urls.is_empty()
+                && store.active_items().is_empty()
+        );
 
         drop(store.switch_bucket(Some(bucket_a.clone())));
         let hydrate_fx = store.hydrate_server_attachments(
@@ -1109,8 +1100,7 @@ mod tests {
                 size_bytes: 512,
             }],
         );
-        assert!(hydrate_fx.active_items_changed);
-        assert_eq!(store.active_items().len(), 1);
+        assert!(hydrate_fx.active_items_changed && store.active_items().len() == 1);
         assert_eq!(
             store.active_items()[0].preview_url,
             Some(AttachmentPreviewUrl::Server(String::from(
@@ -1119,8 +1109,7 @@ mod tests {
         );
 
         let unmount_fx = store.cleanup_on_unmount();
-        assert!(unmount_fx.delete_server_urls.is_empty());
-        assert!(unmount_fx.revoke_blob_urls.is_empty());
+        assert!(unmount_fx.delete_server_urls.is_empty() && unmount_fx.revoke_blob_urls.is_empty());
         Ok(())
     }
 
@@ -1137,7 +1126,7 @@ mod tests {
                 100,
                 100.0,
                 true,
-                Some(AttachmentPreviewUrl::ObjectBlob(String::from("blob:a"))),
+                Some(blob_preview("blob:a")),
             )
             .ok_or("upload a")?;
         drop(store.finish_upload(
@@ -1158,15 +1147,8 @@ mod tests {
         );
         assert!(store.active_items().is_empty());
 
-        let (id_send, _) = store
-            .queue_upload(
-                String::from("send.png"),
-                200,
-                200.0,
-                true,
-                Some(AttachmentPreviewUrl::ObjectBlob(String::from("blob:send"))),
-            )
-            .ok_or("upload send")?;
+        let (id_send, _) =
+            queue_img(&mut store, "send.png", 200, "blob:send").ok_or("upload send")?;
         drop(store.finish_upload(
             id_send,
             Some("proj-1"),
@@ -1178,16 +1160,17 @@ mod tests {
         ));
 
         let (taken, send_fx) = store.take_ready_for_send();
-        assert_eq!(taken.len(), 1);
-        assert_eq!(taken[0].status.server_id(), Some("srv-send"));
-        assert!(send_fx.delete_server_urls.is_empty());
-        assert!(store.active_items().is_empty());
+        assert!(
+            taken.len() == 1
+                && taken[0].status.server_id() == Some("srv-send")
+                && send_fx.delete_server_urls.is_empty()
+                && store.active_items().is_empty()
+        );
 
-        drop(store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_b.clone()))));
+        drop(store.switch_bucket(Some(AttachmentBucketKey::Chat(chat_b))));
         let restore_fx =
             store.restore_after_failed_send_for(&AttachmentBucketKey::Chat(chat_a.clone()), taken);
-        assert!(!restore_fx.active_items_changed);
-        assert!(store.active_items().is_empty());
+        assert!(!restore_fx.active_items_changed && store.active_items().is_empty());
 
         let delete_fx = store.delete_bucket(&chat_a);
         assert_eq!(
@@ -1288,8 +1271,7 @@ mod tests {
     }
 
     #[test]
-    fn demoted_server_attachments_target_origin_chat_with_server_preview()
-    -> Result<(), &'static str> {
+    fn demoted_server_attachments_target_origin_chat_with_server_preview() {
         let mut store = StagedAttachmentBucketStore::new_persistent_chat(TEST_ENDPOINT);
         let chat_a = chat_key("proj-1", Some(1));
         let chat_b = chat_key("proj-1", Some(2));
@@ -1315,7 +1297,6 @@ mod tests {
                 "/api/projects/proj-1/manager/attachments/srv-demoted"
             )))
         );
-        Ok(())
     }
 
     #[test]
@@ -1548,11 +1529,13 @@ mod tests {
         Ok(())
     }
 
+    type DiscardAction = fn(&mut StagedAttachmentBucketStore, &ChatDraftKey, u64) -> Vec<u64>;
+
     #[test]
     fn failed_upload_source_is_released_on_remove_bucket_delete_project_switch_and_unmount()
     -> Result<(), &'static str> {
         let chat = chat_key("proj-1", Some(1));
-        let discards: [fn(&mut StagedAttachmentBucketStore, &ChatDraftKey, u64) -> Vec<u64>; 4] = [
+        let discards: [DiscardAction; 4] = [
             |store, _, local_id| store.remove_from_active(local_id).release_source_ids,
             |store, key, _| store.delete_bucket(key).release_source_ids,
             |store, _, _| store.reset_for_project_switch(None).release_source_ids,

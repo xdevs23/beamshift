@@ -1817,19 +1817,18 @@ fn create_coding_conversation_with_optional_config(
             }
         }
         Err(ConversationServiceError::Store(err)) => Err(ApiError::from_store(err)),
-        Err(ConversationServiceError::ShuttingDown | ConversationServiceError::Task(_)) => {
-            Err(ApiError::internal("Failed to create session conversation."))
-        }
+        Err(
+            ConversationServiceError::ShuttingDown
+            | ConversationServiceError::Task(_)
+            | ConversationServiceError::ProviderStore(_),
+        ) => Err(ApiError::internal("Failed to create session conversation.")),
     }
 }
 
 fn format_task_conversation_title(task: &Task) -> Option<String> {
-    let trimmed = task.title.trim();
-    let key = task.display_key();
-    let raw = if trimmed.is_empty() {
-        key
-    } else {
-        format!("{key} {trimmed}")
+    let raw = match task.title.trim() {
+        "" => task.display_key(),
+        trimmed => format!("{} {trimmed}", task.display_key()),
     };
     normalize_auto_conversation_title(&raw).ok()
 }

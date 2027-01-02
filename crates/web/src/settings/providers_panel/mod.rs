@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod form;
+mod format;
+mod headers;
 mod logic;
 mod overrides;
 mod state;
+#[cfg(test)]
+mod tests;
 
 use beamshift_contracts::llm::{ProviderInstanceId, ProviderKind};
 use beamshift_contracts::{ProviderHealthStatusWire, ProviderInstanceSummaryDto};
@@ -125,11 +129,11 @@ fn ProvidersStatusBanner(notice: RwSignal<Option<String>>) -> impl IntoView {
                 </span>
                 <button
                     type="button"
-                    class=tw::SETTINGS_ICON_BTN_XS
+                    class=tw::SETTINGS_ICON_BTN_SM
                     aria-label="Dismiss status notice"
                     on:click=move |_| notice.set(None)
                 >
-                    <IconClose class="!w-3 !h-3" />
+                    <IconClose class="!w-3.5 !h-3.5" />
                 </button>
             </div>
         </Show>
@@ -236,7 +240,11 @@ fn ProviderRow(state: ProvidersPanelState, provider_id: ProviderInstanceId) -> i
                                         {health_badge_label(item.health_status)}
                                     </span>
                                     <span class=tw::GAUGE_PILL>
-                                        {format!("{} models", item.model_count)}
+                                        {if item.model_count == 1 {
+                                            String::from("1 model")
+                                        } else {
+                                            format!("{} models", item.model_count)
+                                        }}
                                     </span>
                                     <Show when=move || is_busy.get()>
                                         <span class="bs-shimmer-live text-[11.5px]">"Syncing…"</span>
@@ -248,7 +256,7 @@ fn ProviderRow(state: ProvidersPanelState, provider_id: ProviderInstanceId) -> i
                                         <span class="truncate">{item.base_url.clone()}</span>
                                     </span>
                                     {item.api_key_preview.clone().map(|preview| view! {
-                                        <span class="inline-flex items-center gap-1 font-mono text-text-faint">
+                                        <span class="inline-flex items-center gap-1 font-mono text-text-muted">
                                             <IconKeyRound class="!w-3 !h-3 flex-none" />
                                             <span>{preview}</span>
                                         </span>
@@ -325,7 +333,7 @@ fn ProviderRow(state: ProvidersPanelState, provider_id: ProviderInstanceId) -> i
 
                         {(!cap_labels.is_empty()).then(|| view! {
                             <div class="flex items-center gap-1.5 flex-wrap pt-1 border-t border-divider">
-                                <span class="text-[11px] font-medium text-text-faint">"Discovered:"</span>
+                                <span class="text-[11px] font-medium text-text-muted">"Discovered:"</span>
                                 {cap_labels.into_iter().map(|cap| view! {
                                     <span class=tw::GAUGE_PILL>{cap}</span>
                                 }).collect_view()}

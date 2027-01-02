@@ -229,7 +229,9 @@ impl ManagerApiError {
                 display_name,
             },
             ConversationServiceError::InvalidSelection(err) => Self::InvalidSelection(err),
-            ConversationServiceError::ShuttingDown => Self::Storage,
+            ConversationServiceError::ShuttingDown | ConversationServiceError::ProviderStore(_) => {
+                Self::Storage
+            }
             ConversationServiceError::Store(err) => Self::from_store(&err),
             ConversationServiceError::Task(err) => {
                 error!(error = &err as &dyn Error, "manager storage task failed");
@@ -613,15 +615,10 @@ impl ManagerApiError {
 const fn selection_error_details(
     err: CatalogSelectionError,
 ) -> (StatusCode, &'static str, &'static str) {
-    let status = match err {
-        CatalogSelectionError::CatalogUnavailable => StatusCode::SERVICE_UNAVAILABLE,
-        CatalogSelectionError::AllowlistEmpty
-        | CatalogSelectionError::UnknownHarness
-        | CatalogSelectionError::UnknownModel
-        | CatalogSelectionError::InvalidModel
-        | CatalogSelectionError::ModelNotAllowed
-        | CatalogSelectionError::UnknownReasoningEffort
-        | CatalogSelectionError::UnsupportedReasoningEffort => StatusCode::BAD_REQUEST,
+    let status = if matches!(err, CatalogSelectionError::CatalogUnavailable) {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::BAD_REQUEST
     };
     (status, err.api_code(), err.user_message())
 }
@@ -631,26 +628,25 @@ async fn load_enriched_catalog(
     filter: Option<&beamshift_contracts::llm::GenerationNeeds>,
 ) -> Result<ManagerCatalogResponse, ManagerApiError> {
     let harnesses = Arc::clone(&context.harnesses);
-    let (loaded, commands, lookup) = run_storage(&context.store, move |store| {
+    let (loaded, commands) = run_storage(&context.store, move |store| {
         let loaded = load_allowed_catalog_models(store, &harnesses)?;
         let commands = store
             .list_catalog_commands()
             .map_err(|err| ManagerApiError::from_store(&err))?;
-        let lookup = crate::catalog_capabilities::CatalogMetadataLookup::load(store)
-            .map_err(|err| ManagerApiError::from_store(&err))?;
-        Ok((loaded, commands, lookup))
+        Ok((loaded, commands))
     })
     .await?;
-    let discovery = context.manager_vms.in_flight_discovery_snapshot();
     let base = catalog_response(
         &context.harnesses,
         &loaded.allowed,
         &loaded.models,
         &loaded.curation,
         &commands,
-        discovery,
+        context.manager_vms.in_flight_discovery_snapshot(),
     );
-    Ok(lookup.enrich_manager_catalog(&context.harnesses, base, filter))
+    Ok(loaded
+        .metadata
+        .enrich_manager_catalog(&context.harnesses, base, filter))
 }
 
 pub async fn get_catalog(
@@ -5357,6 +5353,7 @@ mod harness_consent_tests {
             all_effective_models: &models,
             discovered: &models,
             curation: &curation,
+            metadata: &crate::catalog_capabilities::CatalogMetadataLookup::default(),
         };
         let selection = SelectionOverride {
             harness: None,
@@ -5552,6 +5549,7 @@ mod harness_consent_tests {
             all_effective_models: &models,
             discovered: &models,
             curation: &curation,
+            metadata: &crate::catalog_capabilities::CatalogMetadataLookup::default(),
         };
         let selection = SelectionOverride {
             harness: Some(pi),

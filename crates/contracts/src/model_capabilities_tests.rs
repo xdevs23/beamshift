@@ -104,6 +104,18 @@ fn pricing_and_context_formatting_match_expected_labels() -> Result<(), Box<dyn 
         Some("$0.15 / $0.6")
     );
 
+    let sub_unit = ModelPricingSummaryDto {
+        currency: Currency::Usd,
+        input_per_million: Some(MoneyAmount::from_decimal_str("0.075")?),
+        output_per_million: Some(MoneyAmount::from_decimal_str("0.0375")?),
+        cached_input_per_million: None,
+        per_request: None,
+    };
+    assert_eq!(
+        format_pricing_per_million(&sub_unit).as_deref(),
+        Some("$0.075 / $0.0375")
+    );
+
     let free = ModelPricingSummaryDto {
         currency: Currency::Usd,
         input_per_million: Some(MoneyAmount::ZERO),
@@ -127,6 +139,8 @@ fn capabilities_dto_round_trips_features() {
         max_images_per_request: Some(8),
         ..ModelCapabilities::default()
     };
+    let doc_without_native_pdf = ModelCapabilitiesDto::from_model_capabilities(&caps);
+    assert!(!doc_without_native_pdf.supports_pdf());
     caps.set_feature(CapabilityFeature::ToolCalls, true);
     caps.set_feature(CapabilityFeature::NativePdf, true);
     let dto = ModelCapabilitiesDto::from_model_capabilities(&caps);

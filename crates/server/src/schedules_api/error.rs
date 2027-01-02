@@ -200,6 +200,14 @@ impl SchedulesApiError {
             }
             ConversationServiceError::ShuttingDown => Self::ShuttingDown,
             ConversationServiceError::Store(store_err) => Self::from_store(store_err),
+            ConversationServiceError::ProviderStore(err) => {
+                tracing::error!(error = &err as &dyn Error, "provider catalog lookup failed");
+                Self::Store(beamshift_store::StoreError::VerifyPragma {
+                    pragma: "provider_catalog",
+                    expected: "readable",
+                    actual: String::from("error"),
+                })
+            }
             ConversationServiceError::Task(join_err) => {
                 error!(
                     error = &join_err as &dyn Error,
@@ -245,6 +253,7 @@ const fn selection_status(err: CatalogSelectionError) -> StatusCode {
         | CatalogSelectionError::UnknownModel
         | CatalogSelectionError::InvalidModel
         | CatalogSelectionError::ModelNotAllowed
+        | CatalogSelectionError::IncompatibleModel
         | CatalogSelectionError::UnknownReasoningEffort
         | CatalogSelectionError::UnsupportedReasoningEffort => StatusCode::BAD_REQUEST,
     }

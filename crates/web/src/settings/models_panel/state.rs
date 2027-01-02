@@ -446,6 +446,36 @@ impl ModelsPanelState {
             .update(|seq| *seq = seq.wrapping_add(1));
     }
 
+    fn finish_mutation(self) -> bool {
+        if self.0.is_disposed() {
+            return false;
+        }
+        if !self.mutating().is_disposed() {
+            self.mutating().set(false);
+        }
+        true
+    }
+
+    fn apply_mutation_outcome(
+        self,
+        outcome: Result<ModelsSettingsResponse, crate::api::ClientApiError>,
+        close_form: bool,
+    ) {
+        if !self.finish_mutation() {
+            return;
+        }
+        match outcome {
+            Ok(response) => {
+                self.apply_snapshot(response);
+                if close_form && !self.form().is_disposed() {
+                    self.form().set(None);
+                }
+                flash_saved_indicator(self.saved_hint(), 1);
+            }
+            Err(err) => self.set_action_error(err.to_string()),
+        }
+    }
+
     pub(super) fn save_role_default(self, role: ModelRoleWire, entries: Vec<RoleModelEntryWire>) {
         if !self.can_manage().get_untracked() || self.mutating().get_untracked() {
             return;
@@ -459,8 +489,8 @@ impl ModelsPanelState {
         let saved_seq = self.0.with_value(|d| d.role_saved_seq);
         spawn_local(async move {
             let outcome = api::update_model_role_default(role, &payload).await;
-            if !self.mutating().is_disposed() {
-                self.mutating().set(false);
+            if !self.finish_mutation() {
+                return;
             }
             match outcome {
                 Ok(response) => {
@@ -529,18 +559,7 @@ impl ModelsPanelState {
         spawn_local(async move {
             let outcome =
                 api::update_models_policy(&UpdateModelsPolicyRequest { enforce_allowlist }).await;
-            if !self.mutating().is_disposed() {
-                self.mutating().set(false);
-            }
-            match outcome {
-                Ok(response) => {
-                    self.apply_snapshot(response);
-                    flash_saved_indicator(self.saved_hint(), 1);
-                }
-                Err(err) => {
-                    self.set_action_error(err.to_string());
-                }
-            }
+            self.apply_mutation_outcome(outcome, false);
         });
     }
 
@@ -566,8 +585,8 @@ impl ModelsPanelState {
         };
         spawn_local(async move {
             let outcome = api::update_discovered_model(&payload).await;
-            if !self.mutating().is_disposed() {
-                self.mutating().set(false);
+            if !self.finish_mutation() {
+                return;
             }
             match outcome {
                 Ok(response) => {
@@ -595,8 +614,8 @@ impl ModelsPanelState {
         let payload = DeleteDiscoveredModelOverrideRequest { harness, model_id };
         spawn_local(async move {
             let outcome = api::delete_discovered_model_override(&payload).await;
-            if !self.mutating().is_disposed() {
-                self.mutating().set(false);
+            if !self.finish_mutation() {
+                return;
             }
             match outcome {
                 Ok(response) => {
@@ -688,21 +707,7 @@ impl ModelsPanelState {
         self.mutating().set(true);
         spawn_local(async move {
             let outcome = api::create_custom_model(&payload).await;
-            if !self.mutating().is_disposed() {
-                self.mutating().set(false);
-            }
-            match outcome {
-                Ok(response) => {
-                    self.apply_snapshot(response);
-                    if !self.form().is_disposed() {
-                        self.form().set(None);
-                    }
-                    flash_saved_indicator(self.saved_hint(), 1);
-                }
-                Err(err) => {
-                    self.set_action_error(err.to_string());
-                }
-            }
+            self.apply_mutation_outcome(outcome, true);
         });
     }
 
@@ -713,21 +718,7 @@ impl ModelsPanelState {
         self.mutating().set(true);
         spawn_local(async move {
             let outcome = api::update_custom_model(&payload).await;
-            if !self.mutating().is_disposed() {
-                self.mutating().set(false);
-            }
-            match outcome {
-                Ok(response) => {
-                    self.apply_snapshot(response);
-                    if close_form && !self.form().is_disposed() {
-                        self.form().set(None);
-                    }
-                    flash_saved_indicator(self.saved_hint(), 1);
-                }
-                Err(err) => {
-                    self.set_action_error(err.to_string());
-                }
-            }
+            self.apply_mutation_outcome(outcome, close_form);
         });
     }
 
@@ -770,18 +761,7 @@ impl ModelsPanelState {
         let payload = DeleteCustomModelRequest { harness, model_id };
         spawn_local(async move {
             let outcome = api::delete_custom_model(&payload).await;
-            if !self.mutating().is_disposed() {
-                self.mutating().set(false);
-            }
-            match outcome {
-                Ok(response) => {
-                    self.apply_snapshot(response);
-                    flash_saved_indicator(self.saved_hint(), 1);
-                }
-                Err(err) => {
-                    self.set_action_error(err.to_string());
-                }
-            }
+            self.apply_mutation_outcome(outcome, false);
         });
     }
 }

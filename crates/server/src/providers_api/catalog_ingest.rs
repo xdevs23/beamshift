@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use beamshift_contracts::llm::{
     CapabilityFeature, CapabilitySource, HealthEndpointCategory, ProviderInstanceId, RequestKind,
 };
 use beamshift_contracts::{
-    HarnessId, ProviderDiscoveredCapabilitiesDto, ProviderEndpointCapability, ProviderHeaderDto,
-    ProviderHealthStatusWire, ProviderInstanceSummaryDto, format_context_window,
+    HarnessId, ProviderDiscoveredCapabilitiesDto, ProviderEndpointCapability,
+    ProviderHeaderSummaryDto, ProviderHealthStatusWire, ProviderInstanceSummaryDto,
+    format_context_window,
 };
 use beamshift_core::ledger::ReasoningEffort;
-use beamshift_core::llm::{ProviderInstanceRecord, ProviderInstanceStore};
+use beamshift_core::llm::{
+    ProviderHeader, ProviderInstanceRecord, ProviderInstanceStore, SecretString,
+};
 use beamshift_core::manager_catalog::{
     CatalogModel, CatalogModelWithMetadata, ManagerCatalogStore,
 };
@@ -21,6 +24,15 @@ use beamshift_store::{SqliteStore, StoreError};
 
 use crate::api::ApiError;
 use crate::model_execution::LlmProviderRuntime;
+
+const MAX_DISCOVERED_MODELS_PER_PROVIDER: usize = 4096;
+const MAX_DISCOVERED_MODEL_ID_CHARS: usize = 256;
+const MAX_DISCOVERED_DISPLAY_NAME_CHARS: usize = 256;
+const MAX_DISCOVERED_OWNED_BY_CHARS: usize = 128;
+
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    value.chars().take(max_chars).collect()
+}
 
 #[must_use]
 pub(super) fn endpoint_caps_to_dto(
@@ -73,7 +85,11 @@ fn resolve_health(
             return (wire, Some(last_message));
         }
     }
-    (ProviderHealthStatusWire::Healthy, None)
+    if runtime.health().has_any_success(id) {
+        (ProviderHealthStatusWire::Healthy, None)
+    } else {
+        (ProviderHealthStatusWire::Unknown, None)
+    }
 }
 
 pub(super) fn build_provider_summary(
@@ -100,9 +116,9 @@ pub(super) fn build_provider_summary(
             .config
             .custom_headers
             .iter()
-            .map(|h| ProviderHeaderDto {
+            .map(|h| ProviderHeaderSummaryDto {
                 name: h.name().to_owned(),
-                value: h.value().to_owned(),
+                value_preview: SecretString::new(h.value().to_owned()).masked_preview(),
             })
             .collect(),
         declared_capabilities: record.config.declared_capabilities.clone(),
@@ -153,14 +169,14 @@ fn infer_provider_label(model: &DiscoveredModel) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return Some(owner.to_owned());
+        return Some(truncate_chars(owner, MAX_DISCOVERED_OWNED_BY_CHARS));
     }
     model
         .id
         .split_once('/')
         .map(|(prefix, _)| prefix.trim())
         .filter(|prefix| !prefix.is_empty())
-        .map(str::to_owned)
+        .map(|prefix| truncate_chars(prefix, MAX_DISCOVERED_OWNED_BY_CHARS))
 }
 
 fn infer_supported_and_default_efforts(
@@ -216,19 +232,28 @@ pub(super) fn discovered_models_to_catalog_entries(
         .declared_capabilities
         .as_ref()
         .and_then(|caps| caps.supports_tool_calls);
-    let mut entries = Vec::with_capacity(discovered.len());
+    let capacity = discovered.len().min(MAX_DISCOVERED_MODELS_PER_PROVIDER);
+    let mut entries = Vec::with_capacity(capacity);
+    let mut seen_ids: HashSet<String> = HashSet::with_capacity(capacity);
+
     for model in discovered {
+        if entries.len() >= MAX_DISCOVERED_MODELS_PER_PROVIDER {
+            break;
+        }
         let model_id = model.id.trim();
-        if model_id.is_empty() {
+        if model_id.is_empty() || model_id.chars().count() > MAX_DISCOVERED_MODEL_ID_CHARS {
             continue;
         }
-        let display_name = model
+        if !seen_ids.insert(model_id.to_owned()) {
+            continue;
+        }
+        let raw_name = model
             .display_name
             .as_deref()
             .map(str::trim)
             .filter(|name| !name.is_empty())
-            .unwrap_or(model_id)
-            .to_owned();
+            .unwrap_or(model_id);
+        let display_name = truncate_chars(raw_name, MAX_DISCOVERED_DISPLAY_NAME_CHARS);
         let (default_effort, supported_efforts) = infer_supported_and_default_efforts(model);
         let mut metadata = model.metadata.clone();
         if metadata.capability_source == CapabilitySource::Inferred
@@ -261,12 +286,22 @@ pub(super) fn discovered_models_to_catalog_entries(
 }
 
 #[must_use]
-pub(super) fn sanitize_error_message(raw: &str, secret: Option<&str>) -> String {
+pub(super) fn sanitize_error_message(
+    raw: &str,
+    secret: Option<&str>,
+    custom_headers: &[ProviderHeader],
+) -> String {
     let mut sanitized = raw.to_owned();
     if let Some(sec) = secret
         && !sec.is_empty()
     {
         sanitized = sanitized.replace(sec, "[REDACTED]");
+    }
+    for header in custom_headers {
+        let value = header.value();
+        if !value.is_empty() {
+            sanitized = sanitized.replace(value, "[REDACTED]");
+        }
     }
     sanitized
 }

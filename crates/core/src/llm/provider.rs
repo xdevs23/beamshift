@@ -94,7 +94,7 @@ impl fmt::Display for ProviderConfigError {
             Self::ReservedHeaderName { name } => {
                 write!(
                     formatter,
-                    "credential or auth header is not allowed as a custom header: {name}"
+                    "reserved or forbidden header is not allowed as a custom header: {name}"
                 )
             }
             Self::InvalidHeaderValue { name } => {
@@ -135,7 +135,7 @@ fn validate_authority(authority: &str) -> Result<(), ProviderConfigError> {
             };
             if port.is_empty()
                 || !port.bytes().all(|byte| byte.is_ascii_digit())
-                || port.parse::<u16>().is_err()
+                || !port.parse::<u16>().is_ok_and(|p| p > 0)
             {
                 return Err(ProviderConfigError::InvalidBaseUrlCharacter);
             }
@@ -151,9 +151,32 @@ fn validate_authority(authority: &str) -> Result<(), ProviderConfigError> {
         && (parts.next().is_some()
             || port.is_empty()
             || !port.bytes().all(|byte| byte.is_ascii_digit())
-            || port.parse::<u16>().is_err())
+            || !port.parse::<u16>().is_ok_and(|p| p > 0))
     {
         return Err(ProviderConfigError::InvalidBaseUrlCharacter);
+    }
+    Ok(())
+}
+
+fn validate_base_url_path(rest: &str) -> Result<(), ProviderConfigError> {
+    let Some((_, raw_path)) = rest.split_once('/') else {
+        return Ok(());
+    };
+    if raw_path.is_empty() {
+        return Ok(());
+    }
+    if raw_path.starts_with('/') {
+        return Err(ProviderConfigError::InvalidBaseUrlCharacter);
+    }
+    let lower_path = raw_path.to_ascii_lowercase();
+    if lower_path.contains("%2f") || lower_path.contains("%5c") || lower_path.contains("%2e") {
+        return Err(ProviderConfigError::InvalidBaseUrlCharacter);
+    }
+    let check_path = raw_path.strip_suffix('/').unwrap_or(raw_path);
+    for segment in check_path.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(ProviderConfigError::InvalidBaseUrlCharacter);
+        }
     }
     Ok(())
 }
@@ -186,7 +209,8 @@ impl NormalizedBaseUrl {
         }
         let authority = rest.split('/').next().unwrap_or("");
         validate_authority(authority)?;
-        let normalized = trimmed.trim_end_matches('/').to_owned();
+        validate_base_url_path(rest)?;
+        let normalized = trimmed.strip_suffix('/').unwrap_or(trimmed).to_owned();
         Ok(Self(normalized))
     }
 
@@ -209,7 +233,29 @@ const RESERVED_HEADER_NAMES: &[&str] = &[
     "api-key",
     "cookie",
     "set-cookie",
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "te",
+    "trailer",
+    "upgrade",
+    "keep-alive",
+    "proxy-connection",
+    "accept",
+    "content-type",
+    "user-agent",
+    "forwarded",
 ];
+
+fn is_forbidden_header_name(name: &str) -> bool {
+    RESERVED_HEADER_NAMES
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+        || name
+            .get(..12)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("x-forwarded-"))
+}
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct ProviderHeader {
@@ -245,10 +291,7 @@ impl ProviderHeader {
                 name: trimmed_name.to_owned(),
             });
         }
-        if RESERVED_HEADER_NAMES
-            .iter()
-            .any(|reserved| trimmed_name.eq_ignore_ascii_case(reserved))
-        {
+        if is_forbidden_header_name(trimmed_name) {
             return Err(ProviderConfigError::ReservedHeaderName {
                 name: trimmed_name.to_owned(),
             });

@@ -173,6 +173,7 @@ fn turn_selection_ctx<'a>(
         models: &ctx.models,
         uncurated_models: &ctx.discovered_models,
         curation: &ctx.curation,
+        metadata: None,
     }
 }
 

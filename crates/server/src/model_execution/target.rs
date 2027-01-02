@@ -219,6 +219,18 @@ fn select_wire_format(
     let catalog_meta = store
         .get_catalog_model_metadata(harness, model_id)
         .map_err(TargetResolutionError::Store)?;
+    let declared_kinds = record
+        .and_then(|rec| rec.config.declared_capabilities.as_ref())
+        .and_then(|caps| caps.request_kinds.as_ref());
+    let catalog_kinds = catalog_meta
+        .as_ref()
+        .map(|meta| &meta.capabilities.request_kinds)
+        .filter(|kinds| !kinds.is_empty());
+    if let Some(effective_kinds) = declared_kinds.or(catalog_kinds)
+        && !effective_kinds.contains(&request_kind)
+    {
+        return Ok(None);
+    }
     let preferred = record.and_then(|rec| rec.config.default_wire_format);
     let mut supported: Vec<WireFormat> = catalog_meta
         .as_ref()
@@ -256,7 +268,7 @@ pub struct ResolvedNativeModelInfo {
     pub pricing: Option<ModelPricing>,
 }
 
-fn default_native_chat_capabilities(wire_format: WireFormat) -> CatalogCapabilityRecord {
+pub(crate) fn default_native_chat_capabilities(wire_format: WireFormat) -> CatalogCapabilityRecord {
     let mut features = BTreeSet::new();
     features.extend([CapabilityFeature::ToolCalls, CapabilityFeature::Reasoning]);
     let capabilities = ModelCapabilities {

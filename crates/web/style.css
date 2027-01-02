@@ -83,6 +83,7 @@
   --sage-450: oklch(48.0% 0.110 152);
   --sage-560: oklch(56.0% 0.130 152);
   --sage-740: oklch(79.0% 0.150 152);
+  --honey-460: oklch(46.0% 0.125 76);
   --honey-520: oklch(56.0% 0.140 78);
   --honey-780: oklch(78.0% 0.140 82);
   --coral-500: oklch(50.0% 0.160 30);
@@ -129,7 +130,7 @@
   --live: light-dark(var(--sage-560), var(--sage-740));
   --live-bg: light-dark(color-mix(in oklch, var(--sage-560) 11%, transparent), color-mix(in oklch, var(--sage-740) 13%, transparent));
   --live-ring: light-dark(color-mix(in oklch, var(--sage-450) 34%, transparent), color-mix(in oklch, var(--sage-740) 34%, transparent));
-  --warn: light-dark(var(--honey-520), var(--honey-780));
+  --warn: light-dark(var(--honey-460), var(--honey-780));
   --warn-bg: light-dark(color-mix(in oklch, var(--honey-520) 11%, transparent), color-mix(in oklch, var(--honey-780) 12%, transparent));
   --warn-ring: light-dark(color-mix(in oklch, var(--honey-520) 36%, transparent), color-mix(in oklch, var(--honey-780) 36%, transparent));
   --done: light-dark(var(--sage-450), var(--sage-740));
@@ -172,7 +173,7 @@
   --diff-hunk-bg: light-dark(color-mix(in oklch, var(--glacier-440) 8%, transparent), color-mix(in oklch, var(--glacier-720) 8%, transparent));
   --diff-hunk-text: light-dark(var(--glacier-440), var(--glacier-720));
   --diff-conflict-bg: light-dark(color-mix(in oklch, var(--honey-520) 12%, transparent), color-mix(in oklch, var(--honey-780) 13%, transparent));
-  --diff-conflict-text: light-dark(var(--honey-520), var(--honey-780));
+  --diff-conflict-text: light-dark(var(--honey-460), var(--honey-780));
   --req-surface: light-dark(color-mix(in oklch, var(--warn) 7%, var(--surface)), color-mix(in oklch, var(--warn) 6%, var(--well)));
   --dock-top: light-dark(color-mix(in oklch, var(--base-996) 94%, transparent), color-mix(in oklch, var(--base-145) 92%, transparent));
   --dock-fill: light-dark(color-mix(in oklch, var(--base-994) 86%, transparent), color-mix(in oklch, var(--base-118) 88%, transparent));

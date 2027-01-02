@@ -10,10 +10,10 @@ use axum::body::Body;
 use axum::http::StatusCode;
 use axum::http::header::CONTENT_TYPE;
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::post;
 use beamshift_contracts::llm::{HealthEndpointCategory, ProviderInstanceId, WireFormat};
 use beamshift_core::ledger::Role;
-use beamshift_core::llm::{NormalizedBaseUrl, ProviderHeader, SecretString};
+use beamshift_core::llm::{NormalizedBaseUrl, ProviderConfigError, ProviderHeader, SecretString};
 use beamshift_ledger::projection::{ContentPart, FoldedHistory, NeutralMessage};
 use beamshift_llm_provider::{
     HttpTransportConfig, LearnedRefusalFlag, LearnedRefusals, LlmError, LlmRequest,
@@ -23,7 +23,6 @@ use beamshift_llm_provider::{
 use bytes::Bytes;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
 
 type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 
@@ -218,11 +217,8 @@ async fn non_2xx_error_body_preserves_prefix_over_limit_and_propagates_cancel() 
     Ok(())
 }
 
-#[tokio::test]
-async fn forbidden_custom_headers_and_unsafe_base_urls_fail_as_invalid_request() -> TestResult {
-    let app = Router::new().route("/v1/models", get(|| async { r#"{"data":[]}"# }));
-    let addr = spawn_mock_server(app).await?;
-
+#[test]
+fn forbidden_custom_headers_and_unsafe_base_urls_fail_at_boundary() {
     for forbidden in [
         "Host",
         "Transfer-Encoding",
@@ -231,45 +227,25 @@ async fn forbidden_custom_headers_and_unsafe_base_urls_fail_as_invalid_request()
         "Accept",
         "Content-Type",
         "User-Agent",
+        "Forwarded",
+        "X-Forwarded-For",
     ] {
-        let id = ProviderInstanceId::parse("bad-hdr")?;
-        let mut cfg = ProviderWireConfig::new(
-            id.clone(),
-            NormalizedBaseUrl::parse(&format!("http://{addr}/v1"))?,
-        );
-        cfg.custom_headers
-            .push(ProviderHeader::try_new(forbidden, "injected")?);
-        let wire = ProviderWire::new(cfg)?;
-        let res = wire.list_models(CancellationToken::new()).await;
         assert!(matches!(
-            res,
-            Err(LlmError::InvalidRequest {
-                reason: RequestValidationError::ForbiddenCustomHeader { .. }
-            })
+            ProviderHeader::try_new(forbidden, "injected"),
+            Err(ProviderConfigError::ReservedHeaderName { .. })
         ));
-        assert!(wire.health().is_discovery_available(&id));
     }
 
     for bad_path in [
-        format!("http://{addr}//evil.com/v1"),
-        format!("http://{addr}/v1//nested"),
-        format!("http://{addr}/v1/../admin"),
-        format!("http://{addr}/v1/./here"),
-        format!("http://{addr}/v1/%2e%2e/admin"),
+        "http://127.0.0.1:8080//evil.com/v1",
+        "http://127.0.0.1:8080/v1//nested",
+        "http://127.0.0.1:8080/v1/../admin",
+        "http://127.0.0.1:8080/v1/./here",
+        "http://127.0.0.1:8080/v1/%2e%2e/admin",
+        "http://127.0.0.1:0/v1",
     ] {
-        let id = ProviderInstanceId::parse("bad-url")?;
-        let cfg = ProviderWireConfig::new(id.clone(), NormalizedBaseUrl::parse(&bad_path)?);
-        let wire = ProviderWire::new(cfg)?;
-        let res = wire.list_models(CancellationToken::new()).await;
-        assert!(matches!(
-            res,
-            Err(LlmError::InvalidRequest {
-                reason: RequestValidationError::InvalidBaseUrl { .. }
-            })
-        ));
-        assert!(wire.health().is_discovery_available(&id));
+        assert!(NormalizedBaseUrl::parse(bad_path).is_err());
     }
-    Ok(())
 }
 
 fn sse_body_response(body: String) -> Response<Body> {

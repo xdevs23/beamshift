@@ -2176,20 +2176,25 @@ fn resolve_recent_models(
         }
         let allow_custom_recent =
             options.allow_custom_slug && !catalog.is_some_and(|cat| cat.enforce_allowlist);
-        let candidate = all
-            .iter()
-            .find(|model| recent_key.matches(&model.harness, &model.id))
-            .cloned()
-            .or_else(|| {
-                if !allow_custom_recent {
-                    return None;
-                }
-                let slug = normalize_custom_model_slug(&recent_key.id)?;
-                if catalog.is_some_and(|cat| cat.is_model_disabled(&recent_key.harness, slug)) {
-                    return None;
-                }
-                Some(custom_model_dto(catalog, &recent_key.harness, slug))
-            });
+        let candidate =
+            all.iter()
+                .find(|model| recent_key.matches(&model.harness, &model.id))
+                .cloned()
+                .or_else(|| {
+                    if !allow_custom_recent {
+                        return None;
+                    }
+                    let slug = normalize_custom_model_slug(&recent_key.id)?;
+                    if catalog.is_some_and(|cat| {
+                        cat.is_model_disabled(&recent_key.harness, slug)
+                            || cat.models.iter().any(|model| {
+                                model.harness == recent_key.harness && model.id == slug
+                            })
+                    }) {
+                        return None;
+                    }
+                    Some(custom_model_dto(catalog, &recent_key.harness, slug))
+                });
         if let Some(model) = candidate
             && !resolved
                 .iter()
@@ -2346,8 +2351,7 @@ mod tests {
 
     use super::{
         ModelFilterOptions, PickerRowTarget, RailFilter, custom_model_dto, filter_model_sections,
-        match_count_label, model_picker_row_subtitle, pinned_same_matches_filter,
-        safe_accent_css_var,
+        match_count_label, pinned_same_matches_filter, safe_accent_css_var,
     };
     use crate::client_state::ManagerModelPrefs;
 

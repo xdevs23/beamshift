@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod atomic;
 mod read;
 
 use std::collections::HashSet;
 
 use beamshift_core::llm::{
-    DeclaredCapabilities, NewProviderInstance, ProviderConfigError, ProviderInstanceId,
-    ProviderInstanceRecord, ProviderInstanceStore, SecretString, WireFormat,
+    DeclaredCapabilities, NewProviderInstance, ProviderConfigError, ProviderHeader,
+    ProviderInstanceId, ProviderInstanceRecord, ProviderInstanceStore, SecretString, WireFormat,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 
@@ -14,7 +15,12 @@ use crate::provider_instance_error::ProviderInstanceStoreError;
 use crate::{SqliteStore, StoreError, unix_millis_now};
 use read::{query_provider_instance, query_provider_instances};
 
-fn transact_provider<T, F>(store: &SqliteStore, work: F) -> Result<T, ProviderInstanceStoreError>
+pub use atomic::{ProviderInstanceAtomicUpdate, ProviderSecretAction};
+
+pub(super) fn transact_provider<T, F>(
+    store: &SqliteStore,
+    work: F,
+) -> Result<T, ProviderInstanceStoreError>
 where
     F: FnOnce(&Transaction<'_>) -> Result<T, ProviderInstanceStoreError> + Send + 'static,
     T: Send + 'static,
@@ -189,45 +195,7 @@ fn upsert_provider_instance_tx(
         .into());
     }
 
-    let deleted_headers = tx
-        .execute(
-            "DELETE FROM provider_instance_headers WHERE provider_instance_id = ?1;",
-            params![id],
-        )
-        .map_err(|source| StoreError::Query {
-            operation: "clear provider instance headers",
-            source,
-        })?;
-    tracing::debug!(
-        provider_instance_id = id,
-        deleted_headers,
-        "cleared provider instance headers"
-    );
-    for (idx, header) in instance.config.custom_headers.iter().enumerate() {
-        let sort_order =
-            i64::try_from(idx).map_err(|_| ProviderInstanceStoreError::IntegerOverflow {
-                column: "provider_instance_headers.sort_order",
-            })?;
-        let inserted = tx
-            .execute(
-                "INSERT INTO provider_instance_headers
-                    (provider_instance_id, sort_order, header_name, header_value)
-                 VALUES (?1, ?2, ?3, ?4);",
-                params![id, sort_order, header.name(), header.value()],
-            )
-            .map_err(|source| StoreError::Query {
-                operation: "insert provider instance header",
-                source,
-            })?;
-        if inserted != 1 {
-            return Err(StoreError::UnexpectedRowCount {
-                operation: "insert provider instance header",
-                expected: 1,
-                actual: inserted,
-            }
-            .into());
-        }
-    }
+    replace_provider_headers_tx(tx, id, &instance.config.custom_headers)?;
 
     upsert_declared_capabilities_tx(tx, id, instance.config.declared_capabilities.as_ref())?;
 
@@ -280,7 +248,54 @@ fn insert_declared_set_item(
     Ok(())
 }
 
-fn upsert_declared_capabilities_tx(
+pub(super) fn replace_provider_headers_tx(
+    tx: &Transaction<'_>,
+    id: &str,
+    headers: &[ProviderHeader],
+) -> Result<(), ProviderInstanceStoreError> {
+    let deleted_headers = tx
+        .execute(
+            "DELETE FROM provider_instance_headers WHERE provider_instance_id = ?1;",
+            params![id],
+        )
+        .map_err(|source| StoreError::Query {
+            operation: "clear provider instance headers",
+            source,
+        })?;
+    tracing::debug!(
+        provider_instance_id = id,
+        deleted_headers,
+        "cleared provider instance headers"
+    );
+    for (idx, header) in headers.iter().enumerate() {
+        let sort_order =
+            i64::try_from(idx).map_err(|_| ProviderInstanceStoreError::IntegerOverflow {
+                column: "provider_instance_headers.sort_order",
+            })?;
+        let inserted = tx
+            .execute(
+                "INSERT INTO provider_instance_headers
+                    (provider_instance_id, sort_order, header_name, header_value)
+                 VALUES (?1, ?2, ?3, ?4);",
+                params![id, sort_order, header.name(), header.value()],
+            )
+            .map_err(|source| StoreError::Query {
+                operation: "insert provider instance header",
+                source,
+            })?;
+        if inserted != 1 {
+            return Err(StoreError::UnexpectedRowCount {
+                operation: "insert provider instance header",
+                expected: 1,
+                actual: inserted,
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn upsert_declared_capabilities_tx(
     tx: &Transaction<'_>,
     id: &str,
     declared: Option<&DeclaredCapabilities>,
@@ -387,7 +402,7 @@ fn upsert_declared_capabilities_tx(
     Ok(())
 }
 
-fn set_provider_instance_secret_tx(
+pub(super) fn set_provider_instance_secret_tx(
     tx: &Transaction<'_>,
     id: &ProviderInstanceId,
     secret: Option<&SecretString>,

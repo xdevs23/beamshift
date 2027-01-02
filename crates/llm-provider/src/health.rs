@@ -278,6 +278,16 @@ impl ProviderHealthTracker {
     }
 
     #[must_use]
+    pub fn has_any_success(&self, instance_id: &ProviderInstanceId) -> bool {
+        self.with_state(|state| {
+            state
+                .entries
+                .iter()
+                .any(|(key, entry)| key.instance_id == *instance_id && entry.total_successes > 0)
+        })
+    }
+
+    #[must_use]
     pub fn outage_since(
         &self,
         instance_id: &ProviderInstanceId,

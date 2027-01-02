@@ -3396,6 +3396,7 @@ fn resolve_default_subagent_config(
         models: ctx.allowed_models,
         uncurated_models: &ctx.data.discovered,
         curation: &ctx.data.curation,
+        metadata: None,
     };
     let parent_disabled = ctx.parent_config.is_some_and(|parent| {
         is_model_disabled_for_harness(
@@ -3985,6 +3986,7 @@ fn resolve_canonical_subagent_model(
         models: ctx.allowed_models,
         uncurated_models: &ctx.data.discovered,
         curation: &ctx.data.curation,
+        metadata: None,
     };
     let graph =
         ModelIdentityGraph::from_allowed_models(ctx.harnesses, ctx.allowed_models, ctx.aliases);

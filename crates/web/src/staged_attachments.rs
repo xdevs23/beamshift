@@ -147,6 +147,7 @@ impl StagedAttachmentStatus {
 pub struct PendingStagedAttachment {
     pub local_id: u64,
     pub file_name: String,
+    pub media_type: String,
     pub size_bytes: u64,
     pub is_image: bool,
     pub preview_url: Option<AttachmentPreviewUrl>,
@@ -166,6 +167,7 @@ impl PendingStagedAttachment {
                 server_id: server_id.clone(),
                 file_name: self.file_name.clone(),
                 server_name: server_name.clone(),
+                media_type: self.media_type.clone(),
                 size_bytes: self.size_bytes,
                 is_image: self.is_image,
             }),
@@ -805,13 +807,15 @@ impl StagedAttachmentController {
         let Some((local_id, queue_effects)) = self
             .store
             .try_update_value(|store| {
-                store.queue_upload(
+                let queued = store.queue_upload(
                     file_name.clone(),
                     size_bytes,
                     raw_size,
                     is_image,
                     preview_url.clone(),
-                )
+                )?;
+                store.set_media_type(queued.0, mime.clone());
+                Some(queued)
             })
             .flatten()
         else {
@@ -992,6 +996,7 @@ pub fn build_restored_staged_attachment(
     PendingStagedAttachment {
         local_id,
         file_name: persisted.file_name,
+        media_type: persisted.media_type,
         size_bytes: persisted.size_bytes,
         is_image: persisted.is_image,
         preview_url,
@@ -1019,6 +1024,7 @@ pub fn build_ready_server_attachment(
     PendingStagedAttachment {
         local_id,
         file_name: attachment.name.clone(),
+        media_type: String::new(),
         size_bytes: attachment.size_bytes,
         is_image,
         preview_url,
@@ -1429,6 +1435,7 @@ mod tests {
         PendingStagedAttachment {
             local_id,
             file_name: String::from(name),
+            media_type: String::from("image/png"),
             size_bytes: 128,
             is_image: true,
             preview_url: Some(AttachmentPreviewUrl::ObjectBlob(format!(
@@ -1516,13 +1523,13 @@ mod tests {
                 server_id: String::from("doc-uuid"),
                 file_name: String::from("spec.pdf"),
                 server_name: String::from("spec.pdf"),
+                media_type: String::from("application/pdf"),
                 size_bytes: 512,
                 is_image: false,
             },
             Some(preview),
         );
         assert_eq!(restored_doc.preview_url, None);
-
         let scratch_item = build_ready_server_attachment(
             9,
             None,
@@ -1570,27 +1577,22 @@ mod tests {
             &["shot.png"],
             Some("\"C:\\Users\\alice\\shot.png\"")
         ));
-        assert!(!should_intercept_paste(
-            &["shot.png"],
-            Some("file:///home/alice/other.txt")
-        ));
-        assert!(!should_intercept_paste(
-            &[""],
-            Some("file:///home/alice/other.txt")
-        ));
-        assert!(!should_intercept_paste(&["shot.png"], Some("éééééééé")));
-        assert!(!should_intercept_paste(&["shot.png"], Some("日本語テスト")));
-        assert!(!should_intercept_paste(&["shot.png"], Some("🚀🎉✨🔥💡")));
-        assert!(!should_intercept_paste(&["image.png"], Some("A1\tB1")));
-        assert!(!should_intercept_paste(
-            &["image.png"],
-            Some("/api/v1/users")
-        ));
-        assert!(!should_intercept_paste(&["image.png"], Some(" ")));
-        assert!(!should_intercept_paste(&[], None));
-        assert!(!should_intercept_paste(&[], Some("")));
-        assert!(!should_intercept_paste(&[], Some("hello")));
-        assert!(!should_intercept_paste(&[], Some("/home/alice/report.pdf")));
+        for (files, text) in [
+            (&["shot.png"][..], Some("file:///home/alice/other.txt")),
+            (&[""][..], Some("file:///home/alice/other.txt")),
+            (&["shot.png"][..], Some("éééééééé")),
+            (&["shot.png"][..], Some("日本語テスト")),
+            (&["shot.png"][..], Some("🚀🎉✨🔥💡")),
+            (&["image.png"][..], Some("A1\tB1")),
+            (&["image.png"][..], Some("/api/v1/users")),
+            (&["image.png"][..], Some(" ")),
+            (&[][..], None),
+            (&[][..], Some("")),
+            (&[][..], Some("hello")),
+            (&[][..], Some("/home/alice/report.pdf")),
+        ] {
+            assert!(!should_intercept_paste(files, text));
+        }
     }
 
     #[test]
@@ -1646,16 +1648,15 @@ mod tests {
             bytes_total: 1000.0,
             health: UploadProgressHealth::Active,
         };
-        assert!(uploading.is_uploading());
-        assert!(!uploading.is_stalled());
-        assert_eq!(uploading.uploaded_percent(), 64);
-
+        assert!(
+            uploading.is_uploading()
+                && !uploading.is_stalled()
+                && uploading.uploaded_percent() == 64
+        );
         let queued = StagedAttachmentStatus::Queued {
             bytes_total: 1000.0,
         };
-        assert!(queued.is_uploading());
-        assert!(!queued.is_stalled());
-        assert_eq!(queued.uploaded_percent(), 0);
+        assert!(queued.is_uploading() && !queued.is_stalled() && queued.uploaded_percent() == 0);
 
         let ready = StagedAttachmentStatus::Ready {
             scope_id: Some(String::from("proj-1")),
@@ -1674,14 +1675,12 @@ mod tests {
         assert_eq!(failed.uploaded_percent(), 0);
 
         assert_eq!(send_block_reason(None, false), None);
-        assert_eq!(
-            send_block_reason(Some(UploadProgressHealth::Active), false),
-            Some("Wait for uploads to finish")
-        );
-        assert_eq!(
-            send_block_reason(Some(UploadProgressHealth::Active), true),
-            Some("Wait for uploads to finish")
-        );
+        for has_failed in [false, true] {
+            assert_eq!(
+                send_block_reason(Some(UploadProgressHealth::Active), has_failed),
+                Some("Wait for uploads to finish")
+            );
+        }
         assert_eq!(
             send_block_reason(None, true),
             Some("Remove failed attachments before sending")
@@ -1693,9 +1692,7 @@ mod tests {
         let ready = sample_ready_item(1, "done.png");
         let active = sample_uploading_item(2, UploadProgressHealth::Active);
         let stalled = sample_uploading_item(3, UploadProgressHealth::Stalled);
-        assert!(stalled.status.is_uploading());
-        assert!(stalled.status.is_stalled());
-
+        assert!(stalled.status.is_uploading() && stalled.status.is_stalled());
         assert_eq!(combined_upload_health(std::slice::from_ref(&ready)), None);
         assert_eq!(
             combined_upload_health(&[ready.clone(), active.clone()]),

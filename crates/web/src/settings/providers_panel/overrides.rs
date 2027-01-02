@@ -16,7 +16,7 @@ pub(super) fn ProviderDeclaredOverrides(
     let expanded = Memo::new(move |_| {
         state
             .form()
-            .with(|f| f.as_ref().is_some_and(|d| d.show_declared_overrides))
+            .with(|f| f.as_ref().is_some_and(|d| d.sections.declared_overrides))
     });
     view! {
         <div class="flex flex-col gap-2 pt-1 border-t border-divider">
@@ -27,7 +27,7 @@ pub(super) fn ProviderDeclaredOverrides(
                 on:click=move |_| {
                     state.form().update(|slot| {
                         if let Some(d) = slot.as_mut() {
-                            d.show_declared_overrides = !d.show_declared_overrides;
+                            d.sections.declared_overrides = !d.sections.declared_overrides;
                         }
                     });
                 }
@@ -115,6 +115,7 @@ fn DeclaredFeatureToggles(state: ProvidersPanelState, disabled: Memo<bool>) -> i
                 on:click=move |_| {
                     state.form().update(|s| if let Some(d) = s.as_mut() {
                         d.declared_tool_calls = if d.declared_tool_calls == Some(true) { None } else { Some(true) };
+                        d.declared_overrides_dirty = true;
                     });
                 }
             >
@@ -130,6 +131,7 @@ fn DeclaredFeatureToggles(state: ProvidersPanelState, disabled: Memo<bool>) -> i
                 on:click=move |_| {
                     state.form().update(|s| if let Some(d) = s.as_mut() {
                         d.declared_structured_output = if d.declared_structured_output == Some(true) { None } else { Some(true) };
+                        d.declared_overrides_dirty = true;
                     });
                 }
             >
@@ -145,6 +147,7 @@ fn DeclaredFeatureToggles(state: ProvidersPanelState, disabled: Memo<bool>) -> i
                 on:click=move |_| {
                     state.form().update(|s| if let Some(d) = s.as_mut() {
                         d.declared_reasoning = if d.declared_reasoning == Some(true) { None } else { Some(true) };
+                        d.declared_overrides_dirty = true;
                     });
                 }
             >
@@ -171,7 +174,10 @@ fn DeclaredLimitInputs(state: ProvidersPanelState, disabled: Memo<bool>) -> impl
                     }
                     on:input=move |event| {
                         let val = event_target_value(&event);
-                        state.form().update(|s| if let Some(d) = s.as_mut() { d.declared_context_window = val; });
+                        state.form().update(|s| if let Some(d) = s.as_mut() {
+                            d.declared_context_window = val;
+                            d.declared_overrides_dirty = true;
+                        });
                     }
                 />
             </label>
@@ -188,7 +194,10 @@ fn DeclaredLimitInputs(state: ProvidersPanelState, disabled: Memo<bool>) -> impl
                     }
                     on:input=move |event| {
                         let val = event_target_value(&event);
-                        state.form().update(|s| if let Some(d) = s.as_mut() { d.declared_max_images = val; });
+                        state.form().update(|s| if let Some(d) = s.as_mut() {
+                            d.declared_max_images = val;
+                            d.declared_overrides_dirty = true;
+                        });
                     }
                 />
             </label>

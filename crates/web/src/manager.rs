@@ -110,6 +110,7 @@ use crate::manager::pagination::{
     merge_incremental_tail_into_snapshot, prepend_older_blocks_into_snapshot,
     resolve_incremental_tail_target, tail_requires_full_reload,
 };
+use crate::manager::picker_capabilities::model_satisfies_chat_picker;
 use crate::manager::prefetch::{PrefetchDecision, ScrollPrefetchEstimator, ScrollViewport};
 pub(crate) use crate::manager::railbar::focus_composer_input;
 use crate::manager::railbar::{
@@ -2660,7 +2661,7 @@ fn setup_pending_harness_selection(ctx: &ActionCtx) {
             let first = cat
                 .models
                 .iter()
-                .find(|item| item.harness == target)
+                .find(|item| item.harness == target && model_satisfies_chat_picker(item))
                 .cloned();
             let discovering = cat.discovering_harnesses.contains(&target);
             Some((first, discovering))

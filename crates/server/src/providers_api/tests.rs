@@ -9,7 +9,7 @@ use axum::Router;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, options};
-use beamshift_contracts::llm::{Modality, ProviderKind, RequestKind};
+use beamshift_contracts::llm::{Modality, ProviderInstanceId, ProviderKind, RequestKind};
 use beamshift_contracts::{
     CreateProviderInstanceRequest, HarnessId, ManagerCatalogResponse, ProviderActionResponse,
     ProviderInstanceSummaryDto, ProvidersSettingsResponse, ReasoningEffortLevel,
@@ -188,15 +188,12 @@ async fn start_mock_openrouter()
 }
 
 async fn owner_session_cookie(server: &ProvidersTestServer) -> Result<String, Box<dyn Error>> {
-    let owner_role = server
-        .fixture
-        .context
-        .store
-        .list_roles()?
+    let roles = server.fixture.context.store.list_roles()?;
+    let owner = roles
         .into_iter()
-        .find(|role| role.name == SEEDED_OWNER_ROLE_NAME)
+        .find(|r| r.name == SEEDED_OWNER_ROLE_NAME)
         .ok_or("missing Owner role")?;
-    server.redeem_role_cookie(owner_role.id).await
+    server.redeem_role_cookie(owner.id).await
 }
 
 fn openrouter_create_json(
@@ -286,8 +283,12 @@ async fn assert_providers_rbac_forbidden(
             Some(r#"{"enabled":false}"#),
         ),
         ("DELETE", "/api/settings/providers/or-prod", None),
-        ("POST", "/api/settings/providers/or-prod/test", None),
-        ("POST", "/api/settings/providers/or-prod/refresh", None),
+        ("POST", "/api/settings/providers/or-prod/test", Some("{}")),
+        (
+            "POST",
+            "/api/settings/providers/or-prod/refresh",
+            Some("{}"),
+        ),
     ] {
         let denied = http_request(server.addr, method, path, Some(viewer_cookie), body).await?;
         assert_eq!(denied.status, StatusCode::FORBIDDEN, "{method} {path}");
@@ -421,7 +422,7 @@ async fn openrouter_refresh_persists_modalities_pricing_and_filters_generation_n
         "POST",
         "/api/settings/providers/openrouter/refresh",
         Some(&owner_cookie),
-        None,
+        Some("{}"),
     )
     .await?;
     assert_eq!(refreshed.status, StatusCode::OK, "{}", refreshed.body);
@@ -480,15 +481,14 @@ async fn openrouter_refresh_persists_modalities_pricing_and_filters_generation_n
     )
     .await?;
     assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    let or_id = ProviderInstanceId::parse("openrouter")?;
     assert!(
         server
             .fixture
             .context
             .llm_providers()
             .autodiscovery()
-            .cached(&beamshift_contracts::llm::ProviderInstanceId::parse(
-                "openrouter"
-            )?)
+            .cached(&or_id)
             .is_none()
     );
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use beamshift_contracts::llm::Modality;
 use beamshift_contracts::{ManagerBlockDto, ManagerBlockPayloadDto, ModelCapabilitiesDto};
 use leptos::prelude::*;
 
@@ -24,6 +25,15 @@ pub struct ConversationMediaSummary {
     pub video_count: u32,
     pub max_image_bytes: u64,
     pub max_pdf_bytes: u64,
+    pub has_history_media: bool,
+    pub has_staged_media: bool,
+}
+
+fn extension_is_any(display_name: &str, exts: &[&str]) -> bool {
+    std::path::Path::new(display_name.trim())
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| exts.iter().any(|cand| ext.eq_ignore_ascii_case(cand)))
 }
 
 impl ConversationMediaSummary {
@@ -35,21 +45,35 @@ impl ConversationMediaSummary {
             && self.video_count == 0
     }
 
-    pub fn record_attachment(&mut self, item: &MediaAttachmentInfo) {
+    pub fn record_attachment(&mut self, item: &MediaAttachmentInfo) -> bool {
         let lower = item.media_type.trim().to_ascii_lowercase();
-        let is_pdf_ext = std::path::Path::new(item.display_name.trim())
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"));
+        let is_pdf = lower == "application/pdf" || extension_is_any(&item.display_name, &["pdf"]);
+        let is_audio = lower.starts_with("audio/")
+            || (lower.is_empty()
+                && extension_is_any(
+                    &item.display_name,
+                    &["mp3", "wav", "m4a", "ogg", "flac", "aac", "opus"],
+                ));
+        let is_video = lower.starts_with("video/")
+            || (lower.is_empty()
+                && extension_is_any(&item.display_name, &["mp4", "webm", "mov", "mkv", "avi"]));
+
         if item.is_image || lower.starts_with("image/") {
             self.image_count = self.image_count.saturating_add(1);
             self.max_image_bytes = self.max_image_bytes.max(item.size_bytes);
-        } else if lower == "application/pdf" || is_pdf_ext {
+            true
+        } else if is_pdf {
             self.pdf_count = self.pdf_count.saturating_add(1);
             self.max_pdf_bytes = self.max_pdf_bytes.max(item.size_bytes);
-        } else if lower.starts_with("audio/") {
+            true
+        } else if is_audio {
             self.audio_count = self.audio_count.saturating_add(1);
-        } else if lower.starts_with("video/") {
+            true
+        } else if is_video {
             self.video_count = self.video_count.saturating_add(1);
+            true
+        } else {
+            false
         }
     }
 }
@@ -61,17 +85,21 @@ pub fn extract_conversation_media_summary(
 ) -> ConversationMediaSummary {
     let mut summary = ConversationMediaSummary::default();
     for block in blocks {
-        if let ManagerBlockPayloadDto::Attachment { attachment, .. } = &block.payload {
-            summary.record_attachment(&MediaAttachmentInfo {
+        if let ManagerBlockPayloadDto::Attachment { attachment, .. } = &block.payload
+            && summary.record_attachment(&MediaAttachmentInfo {
                 media_type: attachment.media_type.clone(),
                 display_name: attachment.display_name.clone(),
                 size_bytes: attachment.size_bytes,
                 is_image: attachment.is_image,
-            });
+            })
+        {
+            summary.has_history_media = true;
         }
     }
     for item in staged {
-        summary.record_attachment(item);
+        if summary.record_attachment(item) {
+            summary.has_staged_media = true;
+        }
     }
     summary
 }
@@ -83,6 +111,7 @@ pub enum DegradedMediaReason {
     CombinedMediaLimit { present: u32, max: u32 },
     NoNativePdf { pdf_count: u32 },
     NoNativeAudio { audio_count: u32 },
+    NoNativeVideo { video_count: u32 },
     ImageByteLimit { max_bytes: u64 },
     PdfByteLimit { max_bytes: u64 },
 }
@@ -93,10 +122,19 @@ pub struct DegradedMediaNotice {
     pub reasons: Vec<DegradedMediaReason>,
 }
 
+fn notice_scope_label(media: &ConversationMediaSummary) -> &'static str {
+    match (media.has_history_media, media.has_staged_media) {
+        (false, true) => "staged media",
+        (true, true) => "conversation media",
+        _ => "earlier media",
+    }
+}
+
 #[must_use]
 pub fn derive_degraded(
     media: &ConversationMediaSummary,
     capabilities: Option<&ModelCapabilitiesDto>,
+    is_native_provider: bool,
 ) -> Option<DegradedMediaNotice> {
     if media.is_empty() {
         return None;
@@ -136,55 +174,61 @@ pub fn derive_degraded(
         }
     }
 
-    let supports_pdf = caps.supports_pdf();
-    if media.pdf_count > 0 && !supports_pdf {
-        reasons.push(DegradedMediaReason::NoNativePdf {
-            pdf_count: media.pdf_count,
-        });
-        parts.push(if media.pdf_count == 1 {
-            String::from("1 PDF will fall back to text")
-        } else {
-            format!("{} PDFs will fall back to text", media.pdf_count)
-        });
-    } else if media.pdf_count > 0
-        && let Some(max_bytes) = caps.max_pdf_bytes
-        && media.max_pdf_bytes > max_bytes
-    {
-        reasons.push(DegradedMediaReason::PdfByteLimit { max_bytes });
-        parts.push(String::from("oversized PDFs will fall back to text"));
-    }
+    if is_native_provider {
+        let supports_pdf = caps.supports_pdf();
+        if media.pdf_count > 0 && !supports_pdf {
+            reasons.push(DegradedMediaReason::NoNativePdf {
+                pdf_count: media.pdf_count,
+            });
+            parts.push(if media.pdf_count == 1 {
+                String::from("1 PDF will fall back to text")
+            } else {
+                format!("{} PDFs will fall back to text", media.pdf_count)
+            });
+        } else if media.pdf_count > 0
+            && let Some(max_bytes) = caps.max_pdf_bytes
+            && media.max_pdf_bytes > max_bytes
+        {
+            reasons.push(DegradedMediaReason::PdfByteLimit { max_bytes });
+            parts.push(String::from("oversized PDFs will fall back to text"));
+        }
 
-    let combined = media.image_count.saturating_add(media.pdf_count);
-    if let Some(max_combined) = caps.max_images_and_documents_per_request
-        && combined > max_combined
-        && (supports_vision || supports_pdf)
-    {
-        reasons.push(DegradedMediaReason::CombinedMediaLimit {
-            present: combined,
-            max: max_combined,
-        });
-        parts.push(format!(
-            "only {max_combined} of {combined} media attachments fit inline"
-        ));
-    }
+        let combined = media.image_count.saturating_add(media.pdf_count);
+        if let Some(max_combined) = caps.max_images_and_documents_per_request
+            && combined > max_combined
+            && (supports_vision || supports_pdf)
+        {
+            reasons.push(DegradedMediaReason::CombinedMediaLimit {
+                present: combined,
+                max: max_combined,
+            });
+            parts.push(format!(
+                "only {max_combined} of {combined} media attachments fit inline"
+            ));
+        }
 
-    let supports_audio = caps.supports_audio();
-    if media.audio_count > 0 && !supports_audio {
-        reasons.push(DegradedMediaReason::NoNativeAudio {
-            audio_count: media.audio_count,
-        });
-        parts.push(String::from("audio attachments are not natively supported"));
+        if media.audio_count > 0 && !caps.supports_audio() {
+            reasons.push(DegradedMediaReason::NoNativeAudio {
+                audio_count: media.audio_count,
+            });
+            parts.push(String::from("audio attachments are not natively supported"));
+        }
+
+        if media.video_count > 0 && !caps.input_modalities.contains(&Modality::Video) {
+            reasons.push(DegradedMediaReason::NoNativeVideo {
+                video_count: media.video_count,
+            });
+            parts.push(String::from("video attachments are not natively supported"));
+        }
     }
 
     if reasons.is_empty() {
         return None;
     }
 
+    let scope = notice_scope_label(media);
     Some(DegradedMediaNotice {
-        message: format!(
-            "Selected model degrades earlier media: {}.",
-            parts.join(", ")
-        ),
+        message: format!("Selected model degrades {scope}: {}.", parts.join(", ")),
         reasons,
     })
 }
@@ -202,18 +246,25 @@ pub fn ComposerDegradedMediaNotice(
         if trimmed.is_empty() {
             return None;
         }
-        let capabilities = signals.catalog.with(|cat| {
-            cat.as_ref()?
+        let (capabilities, is_native_provider) = signals.catalog.with(|cat| {
+            let loaded = cat.as_ref()?;
+            let caps = loaded
                 .models
                 .iter()
                 .find(|m| m.harness == harness && m.id == trimmed)
-                .and_then(|m| m.capabilities.clone())
+                .and_then(|m| m.capabilities.clone())?;
+            let is_native = loaded
+                .harnesses
+                .iter()
+                .find(|h| h.id == harness)
+                .is_some_and(|h| h.is_native_provider);
+            Some((caps, is_native))
         })?;
         let staged: Vec<MediaAttachmentInfo> = signals.attachments.items.with(|items| {
             items
                 .iter()
                 .map(|item| MediaAttachmentInfo {
-                    media_type: String::new(),
+                    media_type: item.media_type.clone(),
                     display_name: item.file_name.clone(),
                     size_bytes: item.size_bytes,
                     is_image: item.is_image,
@@ -221,7 +272,7 @@ pub fn ComposerDegradedMediaNotice(
                 .collect()
         });
         let media = blocks.with(|list| extract_conversation_media_summary(list, &staged));
-        derive_degraded(&media, Some(&capabilities))
+        derive_degraded(&media, Some(&capabilities), is_native_provider)
     });
     view! { <DegradedMediaBanner notice=notice /> }
 }
@@ -252,10 +303,11 @@ mod tests {
     use std::collections::BTreeSet;
 
     use beamshift_contracts::ModelCapabilitiesDto;
-    use beamshift_contracts::llm::{Modality, RequestKind};
+    use beamshift_contracts::llm::{CapabilityFeature, Modality, RequestKind};
 
     use super::{
         ConversationMediaSummary, DegradedMediaReason, MediaAttachmentInfo, derive_degraded,
+        extract_conversation_media_summary,
     };
 
     fn text_only_caps() -> ModelCapabilitiesDto {
@@ -274,9 +326,11 @@ mod tests {
                 Modality::Image,
                 Modality::Document,
                 Modality::Audio,
+                Modality::Video,
             ]),
             output_modalities: BTreeSet::from([Modality::Text]),
             request_kinds: BTreeSet::from([RequestKind::Chat]),
+            features: BTreeSet::from([CapabilityFeature::NativePdf]),
             max_images_per_request: Some(20),
             ..ModelCapabilitiesDto::default()
         }
@@ -285,21 +339,28 @@ mod tests {
     #[test]
     fn derive_degraded_triggers_on_missing_capabilities_and_clears_on_capable_model() {
         let mut media = ConversationMediaSummary::default();
-        media.record_attachment(&MediaAttachmentInfo {
+        assert!(media.record_attachment(&MediaAttachmentInfo {
             media_type: String::from("image/png"),
             display_name: String::from("shot.png"),
             size_bytes: 512_000,
             is_image: true,
-        });
-        media.record_attachment(&MediaAttachmentInfo {
+        }));
+        assert!(media.record_attachment(&MediaAttachmentInfo {
             media_type: String::from("application/pdf"),
             display_name: String::from("spec.pdf"),
             size_bytes: 1_024_000,
             is_image: false,
-        });
+        }));
+        assert!(media.record_attachment(&MediaAttachmentInfo {
+            media_type: String::from("video/mp4"),
+            display_name: String::from("clip.mp4"),
+            size_bytes: 2_048_000,
+            is_image: false,
+        }));
+        media.has_history_media = true;
 
         let text_only = text_only_caps();
-        let notice = derive_degraded(&media, Some(&text_only));
+        let notice = derive_degraded(&media, Some(&text_only), true);
         assert!(notice.is_some());
         if let Some(n) = notice {
             assert!(
@@ -310,29 +371,64 @@ mod tests {
                 n.reasons
                     .contains(&DegradedMediaReason::NoNativePdf { pdf_count: 1 })
             );
+            assert!(
+                n.reasons
+                    .contains(&DegradedMediaReason::NoNativeVideo { video_count: 1 })
+            );
             assert!(!n.message.contains('—'));
             assert!(!n.message.contains(';'));
         }
 
         let capable = full_multimodal_caps();
-        assert_eq!(derive_degraded(&media, Some(&capable)), None);
+        assert_eq!(derive_degraded(&media, Some(&capable), true), None);
+    }
+
+    #[test]
+    fn staged_only_wording_and_cli_harness_non_image_handling() {
+        let staged = vec![
+            MediaAttachmentInfo {
+                media_type: String::from("application/pdf"),
+                display_name: String::from("brief.pdf"),
+                size_bytes: 100_000,
+                is_image: false,
+            },
+            MediaAttachmentInfo {
+                media_type: String::from("audio/mpeg"),
+                display_name: String::from("memo.mp3"),
+                size_bytes: 50_000,
+                is_image: false,
+            },
+        ];
+        let media = extract_conversation_media_summary(&[], &staged);
+        assert!(media.has_staged_media && !media.has_history_media);
+
+        let cli_caps = ModelCapabilitiesDto::default_cli_harness(true);
+        assert_eq!(derive_degraded(&media, Some(&cli_caps), false), None);
+
+        let text_only = text_only_caps();
+        let native_notice = derive_degraded(&media, Some(&text_only), true);
+        assert!(native_notice.is_some());
+        if let Some(n) = native_notice {
+            assert!(n.message.contains("staged media"));
+            assert!(!n.message.contains("earlier media"));
+        }
     }
 
     #[test]
     fn derive_degraded_detects_image_count_limit_and_clears_when_limit_raised() {
         let mut media = ConversationMediaSummary::default();
         for idx in 0..5 {
-            media.record_attachment(&MediaAttachmentInfo {
+            assert!(media.record_attachment(&MediaAttachmentInfo {
                 media_type: String::from("image/jpeg"),
                 display_name: format!("img-{idx}.jpg"),
                 size_bytes: 200_000,
                 is_image: true,
-            });
+            }));
         }
 
         let mut capped = full_multimodal_caps();
         capped.max_images_per_request = Some(3);
-        let notice = derive_degraded(&media, Some(&capped));
+        let notice = derive_degraded(&media, Some(&capped), true);
         assert!(notice.is_some());
         if let Some(n) = notice {
             assert_eq!(
@@ -342,6 +438,6 @@ mod tests {
         }
 
         let higher = full_multimodal_caps();
-        assert_eq!(derive_degraded(&media, Some(&higher)), None);
+        assert_eq!(derive_degraded(&media, Some(&higher), true), None);
     }
 }

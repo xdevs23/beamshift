@@ -15,11 +15,12 @@ use beamshift_core::model_roles::{ModelRole, ModelRolesStore};
 use beamshift_core::project::{ProjectId, ProjectStore};
 use beamshift_core::worktree::WorktreeId;
 use beamshift_ledger::agency::{send_admissible, unresumed_interrupt};
-use beamshift_store::{LedgerError, SqliteStore, StoreError};
+use beamshift_store::{LedgerError, ProviderInstanceStoreError, SqliteStore, StoreError};
 use tokio::sync::Mutex;
 use tokio::task::{self, JoinError};
 use tokio_util::sync::CancellationToken;
 
+use crate::catalog_capabilities::CatalogMetadataLookup;
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_catalog::{
     CatalogSelectionContext, CatalogSelectionError, ConversationConfig, config_block,
@@ -53,6 +54,7 @@ pub(crate) struct AllowedCatalog<'a> {
     pub(crate) all_effective_models: &'a [CatalogModel],
     pub(crate) discovered: &'a [CatalogModel],
     pub(crate) curation: &'a ModelCurationConfig,
+    pub(crate) metadata: &'a CatalogMetadataLookup,
 }
 
 impl AllowedCatalog<'_> {
@@ -64,6 +66,7 @@ impl AllowedCatalog<'_> {
             models: self.models,
             uncurated_models: self.discovered,
             curation: self.curation,
+            metadata: Some(self.metadata),
         }
     }
 }
@@ -74,6 +77,7 @@ pub(crate) struct LoadedAllowedCatalog {
     pub(crate) all_effective_models: Vec<CatalogModel>,
     pub(crate) discovered: Vec<CatalogModel>,
     pub(crate) curation: ModelCurationConfig,
+    pub(crate) metadata: CatalogMetadataLookup,
 }
 
 impl LoadedAllowedCatalog {
@@ -85,6 +89,7 @@ impl LoadedAllowedCatalog {
             all_effective_models: &self.all_effective_models,
             discovered: &self.discovered,
             curation: &self.curation,
+            metadata: &self.metadata,
         }
     }
 }
@@ -99,6 +104,7 @@ pub(crate) enum ConversationServiceError {
     InvalidSelection(CatalogSelectionError),
     ShuttingDown,
     Store(StoreError),
+    ProviderStore(ProviderInstanceStoreError),
     Task(JoinError),
 }
 
@@ -115,7 +121,7 @@ impl fmt::Display for ConversationServiceError {
             ),
             Self::InvalidSelection(err) => err.fmt(formatter),
             Self::ShuttingDown => formatter.write_str(SERVER_SHUTTING_DOWN_DETAIL),
-            Self::Store(_) | Self::Task(_) => {
+            Self::Store(_) | Self::ProviderStore(_) | Self::Task(_) => {
                 formatter.write_str("Failed to access manager conversation storage.")
             }
         }
@@ -127,6 +133,7 @@ impl Error for ConversationServiceError {
         match self {
             Self::InvalidSelection(err) => Some(err),
             Self::Store(err) => Some(err),
+            Self::ProviderStore(err) => Some(err),
             Self::Task(err) => Some(err),
             Self::ProjectNotFound | Self::HarnessConsentRequired { .. } | Self::ShuttingDown => {
                 None
@@ -191,6 +198,10 @@ pub(crate) fn load_allowed_catalog_models(
     let allowed = crate::model_execution::allowed_harnesses_with_providers(store, harnesses)
         .map_err(ConversationServiceError::Store)?;
     let data = load_catalog_curation_data(store).map_err(ConversationServiceError::Store)?;
+    let metadata = CatalogMetadataLookup::load(store).map_err(|err| {
+        tracing::error!(error = &err as &dyn Error, "provider catalog lookup failed");
+        ConversationServiceError::ProviderStore(err)
+    })?;
     let models = filter_allowed_models(harnesses, data.effective.clone(), &allowed);
     Ok(LoadedAllowedCatalog {
         allowed,
@@ -198,6 +209,7 @@ pub(crate) fn load_allowed_catalog_models(
         all_effective_models: data.effective,
         discovered: data.discovered,
         curation: data.curation,
+        metadata,
     })
 }
 
@@ -388,6 +400,7 @@ fn resolve_from_fallback_candidates(
             Err(
                 CatalogSelectionError::UnsupportedReasoningEffort
                 | CatalogSelectionError::ModelNotAllowed
+                | CatalogSelectionError::IncompatibleModel
                 | CatalogSelectionError::AllowlistEmpty,
             ) => {}
             Err(err) => return Err(ConversationServiceError::InvalidSelection(err)),
@@ -659,7 +672,7 @@ mod tests {
             if let Err(err) = fs::remove_dir_all(&self.path)
                 && err.kind() != std::io::ErrorKind::NotFound
             {
-                tracing::warn!(path = %self.path.display(), %err, "failed to clean up temp dir");
+                tracing::warn!(path = %self.path.display(), %err, "cleanup failed");
             }
         }
     }
@@ -669,31 +682,32 @@ mod tests {
         store: &SqliteStore,
     ) -> Result<(ProjectId, PathBuf), Box<dyn std::error::Error>> {
         let pi = HarnessId::parse("pi")?;
+        let model = CatalogModel {
+            harness: pi.clone(),
+            id: String::from("pi-default"),
+            name: String::from("Pi Default"),
+            provider: None,
+            context: None,
+            default_effort: ReasoningEffort::Medium,
+            supported_efforts: vec![ReasoningEffort::Medium],
+        };
         assert!(store.replace_harness_models_if_allowed(
             &pi,
             CatalogWriteGate::Unconditional,
-            &[CatalogModel {
-                harness: pi.clone(),
-                id: String::from("pi-default"),
-                name: String::from("Pi Default"),
-                provider: None,
-                context: None,
-                default_effort: ReasoningEffort::Medium,
-                supported_efforts: vec![ReasoningEffort::Medium],
-            }],
+            &[model]
         )?);
         let project_id = ProjectId::new("proj-sysprompt");
         let repo_root = dir.path.join("repo");
         fs::create_dir_all(repo_root.join("src"))?;
         fs::write(repo_root.join("src/lib.rs"), "pub fn ok() {}\n")?;
-        let created_project = store.create_project(&NewProject {
+        let created = store.create_project(&NewProject {
             id: project_id.clone(),
             name: String::from("SysPrompt"),
             root_path: repo_root.to_string_lossy().into_owned(),
             source_kind: ProjectSourceKind::Local,
             remote_url: None,
         })?;
-        assert_eq!(created_project.id, project_id);
+        assert_eq!(created.id, project_id);
         Ok((project_id, repo_root))
     }
 
@@ -701,8 +715,8 @@ mod tests {
         store: &SqliteStore,
         conv_id: beamshift_core::ledger::ConversationId,
         expected_cursor: Option<i64>,
-        required_substrings: &[&str],
-        forbidden_substrings: &[&str],
+        required: &[&str],
+        forbidden: &[&str],
     ) -> Result<(), Box<dyn std::error::Error>> {
         let blocks = store.list_blocks(conv_id)?;
         assert_eq!(blocks.len(), 2);
@@ -715,12 +729,12 @@ mod tests {
             assert_eq!(cursor, blocks[1].id.as_i64());
         }
         let prefix = SealedSystemPrefix::from_ledger(&blocks).ok_or("missing sealed prefix")?;
-        for needle in required_substrings {
-            assert!(prefix.as_str().contains(needle));
-        }
-        for forbidden in forbidden_substrings {
-            assert!(!prefix.as_str().contains(forbidden));
-        }
+        assert!(
+            required
+                .iter()
+                .all(|needle| prefix.as_str().contains(needle))
+        );
+        assert!(forbidden.iter().all(|bad| !prefix.as_str().contains(bad)));
         assert!(!prefix.as_str().contains("# Beamshift Engineering Guidance"));
         assert!(!prefix.as_str().contains("writing-rust"));
         Ok(())
@@ -733,74 +747,63 @@ mod tests {
         let store = SqliteStore::open(&dir.path)?;
         let harnesses = test_harness_policy()?;
         let (project_id, repo_root) = seed_conversation_test_project(&dir, &store)?;
-        let repo_root_str = repo_root.to_string_lossy().into_owned();
-        let empty_sel = SelectionOverride {
+        let root_str = repo_root.to_string_lossy().into_owned();
+        let empty = SelectionOverride {
             harness: None,
             model: None,
             reasoning_effort: None,
         };
-
-        let manager_conv = commit_create_conversation_for_kind(
+        let mgr = commit_create_conversation_for_kind(
             &store,
             &harnesses,
             &project_id,
             ConversationKind::Manager,
             None,
-            &empty_sel,
+            &empty,
         )?;
         assert_sealed_static_prefix(
             &store,
-            manager_conv.id,
-            Some(manager_conv.last_processed_block_id),
+            mgr.id,
+            Some(mgr.last_processed_block_id),
             &["Project Manager"],
-            &["/repo.git", "/workspace/project", &repo_root_str],
+            &["/repo.git", "/workspace/project", &root_str],
         )?;
-
-        let coding_conv = commit_create_conversation_for_kind(
+        let coding = commit_create_conversation_for_kind(
             &store,
             &harnesses,
             &project_id,
             ConversationKind::Coding,
             None,
-            &empty_sel,
+            &empty,
         )?;
-        assert_sealed_static_prefix(
-            &store,
-            coding_conv.id,
-            Some(coding_conv.last_processed_block_id),
-            &["subagent_spawn"],
-            &[&repo_root_str, "attachments"],
-        )?;
-
-        let in_tree_coding_conv =
-            commit_create_in_tree_coding_conversation(&store, &harnesses, &project_id, &empty_sel)?;
-        assert!(in_tree_coding_conv.in_tree);
-        assert_eq!(in_tree_coding_conv.worktree_id, None);
-        assert_sealed_static_prefix(
-            &store,
-            in_tree_coding_conv.id,
-            Some(in_tree_coding_conv.last_processed_block_id),
-            &["subagent_spawn"],
-            &[&repo_root_str, "attachments"],
-        )?;
-
+        let in_tree =
+            commit_create_in_tree_coding_conversation(&store, &harnesses, &project_id, &empty)?;
+        assert!(in_tree.in_tree && in_tree.worktree_id.is_none());
+        for conv in [coding, in_tree] {
+            assert_sealed_static_prefix(
+                &store,
+                conv.id,
+                Some(conv.last_processed_block_id),
+                &["subagent_spawn"],
+                &[&root_str, "attachments"],
+            )?;
+        }
         let scratch_dir = dir.path.join("scratch-1");
         fs::create_dir_all(&scratch_dir)?;
-        let scratch_dir_str = scratch_dir.to_string_lossy().into_owned();
-        let scratch_conv = commit_create_scratch_conversation(
+        let scratch_str = scratch_dir.to_string_lossy().into_owned();
+        let scratch = commit_create_scratch_conversation(
             &store,
             &harnesses,
             "scratch-1",
-            &scratch_dir_str,
-            &empty_sel,
+            &scratch_str,
+            &empty,
         )?;
         assert_sealed_static_prefix(
             &store,
-            scratch_conv.id,
+            scratch.id,
             None,
             &["ephemeral scratch session"],
-            &[&scratch_dir_str, "attachments"],
-        )?;
-        Ok(())
+            &[&scratch_str, "attachments"],
+        )
     }
 }

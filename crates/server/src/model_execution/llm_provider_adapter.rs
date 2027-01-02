@@ -21,6 +21,7 @@ use crate::manager_catalog::wire_to_effort;
 
 use super::llm_provider_decisions::execute_decision_as_stream;
 use super::llm_provider_stream::{map_llm_error, spawn_stream_bridge};
+use super::probe_gate::ProviderProbeGate;
 use super::registry::{
     NativeProviderBackend, NativeProviderBuildError, NativeProviderFactory, NativeStreamFuture,
     ProviderRegistry,
@@ -34,6 +35,7 @@ pub struct LlmProviderRuntime {
     health: Arc<ProviderHealthTracker>,
     learned_refusals: Arc<LearnedRefusals>,
     autodiscovery: Arc<CapabilityAutodiscovery>,
+    probe_gate: Arc<ProviderProbeGate>,
 }
 
 impl Default for LlmProviderRuntime {
@@ -49,6 +51,7 @@ impl LlmProviderRuntime {
             health: Arc::new(ProviderHealthTracker::new()),
             learned_refusals: Arc::new(LearnedRefusals::new()),
             autodiscovery: Arc::new(CapabilityAutodiscovery::new()),
+            probe_gate: Arc::new(ProviderProbeGate::new()),
         }
     }
 
@@ -60,6 +63,11 @@ impl LlmProviderRuntime {
     #[must_use]
     pub const fn autodiscovery(&self) -> &Arc<CapabilityAutodiscovery> {
         &self.autodiscovery
+    }
+
+    #[must_use]
+    pub const fn probe_gate(&self) -> &Arc<ProviderProbeGate> {
+        &self.probe_gate
     }
 
     pub fn evict_instance(&self, instance_id: &ProviderInstanceId) {
@@ -325,171 +333,5 @@ fn build_llm_request(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeSet;
-    use std::error::Error;
-
-    use axum::Router;
-    use axum::http::StatusCode;
-    use axum::response::IntoResponse;
-    use axum::routing::post;
-    use beamshift_contracts::ReasoningEffortLevel;
-    use beamshift_contracts::llm::{
-        Modality, ModelCapabilities, ProviderInstanceId, ProviderKind, RequestKind, WireFormat,
-    };
-    use beamshift_core::ledger::Role;
-    use beamshift_core::llm::{
-        NormalizedBaseUrl, ProviderInstanceConfig, ProviderInstanceRecord, SecretString,
-    };
-    use beamshift_ledger::projection::{ContentPart, NeutralMessage};
-    use tokio::net::TcpListener;
-    use tokio_util::sync::CancellationToken;
-
-    use super::{LlmProviderRuntime, NativeProviderFactory};
-    use crate::model_execution::registry::ProviderRegistry;
-    use crate::model_execution::types::{NativeFinishReason, NativeStreamEvent, NativeTurnRequest};
-
-    async fn mock_chat_sse() -> impl IntoResponse {
-        let body = concat!(
-            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello native\"}}]}\n\n",
-            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\n",
-            "data: [DONE]\n\n"
-        );
-        (
-            StatusCode::OK,
-            [("content-type", "text/event-stream")],
-            body,
-        )
-    }
-
-    async fn mock_alpha_decisions() -> impl IntoResponse {
-        let body = r#"{"model":"typesafe/jev-1","answers":[{"id":"route","p_yes":0.91,"p_no":0.09}],"usage":{"prompt_tokens":12,"completion_tokens":1,"total_tokens":13}}"#;
-        (StatusCode::OK, [("content-type", "application/json")], body)
-    }
-
-    type MockServerHandle = (
-        std::net::SocketAddr,
-        CancellationToken,
-        tokio::task::JoinHandle<()>,
-    );
-
-    async fn start_mock_live_server() -> Result<MockServerHandle, Box<dyn Error>> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        let app = Router::new()
-            .route("/api/v1/chat/completions", post(mock_chat_sse))
-            .route("/api/alpha/decisions", post(mock_alpha_decisions));
-        let stop = CancellationToken::new();
-        let stop_srv = stop.clone();
-        let server_task = tokio::spawn(async move {
-            let _res = axum::serve(listener, app)
-                .with_graceful_shutdown(async move { stop_srv.cancelled().await })
-                .await;
-        });
-        Ok((addr, stop, server_task))
-    }
-
-    #[tokio::test]
-    async fn live_adapter_streams_chat_and_executes_decisions() -> Result<(), Box<dyn Error>> {
-        let (addr, stop, server_task) = start_mock_live_server().await?;
-
-        let runtime = LlmProviderRuntime::new();
-        let registry = ProviderRegistry::new();
-        runtime.register_factories(&registry);
-        assert!(registry.has_factory(ProviderKind::OpenRouter));
-        assert!(registry.has_factory(ProviderKind::OpenAiCompatible));
-
-        let instance_id = ProviderInstanceId::parse("or-live")?;
-        let record = ProviderInstanceRecord {
-            id: instance_id.clone(),
-            kind: ProviderKind::OpenRouter,
-            display_name: String::from("OpenRouter"),
-            enabled: true,
-            config: ProviderInstanceConfig {
-                base_url: NormalizedBaseUrl::parse(&format!("http://{addr}/api/v1"))?,
-                custom_headers: Vec::new(),
-                default_wire_format: Some(WireFormat::ChatCompletions),
-                declared_capabilities: None,
-            },
-            has_api_key: true,
-            api_key_preview: Some(String::from("sk-...1234")),
-            created_at: 1,
-            updated_at: 1,
-        };
-        let factory = super::LlmProviderFactory::new(ProviderKind::OpenRouter, runtime.clone());
-        let backend = factory.build(
-            &record,
-            Some(SecretString::new("sk-or-v1-secret-test-token-1234")),
-        )?;
-
-        let chat_req = NativeTurnRequest {
-            provider_instance_id: instance_id.clone(),
-            model_id: String::from("anthropic/claude-sonnet-4"),
-            wire_format: WireFormat::ChatCompletions,
-            request_kind: RequestKind::Chat,
-            effort: ReasoningEffortLevel::Medium,
-            system_prefix: vec![String::from("Be concise.")],
-            messages: vec![NeutralMessage {
-                role: Role::User,
-                parts: vec![ContentPart::Text(String::from("Hi"))],
-            }],
-            tools: Vec::new(),
-            capabilities: ModelCapabilities {
-                input_modalities: BTreeSet::from([Modality::Text]),
-                output_modalities: BTreeSet::from([Modality::Text]),
-                request_kinds: BTreeSet::from([RequestKind::Chat]),
-                supported_wire_formats: BTreeSet::from([WireFormat::ChatCompletions]),
-                ..ModelCapabilities::default()
-            },
-        };
-        let mut rx = backend
-            .stream_turn(chat_req, CancellationToken::new())
-            .await?;
-        let mut text = String::new();
-        let mut saw_finish = false;
-        while let Some(item) = rx.recv().await {
-            match item? {
-                NativeStreamEvent::TextDelta { delta, .. } => text.push_str(&delta),
-                NativeStreamEvent::Finish {
-                    finish_reason: NativeFinishReason::Stop,
-                    ..
-                } => saw_finish = true,
-                _ => {}
-            }
-        }
-        assert_eq!(text, "Hello native");
-        assert!(saw_finish);
-
-        let decision_req = NativeTurnRequest {
-            provider_instance_id: instance_id,
-            model_id: String::from("typesafe/jev-1"),
-            wire_format: WireFormat::Decisions,
-            request_kind: RequestKind::Decision,
-            effort: ReasoningEffortLevel::None,
-            system_prefix: Vec::new(),
-            messages: vec![NeutralMessage {
-                role: Role::User,
-                parts: vec![ContentPart::Text(String::from(
-                    r#"{"state":"User asks for SQL migration","questions":[{"kind":"noul","id":"route","prompt":"Needs DB skill?"}]}"#,
-                ))],
-            }],
-            tools: Vec::new(),
-            capabilities: ModelCapabilities::default(),
-        };
-        let mut dec_rx = backend
-            .stream_turn(decision_req, CancellationToken::new())
-            .await?;
-        let mut dec_text = String::new();
-        while let Some(item) = dec_rx.recv().await {
-            if let NativeStreamEvent::TextDelta { delta, .. } = item? {
-                dec_text.push_str(&delta);
-            }
-        }
-        assert!(dec_text.contains(r#""id":"route""#));
-        assert!(dec_text.contains(r#""answer":true"#));
-
-        stop.cancel();
-        let _joined = server_task.await;
-        Ok(())
-    }
-}
+#[path = "llm_provider_adapter_tests.rs"]
+mod tests;

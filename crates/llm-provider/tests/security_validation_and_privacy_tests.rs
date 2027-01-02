@@ -21,7 +21,6 @@ use beamshift_llm_provider::{
 };
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
-use tokio_util::sync::CancellationToken;
 
 type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 
@@ -231,9 +230,8 @@ fn raw_non_trimmed_validation_and_bounds_reject_padding_and_oversized_fields() {
     }
 }
 
-#[tokio::test]
-async fn encoded_slash_traversal_is_blocked_and_models_decision_paths_are_allowlisted() -> TestResult
-{
+#[test]
+fn encoded_slash_traversal_is_blocked_and_models_decision_paths_are_allowlisted() -> TestResult {
     let local_v1 = NormalizedBaseUrl::parse("http://127.0.0.1:8000/v1")?;
 
     for bad_path in [
@@ -257,16 +255,10 @@ async fn encoded_slash_traversal_is_blocked_and_models_decision_paths_are_allowl
         "http://127.0.0.1:8000/v1%5cadmin",
         "http://127.0.0.1:8000/v1/%2E/admin",
     ] {
-        let wire = ProviderWire::new(ProviderWireConfig::new(
-            ProviderInstanceId::parse("enc-base")?,
-            NormalizedBaseUrl::parse(bad_base)?,
-        ))?;
-        assert!(matches!(
-            wire.list_models(CancellationToken::new()).await,
-            Err(LlmError::InvalidRequest {
-                reason: RequestValidationError::InvalidBaseUrl { .. }
-            })
-        ));
+        assert!(
+            NormalizedBaseUrl::parse(bad_base).is_err(),
+            "expected invalid base url: {bad_base}"
+        );
     }
 
     let (base, path) = resolve_decision_target(

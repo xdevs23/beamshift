@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::llm::{ProviderKind, WireFormat};
+use leptos::html;
 use leptos::prelude::*;
 
 use crate::dom_events::update_rim_pointer;
@@ -8,12 +9,15 @@ use crate::icons::{IconCheck, IconClose};
 use crate::settings::tw;
 use crate::styles::RimTone;
 
+use super::headers::ProviderCustomHeaders;
 use super::logic::ProviderFormMode;
 use super::overrides::ProviderDeclaredOverrides;
 use super::state::ProvidersPanelState;
 
 #[component]
 pub(super) fn ProviderForm(state: ProvidersPanelState) -> impl IntoView {
+    let form_ref = NodeRef::<html::Form>::new();
+    let display_name_ref = NodeRef::<html::Input>::new();
     let is_open = Memo::new(move |_| state.form().with(Option::is_some));
     let is_edit = Memo::new(move |_| {
         state
@@ -23,9 +27,28 @@ pub(super) fn ProviderForm(state: ProvidersPanelState) -> impl IntoView {
     let disabled = Memo::new(move |_| !state.can_manage().get() || state.mutating().get());
     let card_class = format!("{} gap-3 max-w-[740px]", tw::SETTINGS_ROW_COL);
 
+    let focus_form = Effect::new(move |_| {
+        let tick = state.form_focus_tick().get();
+        if tick == 0 || !state.form().with_untracked(Option::is_some) {
+            return;
+        }
+        request_animation_frame(move || {
+            if let Some(card) = form_ref.try_get_untracked().flatten() {
+                card.scroll_into_view();
+            }
+            if let Some(input) = display_name_ref.try_get_untracked().flatten()
+                && let Err(err) = input.focus()
+            {
+                web_sys::console::warn_2(&"provider form focus failed".into(), &err);
+            }
+        });
+    });
+    on_cleanup(move || focus_form.stop());
+
     view! {
         <Show when=move || is_open.get()>
             <form
+                node_ref=form_ref
                 class=card_class.clone()
                 data-tone=RimTone::Info.as_data_tone()
                 on:pointermove=move |event| update_rim_pointer(&event)
@@ -50,9 +73,15 @@ pub(super) fn ProviderForm(state: ProvidersPanelState) -> impl IntoView {
                 </div>
 
                 <ProviderTypeSelector state=state disabled=disabled is_edit=is_edit />
-                <ProviderIdentityFields state=state disabled=disabled is_edit=is_edit />
+                <ProviderIdentityFields
+                    state=state
+                    disabled=disabled
+                    is_edit=is_edit
+                    display_name_ref=display_name_ref
+                />
                 <ProviderApiKeyField state=state disabled=disabled is_edit=is_edit />
                 <ProviderWireFormatField state=state disabled=disabled />
+                <ProviderCustomHeaders state=state disabled=disabled />
                 <ProviderDeclaredOverrides state=state disabled=disabled />
 
                 <div class="flex items-center justify-end gap-2 pt-1 border-t border-divider">
@@ -144,12 +173,14 @@ fn ProviderIdentityFields(
     state: ProvidersPanelState,
     disabled: Memo<bool>,
     is_edit: Memo<bool>,
+    display_name_ref: NodeRef<html::Input>,
 ) -> impl IntoView {
     view! {
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             <label class="flex flex-col gap-1">
                 <span class="text-[11.5px] font-medium text-text-muted">"Display name"</span>
                 <input
+                    node_ref=display_name_ref
                     type="text"
                     class=tw::SETTINGS_FIELD
                     placeholder="OpenRouter"
@@ -244,7 +275,7 @@ fn ProviderApiKeyField(
                 <Show when=move || is_edit.get() && has_existing_key.get()>
                     <button
                         type="button"
-                        class="text-[11.5px] font-medium text-text-muted hover:text-danger-text cursor-pointer"
+                        class="inline-flex items-center justify-center px-1.5 rounded-md max-[820px]:min-w-11 max-[820px]:min-h-11 [@media(pointer:coarse)]:min-w-11 [@media(pointer:coarse)]:min-h-11 text-[11.5px] font-medium text-text-muted hover:text-danger-text focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2 disabled:opacity-45 disabled:cursor-default disabled:pointer-events-none cursor-pointer"
                         disabled=move || disabled.get()
                         on:click=move |_| {
                             state.form().update(|slot| {

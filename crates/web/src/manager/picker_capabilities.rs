@@ -81,7 +81,8 @@ mod tests {
     use std::collections::BTreeSet;
 
     use beamshift_contracts::llm::{
-        Currency, Modality, ModelCapabilities, MoneyAmount, RequestKind, WireFormat,
+        CapabilityFeature, Currency, Modality, ModelCapabilities, MoneyAmount, RequestKind,
+        WireFormat,
     };
     use beamshift_contracts::{
         HarnessId, ManagerModelDto, ModelCapabilitiesDto, ModelPricingSummaryDto,
@@ -95,7 +96,7 @@ mod tests {
 
     fn make_model(
         id: &str,
-        caps: ModelCapabilities,
+        caps: &ModelCapabilities,
         pricing: Option<ModelPricingSummaryDto>,
     ) -> Result<ManagerModelDto, beamshift_contracts::InvalidHarnessId> {
         Ok(ManagerModelDto {
@@ -106,7 +107,7 @@ mod tests {
             context: Some(String::from("200K")),
             default_effort: ReasoningEffortLevel::Medium,
             supported_efforts: vec![ReasoningEffortLevel::Medium],
-            capabilities: Some(ModelCapabilitiesDto::from_model_capabilities(&caps)),
+            capabilities: Some(ModelCapabilitiesDto::from_model_capabilities(caps)),
             pricing,
             provider_instance_id: None,
         })
@@ -117,7 +118,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let chat = make_model(
             "anthropic/claude-sonnet-4",
-            ModelCapabilities {
+            &ModelCapabilities {
                 input_modalities: BTreeSet::from([
                     Modality::Text,
                     Modality::Image,
@@ -126,6 +127,7 @@ mod tests {
                 output_modalities: BTreeSet::from([Modality::Text]),
                 request_kinds: BTreeSet::from([RequestKind::Chat]),
                 supported_wire_formats: BTreeSet::from([WireFormat::ChatCompletions]),
+                features: BTreeSet::from([CapabilityFeature::NativePdf]),
                 ..ModelCapabilities::default()
             },
             Some(ModelPricingSummaryDto {
@@ -138,7 +140,7 @@ mod tests {
         )?;
         let decision = make_model(
             "typesafe/jev-1",
-            ModelCapabilities {
+            &ModelCapabilities {
                 input_modalities: BTreeSet::from([Modality::Text]),
                 output_modalities: BTreeSet::from([Modality::Text]),
                 request_kinds: BTreeSet::from([RequestKind::Decision]),
@@ -149,7 +151,7 @@ mod tests {
         )?;
         let embed = make_model(
             "openai/text-embedding-3-large",
-            ModelCapabilities {
+            &ModelCapabilities {
                 input_modalities: BTreeSet::from([Modality::Text]),
                 output_modalities: BTreeSet::from([Modality::Vector]),
                 request_kinds: BTreeSet::from([RequestKind::Embedding]),
@@ -159,7 +161,7 @@ mod tests {
         )?;
         let speech = make_model(
             "openai/tts-1",
-            ModelCapabilities {
+            &ModelCapabilities {
                 input_modalities: BTreeSet::from([Modality::Text]),
                 output_modalities: BTreeSet::from([Modality::Audio]),
                 request_kinds: BTreeSet::from([RequestKind::Speech]),
@@ -168,7 +170,7 @@ mod tests {
             None,
         )?;
 
-        let all = vec![chat.clone(), decision.clone(), embed, speech];
+        let all = [chat.clone(), decision.clone(), embed, speech];
         assert!(model_satisfies_chat_picker(&chat));
         assert!(!model_satisfies_chat_picker(&decision));
 

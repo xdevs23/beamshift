@@ -146,7 +146,6 @@ impl ModelCapabilitiesDto {
     #[must_use]
     pub fn supports_pdf(&self) -> bool {
         self.features.contains(&CapabilityFeature::NativePdf)
-            || self.input_modalities.contains(&Modality::Document)
     }
 
     #[must_use]
@@ -293,13 +292,21 @@ fn format_compact_money(currency: Currency, amount: MoneyAmount) -> String {
     if frac_picos == 0 {
         return format!("{symbol}{whole}{suffix}");
     }
+    if whole == 0 {
+        let ten_thousandths = (frac_picos * 10_000 + (unit / 2)) / unit;
+        if ten_thousandths == 0 {
+            return format!("<{symbol}0.0001{suffix}");
+        }
+        if ten_thousandths >= 10_000 {
+            return format!("{symbol}1{suffix}");
+        }
+        let frac_str = format!("{ten_thousandths:04}");
+        let trimmed = frac_str.trim_end_matches('0');
+        return format!("{symbol}0.{trimmed}{suffix}");
+    }
     let hundredths = (frac_picos * 100 + (unit / 2)) / unit;
     if hundredths == 0 {
-        let thousandths = (frac_picos * 1000 + (unit / 2)) / unit;
-        if thousandths == 0 {
-            return format!("<{symbol}0.01{suffix}");
-        }
-        return format!("{symbol}0.{thousandths:03}{suffix}");
+        return format!("{symbol}{whole}{suffix}");
     }
     if hundredths >= 100 {
         return format!("{symbol}{}{suffix}", whole + 1);

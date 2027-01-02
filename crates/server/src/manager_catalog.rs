@@ -14,6 +14,7 @@ use beamshift_core::model_curation::{
 };
 use beamshift_store::{SqliteStore, StoreError};
 
+use crate::catalog_capabilities::CatalogMetadataLookup;
 use crate::harness_policy::HarnessPolicy;
 use crate::manager_vm::CatalogDiscoverySnapshot;
 
@@ -48,6 +49,7 @@ pub struct CatalogSelectionContext<'a> {
     pub models: &'a [CatalogModel],
     pub uncurated_models: &'a [CatalogModel],
     pub curation: &'a ModelCurationConfig,
+    pub metadata: Option<&'a CatalogMetadataLookup>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +88,7 @@ pub enum CatalogSelectionError {
     UnknownModel,
     InvalidModel,
     ModelNotAllowed,
+    IncompatibleModel,
     UnknownReasoningEffort,
     UnsupportedReasoningEffort,
 }
@@ -100,6 +103,7 @@ impl CatalogSelectionError {
             Self::UnknownModel => "unknown_model",
             Self::InvalidModel => "invalid_model",
             Self::ModelNotAllowed => "model_not_allowed",
+            Self::IncompatibleModel => "incompatible_model_capabilities",
             Self::UnknownReasoningEffort => "unknown_reasoning_effort",
             Self::UnsupportedReasoningEffort => "unsupported_reasoning_effort",
         }
@@ -120,6 +124,7 @@ impl CatalogSelectionError {
             Self::ModelNotAllowed => {
                 "Selected model is disabled or not allowed by global model settings."
             }
+            Self::IncompatibleModel => "Selected model does not support chat conversations.",
             Self::UnknownReasoningEffort => "Unknown reasoning effort level.",
             Self::UnsupportedReasoningEffort => {
                 "Selected model does not support the requested reasoning effort."
@@ -139,6 +144,7 @@ impl fmt::Display for CatalogSelectionError {
             Self::ModelNotAllowed => {
                 "selected manager model is not allowed by global model settings"
             }
+            Self::IncompatibleModel => "selected manager model does not support chat conversations",
             Self::UnknownReasoningEffort => "unknown reasoning effort level",
             Self::UnsupportedReasoningEffort => "selected reasoning effort is not supported",
         };
@@ -323,6 +329,9 @@ fn resolve_model_spec(
             .iter()
             .find(|spec| spec.harness == *harness_id && spec.id == slug)
         {
+            if !ctx.is_chat_compatible(harness_id, &found.id, &found.supported_efforts) {
+                return Err(CatalogSelectionError::IncompatibleModel);
+            }
             return Ok(ResolvedModelSpec::from_catalog(found));
         }
         if ctx.curation.is_explicitly_disabled(harness_id, slug) {
@@ -330,6 +339,9 @@ fn resolve_model_spec(
         }
         if ctx.curation.enforce_allowlist && !ctx.curation.is_explicitly_enabled(harness_id, slug) {
             return Err(CatalogSelectionError::ModelNotAllowed);
+        }
+        if !ctx.is_chat_compatible(harness_id, slug, &[]) {
+            return Err(CatalogSelectionError::IncompatibleModel);
         }
         let effort_source = if ctx
             .uncurated_models
@@ -354,7 +366,12 @@ fn resolve_model_spec(
         let slug =
             normalize_custom_model_slug(raw_model).ok_or(CatalogSelectionError::UnknownModel)?;
         match find_model(ctx.models, None, slug) {
-            Ok(found) => Ok(ResolvedModelSpec::from_catalog(found)),
+            Ok(found) => {
+                if !ctx.is_chat_compatible(&found.harness, &found.id, &found.supported_efforts) {
+                    return Err(CatalogSelectionError::IncompatibleModel);
+                }
+                Ok(ResolvedModelSpec::from_catalog(found))
+            }
             Err(_) => {
                 if ctx.curation.enforce_allowlist
                     || ctx.curation.has_explicitly_disabled_model_id(slug)
@@ -371,6 +388,17 @@ fn resolve_model_spec(
 impl CatalogSelectionContext<'_> {
     fn is_known_harness(&self, harness_id: &HarnessId) -> bool {
         self.harnesses.is_registered(harness_id) || self.allowed.contains(harness_id)
+    }
+
+    fn is_chat_compatible(
+        &self,
+        harness: &HarnessId,
+        model_id: &str,
+        efforts: &[ReasoningEffort],
+    ) -> bool {
+        self.metadata.is_none_or(|meta| {
+            meta.satisfies_chat_needs(self.harnesses, harness, model_id, efforts)
+        })
     }
 }
 
@@ -446,15 +474,17 @@ pub fn resolve_config_with_effort_source(
             .filter(|current| current.harness == *harness_id)
             .and_then(|current| resolve_model_spec(ctx, Some(harness_id), &current.model).ok())
             .or_else(|| {
-                default_model_for_harness(ctx.models, harness_id)
-                    .map(ResolvedModelSpec::from_catalog)
+                default_model_for_harness(ctx, harness_id).map(ResolvedModelSpec::from_catalog)
             })
             .ok_or_else(|| empty_catalog_error(ctx, Some(harness_id)))?,
         (None, None) => match existing {
             Some(current) => resolve_existing_spec(ctx, current)?,
             None => ctx
                 .models
-                .first()
+                .iter()
+                .find(|spec| {
+                    ctx.is_chat_compatible(&spec.harness, &spec.id, &spec.supported_efforts)
+                })
                 .map(ResolvedModelSpec::from_catalog)
                 .ok_or_else(|| empty_catalog_error(ctx, None))?,
         },
@@ -503,10 +533,13 @@ pub(crate) fn find_model<'a>(
 }
 
 fn default_model_for_harness<'a>(
-    models: &'a [CatalogModel],
+    ctx: &'a CatalogSelectionContext<'_>,
     harness_id: &HarnessId,
 ) -> Option<&'a CatalogModel> {
-    models.iter().find(|spec| spec.harness == *harness_id)
+    ctx.models.iter().find(|spec| {
+        spec.harness == *harness_id
+            && ctx.is_chat_compatible(&spec.harness, &spec.id, &spec.supported_efforts)
+    })
 }
 
 #[cfg(test)]
@@ -517,17 +550,14 @@ mod tests {
     };
     use crate::harness_policy::{HarnessPolicy, test_support::test_harness_policy};
     use beamshift_contracts::{
-        CUSTOM_MODEL_DEFAULT_EFFORT, CUSTOM_MODEL_FALLBACK_EFFORTS, HarnessId, InvalidHarnessId,
-        ReasoningEffortLevel,
+        CUSTOM_MODEL_DEFAULT_EFFORT, CUSTOM_MODEL_FALLBACK_EFFORTS, HarnessId, ReasoningEffortLevel,
     };
     use beamshift_core::ledger::ReasoningEffort;
     use beamshift_core::manager_catalog::CatalogModel;
     use beamshift_core::model_curation::{
         ModelCurationConfig, ModelCurationEntry, ModelCurationSource,
     };
-    use beamshift_harness::HarnessLayerError;
     use std::error::Error;
-    use std::fmt;
 
     fn selection_ctx<'a>(
         harnesses: &'a HarnessPolicy,
@@ -541,53 +571,11 @@ mod tests {
             models,
             uncurated_models,
             curation,
+            metadata: None,
         }
     }
 
-    #[derive(Debug)]
-    enum CatalogTestError {
-        Layer(HarnessLayerError),
-        InvalidId(InvalidHarnessId),
-        Selection(CatalogSelectionError),
-    }
-
-    impl fmt::Display for CatalogTestError {
-        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            match self {
-                Self::Layer(err) => err.fmt(formatter),
-                Self::InvalidId(err) => err.fmt(formatter),
-                Self::Selection(err) => err.fmt(formatter),
-            }
-        }
-    }
-
-    impl Error for CatalogTestError {
-        fn source(&self) -> Option<&(dyn Error + 'static)> {
-            match self {
-                Self::Layer(err) => Some(err),
-                Self::InvalidId(err) => Some(err),
-                Self::Selection(err) => Some(err),
-            }
-        }
-    }
-
-    impl From<HarnessLayerError> for CatalogTestError {
-        fn from(err: HarnessLayerError) -> Self {
-            Self::Layer(err)
-        }
-    }
-
-    impl From<InvalidHarnessId> for CatalogTestError {
-        fn from(err: InvalidHarnessId) -> Self {
-            Self::InvalidId(err)
-        }
-    }
-
-    impl From<CatalogSelectionError> for CatalogTestError {
-        fn from(err: CatalogSelectionError) -> Self {
-            Self::Selection(err)
-        }
-    }
+    type CatalogTestError = Box<dyn Error>;
 
     fn make_model(
         harness: &HarnessId,

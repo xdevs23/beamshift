@@ -131,8 +131,9 @@ pub use models_settings::{
 };
 pub use path_conflict::{PathConflictActionWire, PathConflictDetails, PathConflictKindWire};
 pub use providers::{
-    CreateProviderInstanceRequest, ProviderActionResponse, ProviderDiscoveredCapabilitiesDto,
-    ProviderEndpointCapability, ProviderHeaderDto, ProviderHealthStatusWire,
+    CreateProviderInstanceRequest, NullablePatch, ProviderActionResponse,
+    ProviderDiscoveredCapabilitiesDto, ProviderEndpointCapability, ProviderHeaderDto,
+    ProviderHeaderPatchDto, ProviderHeaderSummaryDto, ProviderHealthStatusWire,
     ProviderInstanceSummaryDto, ProvidersSettingsResponse, UpdateProviderInstanceRequest,
 };
 pub use realtime::{ChatSubscriptionScope, WsSaveDraftOutcome};

@@ -29,12 +29,36 @@ fn secret_string_redacts_display_and_debug_and_masks_utf8_safely() {
 
 #[test]
 fn base_url_validates_host_rejects_secrets_and_redacts_errors() -> Result<(), ProviderConfigError> {
-    let normalized = NormalizedBaseUrl::parse("  https://openrouter.ai/api/v1///  ")?;
+    let normalized = NormalizedBaseUrl::parse("  https://openrouter.ai/api/v1/  ")?;
     assert_eq!(normalized.as_str(), "https://openrouter.ai/api/v1");
     assert_eq!(
         NormalizedBaseUrl::parse("http://[::1]:8080/v1/")?.as_str(),
         "http://[::1]:8080/v1"
     );
+    assert_eq!(
+        NormalizedBaseUrl::parse("https://openrouter.ai/")?.as_str(),
+        "https://openrouter.ai"
+    );
+
+    for invalid_url in [
+        "https://openrouter.ai/api/v1///",
+        "https://openrouter.ai//v1",
+        "https://openrouter.ai/api//v1",
+        "https://openrouter.ai/api/./v1",
+        "https://openrouter.ai/api/../v1",
+        "https://openrouter.ai/api/%2f/v1",
+        "https://openrouter.ai/api/%2F/v1",
+        "https://openrouter.ai/api/%5c/v1",
+        "https://openrouter.ai/api/%2e%2e/v1",
+        "http://127.0.0.1:0/v1",
+        "http://[::1]:0/v1",
+    ] {
+        assert_eq!(
+            NormalizedBaseUrl::parse(invalid_url),
+            Err(ProviderConfigError::InvalidBaseUrlCharacter),
+            "expected invalid base URL: {invalid_url}"
+        );
+    }
 
     assert_eq!(
         NormalizedBaseUrl::parse("ftp://user:topsecret@example.com"),
@@ -108,6 +132,22 @@ fn headers_reject_control_bytes_and_credential_names_and_redact_debug()
         "api-key",
         "Cookie",
         "Set-Cookie",
+        "Host",
+        "Content-Length",
+        "Transfer-Encoding",
+        "Connection",
+        "TE",
+        "Trailer",
+        "Upgrade",
+        "Keep-Alive",
+        "Proxy-Connection",
+        "Accept",
+        "Content-Type",
+        "User-Agent",
+        "Forwarded",
+        "X-Forwarded-For",
+        "x-forwarded-host",
+        "X-Forwarded-Proto",
     ] {
         assert_eq!(
             ProviderHeader::try_new(reserved, "secret"),

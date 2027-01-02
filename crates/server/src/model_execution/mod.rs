@@ -15,6 +15,7 @@ pub mod native_loop;
 mod native_recovery;
 mod native_stream;
 mod native_tool_round;
+pub mod probe_gate;
 pub mod projection;
 pub mod request_path;
 pub mod target;

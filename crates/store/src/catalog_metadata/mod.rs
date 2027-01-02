@@ -276,7 +276,7 @@ fn encode_pricing_params(
     })
 }
 
-fn upsert_catalog_metadata_tx(
+pub(crate) fn upsert_catalog_metadata_tx(
     tx: &Transaction<'_>,
     harness: &HarnessId,
     model_id: &str,

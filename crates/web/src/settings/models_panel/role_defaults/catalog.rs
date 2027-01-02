@@ -91,7 +91,9 @@ pub(in super::super) fn build_role_catalog_for_needs(
 
     let disabled_models = models
         .iter()
-        .filter(|model| !model.enabled || model.undiscovered)
+        .filter(|model| {
+            !model.enabled || model.undiscovered || !model_entry_satisfies_needs(model, needs)
+        })
         .map(|model| DisabledCatalogModelDto {
             harness: model.harness.clone(),
             id: model.id.clone(),

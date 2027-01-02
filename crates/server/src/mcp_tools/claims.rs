@@ -33,7 +33,7 @@ use super::{
     McpToolContext, ToolCallError, encode_json_result, parse_args, require_permission, run_store,
 };
 
-async fn require_task_in_scope(
+pub(super) async fn require_task_in_scope(
     store: &Arc<SqliteStore>,
     principal: &McpPrincipal,
     task_id: TaskId,

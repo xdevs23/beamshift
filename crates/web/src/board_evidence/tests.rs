@@ -121,7 +121,7 @@ fn resolves_stored_snapshot_and_legacy_project_or_worktree_file_evidence() {
     assert!(!wt_resolved.is_stored_snapshot);
     assert_eq!(
         wt_resolved.inline_url,
-        "/api/projects/proj-a/worktrees/wt-438/files/crates/web/src/lib.rs#L12"
+        "/api/projects/proj-a/worktrees/wt-438/files/crates/web/src/lib.rs?inline=1#L12"
     );
     assert_eq!(
         wt_resolved.download_url,
@@ -138,7 +138,7 @@ fn resolves_stored_snapshot_and_legacy_project_or_worktree_file_evidence() {
     .unwrap_or_else(|| unreachable!("project root path must resolve"));
     assert_eq!(
         root_resolved.inline_url,
-        "/api/projects/proj-a/files/docs/spec.md"
+        "/api/projects/proj-a/files/docs/spec.md?inline=1"
     );
     assert!(root_resolved.is_markdown);
 
@@ -199,14 +199,61 @@ fn classifies_preview_kinds_and_markdown_accurately() {
         classify_preview_kind(false, Some("application/octet-stream"), "archive.tar.gz"),
         EvidencePreviewKind::Binary
     );
-    assert!(!EvidencePreviewKind::Binary.supports_in_app_preview());
-    assert!(EvidencePreviewKind::Text.supports_in_app_preview());
     assert!(is_markdown_file(Some("text/markdown"), "notes.txt"));
     assert!(is_markdown_file(None, "README.md"));
     assert!(!is_markdown_file(Some("text/plain"), "build.log"));
     assert_eq!(
         append_download_query("/api/projects/p/files/a.txt?v=1#L3"),
         "/api/projects/p/files/a.txt?v=1&download=1"
+    );
+}
+
+#[test]
+fn line_suffixed_references_keep_their_file_type_and_location_when_opened_inline() {
+    for (reference, fragment) in [
+        ("crates/web/src/lib.rs:42", "L42"),
+        ("crates/web/src/lib.rs:42:10", "L42C10"),
+        ("file:///repo/crates/web/src/lib.rs:42", "L42"),
+    ] {
+        let resolved = resolve_file_evidence(
+            &sample_record(TaskEvidenceKindWire::File, reference, ""),
+            "proj-a",
+            "/repo",
+            None,
+        )
+        .unwrap_or_else(|| unreachable!("{reference} must resolve"));
+        assert_eq!(resolved.filename, "lib.rs", "{reference}");
+        assert_eq!(resolved.preview_kind, EvidencePreviewKind::Text);
+        assert_eq!(
+            resolved.inline_url,
+            format!("/api/projects/proj-a/files/crates/web/src/lib.rs?inline=1#{fragment}")
+        );
+        assert_eq!(
+            resolved.download_url,
+            "/api/projects/proj-a/files/crates/web/src/lib.rs?download=1"
+        );
+    }
+}
+
+#[test]
+fn live_pdf_references_are_not_previewed_until_the_server_has_sniffed_a_snapshot() {
+    let live = sample_record(TaskEvidenceKindWire::File, "docs/spec.pdf", "");
+    let mut stored = live.clone();
+    stored.has_content = true;
+    stored.filename = Some(String::from("spec.pdf"));
+    stored.mime_type = Some(String::from("application/pdf"));
+
+    let previewable = |record: &TaskEvidenceRecord| {
+        resolve_file_evidence(record, "proj-a", "/repo", None)
+            .map(|resolved| (resolved.preview_kind, resolved.supports_in_app_preview()))
+    };
+    assert_eq!(
+        previewable(&live),
+        Some((EvidencePreviewKind::PdfFrame, false))
+    );
+    assert_eq!(
+        previewable(&stored),
+        Some((EvidencePreviewKind::PdfFrame, true))
     );
 }
 

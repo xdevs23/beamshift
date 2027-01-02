@@ -28,8 +28,8 @@ use crate::http_ranges::set_header;
 use crate::routes::ServerContext;
 
 use super::{
-    RelativeFilePathError, ServeFileQuery, check_tab_paths, is_inline_asset, open_project_file,
-    path_basename, serve_project_file, serve_scratch_file, serve_worktree_file,
+    FilePresentation, RelativeFilePathError, ServeFileQuery, check_tab_paths, is_inline_asset,
+    open_project_file, path_basename, serve_project_file, serve_scratch_file, serve_worktree_file,
     stream_opened_local_file, text_response, validate_relative_file_path,
 };
 
@@ -114,7 +114,7 @@ async fn serve_manager_file(
         TokioFile::from_std(opened.file),
         &opened.metadata,
         &opened.display_path,
-        force_download,
+        FilePresentation::native_or_download(!force_download),
         &method,
         &headers,
     )

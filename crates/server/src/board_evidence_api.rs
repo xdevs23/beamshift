@@ -8,7 +8,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
+    CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
     X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
@@ -31,15 +31,16 @@ use crate::evidence_storage::{
     EvidenceContentMeta, OpenEvidenceContentError, OpenedEvidenceContent, open_evidence_content,
     read_evidence_metadata,
 };
-use crate::files_api::{ServeFileQuery, encode_segment, text_response};
+use crate::files_api::{
+    PDF_FRAME_CSP, STRICT_SANDBOX_CSP, ServeFileQuery, content_disposition, seal_file_response,
+    text_response,
+};
 use crate::http_ranges::set_header;
 use crate::routes::ServerContext;
 
 const EVIDENCE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
-const STRICT_SANDBOX_CSP: &str = "default-src 'none'; sandbox";
-const DOCUMENT_SANDBOX_CSP: &str = "sandbox";
-const PDF_FRAME_CSP: &str = "default-src 'none'; frame-ancestors 'self'";
-const PRIVATE_NO_STORE: &str = "private, no-store";
+const DOCUMENT_SANDBOX_CSP: &str =
+    "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; sandbox";
 
 pub fn routes() -> Router<Arc<ServerContext>> {
     Router::new().route(
@@ -53,16 +54,13 @@ pub(crate) fn collect_evidence_content_meta(
     project_id: &ProjectId,
     evidence: &[TaskEvidence],
 ) -> HashMap<TaskEvidenceId, EvidenceContentMeta> {
-    let mut result = HashMap::new();
-    for item in evidence {
-        if item.kind != TaskEvidenceKind::File {
-            continue;
-        }
-        if let Some(meta) = read_evidence_metadata(data_dir, project_id, item.id) {
-            let _prev = result.insert(item.id, meta);
-        }
-    }
-    result
+    evidence
+        .iter()
+        .filter(|item| item.kind == TaskEvidenceKind::File)
+        .filter_map(|item| {
+            read_evidence_metadata(data_dir, project_id, item.id).map(|meta| (item.id, meta))
+        })
+        .collect()
 }
 
 pub(crate) fn task_evidence_to_record(
@@ -132,7 +130,26 @@ pub async fn serve_evidence_content(
     AxumPath((project_id, evidence_id)): AxumPath<(String, i64)>,
     Query(query): Query<ServeFileQuery>,
 ) -> Response {
-    let pid = ProjectId::new(project_id);
+    let response = load_evidence_response(
+        &session,
+        &method,
+        &context,
+        ProjectId::new(project_id),
+        evidence_id,
+        &query,
+    )
+    .await;
+    seal_file_response(response)
+}
+
+async fn load_evidence_response(
+    session: &AuthenticatedSession,
+    method: &Method,
+    context: &ServerContext,
+    pid: ProjectId,
+    evidence_id: i64,
+    query: &ServeFileQuery,
+) -> Response {
     if let Err(err) = session.require_project(Permission::ProjectBoardRead, &pid) {
         return BoardApiError::from(err).into_response();
     }
@@ -171,8 +188,7 @@ pub async fn serve_evidence_content(
         }
     };
 
-    let force_download = query.download.unwrap_or(0) != 0;
-    build_evidence_response(opened, force_download, &method)
+    build_evidence_response(opened, query.forces_download(), method)
 }
 
 fn map_open_evidence_error(
@@ -322,18 +338,13 @@ fn build_evidence_response(
         CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(presentation.csp),
     );
-    set_header(
-        &mut headers,
-        CACHE_CONTROL,
-        HeaderValue::from_static(PRIVATE_NO_STORE),
-    );
     if let Ok(len_val) = HeaderValue::from_str(&size_bytes.to_string()) {
         set_header(&mut headers, CONTENT_LENGTH, len_val);
     }
     set_header(
         &mut headers,
         CONTENT_DISPOSITION,
-        safe_content_disposition(presentation.inline, disposition_name),
+        content_disposition(presentation.inline, disposition_name, "evidence"),
     );
 
     if *method == Method::HEAD {
@@ -345,24 +356,6 @@ fn build_evidence_response(
         EVIDENCE_STREAM_CHUNK_BYTES,
     );
     (StatusCode::OK, headers, Body::from_stream(stream)).into_response()
-}
-
-fn safe_content_disposition(inline: bool, filename: &str) -> HeaderValue {
-    let disposition = if inline { "inline" } else { "attachment" };
-    let ascii_fallback: String = filename
-        .chars()
-        .filter(|ch| ch.is_ascii_graphic() && !matches!(ch, '"' | '\\' | '/' | ';'))
-        .collect();
-    let fallback = if ascii_fallback.is_empty() {
-        "evidence"
-    } else {
-        ascii_fallback.as_str()
-    };
-    let encoded_utf8 = encode_segment(filename);
-    let formatted =
-        format!("{disposition}; filename=\"{fallback}\"; filename*=UTF-8''{encoded_utf8}");
-    HeaderValue::from_str(&formatted)
-        .unwrap_or_else(|_| HeaderValue::from_static(if inline { "inline" } else { "attachment" }))
 }
 
 #[cfg(test)]

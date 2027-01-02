@@ -13,7 +13,7 @@ use beamshift_core::project::ProjectId;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::files_api::is_inline_asset;
+use crate::files_api::{FilePresentation, is_inline_asset};
 use crate::private_files::{PreviousAccess, create_private_dir};
 
 pub const MAX_DRAFT_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -145,7 +145,11 @@ pub fn max_draft_size_label() -> String {
     }
 }
 
-pub fn is_draft_inline_asset(path: &Path) -> bool {
+pub(crate) fn draft_presentation(path: &Path) -> FilePresentation {
+    FilePresentation::native_or_download(is_draft_inline_asset(path))
+}
+
+fn is_draft_inline_asset(path: &Path) -> bool {
     if is_inline_asset(path) {
         return true;
     }

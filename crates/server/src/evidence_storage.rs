@@ -2,6 +2,7 @@
 
 mod errors;
 mod paths;
+mod source;
 #[cfg(test)]
 mod tests;
 
@@ -10,9 +11,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use beamshift_confined_fs::{
-    ConfinedOpenError, ConfinedPathError, ConfinedRoot, open_confined_regular_file,
-};
+use beamshift_confined_fs::{ConfinedOpenError, ConfinedPathError, ConfinedRoot};
 use beamshift_contracts::{DRAFT_SNIFF_HEADER_BYTES, is_safe_inline_image};
 use beamshift_core::board_draft::validate_stored_file_name;
 use beamshift_core::board_evidence::TaskEvidenceId;
@@ -25,10 +24,9 @@ use crate::draft_storage::MAX_DRAFT_FILE_BYTES;
 use crate::private_files::{PreviousAccess, create_private_dir};
 
 pub use errors::{OpenEvidenceContentError, StageEvidenceError};
-use paths::{
-    ParsedReferencePath, parse_reference_path, sanitize_evidence_filename,
-    sniff_evidence_file_media_type, sniff_evidence_media_type,
-};
+use paths::{parse_reference_path, sniff_evidence_file_media_type, sniff_evidence_media_type};
+pub use source::EvidenceRoot;
+use source::{OpenedEvidenceSource, open_evidence_source};
 
 pub const MAX_EVIDENCE_FILE_BYTES: u64 = MAX_DRAFT_FILE_BYTES;
 
@@ -132,10 +130,14 @@ pub fn stage_evidence_from_confined_roots(
     data_dir: &Path,
     project_id: &ProjectId,
     reference: &str,
-    candidate_roots: &[PathBuf],
+    roots: &[EvidenceRoot],
 ) -> Result<StagedEvidenceSnapshot, StageEvidenceError> {
     let parsed = parse_reference_path(reference)?;
-    let (mut source_file, source_meta, filename) = open_from_roots(&parsed, candidate_roots)?;
+    let OpenedEvidenceSource {
+        file: mut source_file,
+        metadata: source_meta,
+        filename,
+    } = open_evidence_source(&parsed, roots)?;
     if source_meta.len() > MAX_EVIDENCE_FILE_BYTES {
         return Err(StageEvidenceError::TooLarge);
     }
@@ -261,66 +263,6 @@ pub fn remove_project_evidence_dir(data_dir: &Path, project_id: &ProjectId) {
         Err(ConfinedPathError::NotFound) => {}
         Err(err) => {
             warn!(path = %candidate.display(), %err, "refusing to remove unsafe project evidence path");
-        }
-    }
-}
-
-fn open_from_roots(
-    parsed: &ParsedReferencePath,
-    candidate_roots: &[PathBuf],
-) -> Result<(File, Metadata, String), StageEvidenceError> {
-    match parsed {
-        ParsedReferencePath::Relative(rel) => {
-            let filename = sanitize_evidence_filename(rel);
-            for root in candidate_roots {
-                match open_confined_regular_file(root, rel) {
-                    Ok((file, meta)) => return Ok((file, meta, filename)),
-                    Err(ConfinedOpenError::NotFound) => {}
-                    Err(ConfinedOpenError::Symlink) => return Err(StageEvidenceError::Symlink),
-                    Err(ConfinedOpenError::InvalidPath) => {
-                        return Err(StageEvidenceError::InvalidPath);
-                    }
-                    Err(ConfinedOpenError::NotRegular) => {
-                        return Err(StageEvidenceError::NotRegular);
-                    }
-                    Err(ConfinedOpenError::Io(err)) => {
-                        return Err(StageEvidenceError::ReadIo(err));
-                    }
-                }
-            }
-            Err(StageEvidenceError::NotFound)
-        }
-        ParsedReferencePath::Absolute(abs) => {
-            let filename = sanitize_evidence_filename(abs);
-            let mut matched_root = false;
-            for root in candidate_roots {
-                let Ok(confined) = ConfinedRoot::open(root) else {
-                    continue;
-                };
-                let Some(rel) = confined.relative_path_of_absolute(abs) else {
-                    continue;
-                };
-                matched_root = true;
-                match open_confined_regular_file(confined.as_path(), &rel) {
-                    Ok((file, meta)) => return Ok((file, meta, filename)),
-                    Err(ConfinedOpenError::NotFound) => {}
-                    Err(ConfinedOpenError::Symlink) => return Err(StageEvidenceError::Symlink),
-                    Err(ConfinedOpenError::InvalidPath) => {
-                        return Err(StageEvidenceError::InvalidPath);
-                    }
-                    Err(ConfinedOpenError::NotRegular) => {
-                        return Err(StageEvidenceError::NotRegular);
-                    }
-                    Err(ConfinedOpenError::Io(err)) => {
-                        return Err(StageEvidenceError::ReadIo(err));
-                    }
-                }
-            }
-            if matched_root {
-                Err(StageEvidenceError::NotFound)
-            } else {
-                Err(StageEvidenceError::OutsideRoot)
-            }
         }
     }
 }

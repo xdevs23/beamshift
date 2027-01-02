@@ -9,9 +9,7 @@ use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{Path as AxumPath, State};
-use axum::http::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
-};
+use axum::http::header::CONTENT_SECURITY_POLICY;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
@@ -29,10 +27,10 @@ use tracing::{error, warn};
 use crate::api::ApiError;
 use crate::auth::AuthenticatedSession;
 use crate::files_api::{
-    RedirectTarget, RegisteredFile, encode_segment, path_basename, resolve_file_under_root,
-    resolve_local_regular_file, resolve_project_file_path, resolve_registered_file,
-    resolve_tab_cwd, resolve_worktree_file_path, stream_from_vm_token, stream_local_file,
-    text_response,
+    FilePresentation, RedirectTarget, RegisteredFile, encode_segment, path_basename,
+    resolve_file_under_root, resolve_local_regular_file, resolve_project_file_path,
+    resolve_registered_file, resolve_tab_cwd, resolve_worktree_file_path, seal_file_response,
+    stream_from_vm_token, stream_local_file, text_response,
 };
 use crate::http_ranges::set_header;
 use crate::routes::ServerContext;
@@ -307,28 +305,12 @@ async fn serve_shared_token(
             "Shared file link not found or expired.",
         ),
     };
-    let resp_headers = response.headers_mut();
     set_header(
-        resp_headers,
+        response.headers_mut(),
         CONTENT_SECURITY_POLICY,
         HeaderValue::from_static("sandbox"),
     );
-    set_header(
-        resp_headers,
-        X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    set_header(
-        resp_headers,
-        CACHE_CONTROL,
-        HeaderValue::from_static("private, no-store"),
-    );
-    set_header(
-        resp_headers,
-        REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
-    response
+    seal_file_response(response)
 }
 
 async fn stream_shared_target(
@@ -337,6 +319,7 @@ async fn stream_shared_target(
     headers: &HeaderMap,
     target: SharedFileTarget,
 ) -> Response {
+    let presentation = FilePresentation::Download;
     match target {
         SharedFileTarget::Vm { vm_token, path } => {
             if !context.clipboard.is_valid_token(&vm_token)
@@ -347,7 +330,7 @@ async fn stream_shared_target(
                     "Shared file link not found or expired.",
                 );
             }
-            stream_from_vm_token(context, method, headers, &vm_token, &path, true).await
+            stream_from_vm_token(context, method, headers, &vm_token, &path, presentation).await
         }
         SharedFileTarget::Local(local_target) => {
             let store = Arc::clone(&context.store);
@@ -361,7 +344,7 @@ async fn stream_shared_target(
             )));
             match resolved {
                 Ok(canonical_target) => {
-                    stream_local_file(canonical_target, true, method, headers).await
+                    stream_local_file(canonical_target, presentation, method, headers).await
                 }
                 Err((status, msg)) => text_response(status, msg),
             }

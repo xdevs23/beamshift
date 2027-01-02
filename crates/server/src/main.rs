@@ -152,15 +152,13 @@ use beamshift_server::control::{
     format_handoff_summary, format_startup_summary, resolve_handoff_args_paths,
     sanitize_handoff_args, spawn_detached_server, write_readiness_announcement,
 };
-use beamshift_server::{ledger_projection, private_files, tls};
+use beamshift_server::{baked_paths, ledger_projection, private_files, tls};
 use beamshift_store::SqliteStore;
 use beamshift_voice::VoiceRuntime;
 use clap::Parser;
 use rustls::ServerConfig;
-use tokio::net::TcpListener;
-use tokio::signal;
 use tokio::sync::{Mutex, Notify, oneshot};
-use tokio::task;
+use tokio::{net::TcpListener, signal, task};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, error, info, warn};

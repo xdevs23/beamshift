@@ -2,6 +2,7 @@
 
 mod agy_brain_links;
 mod autolink;
+mod location;
 mod math;
 #[cfg(test)]
 mod tests;
@@ -24,7 +25,9 @@ use crate::chat_role::ChatSurfaceRole;
 use crate::clipboard::write_text_to_clipboard;
 use crate::drawer_shell::COPY_FEEDBACK_MS;
 use crate::icons::{IconCheck, IconCopy};
-use crate::links::{LinkTarget, split_line_col_suffix};
+use crate::links::LinkTarget;
+
+pub(crate) use location::split_file_location;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MarkdownFileScope<'a> {
@@ -267,13 +270,7 @@ pub fn safe_project_file_href(raw: &str, scope: MarkdownFileScope<'_>) -> Option
     if raw.is_empty() || raw.chars().any(char::is_control) {
         return None;
     }
-    let (path_part, fragment) = match split_fragment(raw) {
-        (path, Some(frag)) => (path, Some(frag.to_owned())),
-        (path, None) => match split_line_col_suffix(path) {
-            Some((base, frag)) => (base, Some(frag)),
-            None => (path, None),
-        },
-    };
+    let (path_part, fragment) = split_file_location(raw);
     resolve_project_file_path(path_part, fragment.as_deref(), scope)
 }
 
@@ -854,23 +851,9 @@ fn resolve_safe_href(raw: &str, scope: MarkdownFileScope<'_>) -> Option<String> 
 }
 
 fn resolve_markdown_file_href(raw: &str, scope: MarkdownFileScope<'_>) -> Option<String> {
-    let (raw_path, fragment) = match split_fragment(raw) {
-        (path, Some(frag)) => (path, Some(frag.to_owned())),
-        (path, None) => match split_line_col_suffix(path) {
-            Some((base, frag)) => (base, Some(frag)),
-            None => (path, None),
-        },
-    };
+    let (raw_path, fragment) = split_file_location(raw);
     let decoded = percent_decode_str(raw_path).decode_utf8().ok()?;
     resolve_project_file_path(decoded.as_ref(), fragment.as_deref(), scope)
-}
-
-fn split_fragment(raw: &str) -> (&str, Option<&str>) {
-    match raw.split_once('#') {
-        Some((path, frag)) if !frag.is_empty() => (path, Some(frag)),
-        Some((path, _)) => (path, None),
-        None => (raw, None),
-    }
 }
 
 fn normalize_relative_path(raw: &str) -> Option<String> {

@@ -31,7 +31,9 @@ use tokio::task;
 use tracing::error;
 
 use crate::auth::AuthenticatedSession;
-use crate::files_api::{ServeFileQuery, is_inline_asset, stream_opened_local_file, text_response};
+use crate::files_api::{
+    FilePresentation, ServeFileQuery, is_inline_asset, stream_opened_local_file, text_response,
+};
 use crate::http_ranges::set_header;
 use crate::routes::ServerContext;
 
@@ -220,7 +222,7 @@ async fn serve_agy_brain_file_inner(
                 tokio::fs::File::from_std(opened.file),
                 &opened.metadata,
                 &opened.display_path,
-                force_download,
+                FilePresentation::native_or_download(!force_download),
                 &method,
                 &headers,
             )

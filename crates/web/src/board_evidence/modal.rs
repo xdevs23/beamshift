@@ -2,6 +2,7 @@
 
 use beamshift_contracts::TaskEvidenceKindWire;
 use leptos::html::{Button, Div};
+use leptos::portal::Portal;
 use leptos::prelude::*;
 use web_sys::HtmlElement;
 
@@ -16,11 +17,15 @@ use super::resolve::{
     EvidenceModalTarget, EvidencePreviewKind, EvidenceScopeOwned, ResolvedFileEvidence,
 };
 use super::text_viewer::TextEvidenceViewer;
+use super::{SCROLL_REGION_FOCUS, TOUCH_HEIGHT, TOUCH_TARGET};
 
 const HEADER_COPY_BTN: &str = "inline-flex items-center justify-center gap-2 min-h-9 max-md:min-h-11 [@media(pointer:coarse)]:min-h-11 px-3.5 rounded-[9px] font-medium text-[13px] whitespace-nowrap text-text bg-surface-hi hover:bg-active shadow-[inset_0_1px_0_0_var(--specular),inset_0_0_0_1px_var(--border)] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-focus focus-visible:outline-offset-2";
 
 #[component]
-pub(crate) fn EvidencePreviewModal(target: RwSignal<Option<EvidenceModalTarget>>) -> impl IntoView {
+pub(crate) fn EvidencePreviewModal(
+    target: RwSignal<Option<EvidenceModalTarget>>,
+    owner_visible: Memo<bool>,
+) -> impl IntoView {
     let dialog_ref = NodeRef::<Div>::new();
     let close_btn_ref = NodeRef::<Button>::new();
     let return_focus = StoredValue::new_local(Option::<HtmlElement>::None);
@@ -56,26 +61,34 @@ pub(crate) fn EvidencePreviewModal(target: RwSignal<Option<EvidenceModalTarget>>
         }
         open
     });
+    let close_when_owner_hidden = Effect::new(move |_| {
+        if !owner_visible.get() && target.with_untracked(Option::is_some) {
+            target.set(None);
+        }
+    });
     on_cleanup(move || {
         sync_open.stop();
+        close_when_owner_hidden.stop();
         listener.set_value(None);
         drop(return_focus.try_update_value(Option::take));
     });
 
     view! {
         <Show when=move || target.with(Option::is_some)>
-            {move || {
-                target.get().map(|item| {
-                    view! {
-                        <EvidenceModalDialog
-                            item=item
-                            dialog_ref=dialog_ref
-                            close_btn_ref=close_btn_ref
-                            on_close=close_modal
-                        />
-                    }
-                })
-            }}
+            <Portal>
+                {move || {
+                    target.get().map(|item| {
+                        view! {
+                            <EvidenceModalDialog
+                                item=item
+                                dialog_ref=dialog_ref
+                                close_btn_ref=close_btn_ref
+                                on_close=close_modal
+                            />
+                        }
+                    })
+                }}
+            </Portal>
         </Show>
     }
 }
@@ -181,7 +194,7 @@ fn EvidenceModalDialog(
                                 rel="noopener noreferrer"
                                 aria-label="Open in new tab"
                                 title="Open in new tab"
-                                class=format!("{BTN} max-md:min-h-11 max-md:min-w-11 max-md:px-2.5 [@media(pointer:coarse)]:min-h-11")
+                                class=format!("{BTN} {TOUCH_TARGET} max-md:px-2.5")
                             >
                                 <IconExternalLink class="!w-3.5 !h-3.5" />
                                 <span class="max-md:sr-only">"Open in new tab"</span>
@@ -191,7 +204,7 @@ fn EvidenceModalDialog(
                                 download=filename
                                 aria-label="Download file"
                                 title="Download"
-                                class=format!("{BTN} max-md:min-h-11 max-md:min-w-11 max-md:px-2.5 [@media(pointer:coarse)]:min-h-11")
+                                class=format!("{BTN} {TOUCH_TARGET} max-md:px-2.5")
                             >
                                 <IconDownload class="!w-3.5 !h-3.5" />
                                 <span class="max-md:sr-only">"Download"</span>
@@ -271,7 +284,7 @@ fn FilePreviewBody(
             }
             .into_any()
         }
-        EvidencePreviewKind::PdfFrame => {
+        EvidencePreviewKind::PdfFrame if resolved.is_stored_snapshot => {
             let src = resolved.inline_url.clone();
             let frame_title = format!("Preview {title}");
             view! {
@@ -295,7 +308,7 @@ fn FilePreviewBody(
             />
         }
         .into_any(),
-        EvidencePreviewKind::Binary => {
+        EvidencePreviewKind::PdfFrame | EvidencePreviewKind::Binary => {
             let download_url = resolved.download_url.clone();
             let filename = resolved.filename.clone();
             view! {
@@ -306,7 +319,7 @@ fn FilePreviewBody(
                     <a
                         href=download_url
                         download=filename
-                        class=format!("{BTN} max-md:min-h-11")
+                        class=format!("{BTN} {TOUCH_HEIGHT}")
                     >
                         <IconDownload class="!w-3.5 !h-3.5" />
                         <span>"Download"</span>
@@ -323,7 +336,12 @@ fn FilePreviewBody(
             {(!summary.trim().is_empty()).then(|| {
                 let md_scope = scope.as_markdown_scope();
                 view! {
-                    <div class="flex-none max-h-[24vh] overflow-y-auto px-4 py-3 border-t border-divider bg-surface [scrollbar-width:thin]">
+                    <div
+                        tabindex="0"
+                        role="region"
+                        aria-label="Evidence summary"
+                        class=format!("{SCROLL_REGION_FOCUS} flex-none max-h-[24vh] overflow-y-auto px-4 py-3 border-t border-divider bg-surface [scrollbar-width:thin]")
+                    >
                         {render_markdown(&summary, md_scope, "text-[13px] leading-[1.5] text-text gap-1.5")}
                     </div>
                 }
@@ -339,6 +357,11 @@ fn DetailPreviewBody(
     reference: String,
     scope: EvidenceScopeOwned,
 ) -> impl IntoView {
+    let region_label = if kind == TaskEvidenceKindWire::Command {
+        "Command details"
+    } else {
+        "Note details"
+    };
     let trimmed_ref = reference.trim().to_owned();
     let trimmed_summary = summary.trim().to_owned();
     let display_ref = if kind == TaskEvidenceKindWire::Command {
@@ -348,7 +371,12 @@ fn DetailPreviewBody(
     };
 
     view! {
-        <div class="flex-1 min-h-0 overflow-y-auto p-4 flex flex-col gap-4 [scrollbar-width:thin]">
+        <div
+            tabindex="0"
+            role="region"
+            aria-label=region_label
+            class=format!("{SCROLL_REGION_FOCUS} flex-1 min-h-0 overflow-y-auto p-4 flex flex-col gap-4 [scrollbar-width:thin]")
+        >
             {(!trimmed_ref.is_empty()).then(|| view! {
                 <pre class="p-3 rounded-[10px] bg-well shadow-[inset_0_0_0_1px_var(--border)] overflow-x-auto font-mono text-[12.5px] leading-[1.55] text-text-strong whitespace-pre-wrap break-words m-0">
                     <code>{display_ref}</code>

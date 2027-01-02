@@ -46,6 +46,7 @@ use crate::{
 
 use super::cache::{BoardFoldCache, MutableBoardSnapshot};
 use super::error::BoardLedgerStoreError;
+use super::evidence_write::authorize_evidence_write_in_tx;
 use super::read::{query_entity_project, query_project_ids};
 use super::write::{allocate_entity_id_in_tx, append_entry_in_tx};
 
@@ -1094,19 +1095,13 @@ impl BoardStore for SqliteStore {
             move |tx| {
                 let project_id = resolve_guarded_task_project(tx, task_id, guard.as_ref())?;
                 let mut working = cache.checkout_mutable_in_tx(tx, &project_id)?;
-                if let Some(active_guard) = guard.as_ref() {
-                    crate::task_claims::ensure_actor_not_revoked_in_tx(
-                        tx,
-                        working.fold(),
-                        &project_id,
-                        &active_guard.actor,
-                        &[task_id],
-                    )?;
-                }
-                drop(
-                    validate_task_writable(working.fold(), task_id, guard.as_ref())
-                        .map_err(map_board_rule_error)?,
-                );
+                authorize_evidence_write_in_tx(
+                    tx,
+                    working.fold(),
+                    &project_id,
+                    task_id,
+                    guard.as_ref(),
+                )?;
                 let evidence_id = TaskEvidenceId::new(allocate_entity_id_in_tx(
                     tx,
                     BoardEntityKind::TaskEvidence,
@@ -1870,7 +1865,7 @@ fn append_board_draft_in_tx(
         })
 }
 
-fn resolve_guarded_task_project(
+pub(super) fn resolve_guarded_task_project(
     tx: &Transaction<'_>,
     task_id: TaskId,
     guard: Option<&TaskWriteGuard>,

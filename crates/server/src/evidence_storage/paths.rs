@@ -17,6 +17,30 @@ pub(super) enum ParsedReferencePath {
     Absolute(PathBuf),
 }
 
+impl ParsedReferencePath {
+    pub(super) fn without_location_suffix(&self) -> Option<Self> {
+        match self {
+            Self::Relative(path) => strip_location_suffix(path).map(Self::Relative),
+            Self::Absolute(path) => strip_location_suffix(path).map(Self::Absolute),
+        }
+    }
+}
+
+fn strip_location_suffix(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    let base = name
+        .rsplit_once('#')
+        .map(|(base, _)| base)
+        .or_else(|| strip_trailing_number(name))
+        .filter(|base| !base.is_empty())?;
+    Some(path.with_file_name(base))
+}
+
+fn strip_trailing_number(name: &str) -> Option<&str> {
+    let (base, number) = name.rsplit_once(':')?;
+    (!number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())).then_some(base)
+}
+
 pub(super) fn parse_reference_path(raw: &str) -> Result<ParsedReferencePath, StageEvidenceError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {

@@ -11,9 +11,11 @@ use beamshift_core::project::ProjectId;
 use uuid::Uuid;
 
 use super::{
-    OpenEvidenceContentError, StageEvidenceError, open_evidence_content, read_evidence_metadata,
-    remove_project_evidence_dir, stage_evidence_from_confined_roots,
+    EvidenceRoot, OpenEvidenceContentError, StageEvidenceError, open_evidence_content,
+    read_evidence_metadata, remove_project_evidence_dir, stage_evidence_from_confined_roots,
 };
+
+mod source_tests;
 
 struct TempDir {
     path: PathBuf,
@@ -49,7 +51,7 @@ fn stages_commits_and_opens_safe_raster_image_and_spoofed_png() -> Result<(), Bo
     )?;
 
     let project_id = ProjectId::new("proj-ev-img");
-    let roots = vec![workspace.clone()];
+    let roots = vec![EvidenceRoot::new(workspace.clone())];
 
     let staged =
         stage_evidence_from_confined_roots(&data_dir, &project_id, "shots/ui.png", &roots)?;
@@ -101,7 +103,7 @@ fn rejects_symlinks_traversal_outside_root_and_directories() -> Result<(), Box<d
     symlink(workspace.join("real.txt"), workspace.join("local-link.txt"))?;
 
     let project_id = ProjectId::new("proj-ev-sec");
-    let roots = vec![workspace.clone()];
+    let roots = vec![EvidenceRoot::new(workspace.clone())];
 
     assert!(matches!(
         stage_evidence_from_confined_roots(&data_dir, &project_id, "../outside/secret.txt", &roots),
@@ -214,7 +216,7 @@ fn sniffs_text_diff_markdown_json_html_svg_and_pdf() -> Result<(), Box<dyn Error
     ];
 
     let project_id = ProjectId::new("proj-ev-types");
-    let roots = vec![workspace.clone()];
+    let roots = vec![EvidenceRoot::new(workspace.clone())];
     for (idx, (name, bytes, expected_mime)) in samples.into_iter().enumerate() {
         fs::write(workspace.join(name), bytes)?;
         let staged = stage_evidence_from_confined_roots(&data_dir, &project_id, name, &roots)?;

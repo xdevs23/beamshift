@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use beamshift_contracts::{TaskEvidenceKindWire, TaskEvidenceRecord, is_safe_inline_image};
+use beamshift_contracts::{
+    TaskEvidenceKindWire, TaskEvidenceRecord, is_safe_inline_image, is_text_preview_file_name,
+};
 
 use crate::api::board_evidence_content_url;
 use crate::links::{LinkTarget, is_safe_http_url};
-use crate::markdown::{MarkdownFileScope, safe_project_file_href};
+use crate::markdown::{MarkdownFileScope, safe_project_file_href, split_file_location};
 
 const EXPAND_REFERENCE_CHAR_THRESHOLD: usize = 72;
 const EXPAND_SUMMARY_CHAR_THRESHOLD: usize = 220;
@@ -18,13 +20,6 @@ pub(crate) enum EvidencePreviewKind {
     Binary,
 }
 
-impl EvidencePreviewKind {
-    #[must_use]
-    pub(crate) const fn supports_in_app_preview(self) -> bool {
-        !matches!(self, Self::Binary)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedFileEvidence {
     pub(crate) inline_url: String,
@@ -35,6 +30,19 @@ pub(crate) struct ResolvedFileEvidence {
     pub(crate) size_bytes: Option<u64>,
     pub(crate) mime_type: Option<String>,
     pub(crate) is_stored_snapshot: bool,
+}
+
+impl ResolvedFileEvidence {
+    #[must_use]
+    pub(crate) const fn supports_in_app_preview(&self) -> bool {
+        match self.preview_kind {
+            EvidencePreviewKind::Image
+            | EvidencePreviewKind::SandboxedFrame
+            | EvidencePreviewKind::Text => true,
+            EvidencePreviewKind::PdfFrame => self.is_stored_snapshot,
+            EvidencePreviewKind::Binary => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,13 +186,16 @@ pub(crate) fn resolve_project_file_reference(
         None => trimmed.to_owned(),
     };
 
-    let inline_url = safe_project_file_href(&candidate_path, scope)?;
-    let download_url = append_download_query(&inline_url);
-    let path_without_frag = candidate_path
-        .split_once('#')
-        .map_or(candidate_path.as_str(), |(left, _)| left);
-    let filename = basename_of(path_without_frag);
+    let file_url = safe_project_file_href(&candidate_path, scope)?;
+    let download_url = append_download_query(&file_url);
+    let (path, _) = split_file_location(&candidate_path);
+    let filename = basename_of(path);
     let preview_kind = classify_preview_kind(false, None, &filename);
+    let inline_url = if preview_kind == EvidencePreviewKind::Text {
+        append_inline_query(&file_url)
+    } else {
+        file_url
+    };
     let is_markdown = is_markdown_file(None, &filename);
     Some(ResolvedFileEvidence {
         inline_url,
@@ -237,13 +248,7 @@ fn classify_preview_kind_from_extension(filename: &str) -> EvidencePreviewKind {
         Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "avif") => EvidencePreviewKind::Image,
         Some("html" | "htm" | "svg") => EvidencePreviewKind::SandboxedFrame,
         Some("pdf") => EvidencePreviewKind::PdfFrame,
-        Some(
-            "txt" | "log" | "md" | "markdown" | "json" | "toml" | "yaml" | "yml" | "csv" | "tsv"
-            | "diff" | "patch" | "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "css"
-            | "scss" | "py" | "go" | "c" | "cc" | "cpp" | "h" | "hpp" | "java" | "kt" | "nix"
-            | "sql" | "sh" | "bash" | "zsh" | "lua" | "rb" | "xml" | "ini" | "conf" | "cfg" | "env"
-            | "svelte" | "vue" | "graphql" | "proto" | "lock",
-        ) => EvidencePreviewKind::Text,
+        _ if is_text_preview_file_name(filename) => EvidencePreviewKind::Text,
         _ => EvidencePreviewKind::Binary,
     }
 }
@@ -263,12 +268,28 @@ pub(crate) fn is_markdown_file(mime_type: Option<&str>, filename: &str) -> bool 
 
 #[must_use]
 pub(crate) fn append_download_query(url: &str) -> String {
-    let without_frag = url.split_once('#').map_or(url, |(left, _)| left);
-    if without_frag.contains('?') {
-        format!("{without_frag}&download=1")
-    } else {
-        format!("{without_frag}?download=1")
+    let (base, _) = split_url_fragment(url);
+    append_query_flag(base, "download")
+}
+
+#[must_use]
+pub(crate) fn append_inline_query(url: &str) -> String {
+    let (base, fragment) = split_url_fragment(url);
+    let with_query = append_query_flag(base, "inline");
+    match fragment {
+        Some(fragment) => format!("{with_query}#{fragment}"),
+        None => with_query,
     }
+}
+
+fn split_url_fragment(url: &str) -> (&str, Option<&str>) {
+    url.split_once('#')
+        .map_or((url, None), |(base, fragment)| (base, Some(fragment)))
+}
+
+fn append_query_flag(base: &str, flag: &str) -> String {
+    let separator = if base.contains('?') { '&' } else { '?' };
+    format!("{base}{separator}{flag}=1")
 }
 
 #[must_use]

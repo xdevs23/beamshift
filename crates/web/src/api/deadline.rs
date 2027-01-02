@@ -7,6 +7,7 @@ use wasm_bindgen_futures::JsFuture;
 use web_sys::{AbortController, AbortSignal, Response, Window};
 
 use super::ClientApiError;
+use super::body_prefix::read_body_prefix;
 use crate::http_health::{HttpAttempt, HttpRequestFailure, record_server_reached};
 use crate::timer::BrowserTimer;
 
@@ -33,6 +34,7 @@ impl RequestTimeout {
 pub(super) struct RequestDeadline {
     controller: AbortController,
     timer: BrowserTimer,
+    expired: bool,
 }
 
 impl RequestDeadline {
@@ -41,6 +43,14 @@ impl RequestDeadline {
         timeout: RequestTimeout,
     ) -> Result<Rc<RefCell<Self>>, ClientApiError> {
         let controller = AbortController::new().map_err(|_| ClientApiError::RequestBuild)?;
+        Self::start_with_controller(window, timeout, controller)
+    }
+
+    pub(super) fn start_with_controller(
+        window: &Window,
+        timeout: RequestTimeout,
+        controller: AbortController,
+    ) -> Result<Rc<RefCell<Self>>, ClientApiError> {
         let deadline = Rc::new_cyclic(|weak| {
             RefCell::new(Self {
                 controller,
@@ -49,10 +59,15 @@ impl RequestDeadline {
                     weak,
                     |deadline: &mut Self| Some(&mut deadline.timer),
                     |deadline| {
-                        let controller = deadline.borrow().controller.clone();
+                        let controller = {
+                            let mut expiring = deadline.borrow_mut();
+                            expiring.expired = true;
+                            expiring.controller.clone()
+                        };
                         controller.abort();
                     },
                 ),
+                expired: false,
             })
         });
         if let Some(millis) = timeout.as_millis() {
@@ -69,11 +84,13 @@ impl RequestDeadline {
         self.controller.signal()
     }
 
-    fn failure(&self) -> HttpRequestFailure {
-        if self.signal().aborted() {
-            HttpRequestFailure::TimedOut
+    fn failure(&self) -> Option<HttpRequestFailure> {
+        if self.expired {
+            Some(HttpRequestFailure::TimedOut)
+        } else if self.signal().aborted() {
+            None
         } else {
-            HttpRequestFailure::ConnectionLost
+            Some(HttpRequestFailure::ConnectionLost)
         }
     }
 }
@@ -100,8 +117,10 @@ impl TimedResponse {
                 })
             }
             Err(err) => {
-                if err == ClientApiError::Network {
-                    attempt.record_failure(deadline.borrow().failure());
+                if err == ClientApiError::Network
+                    && let Some(failure) = deadline.borrow().failure()
+                {
+                    attempt.record_failure(failure);
                 }
                 Err(err)
             }
@@ -118,9 +137,22 @@ impl TimedResponse {
 
     pub(super) async fn read_text(self) -> Result<String, ClientApiError> {
         let body = super::read_text(&self.response).await;
+        self.settle_body(body)
+    }
+
+    pub(super) async fn read_prefix(self, max_bytes: usize) -> Result<Vec<u8>, ClientApiError> {
+        let controller = self.deadline.borrow().controller.clone();
+        let body = read_body_prefix(&self.response, &controller, max_bytes).await;
+        self.settle_body(body)
+    }
+
+    fn settle_body<T>(self, body: Result<T, ClientApiError>) -> Result<T, ClientApiError> {
         let failure = self.deadline.borrow().failure();
-        if body.is_err() && failure == HttpRequestFailure::TimedOut {
-            self.body_attempt.record_failure(failure);
+        if body.is_err()
+            && let Some(HttpRequestFailure::TimedOut) = failure
+        {
+            self.body_attempt
+                .record_failure(HttpRequestFailure::TimedOut);
             return Err(ClientApiError::Network);
         }
         body

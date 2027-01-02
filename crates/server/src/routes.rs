@@ -30,6 +30,7 @@ use tracing::error;
 
 use crate::access_api;
 use crate::agentd_bridge::{self, AgentdBroker};
+use crate::api;
 use crate::assets::{self, FontAssetCache};
 use crate::attachments_api;
 use crate::auth;
@@ -82,7 +83,6 @@ use crate::voice_ws;
 use crate::worktrees_api;
 use crate::ws;
 use crate::ws_origin;
-use crate::api;
 use crate::{
     board_api, board_attachments_api, board_comments_api, board_drafts_api, board_events_api,
     board_evidence_api, board_relations_api, board_requests_api, board_snippets_api,

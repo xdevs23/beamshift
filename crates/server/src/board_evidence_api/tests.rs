@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod authorization_tests;
+
 use std::error::Error;
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -10,7 +12,7 @@ use axum::Json;
 use axum::body::to_bytes;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY,
     X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{Method, StatusCode};
@@ -30,7 +32,7 @@ use crate::api::tests::StopVmRouteFixture;
 use crate::auth_test_support::{owner_session, session_for_role};
 use crate::board_api::get_board;
 use crate::files_api::ServeFileQuery;
-use crate::mcp_tools::{McpToolContext, ToolInvocation, call_tool};
+use crate::mcp_tools::{CallToolResult, McpToolContext, ToolInvocation, call_tool};
 use crate::task_claims::ClaimRuntime;
 
 use super::serve_evidence_content;
@@ -91,38 +93,8 @@ async fn add_file_evidence_via_mcp(
     title: &str,
     reference: &str,
 ) -> Result<i64, Box<dyn Error>> {
-    let principal = McpPrincipal::for_role(
-        String::from("jti-ev-test"),
-        McpSubject::Tab(TabId::new("tab-ev-1")),
-        project_id.clone(),
-        McpRole::ManualSession,
-        String::from("Coding Agent"),
-    );
-    let ctx = McpToolContext {
-        store: &fixture.context.store,
-        data_dir: &fixture.context.data_dir,
-        bus: &fixture.context.bus,
-        schedule_notify: &fixture.context.schedule_notify,
-        subagents: &fixture.context.subagents,
-        claim_runtime: ClaimRuntime::from_context(&fixture.context),
-        draft_renderer: Arc::clone(&fixture.context.draft_renderer),
-    };
-    let invocation = call_tool(
-        &ctx,
-        &principal,
-        "board_add_evidence",
-        Some(json!({
-            "task_id": task_id,
-            "kind": "file",
-            "title": title,
-            "reference": reference,
-            "summary": "Attached verification output.",
-        })),
-    )
-    .await;
-    let ToolInvocation::Result(result) = invocation else {
-        return Err("board_add_evidence was not dispatched".into());
-    };
+    let principal = tab_principal(project_id);
+    let result = invoke_add_file_evidence(fixture, &principal, task_id, title, reference).await?;
     assert!(!result.is_error.unwrap_or(false), "expected ok tool result");
     let first = result
         .content
@@ -137,8 +109,53 @@ async fn add_file_evidence_via_mcp(
     Ok(parsed.id)
 }
 
+fn tab_principal(project_id: &ProjectId) -> McpPrincipal {
+    McpPrincipal::for_role(
+        String::from("jti-ev-test"),
+        McpSubject::Tab(TabId::new("tab-ev-1")),
+        project_id.clone(),
+        McpRole::ManualSession,
+        String::from("Coding Agent"),
+    )
+}
+
+async fn invoke_add_file_evidence(
+    fixture: &StopVmRouteFixture,
+    principal: &McpPrincipal,
+    task_id: i64,
+    title: &str,
+    reference: &str,
+) -> Result<CallToolResult, Box<dyn Error>> {
+    let ctx = McpToolContext {
+        store: &fixture.context.store,
+        data_dir: &fixture.context.data_dir,
+        bus: &fixture.context.bus,
+        schedule_notify: &fixture.context.schedule_notify,
+        subagents: &fixture.context.subagents,
+        claim_runtime: ClaimRuntime::from_context(&fixture.context),
+        draft_renderer: Arc::clone(&fixture.context.draft_renderer),
+    };
+    let invocation = call_tool(
+        &ctx,
+        principal,
+        "board_add_evidence",
+        Some(json!({
+            "task_id": task_id,
+            "kind": "file",
+            "title": title,
+            "reference": reference,
+            "summary": "Attached verification output.",
+        })),
+    )
+    .await;
+    let ToolInvocation::Result(result) = invocation else {
+        return Err("board_add_evidence was not dispatched".into());
+    };
+    Ok(result)
+}
+
 #[tokio::test]
-async fn snapshots_and_serves_inline_download_html_and_head() -> Result<(), Box<dyn Error>> {
+async fn snapshots_and_serves_inline_download_and_head() -> Result<(), Box<dyn Error>> {
     let (fixture, project_a, _, repo_a, task_id) = seed_evidence_fixture().await?;
     let png_bytes = b"\x89PNG\r\n\x1a\nshot-bytes";
     let html_bytes = b"<!doctype html><html><body><h1>Report</h1></body></html>";
@@ -185,7 +202,7 @@ async fn snapshots_and_serves_inline_download_html_and_head() -> Result<(), Box<
         Method::GET,
         State(Arc::clone(&fixture.context)),
         AxumPath((project_a.as_str().to_owned(), png_id)),
-        Query(ServeFileQuery { download: None }),
+        Query(ServeFileQuery::default()),
     )
     .await;
     assert_eq!(inline_resp.status(), StatusCode::OK);
@@ -209,7 +226,10 @@ async fn snapshots_and_serves_inline_download_html_and_head() -> Result<(), Box<
         Method::GET,
         State(Arc::clone(&fixture.context)),
         AxumPath((project_a.as_str().to_owned(), png_id)),
-        Query(ServeFileQuery { download: Some(1) }),
+        Query(ServeFileQuery {
+            download: Some(1),
+            inline: None,
+        }),
     )
     .await;
     assert_eq!(dl_resp.status(), StatusCode::OK);
@@ -221,12 +241,38 @@ async fn snapshots_and_serves_inline_download_html_and_head() -> Result<(), Box<
             .starts_with("attachment; ")
     );
 
+    let head_resp = serve_evidence_content(
+        owner,
+        Method::HEAD,
+        State(Arc::clone(&fixture.context)),
+        AxumPath((project_a.as_str().to_owned(), png_id)),
+        Query(ServeFileQuery::default()),
+    )
+    .await;
+    assert_eq!(head_resp.status(), StatusCode::OK);
+    for response in [&dl_resp, &head_resp] {
+        assert_eq!(response.headers()[REFERRER_POLICY], "no-referrer");
+        assert_eq!(response.headers()[CACHE_CONTROL], "private, no-store");
+    }
+    assert!(to_bytes(head_resp.into_body(), 1024).await?.is_empty());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn html_reports_are_served_under_an_offline_sandbox_policy() -> Result<(), Box<dyn Error>> {
+    let (fixture, project_a, _, repo_a, task_id) = seed_evidence_fixture().await?;
+    fs::write(repo_a.join("report.html"), "<html><h1>Report</h1></html>")?;
+    let html_id =
+        add_file_evidence_via_mcp(&fixture, &project_a, task_id, "HTML report", "report.html")
+            .await?;
+
     let html_resp = serve_evidence_content(
-        owner.clone(),
+        owner_session(&fixture.context.store)?,
         Method::GET,
         State(Arc::clone(&fixture.context)),
         AxumPath((project_a.as_str().to_owned(), html_id)),
-        Query(ServeFileQuery { download: None }),
+        Query(ServeFileQuery::default()),
     )
     .await;
     assert_eq!(html_resp.status(), StatusCode::OK);
@@ -234,19 +280,12 @@ async fn snapshots_and_serves_inline_download_html_and_head() -> Result<(), Box<
         html_resp.headers()[CONTENT_TYPE],
         "text/html; charset=utf-8"
     );
-    assert_eq!(html_resp.headers()[CONTENT_SECURITY_POLICY], "sandbox");
-
-    let head_resp = serve_evidence_content(
-        owner,
-        Method::HEAD,
-        State(Arc::clone(&fixture.context)),
-        AxumPath((project_a.as_str().to_owned(), png_id)),
-        Query(ServeFileQuery { download: None }),
-    )
-    .await;
-    assert_eq!(head_resp.status(), StatusCode::OK);
-    assert!(to_bytes(head_resp.into_body(), 1024).await?.is_empty());
-
+    assert_eq!(
+        html_resp.headers()[CONTENT_SECURITY_POLICY],
+        "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; sandbox"
+    );
+    assert_eq!(html_resp.headers()[REFERRER_POLICY], "no-referrer");
+    assert_eq!(html_resp.headers()[CACHE_CONTROL], "private, no-store");
     Ok(())
 }
 
@@ -263,7 +302,7 @@ async fn enforces_project_board_read_rbac_and_cross_project_404() -> Result<(), 
         Method::GET,
         State(Arc::clone(&fixture.context)),
         AxumPath((project_b.as_str().to_owned(), png_id)),
-        Query(ServeFileQuery { download: None }),
+        Query(ServeFileQuery::default()),
     )
     .await;
     assert_eq!(cross_project.status(), StatusCode::NOT_FOUND);
@@ -273,7 +312,7 @@ async fn enforces_project_board_read_rbac_and_cross_project_404() -> Result<(), 
         Method::GET,
         State(Arc::clone(&fixture.context)),
         AxumPath((project_a.as_str().to_owned(), 999_999)),
-        Query(ServeFileQuery { download: None }),
+        Query(ServeFileQuery::default()),
     )
     .await;
     assert_eq!(unknown_id.status(), StatusCode::NOT_FOUND);
@@ -285,10 +324,11 @@ async fn enforces_project_board_read_rbac_and_cross_project_404() -> Result<(), 
         Method::GET,
         State(Arc::clone(&fixture.context)),
         AxumPath((project_a.as_str().to_owned(), png_id)),
-        Query(ServeFileQuery { download: None }),
+        Query(ServeFileQuery::default()),
     )
     .await;
     assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+    assert_eq!(denied.headers()[REFERRER_POLICY], "no-referrer");
 
     let granted_entry =
         fixture
@@ -309,7 +349,7 @@ async fn enforces_project_board_read_rbac_and_cross_project_404() -> Result<(), 
         Method::GET,
         State(Arc::clone(&fixture.context)),
         AxumPath((project_a.as_str().to_owned(), png_id)),
-        Query(ServeFileQuery { download: None }),
+        Query(ServeFileQuery::default()),
     )
     .await;
     assert_eq!(allowed.status(), StatusCode::OK);
@@ -319,7 +359,7 @@ async fn enforces_project_board_read_rbac_and_cross_project_404() -> Result<(), 
         Method::GET,
         State(Arc::clone(&fixture.context)),
         AxumPath((project_b.as_str().to_owned(), png_id)),
-        Query(ServeFileQuery { download: None }),
+        Query(ServeFileQuery::default()),
     )
     .await;
     assert_eq!(denied_other_project.status(), StatusCode::NOT_FOUND);
@@ -381,7 +421,7 @@ async fn falls_back_without_snapshotting_for_symlinks_traversal_and_logical_refs
             Method::GET,
             State(Arc::clone(&fixture.context)),
             AxumPath((project_a.as_str().to_owned(), id)),
-            Query(ServeFileQuery { download: None }),
+            Query(ServeFileQuery::default()),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);

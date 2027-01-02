@@ -24,6 +24,7 @@ mod schedules;
 mod subagent_invocation;
 mod supervision;
 mod terminal_import;
+mod text_preview;
 mod turn_boundaries;
 
 use std::{fmt, str::FromStr};
@@ -145,6 +146,7 @@ pub use terminal_import::{
     TerminalSessionPreviewResponse, TerminalSessionPreviewRoleWire, TerminalSessionPreviewTurnDto,
     TerminalSessionSummaryDto,
 };
+pub use text_preview::is_text_preview_file_name;
 pub use turn_boundaries::{
     BlockTurnRole, BoundarySlice, classify_block_turn_role, is_standalone_boundary_payload,
     is_turn_trigger_payload, oldest_cursor_block_id, slice_before_cursor_on_turn_boundary,

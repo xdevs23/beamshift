@@ -33,7 +33,7 @@ use tracing::{error, warn};
 use crate::auth::AuthenticatedSession;
 use crate::board_api::{BoardApiError, require_board_entity_project};
 use crate::board_relations_api::storage_task_failed;
-use crate::draft_storage::{OpenManagedDraftError, is_draft_inline_asset, open_managed_draft_file};
+use crate::draft_storage::{OpenManagedDraftError, draft_presentation, open_managed_draft_file};
 use crate::files_api::{
     RelativeFilePathError, stream_opened_local_file, text_response, validate_relative_file_path,
 };
@@ -180,12 +180,12 @@ pub async fn serve_draft_content(
 
     let mut response = match opened {
         Ok(draft_file) => {
-            let force_download = !is_draft_inline_asset(&draft_file.display_path);
+            let presentation = draft_presentation(&draft_file.display_path);
             stream_opened_local_file(
                 tokio::fs::File::from_std(draft_file.file),
                 &draft_file.metadata,
                 &draft_file.display_path,
-                force_download,
+                presentation,
                 &method,
                 &headers,
             )

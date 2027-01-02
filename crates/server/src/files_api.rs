@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod manager_files;
+mod presentation;
+#[cfg(test)]
+mod tests;
 
 pub use manager_files::routes;
 
@@ -15,8 +18,8 @@ use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::header::{
-    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
-    LOCATION, X_CONTENT_TYPE_OPTIONS,
+    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
+    CONTENT_SECURITY_POLICY, CONTENT_TYPE, LOCATION, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -54,6 +57,13 @@ use crate::scratch_cleanup::load_project_roots;
 use crate::vm_files::{VmFileFailure, VmFileFetchOutcome, VmFileReadOptions};
 use crate::vms;
 
+pub use presentation::ServeFileQuery;
+use presentation::is_preview_on_click;
+pub(crate) use presentation::{
+    FilePresentation, PDF_FRAME_CSP, STRICT_SANDBOX_CSP, content_disposition, is_inline_asset,
+    seal_file_response,
+};
+
 const MAX_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
 const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -63,17 +73,22 @@ pub struct OpenFileQuery {
     pub tab: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct ServeFileQuery {
-    pub download: Option<u8>,
-}
-
 pub async fn open_project_file(
     session: AuthenticatedSession,
     method: Method,
     headers: HeaderMap,
     State(context): State<Arc<ServerContext>>,
     Query(query): Query<OpenFileQuery>,
+) -> Response {
+    seal_file_response(open_file(&session, &method, &headers, &context, query).await)
+}
+
+async fn open_file(
+    session: &AuthenticatedSession,
+    method: &Method,
+    headers: &HeaderMap,
+    context: &ServerContext,
+    query: OpenFileQuery,
 ) -> Response {
     if !session.allows_any_project(Permission::ProjectFilesRead)
         && !session.allows_untargeted(Permission::HostScratchUse)
@@ -140,7 +155,7 @@ pub async fn open_project_file(
                 .map(str::trim)
                 .filter(|id| !id.is_empty())
                 && let Some(response) =
-                    try_open_tab_file(&session, &context, &method, &headers, tab_id, trimmed).await
+                    try_open_tab_file(session, context, method, headers, tab_id, trimmed).await
             {
                 return response;
             }
@@ -481,7 +496,7 @@ pub async fn serve_project_file(
 ) -> Response {
     let pid = ProjectId::new(project_id.clone());
     if let Err(err) = session.require_project(Permission::ProjectFilesRead, &pid) {
-        return err.into_response();
+        return seal_file_response(err.into_response());
     }
     let store = Arc::clone(&context.store);
     let resolved = task::spawn_blocking(move || {
@@ -493,7 +508,7 @@ pub async fn serve_project_file(
         "Failed to resolve project file.",
     )));
 
-    stream_resolved_file(resolved, query, &method, &headers).await
+    serve_resolved_file(resolved, &query, &method, &headers).await
 }
 
 pub async fn serve_worktree_file(
@@ -506,7 +521,7 @@ pub async fn serve_worktree_file(
 ) -> Response {
     let pid = ProjectId::new(project_id.clone());
     if let Err(err) = session.require_project(Permission::ProjectFilesRead, &pid) {
-        return err.into_response();
+        return seal_file_response(err.into_response());
     }
     let store = Arc::clone(&context.store);
     let resolved = task::spawn_blocking(move || {
@@ -518,7 +533,7 @@ pub async fn serve_worktree_file(
         "Failed to resolve worktree file.",
     )));
 
-    stream_resolved_file(resolved, query, &method, &headers).await
+    serve_resolved_file(resolved, &query, &method, &headers).await
 }
 
 pub async fn serve_scratch_file(
@@ -530,7 +545,7 @@ pub async fn serve_scratch_file(
     Query(query): Query<ServeFileQuery>,
 ) -> Response {
     if let Err(err) = session.require_untargeted(Permission::HostScratchUse) {
-        return err.into_response();
+        return seal_file_response(err.into_response());
     }
     let conv_id = ConversationId::new(raw_conv_id);
     let store = Arc::clone(&context.store);
@@ -542,26 +557,28 @@ pub async fn serve_scratch_file(
                 "Failed to resolve scratch file.",
             )));
 
-    stream_resolved_file(resolved, query, &method, &headers).await
+    serve_resolved_file(resolved, &query, &method, &headers).await
 }
 
-pub(super) async fn stream_resolved_file(
+async fn serve_resolved_file(
     resolved: Result<PathBuf, (StatusCode, &'static str)>,
-    query: ServeFileQuery,
+    query: &ServeFileQuery,
     method: &Method,
     headers: &HeaderMap,
 ) -> Response {
-    let canonical_target = match resolved {
-        Ok(path) => path,
-        Err((status, msg)) => return text_response(status, msg),
+    let response = match resolved {
+        Ok(path) => {
+            let presentation = FilePresentation::for_request(&path, query);
+            stream_local_file(path, presentation, method, headers).await
+        }
+        Err((status, msg)) => text_response(status, msg),
     };
-    let force_download = query.download.unwrap_or(0) != 0 || !is_inline_asset(&canonical_target);
-    stream_local_file(canonical_target, force_download, method, headers).await
+    seal_file_response(response)
 }
 
 pub(crate) async fn stream_local_file(
     canonical_target: PathBuf,
-    force_download: bool,
+    presentation: FilePresentation,
     method: &Method,
     req_headers: &HeaderMap,
 ) -> Response {
@@ -576,7 +593,7 @@ pub(crate) async fn stream_local_file(
         file,
         &meta,
         &canonical_target,
-        force_download,
+        presentation,
         method,
         req_headers,
     )
@@ -587,12 +604,12 @@ pub(crate) async fn stream_opened_local_file(
     file: File,
     meta: &fs::Metadata,
     display_path: &Path,
-    force_download: bool,
+    presentation: FilePresentation,
     method: &Method,
     req_headers: &HeaderMap,
 ) -> Response {
     let size = meta.len();
-    if !force_download && size > MAX_PREVIEW_BYTES {
+    if presentation != FilePresentation::Download && size > MAX_PREVIEW_BYTES {
         return text_response(
             StatusCode::PAYLOAD_TOO_LARGE,
             "File exceeds the 16 MiB browser preview limit.",
@@ -608,14 +625,6 @@ pub(crate) async fn stream_opened_local_file(
         return build_not_modified_response(&validators, true);
     }
 
-    let filename = path_basename(display_path);
-    let content_type = if force_download {
-        "application/octet-stream"
-    } else {
-        content_type_for_path(display_path)
-    };
-    let download_name = force_download.then_some(filename);
-
     match conditions {
         FileRequestConditions::Head { .. } => build_file_response(
             StatusCode::OK,
@@ -623,8 +632,8 @@ pub(crate) async fn stream_opened_local_file(
             &FileResponseMeta {
                 content_length: size,
                 content_range: None,
-                content_type,
-                download_filename: download_name,
+                presentation,
+                file_path: display_path,
                 validators: &validators,
                 accept_ranges: true,
             },
@@ -642,7 +651,7 @@ pub(crate) async fn stream_opened_local_file(
                     build_range_not_satisfiable_response(total_size, &validators)
                 }
                 RangeResolution::Satisfiable(resolved) => {
-                    serve_local_file_range(file, resolved, content_type, download_name, &validators)
+                    serve_local_file_range(file, resolved, presentation, display_path, &validators)
                         .await
                 }
             }
@@ -655,8 +664,8 @@ pub(crate) async fn stream_opened_local_file(
                 &FileResponseMeta {
                     content_length: size,
                     content_range: None,
-                    content_type,
-                    download_filename: download_name,
+                    presentation,
+                    file_path: display_path,
                     validators: &validators,
                     accept_ranges: true,
                 },
@@ -668,8 +677,8 @@ pub(crate) async fn stream_opened_local_file(
 async fn serve_local_file_range(
     mut file: File,
     resolved: ResolvedRange,
-    content_type: &'static str,
-    download_name: Option<&str>,
+    presentation: FilePresentation,
+    file_path: &Path,
     validators: &FileValidators,
 ) -> Response {
     let Ok(landed) = file.seek(SeekFrom::Start(resolved.start)).await else {
@@ -691,8 +700,8 @@ async fn serve_local_file_range(
         &FileResponseMeta {
             content_length: resolved.length,
             content_range: Some(resolved),
-            content_type,
-            download_filename: download_name,
+            presentation,
+            file_path,
             validators,
             accept_ranges: true,
         },
@@ -711,8 +720,8 @@ async fn try_stream_from_host_tab(
     let Ok(canonical_target) = canonical else {
         return Some(text_response(StatusCode::NOT_FOUND, "File not found."));
     };
-    let force_download = !is_preview_on_click(&canonical_target);
-    Some(stream_local_file(canonical_target, force_download, method, req_headers).await)
+    let presentation = FilePresentation::native_or_download(is_preview_on_click(&canonical_target));
+    Some(stream_local_file(canonical_target, presentation, method, req_headers).await)
 }
 
 async fn try_stream_from_vm(
@@ -727,18 +736,8 @@ async fn try_stream_from_vm(
         return None;
     }
 
-    let force_download = !is_preview_on_click(Path::new(path));
-    Some(
-        stream_from_vm_token(
-            context,
-            method,
-            req_headers,
-            &vm_token,
-            path,
-            force_download,
-        )
-        .await,
-    )
+    let presentation = FilePresentation::native_or_download(is_preview_on_click(Path::new(path)));
+    Some(stream_from_vm_token(context, method, req_headers, &vm_token, path, presentation).await)
 }
 
 pub(crate) async fn stream_from_vm_token(
@@ -747,10 +746,9 @@ pub(crate) async fn stream_from_vm_token(
     req_headers: &HeaderMap,
     vm_token: &str,
     path: &str,
-    force_download: bool,
+    presentation: FilePresentation,
 ) -> Response {
-    let is_preview = !force_download;
-    let preview_limit = is_preview.then_some(MAX_PREVIEW_BYTES);
+    let preview_limit = (presentation != FilePresentation::Download).then_some(MAX_PREVIEW_BYTES);
     let conditions = FileRequestConditions::from_request(method, req_headers);
     let options = VmFileReadOptions {
         preview_max_bytes: preview_limit,
@@ -763,7 +761,6 @@ pub(crate) async fn stream_from_vm_token(
         .await
     {
         Ok(VmFileFetchOutcome::Full(head)) => {
-            let (content_type, download_name) = vm_file_presentation(is_preview, &head.filename);
             let accept_ranges = head.validators.etag.is_some();
             let body_stream = stream::unfold(head.chunks, |mut rx| async move {
                 rx.recv().await.map(|item| (item, rx))
@@ -774,15 +771,14 @@ pub(crate) async fn stream_from_vm_token(
                 &FileResponseMeta {
                     content_length: head.size,
                     content_range: None,
-                    content_type,
-                    download_filename: download_name,
+                    presentation,
+                    file_path: Path::new(&head.filename),
                     validators: &head.validators,
                     accept_ranges,
                 },
             )
         }
         Ok(VmFileFetchOutcome::Partial { head, range }) => {
-            let (content_type, download_name) = vm_file_presentation(is_preview, &head.filename);
             let body_stream = stream::unfold(head.chunks, |mut rx| async move {
                 rx.recv().await.map(|item| (item, rx))
             });
@@ -792,8 +788,8 @@ pub(crate) async fn stream_from_vm_token(
                 &FileResponseMeta {
                     content_length: range.length,
                     content_range: Some(range),
-                    content_type,
-                    download_filename: download_name,
+                    presentation,
+                    file_path: Path::new(&head.filename),
                     validators: &head.validators,
                     accept_ranges: true,
                 },
@@ -804,7 +800,6 @@ pub(crate) async fn stream_from_vm_token(
             filename,
             validators,
         }) => {
-            let (content_type, download_name) = vm_file_presentation(is_preview, &filename);
             let accept_ranges = validators.etag.is_some();
             build_file_response(
                 StatusCode::OK,
@@ -812,8 +807,8 @@ pub(crate) async fn stream_from_vm_token(
                 &FileResponseMeta {
                     content_length: size,
                     content_range: None,
-                    content_type,
-                    download_filename: download_name,
+                    presentation,
+                    file_path: Path::new(&filename),
                     validators: &validators,
                     accept_ranges,
                 },
@@ -834,19 +829,11 @@ pub(crate) async fn stream_from_vm_token(
     }
 }
 
-fn vm_file_presentation(is_preview: bool, filename: &str) -> (&'static str, Option<&str>) {
-    if is_preview {
-        (content_type_for_path(Path::new(filename)), None)
-    } else {
-        ("application/octet-stream", Some(filename))
-    }
-}
-
 struct FileResponseMeta<'a> {
     content_length: u64,
     content_range: Option<ResolvedRange>,
-    content_type: &'static str,
-    download_filename: Option<&'a str>,
+    presentation: FilePresentation,
+    file_path: &'a Path,
     validators: &'a FileValidators,
     accept_ranges: bool,
 }
@@ -856,7 +843,12 @@ fn build_file_response(status: StatusCode, body: Body, meta: &FileResponseMeta<'
     set_header(
         &mut headers,
         CONTENT_TYPE,
-        HeaderValue::from_static(meta.content_type),
+        HeaderValue::from_static(meta.presentation.content_type(meta.file_path)),
+    );
+    set_header(
+        &mut headers,
+        CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(meta.presentation.content_security_policy(meta.file_path)),
     );
     set_header(
         &mut headers,
@@ -884,8 +876,9 @@ fn build_file_response(status: StatusCode, body: Body, meta: &FileResponseMeta<'
         set_header(&mut headers, CONTENT_RANGE, range_val);
     }
     meta.validators.apply_headers(&mut headers);
-    if let Some(filename) = meta.download_filename
-        && let Some(disp) = content_disposition_attachment(filename)
+    if let Some(disp) = meta
+        .presentation
+        .content_disposition(path_basename(meta.file_path))
     {
         set_header(&mut headers, CONTENT_DISPOSITION, disp);
     }
@@ -1184,48 +1177,6 @@ pub(crate) fn resolve_scratch_file_path(
     resolve_file_under_root(&identified.dir, rel)
 }
 
-fn is_preview_on_click(path: &Path) -> bool {
-    let ext = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .map(str::to_ascii_lowercase);
-    matches!(
-        ext.as_deref(),
-        Some("html" | "htm" | "svg" | "png" | "jpg" | "jpeg" | "webp" | "gif" | "pdf")
-    )
-}
-
-pub(crate) fn is_inline_asset(path: &Path) -> bool {
-    if is_preview_on_click(path) {
-        return true;
-    }
-    let ext = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .map(str::to_ascii_lowercase);
-    matches!(
-        ext.as_deref(),
-        Some("css" | "js" | "mjs" | "json" | "ttf" | "otf" | "woff" | "woff2" | "ico")
-    )
-}
-
-fn content_disposition_attachment(filename: &str) -> Option<HeaderValue> {
-    let ascii_fallback: String = filename
-        .chars()
-        .filter(|ch| ch.is_ascii_graphic() && !matches!(ch, '"' | '\\' | '/' | ';'))
-        .collect();
-    let fallback = if ascii_fallback.is_empty() {
-        "download"
-    } else {
-        ascii_fallback.as_str()
-    };
-    let encoded_utf8 = encode_segment(filename);
-    HeaderValue::from_str(&format!(
-        "attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded_utf8}"
-    ))
-    .ok()
-}
-
 fn encode_rel_path(rel: &Path) -> Result<String, (StatusCode, &'static str)> {
     let mut parts = Vec::new();
     for component in rel.components() {
@@ -1269,32 +1220,6 @@ const fn hex_nibble(value: u8) -> char {
     }
 }
 
-fn content_type_for_path(path: &Path) -> &'static str {
-    let ext = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .map(str::to_ascii_lowercase);
-    match ext.as_deref() {
-        Some("html" | "htm") => "text/html; charset=utf-8",
-        Some("md" | "txt") => "text/plain; charset=utf-8",
-        Some("css") => "text/css; charset=utf-8",
-        Some("js" | "mjs") => "text/javascript; charset=utf-8",
-        Some("svg") => "image/svg+xml",
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("webp") => "image/webp",
-        Some("gif") => "image/gif",
-        Some("ico") => "image/x-icon",
-        Some("pdf") => "application/pdf",
-        Some("json") => "application/json; charset=utf-8",
-        Some("ttf") => "font/ttf",
-        Some("otf") => "font/otf",
-        Some("woff") => "font/woff",
-        Some("woff2") => "font/woff2",
-        _ => "application/octet-stream",
-    }
-}
-
 pub(crate) fn text_response(status: StatusCode, message: &'static str) -> Response {
     (
         status,
@@ -1308,264 +1233,4 @@ pub(crate) fn text_response(status: StatusCode, message: &'static str) -> Respon
         message,
     )
         .into_response()
-}
-
-#[cfg(test)]
-mod tests {
-    use std::error::Error;
-    use std::fmt;
-    use std::fs;
-    use std::io;
-    use std::path::PathBuf;
-
-    use axum::http::StatusCode;
-    use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
-    use beamshift_core::worktree::{NewProjectWorktree, WorktreeId, WorktreeStore};
-    use beamshift_store::{SqliteStore, StoreError};
-    use uuid::Uuid;
-
-    use super::{resolve_project_file_path, resolve_worktree_file_path};
-
-    #[derive(Debug)]
-    enum FilesApiTestError {
-        Io(io::Error),
-        Store(StoreError),
-        NonUtf8Path,
-    }
-
-    impl fmt::Display for FilesApiTestError {
-        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            match self {
-                Self::Io(err) => err.fmt(formatter),
-                Self::Store(err) => err.fmt(formatter),
-                Self::NonUtf8Path => formatter.write_str("test path is not valid UTF-8"),
-            }
-        }
-    }
-
-    impl Error for FilesApiTestError {
-        fn source(&self) -> Option<&(dyn Error + 'static)> {
-            match self {
-                Self::Io(err) => Some(err),
-                Self::Store(err) => Some(err),
-                Self::NonUtf8Path => None,
-            }
-        }
-    }
-
-    impl From<io::Error> for FilesApiTestError {
-        fn from(err: io::Error) -> Self {
-            Self::Io(err)
-        }
-    }
-
-    impl From<StoreError> for FilesApiTestError {
-        fn from(err: StoreError) -> Self {
-            Self::Store(err)
-        }
-    }
-
-    struct TempDir {
-        path: PathBuf,
-    }
-
-    impl TempDir {
-        fn new(prefix: &str) -> Result<Self, io::Error> {
-            let path = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
-            fs::create_dir_all(&path)?;
-            Ok(Self { path })
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            if let Err(err) = fs::remove_dir_all(&self.path) {
-                eprintln!("failed to clean up temp dir {}: {err}", self.path.display());
-            }
-        }
-    }
-
-    fn path_str(path: &std::path::Path) -> Result<String, FilesApiTestError> {
-        path.to_str()
-            .map(str::to_owned)
-            .ok_or(FilesApiTestError::NonUtf8Path)
-    }
-
-    #[test]
-    fn resolve_project_file_path_serves_managed_git_primary_worktree()
-    -> Result<(), FilesApiTestError> {
-        let dir = TempDir::new("beamshift-files-api-managed")?;
-        let store = SqliteStore::open(&dir.path)?;
-
-        let bare_dir = dir.path.join("repos").join("proj-managed.git");
-        let primary_dir = dir.path.join("worktrees").join("primary");
-        let secondary_dir = dir.path.join("worktrees").join("secondary");
-        let outside_file = dir.path.join("secret.txt");
-        fs::create_dir_all(&bare_dir)?;
-        fs::create_dir_all(primary_dir.join("src"))?;
-        fs::create_dir_all(secondary_dir.join("src"))?;
-        fs::write(&outside_file, "secret")?;
-        let primary_file = primary_dir.join("src").join("lib.rs");
-        let secondary_only = secondary_dir.join("src").join("feature.rs");
-        fs::write(&primary_file, "pub fn primary() {}\n")?;
-        fs::write(&secondary_only, "pub fn secondary() {}\n")?;
-
-        let (project, primary) = store.create_project_with_primary_worktree(
-            &NewProject {
-                id: ProjectId::new("proj-managed"),
-                name: String::from("Managed"),
-                root_path: path_str(&bare_dir)?,
-                source_kind: ProjectSourceKind::ManagedGit,
-                remote_url: None,
-            },
-            &NewProjectWorktree {
-                id: WorktreeId::new("wt-primary"),
-                project_id: ProjectId::new("proj-managed"),
-                name: String::from("main"),
-                branch: Some(String::from("main")),
-                path: path_str(&primary_dir)?,
-                is_primary: true,
-            },
-        )?;
-        assert!(primary.is_primary);
-
-        let secondary = store.create_worktree(&NewProjectWorktree {
-            id: WorktreeId::new("wt-secondary"),
-            project_id: project.id.clone(),
-            name: String::from("feat"),
-            branch: Some(String::from("feat")),
-            path: path_str(&secondary_dir)?,
-            is_primary: false,
-        })?;
-        assert!(!secondary.is_primary);
-
-        let resolved = resolve_project_file_path(&store, project.id.as_str(), "src/lib.rs");
-        assert_eq!(resolved, Ok(fs::canonicalize(&primary_file)?));
-
-        let missing_in_primary =
-            resolve_project_file_path(&store, project.id.as_str(), "src/feature.rs");
-        assert_eq!(
-            missing_in_primary,
-            Err((StatusCode::NOT_FOUND, "File not found."))
-        );
-
-        let resolved_secondary = resolve_worktree_file_path(
-            &store,
-            project.id.as_str(),
-            secondary.id.as_str(),
-            "src/feature.rs",
-        );
-        assert_eq!(resolved_secondary, Ok(fs::canonicalize(&secondary_only)?));
-
-        let traversal = resolve_project_file_path(&store, project.id.as_str(), "../secret.txt");
-        assert_eq!(
-            traversal,
-            Err((StatusCode::FORBIDDEN, "Invalid file path."))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn resolve_project_file_path_errors_when_managed_git_has_no_primary_worktree()
-    -> Result<(), FilesApiTestError> {
-        let dir = TempDir::new("beamshift-files-api-no-primary")?;
-        let store = SqliteStore::open(&dir.path)?;
-
-        let bare_dir = dir.path.join("repos").join("proj-orphan.git");
-        let secondary_dir = dir.path.join("worktrees").join("secondary");
-        fs::create_dir_all(&bare_dir)?;
-        fs::create_dir_all(&secondary_dir)?;
-        fs::write(secondary_dir.join("README.md"), "hello\n")?;
-
-        let project = store.create_project(&NewProject {
-            id: ProjectId::new("proj-orphan"),
-            name: String::from("Orphan"),
-            root_path: path_str(&bare_dir)?,
-            source_kind: ProjectSourceKind::ManagedGit,
-            remote_url: None,
-        })?;
-        let secondary = store.create_worktree(&NewProjectWorktree {
-            id: WorktreeId::new("wt-only-secondary"),
-            project_id: project.id.clone(),
-            name: String::from("feat"),
-            branch: Some(String::from("feat")),
-            path: path_str(&secondary_dir)?,
-            is_primary: false,
-        })?;
-        assert!(!secondary.is_primary);
-
-        let res = resolve_project_file_path(&store, project.id.as_str(), "README.md");
-        assert_eq!(
-            res,
-            Err((StatusCode::NOT_FOUND, "Project has no primary worktree."))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn resolve_scratch_file_path_confines_files_and_rejects_escapes_and_project_ids()
-    -> Result<(), FilesApiTestError> {
-        use std::os::unix::fs::symlink;
-
-        use beamshift_core::ledger::LedgerStore;
-
-        let dir = TempDir::new("beamshift-files-api-scratch")?;
-        let store = SqliteStore::open(&dir.path)?;
-
-        let project_dir = dir.path.join("proj");
-        fs::create_dir_all(&project_dir)?;
-        let project = store.create_project(&NewProject {
-            id: ProjectId::new("proj-not-scratch"),
-            name: String::from("Proj"),
-            root_path: path_str(&project_dir)?,
-            source_kind: ProjectSourceKind::Local,
-            remote_url: None,
-        })?;
-        let project_conv = store.create_conversation(&project.id)?;
-
-        let scratch_session = crate::scratch::create_scratch_session_with_check(|_| false)
-            .map_err(|err| io::Error::other(err.to_string()))?;
-        let scratch_dir_guard = TempDir {
-            path: scratch_session.dir.clone(),
-        };
-        let scratch_file = scratch_dir_guard.path.join("out").join("report.html");
-        fs::create_dir_all(scratch_dir_guard.path.join("out"))?;
-        fs::write(&scratch_file, "<h1>ok</h1>")?;
-
-        let outside_secret = dir.path.join("outside.txt");
-        fs::write(&outside_secret, "secret")?;
-        symlink(&outside_secret, scratch_dir_guard.path.join("escape.txt"))?;
-
-        let (scratch_conv, _) = store.create_scratch_conversation(
-            &scratch_session.name,
-            &path_str(&scratch_dir_guard.path)?,
-            &[],
-        )?;
-
-        let resolved = super::resolve_scratch_file_path(&store, scratch_conv.id, "out/report.html");
-        assert_eq!(resolved, Ok(fs::canonicalize(&scratch_file)?));
-
-        let traversal = super::resolve_scratch_file_path(&store, scratch_conv.id, "../outside.txt");
-        assert_eq!(
-            traversal,
-            Err((StatusCode::FORBIDDEN, "Invalid file path."))
-        );
-
-        let sym_escape = super::resolve_scratch_file_path(&store, scratch_conv.id, "escape.txt");
-        assert_eq!(
-            sym_escape,
-            Err((
-                StatusCode::FORBIDDEN,
-                "File is outside the project directory."
-            ))
-        );
-
-        let wrong_kind =
-            super::resolve_scratch_file_path(&store, project_conv.id, "out/report.html");
-        assert_eq!(
-            wrong_kind,
-            Err((StatusCode::NOT_FOUND, "Scratch conversation not found."))
-        );
-        Ok(())
-    }
 }

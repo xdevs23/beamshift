@@ -56,8 +56,8 @@ pub(crate) fn EvidenceCopyButton(
                 when=move || copied.get()
                 fallback=move || view! { <IconCopy class="!w-3.5 !h-3.5" /><span>{label}</span> }
             >
-                <IconCheck class="!w-3.5 !h-3.5 text-live" />
-                <span class="text-live">"Copied"</span>
+                <IconCheck class="!w-3.5 !h-3.5 text-done" />
+                <span class="text-done">"Copied"</span>
             </Show>
         </button>
     }

@@ -8,7 +8,7 @@ use web_sys::{Element, EventTarget, HtmlElement, KeyboardEvent};
 
 use super::resolve::EvidenceModalTarget;
 
-const DIALOG_TABBABLE_SELECTOR: &str = "a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]";
+const DIALOG_TABBABLE_SELECTOR: &str = "a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), iframe, [tabindex]";
 
 pub(crate) struct DialogKeydownGuard {
     target: EventTarget,

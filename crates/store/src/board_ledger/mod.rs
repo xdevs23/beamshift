@@ -2,6 +2,7 @@
 
 mod cache;
 mod error;
+mod evidence_write;
 mod fact_kind;
 mod migrate_v47;
 mod read;

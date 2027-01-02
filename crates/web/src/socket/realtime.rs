@@ -396,21 +396,7 @@ mod tests {
                 newest_loaded_block_id: newest,
                 ..ManagerTailDeltaDto::default()
             },
-            conversations: Vec::new(),
-            active_conversation: None,
-            streaming_tails: Vec::new(),
-            queued_messages: Vec::new(),
-            queued_parked_by_stop: false,
-            settings: None,
-            latest_project_settings: None,
-            is_running: false,
-            has_background_work: false,
-            background_tasks: Vec::new(),
-            run_status: None,
-            subagents: Vec::new(),
-            recovery: None,
-            owning_vm: None,
-            available_commands: Vec::new(),
+            ..ManagerBlocksTailResponse::default()
         }
     }
 

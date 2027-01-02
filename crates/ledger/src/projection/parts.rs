@@ -184,3 +184,28 @@ pub enum ContentPart {
     InlineMedia(InlineMedia),
     ReasoningPart(ReasoningPart),
 }
+
+#[must_use]
+pub fn content_part_char_count(part: &ContentPart) -> u64 {
+    let chars = match part {
+        ContentPart::Text(text) => text.chars().count(),
+        ContentPart::ToolUse {
+            call_id,
+            name,
+            input,
+        } => call_id.chars().count() + name.chars().count() + input.chars().count(),
+        ContentPart::ToolResult {
+            call_id, content, ..
+        } => call_id.chars().count() + content.chars().count(),
+        ContentPart::MediaReference(reference) => reference.display_name.chars().count(),
+        ContentPart::InlineMedia(inline) => inline
+            .display_name
+            .as_deref()
+            .map_or(0, |name| name.chars().count()),
+        ContentPart::ReasoningPart(reasoning) => {
+            reasoning.text().map_or(0, |s| s.chars().count())
+                + reasoning.summary().map_or(0, |s| s.chars().count())
+        }
+    };
+    u64::try_from(chars).unwrap_or(u64::MAX)
+}

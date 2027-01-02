@@ -4,9 +4,10 @@ use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::llm::{Modality, ReasoningOrigin};
 use beamshift_core::ledger::{Block, BlockId, BlockPayload, Role, SkillInjectionPhase};
+use beamshift_ledger::compaction::{CompactionCutLimits, CompactionCutOutcome, compaction_cut};
 use beamshift_ledger::projection::{
     ContentPart, FoldedHistory, HistoryPartFilter, InlineMedia, LlmProjection, MediaReference,
-    ReasoningPart, ReasoningPartInput, TurnPart, fold_history,
+    ReasoningPart, ReasoningPartInput, TurnPart, fold_history, fold_history_through,
 };
 
 use crate::ledger_projection::project_skill_injection_block;
@@ -447,4 +448,52 @@ pub fn fold_native_history(
     });
     folded.messages = enforce_tool_result_adjacency(folded.messages);
     folded
+}
+
+#[must_use]
+pub fn fold_native_history_through(
+    blocks: &[Block],
+    through_cut: BlockId,
+    metadata: &HashMap<BlockId, BlockTurnMetadata>,
+    tool_media: &HashMap<BlockId, Vec<InlineMedia>>,
+    current_origin: &ReasoningOrigin,
+) -> FoldedHistory {
+    let (origins, response_ids) = build_block_origins_and_responses(blocks, metadata);
+    let mut folded = fold_history_through(blocks, through_cut, |block| {
+        project_block_for_native(
+            block,
+            metadata,
+            &origins,
+            &response_ids,
+            tool_media,
+            current_origin,
+        )
+    });
+    folded.messages = enforce_tool_result_adjacency(folded.messages);
+    folded
+}
+
+#[must_use]
+pub fn compute_native_compaction_cut(
+    blocks: &[Block],
+    metadata: &HashMap<BlockId, BlockTurnMetadata>,
+    tool_media: &HashMap<BlockId, Vec<InlineMedia>>,
+    current_origin: &ReasoningOrigin,
+    limits: CompactionCutLimits,
+) -> CompactionCutOutcome {
+    let (origins, response_ids) = build_block_origins_and_responses(blocks, metadata);
+    compaction_cut(
+        blocks,
+        |block| {
+            project_block_for_native(
+                block,
+                metadata,
+                &origins,
+                &response_ids,
+                tool_media,
+                current_origin,
+            )
+        },
+        limits,
+    )
 }

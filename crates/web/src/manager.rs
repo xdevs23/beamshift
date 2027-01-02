@@ -7822,8 +7822,8 @@ fn read_quote_selection(container: &Node) -> Option<QuoteSelection> {
 #[cfg(test)]
 mod tests {
     use beamshift_contracts::{
-        ManagerConversationDto, ManagerConversationResponse, ManagerHistoryWindowDto,
-        ManagerOwningVmDto, ManagerOwningVmState,
+        ManagerConversationDto, ManagerConversationResponse, ManagerOwningVmDto,
+        ManagerOwningVmState,
     };
     use leptos::prelude::*;
 
@@ -7869,21 +7869,8 @@ mod tests {
         ManagerConversationResponse {
             conversations: vec![conv.clone()],
             active_conversation: Some(conv),
-            blocks: Vec::new(),
-            history: ManagerHistoryWindowDto::default(),
-            streaming_tails: Vec::new(),
-            queued_messages: Vec::new(),
-            queued_parked_by_stop: false,
-            settings: None,
-            latest_project_settings: None,
-            available_commands: Vec::new(),
-            is_running: false,
-            has_background_work: false,
-            background_tasks: Vec::new(),
-            run_status: None,
-            subagents: Vec::new(),
-            recovery: None,
             owning_vm,
+            ..ManagerConversationResponse::default()
         }
     }
 
@@ -7988,21 +7975,8 @@ mod tests {
         let snapshot = ManagerConversationResponse {
             conversations: vec![sample_conv(1, None), sample_conv(2, None)],
             active_conversation: Some(sample_conv(1, None)),
-            blocks: Vec::new(),
-            history: ManagerHistoryWindowDto::default(),
-            streaming_tails: Vec::new(),
-            queued_messages: Vec::new(),
-            queued_parked_by_stop: false,
-            settings: None,
-            latest_project_settings: None,
-            available_commands: Vec::new(),
-            is_running: false,
-            has_background_work: false,
-            background_tasks: Vec::new(),
-            run_status: None,
-            subagents: Vec::new(),
             recovery: Some(expected),
-            owning_vm: None,
+            ..ManagerConversationResponse::default()
         };
 
         assert_eq!(

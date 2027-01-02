@@ -583,8 +583,8 @@ mod tests {
 
     use beamshift_contracts::{
         HarnessId, ManagerBlockDto, ManagerBlockPayloadDto, ManagerConversationDto,
-        ManagerConversationResponse, ManagerHistoryWindowDto, ManagerQueuedMessageDto, ManagerRole,
-        ManagerSubagentDto, ManagerSubagentStatus, ReasoningEffortLevel,
+        ManagerConversationResponse, ManagerQueuedMessageDto, ManagerRole, ManagerSubagentDto,
+        ManagerSubagentStatus, ReasoningEffortLevel,
     };
     use leptos::prelude::*;
 
@@ -627,25 +627,7 @@ mod tests {
     }
 
     fn empty_snapshot() -> ManagerConversationResponse {
-        ManagerConversationResponse {
-            conversations: Vec::new(),
-            active_conversation: None,
-            blocks: Vec::new(),
-            history: ManagerHistoryWindowDto::default(),
-            streaming_tails: Vec::new(),
-            queued_messages: Vec::new(),
-            queued_parked_by_stop: false,
-            settings: None,
-            latest_project_settings: None,
-            available_commands: Vec::new(),
-            is_running: false,
-            has_background_work: false,
-            background_tasks: Vec::new(),
-            run_status: None,
-            subagents: Vec::new(),
-            recovery: None,
-            owning_vm: None,
-        }
+        ManagerConversationResponse::default()
     }
 
     fn snapshot_with_active(project_id: &str, active_id: i64) -> ManagerConversationResponse {

@@ -388,7 +388,7 @@ mod tests {
     use beamshift_contracts::{
         HarnessId, InvalidHarnessId, ManagerCatalogResponse, ManagerConversationDto,
         ManagerConversationResponse, ManagerConversationSettingsDto, ManagerHarnessDto,
-        ManagerHistoryWindowDto, ReasoningEffortLevel, SlashCommandDescriptor,
+        ReasoningEffortLevel, SlashCommandDescriptor,
     };
 
     use super::{
@@ -447,25 +447,13 @@ mod tests {
         ManagerConversationResponse {
             conversations: vec![conv.clone()],
             active_conversation: Some(conv),
-            blocks: Vec::new(),
-            history: ManagerHistoryWindowDto::default(),
-            streaming_tails: Vec::new(),
-            queued_messages: Vec::new(),
-            queued_parked_by_stop: false,
             settings: Some(ManagerConversationSettingsDto {
                 harness: harness.clone(),
                 model: String::from("m1"),
                 reasoning_effort: ReasoningEffortLevel::High,
             }),
-            latest_project_settings: None,
-            is_running: false,
-            has_background_work: false,
-            background_tasks: Vec::new(),
-            run_status: None,
-            subagents: Vec::new(),
-            recovery: None,
-            owning_vm: None,
             available_commands,
+            ..ManagerConversationResponse::default()
         }
     }
 

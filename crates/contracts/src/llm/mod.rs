@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod accounting;
 mod capabilities;
 mod capability_resolution;
+mod compaction;
 #[cfg(test)]
 mod hardening_tests;
 mod modality;
@@ -16,6 +18,10 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+pub use accounting::{
+    ManualCompactionOutcomeDto, ManualCompactionRequest, ManualCompactionResponse,
+    ModelSwitchTargetDto, SessionContextUsageDto, SessionCurrencySpendDto, SessionSpendDto,
+};
 pub use capabilities::{
     CapabilityFeature, CapabilityFeatureParseError, CapabilitySource, CapabilitySourceParseError,
     CapabilitySources, CatalogCapabilityRecord, DeclaredCapabilities, GenerationNeeds,
@@ -23,6 +29,9 @@ pub use capabilities::{
     ModelSpecializationParseError, ResolvedCapabilities, TextUnit, TextUnitParseError,
 };
 pub use capability_resolution::resolve_capabilities;
+pub use compaction::{
+    COMPACTION_SUMMARY_JSON_SCHEMA, COMPACTION_SUMMARY_SCHEMA_NAME, CompactionSummary,
+};
 pub use modality::{
     HealthEndpointCategory, HealthEndpointCategoryParseError, Modality, ModalityParseError,
     RequestKind, RequestKindParseError, WireFormat, WireFormatParseError, wire_format_for,

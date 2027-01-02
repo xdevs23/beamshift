@@ -25,6 +25,31 @@ pub struct NativeToolCall {
     pub output_position: Option<u32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NativeToolChoice {
+    Auto,
+    None,
+    Required,
+}
+
+impl NativeToolChoice {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::None => "none",
+            Self::Required => "required",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeStructuredOutput {
+    pub name: String,
+    pub schema: Value,
+    pub strict: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeTurnRequest {
     pub provider_instance_id: ProviderInstanceId,
@@ -35,6 +60,8 @@ pub struct NativeTurnRequest {
     pub system_prefix: Vec<String>,
     pub messages: Vec<NeutralMessage>,
     pub tools: Vec<NativeToolSpec>,
+    pub tool_choice: Option<NativeToolChoice>,
+    pub structured_output: Option<NativeStructuredOutput>,
     pub capabilities: ModelCapabilities,
 }
 

@@ -3,40 +3,13 @@
 use std::collections::{BTreeMap, HashSet};
 
 use beamshift_core::ledger::{Block, BlockId, BlockPayload, ModelCapabilityBlock, Role};
-use beamshift_ledger::projection::{ContentPart, FoldedHistory, NeutralMessage};
+use beamshift_ledger::projection::{
+    ContentPart, FoldedHistory, NeutralMessage, folded_history_char_count,
+};
 
 #[must_use]
 pub fn history_character_count(history: &FoldedHistory) -> u64 {
-    let mut total: u64 = 0;
-    for prefix in &history.system_prefix {
-        total = total.saturating_add(u64::try_from(prefix.chars().count()).unwrap_or(u64::MAX));
-    }
-    for message in &history.messages {
-        for part in &message.parts {
-            let chars = match part {
-                ContentPart::Text(text) => text.chars().count(),
-                ContentPart::ToolUse {
-                    call_id,
-                    name,
-                    input,
-                } => call_id.chars().count() + name.chars().count() + input.chars().count(),
-                ContentPart::ToolResult {
-                    call_id, content, ..
-                } => call_id.chars().count() + content.chars().count(),
-                ContentPart::MediaReference(reference) => reference.display_name.chars().count(),
-                ContentPart::InlineMedia(inline) => inline
-                    .display_name
-                    .as_deref()
-                    .map_or(0, |name| name.chars().count()),
-                ContentPart::ReasoningPart(part) => {
-                    part.text().map_or(0, |s| s.chars().count())
-                        + part.summary().map_or(0, |s| s.chars().count())
-                }
-            };
-            total = total.saturating_add(u64::try_from(chars).unwrap_or(u64::MAX));
-        }
-    }
-    total
+    folded_history_char_count(history)
 }
 
 #[must_use]

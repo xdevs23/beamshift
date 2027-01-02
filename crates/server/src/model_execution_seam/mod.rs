@@ -14,10 +14,10 @@ pub use request_types::{
     ModelRequestOutput, ModelRequestPath, TargetResolutionError,
 };
 pub use spend::{
-    InMemorySpendSink, NoopSpendSink, RecordedSpend, RequestSpendGuard, SpendSink,
-    persist_recorded_spend_usage,
+    ConversationAccountingState, ConversationSideRequestRecord, InMemorySpendSink, NoopSpendSink,
+    RecordedSpend, RequestSpendGuard, SpendSink, persist_recorded_spend_usage,
 };
 pub use types::{
-    NativeFinishReason, NativeStreamEvent, NativeToolCall, NativeToolSpec, NativeTurnError,
-    NativeTurnOutcome, NativeTurnRequest,
+    NativeFinishReason, NativeStreamEvent, NativeStructuredOutput, NativeToolCall,
+    NativeToolChoice, NativeToolSpec, NativeTurnError, NativeTurnOutcome, NativeTurnRequest,
 };

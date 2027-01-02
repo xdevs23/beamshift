@@ -1072,7 +1072,7 @@ pub struct ManagerBackgroundTaskDto {
     pub started_at_ms: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagerConversationResponse {
     pub conversations: Vec<ManagerConversationDto>,
     pub active_conversation: Option<ManagerConversationDto>,
@@ -1100,6 +1100,10 @@ pub struct ManagerConversationResponse {
     pub owning_vm: Option<ManagerOwningVmDto>,
     #[serde(default)]
     pub available_commands: Vec<SlashCommandDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<crate::llm::SessionContextUsageDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_spend: Option<crate::llm::SessionSpendDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1125,7 +1129,7 @@ pub struct ManagerTailDeltaDto {
     pub newest_loaded_block_id: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagerBlocksTailResponse {
     pub conversation_id: i64,
     #[serde(flatten)]
@@ -1154,6 +1158,10 @@ pub struct ManagerBlocksTailResponse {
     pub owning_vm: Option<ManagerOwningVmDto>,
     #[serde(default)]
     pub available_commands: Vec<SlashCommandDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<crate::llm::SessionContextUsageDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_spend: Option<crate::llm::SessionSpendDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1625,20 +1633,10 @@ mod tests {
     #[test]
     fn conversation_dto_deserializes_legacy_json_without_summary_fields()
     -> Result<(), serde_json::Error> {
-        let legacy = r#"{
-            "id": 7,
-            "project_id": "proj-1",
-            "parent_id": null,
-            "inherited_block_count": 0,
-            "last_processed_block_id": 12,
-            "created_at": 1700000000000
-        }"#;
+        let legacy = r#"{"id":7,"project_id":"proj-1","parent_id":null,"inherited_block_count":0,"last_processed_block_id":12,"created_at":1700000000000}"#;
         let parsed: ManagerConversationDto = serde_json::from_str(legacy)?;
-        assert_eq!(parsed.id, 7);
-        assert!(!parsed.board_notifications_enabled);
-        assert_eq!(parsed.title, None);
-        assert!(parsed.preview.is_empty());
-        assert_eq!(parsed.last_activity_at, None);
+        assert!(parsed.id == 7 && !parsed.board_notifications_enabled && parsed.title.is_none());
+        assert!(parsed.preview.is_empty() && parsed.last_activity_at.is_none());
         assert!(!parsed.is_running);
 
         let enriched = ManagerConversationDto {
@@ -1649,8 +1647,10 @@ mod tests {
             ..parsed
         };
         let encoded = serde_json::to_string(&enriched)?;
-        let decoded: ManagerConversationDto = serde_json::from_str(&encoded)?;
-        assert_eq!(decoded, enriched);
+        assert_eq!(
+            serde_json::from_str::<ManagerConversationDto>(&encoded)?,
+            enriched
+        );
         Ok(())
     }
 

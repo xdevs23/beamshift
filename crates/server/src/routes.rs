@@ -529,6 +529,7 @@ fn manager_routes() -> Router<Arc<ServerContext>> {
         .merge(manager_api::recover_routes())
         .merge(manager_api::title_routes())
         .merge(manager_api::pagination_routes())
+        .merge(manager_api::compaction_routes())
         .route(
             "/api/projects/{id}/manager/conversations/{conv_id}/settings",
             patch(manager_api::update_settings),

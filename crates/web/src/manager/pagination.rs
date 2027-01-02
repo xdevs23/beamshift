@@ -235,19 +235,7 @@ mod tests {
                 oldest_loaded_block_id: oldest,
                 newest_loaded_block_id: newest,
             },
-            streaming_tails: Vec::new(),
-            queued_messages: Vec::new(),
-            queued_parked_by_stop: false,
-            settings: None,
-            latest_project_settings: None,
-            is_running: false,
-            has_background_work: false,
-            background_tasks: Vec::new(),
-            run_status: None,
-            subagents: Vec::new(),
-            recovery: None,
-            owning_vm: None,
-            available_commands: Vec::new(),
+            ..ManagerConversationResponse::default()
         }
     }
 
@@ -258,19 +246,7 @@ mod tests {
             delta: ManagerTailDeltaDto::default(),
             conversations: vec![active.clone()],
             active_conversation: Some(active),
-            streaming_tails: Vec::new(),
-            queued_messages: Vec::new(),
-            queued_parked_by_stop: false,
-            settings: None,
-            latest_project_settings: None,
-            is_running: false,
-            has_background_work: false,
-            background_tasks: Vec::new(),
-            run_status: None,
-            subagents: Vec::new(),
-            recovery: None,
-            owning_vm: None,
-            available_commands: Vec::new(),
+            ..ManagerBlocksTailResponse::default()
         }
     }
 

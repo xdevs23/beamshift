@@ -828,16 +828,15 @@ fn load_conversation_tail_sync(
         run_status: live.run_status,
         subagents: live.subagents,
         recovery: live.recovery,
-        owning_vm: None,
         available_commands,
+        context_usage: live.context_usage,
+        session_spend: live.session_spend,
+        ..ManagerBlocksTailResponse::default()
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
-    use std::sync::Arc;
-
     use beamshift_contracts::{
         HarnessId, ManagerBlockDto, ManagerBlockPayloadDto, ManagerBlocksTailResponse,
         ManagerRecoveryTargetKind, ManagerRole, ManagerTurnRecoveryDto,
@@ -849,14 +848,15 @@ mod tests {
     use beamshift_core::manager_catalog::{CatalogModel, CatalogWriteGate, ManagerCatalogStore};
     use beamshift_core::project::ProjectId;
     use serde_json::json;
-
-    use crate::manager_api::delete_conversation_tests::{
-        DeleteTestError, TestManagerFixture, create_test_project, load_conversation_response,
-    };
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
 
     use super::{
         ConversationTailRequest, MAX_TAIL_DELTA_BLOCKS, PaginationApiState,
         load_conversation_blocks_for_kind, load_conversation_tail_for_kind,
+    };
+    use crate::manager_api::delete_conversation_tests::{
+        DeleteTestError, TestManagerFixture, create_test_project, load_conversation_response,
     };
 
     fn seed_catalog_models(

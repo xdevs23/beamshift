@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod compaction;
 mod pagination;
 mod recover;
 mod title;
@@ -55,6 +56,8 @@ use tokio::sync::Mutex;
 use tokio::task;
 use tracing::{error, warn};
 
+pub use compaction::compaction_routes;
+use compaction::{ActiveConversationState, load_conversation_accounting_dtos};
 pub use pagination::pagination_routes;
 use pagination::read_consistent_active_tail;
 pub(crate) use pagination::{
@@ -748,20 +751,6 @@ pub async fn get_scratch_conversation(
 }
 
 #[derive(Default)]
-pub(super) struct ActiveConversationState {
-    pub(super) streaming_tails: Vec<beamshift_contracts::ManagerStreamingTailDto>,
-    pub(super) queued_messages: Vec<beamshift_contracts::ManagerQueuedMessageDto>,
-    pub(super) queued_parked_by_stop: bool,
-    pub(super) settings: Option<ManagerConversationSettingsDto>,
-    pub(super) is_running: bool,
-    pub(super) has_background_work: bool,
-    pub(super) background_tasks: Vec<beamshift_contracts::ManagerBackgroundTaskDto>,
-    pub(super) run_status: Option<beamshift_contracts::ManagerRunStatusDto>,
-    pub(super) subagents: Vec<beamshift_contracts::ManagerSubagentDto>,
-    pub(super) recovery: Option<beamshift_contracts::ManagerTurnRecoveryDto>,
-}
-
-#[derive(Default)]
 struct ActiveConversationPayload {
     conv: Option<Conversation>,
     paged: pagination::PagedWindowDtos,
@@ -816,6 +805,8 @@ pub(super) fn assemble_conversation_live_state(
         }
         None => Vec::new(),
     };
+    let (context_usage, session_spend) =
+        load_conversation_accounting_dtos(store, manager_runner, conv_id);
     Ok(ActiveConversationState {
         streaming_tails,
         queued_messages,
@@ -827,6 +818,8 @@ pub(super) fn assemble_conversation_live_state(
         run_status,
         subagents,
         recovery,
+        context_usage,
+        session_spend,
     })
 }
 
@@ -1266,6 +1259,8 @@ fn load_conversation_response_sync(
         subagents: loaded.payload.live.subagents,
         recovery: loaded.payload.live.recovery,
         owning_vm: None,
+        context_usage: loaded.payload.live.context_usage,
+        session_spend: loaded.payload.live.session_spend,
     })
 }
 

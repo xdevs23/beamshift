@@ -9,6 +9,7 @@ use beamshift_contracts::llm::{
     RequestUsage, WireFormat,
 };
 use beamshift_core::ledger::{BlockId, ConversationId};
+use beamshift_ledger::compaction::{CompactionEnd, CompactionTrigger};
 use beamshift_ledger::projection::InlineMedia;
 use beamshift_store::SqliteStore;
 use tokio::task;
@@ -16,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::bus::ChangeHub;
 
+use super::compaction::{maybe_run_threshold_compaction, run_native_compaction};
 use super::frontier::{assert_forward_frontier_clean, history_character_count};
 use super::media::{MediaFallbackCache, MediaTransportResolver};
 use super::media_select::{MediaSelectionSummary, select_native_media};
@@ -43,6 +45,7 @@ pub use super::native_recovery::NativeLoopError;
 
 const TOOL_ROUND_LIMIT_ERROR: &str = "Maximum native tool rounds exceeded.";
 pub const MAX_NATIVE_TOOL_ROUNDS: u32 = 64;
+const MAX_OVERFLOW_COMPACTIONS_PER_ROUND: u32 = 4;
 
 pub struct NativeTurnContext {
     pub conversation_id: ConversationId,
@@ -67,6 +70,8 @@ struct LoopState {
     total_usage: RequestUsage,
     tool_rounds: u32,
     recovery_attempts: u32,
+    overflow_compactions: u32,
+    threshold_checked_this_round: bool,
     emitted_assistant_text: bool,
     final_response_id: Option<String>,
     finish_reason: Option<NativeFinishReason>,
@@ -190,6 +195,8 @@ async fn prepare_round_request(
         system_prefix: folded.system_prefix,
         messages: folded.messages,
         tools,
+        tool_choice: None,
+        structured_output: None,
         capabilities: model_info.capabilities.capabilities.clone(),
     };
     Ok(PreparedRound {
@@ -240,6 +247,28 @@ async fn finish_round_stream(
 
     if let Some(err) = stream_error {
         let can_recover = !spend_guard.has_begun() && round.committed_tool_calls.is_empty();
+        if can_recover
+            && matches!(err, NativeTurnError::ContextOverflow { .. })
+            && state.overflow_compactions < MAX_OVERFLOW_COMPACTIONS_PER_ROUND
+        {
+            drop(spend_guard.finalize(true));
+            state.overflow_compactions = state.overflow_compactions.saturating_add(1);
+            match run_native_compaction(ctx, CompactionTrigger::Overflow, cancel.clone()).await? {
+                CompactionEnd::Compacted { .. } => return Ok(RoundControl::Retry),
+                CompactionEnd::Cancelled { .. } => {
+                    return Ok(RoundControl::Finish(Box::new(
+                        state.snapshot_outcome(false, true, None),
+                    )));
+                }
+                CompactionEnd::NoCut { .. } | CompactionEnd::Failed { .. } => {
+                    return Ok(RoundControl::Finish(Box::new(state.snapshot_outcome(
+                        false,
+                        false,
+                        Some(err),
+                    ))));
+                }
+            }
+        }
         if can_recover
             && try_recover_error(
                 ctx,
@@ -295,6 +324,27 @@ async fn run_single_round(
     let prepared =
         prepare_round_request(ctx, backend.provider_kind(), current_origin, state).await?;
     state.last_folded_block_id = prepared.last_block_id;
+    if !state.threshold_checked_this_round {
+        state.threshold_checked_this_round = true;
+        if let Some(outcome) = maybe_run_threshold_compaction(
+            ctx,
+            &prepared.model_info,
+            prepared.history_chars,
+            cancel.clone(),
+        )
+        .await?
+        {
+            match outcome {
+                CompactionEnd::Compacted { .. } => return Ok(RoundControl::Retry),
+                CompactionEnd::Cancelled { .. } => {
+                    return Ok(RoundControl::Finish(Box::new(
+                        state.snapshot_outcome(false, true, None),
+                    )));
+                }
+                CompactionEnd::NoCut { .. } | CompactionEnd::Failed { .. } => {}
+            }
+        }
+    }
     let recovery_ctx = RecoveryContext {
         sent_images: prepared.media_summary.selected_images,
         current_max_images: prepared
@@ -315,6 +365,31 @@ async fn run_single_round(
     let stream_rx = match backend.stream_turn(prepared.request, cancel.clone()).await {
         Ok(rx) => rx,
         Err(err) => {
+            drop(spend_guard.finalize(true));
+            if matches!(err, NativeTurnError::ContextOverflow { .. })
+                && state.overflow_compactions < MAX_OVERFLOW_COMPACTIONS_PER_ROUND
+            {
+                state.overflow_compactions = state.overflow_compactions.saturating_add(1);
+                match run_native_compaction(ctx, CompactionTrigger::Overflow, cancel.clone())
+                    .await?
+                {
+                    CompactionEnd::Compacted { .. } => return Ok(RoundControl::Retry),
+                    CompactionEnd::Cancelled { .. } => {
+                        clear_tails(ctx).await;
+                        return Ok(RoundControl::Finish(Box::new(
+                            state.snapshot_outcome(false, true, None),
+                        )));
+                    }
+                    CompactionEnd::NoCut { .. } | CompactionEnd::Failed { .. } => {
+                        clear_tails(ctx).await;
+                        return Ok(RoundControl::Finish(Box::new(state.snapshot_outcome(
+                            false,
+                            false,
+                            Some(err),
+                        ))));
+                    }
+                }
+            }
             let recovered = try_recover_error(
                 ctx,
                 &err,
@@ -324,7 +399,6 @@ async fn run_single_round(
                 &mut state.learned_limits,
             )
             .await?;
-            drop(spend_guard.finalize(true));
             if recovered {
                 return Ok(RoundControl::Retry);
             }
@@ -378,6 +452,8 @@ pub async fn run_native_turn(
         total_usage: RequestUsage::default(),
         tool_rounds: 0,
         recovery_attempts: 0,
+        overflow_compactions: 0,
+        threshold_checked_this_round: false,
         emitted_assistant_text: false,
         final_response_id: None,
         finish_reason: None,
@@ -394,6 +470,8 @@ pub async fn run_native_turn(
             RoundControl::Finish(outcome) => return Ok(*outcome),
             RoundControl::ExecuteTools(calls) => {
                 state.recovery_attempts = 0;
+                state.overflow_compactions = 0;
+                state.threshold_checked_this_round = false;
                 state.tool_rounds = state.tool_rounds.saturating_add(1);
                 execute_tool_round(ctx, &calls, &mut state.tool_media_by_block, &cancel).await?;
             }

@@ -19,7 +19,7 @@ pub use beamshift_server::model_execution_seam::request_types::{
 };
 
 use super::registry::{NativeStreamReceiver, ProviderRegistry};
-use super::spend::RequestSpendGuard;
+use super::spend::{ConversationSideRequestRecord, RequestSpendGuard};
 use super::target::{ModelTarget, resolve_model_target, resolve_native_model_info};
 use super::types::{NativeFinishReason, NativeStreamEvent, NativeTurnError, NativeTurnRequest};
 
@@ -42,6 +42,7 @@ struct NativeRequestParams {
     effort: ReasoningEffortLevel,
     system_prompt: Option<String>,
     user_prompt: String,
+    conversation_id: Option<ConversationId>,
 }
 
 pub struct ModelRequestSender {
@@ -162,6 +163,7 @@ impl ModelRequestSender {
                         effort,
                         system_prompt: input.system_prompt,
                         user_prompt: input.user_prompt,
+                        conversation_id: input.conversation_id,
                     },
                     cancel,
                 )
@@ -183,6 +185,7 @@ impl ModelRequestSender {
             effort,
             system_prompt,
             user_prompt,
+            conversation_id,
         } = params;
         let providers = Arc::clone(&self.providers);
         let store = Arc::clone(&self.store);
@@ -226,7 +229,8 @@ impl ModelRequestSender {
         .unwrap_or(u64::MAX);
 
         let request_kind = path.request_kind();
-        let spend_guard = RequestSpendGuard::new(
+        let pricing_snapshot = model_info.pricing.clone();
+        let mut spend_guard = RequestSpendGuard::new(
             provider_instance_id.clone(),
             model_id.clone(),
             request_kind,
@@ -234,10 +238,13 @@ impl ModelRequestSender {
             history_chars,
             self.providers.spend_sink(),
         );
+        if let Some(conv_id) = conversation_id {
+            spend_guard.set_conversation_id(conv_id);
+        }
 
         let request = NativeTurnRequest {
-            provider_instance_id,
-            model_id,
+            provider_instance_id: provider_instance_id.clone(),
+            model_id: model_id.clone(),
             wire_format,
             request_kind,
             effort,
@@ -247,18 +254,29 @@ impl ModelRequestSender {
                 parts: vec![ContentPart::Text(user_prompt)],
             }],
             tools: Vec::new(),
+            tool_choice: None,
+            structured_output: None,
             capabilities: model_info.capabilities.capabilities,
         };
+
+        let side_ctx = conversation_id.map(|conv_id| SideRequestCapture {
+            providers: Arc::clone(&self.providers),
+            conversation_id: conv_id,
+            kind: ConversationSideRequestRecord::side_kind_for_path(path),
+            provider_instance_id,
+            model_id,
+            pricing_snapshot,
+        });
 
         let rx = match backend.stream_turn(request, cancel.clone()).await {
             Ok(rx) => rx,
             Err(err) => {
-                drop(spend_guard.finalize(true));
+                drop(finalize_with_side_capture(spend_guard, true, side_ctx));
                 return Err(map_native_turn_err(err));
             }
         };
 
-        collect_native_request_stream(rx, spend_guard, &cancel).await
+        collect_native_request_stream(rx, spend_guard, side_ctx, &cancel).await
     }
 }
 
@@ -330,9 +348,41 @@ fn apply_request_stream_event(
     Ok(false)
 }
 
+struct SideRequestCapture {
+    providers: Arc<ProviderRegistry>,
+    conversation_id: ConversationId,
+    kind: beamshift_ledger::accounting::SideRequestKind,
+    provider_instance_id: ProviderInstanceId,
+    model_id: String,
+    pricing_snapshot: Option<beamshift_contracts::llm::ModelPricing>,
+}
+
+fn finalize_with_side_capture(
+    spend_guard: RequestSpendGuard,
+    interrupted: bool,
+    side_ctx: Option<SideRequestCapture>,
+) -> Option<super::spend::RecordedSpend> {
+    let recorded = spend_guard.finalize(interrupted);
+    if let (Some(rec), Some(capture)) = (recorded.as_ref(), side_ctx) {
+        capture
+            .providers
+            .record_side_request(ConversationSideRequestRecord {
+                conversation_id: capture.conversation_id,
+                kind: capture.kind,
+                provider_instance_id: capture.provider_instance_id,
+                model_id: capture.model_id,
+                block_id: rec.block_id,
+                pricing_snapshot: capture.pricing_snapshot,
+                usage: rec.usage.clone(),
+            });
+    }
+    recorded
+}
+
 async fn collect_native_request_stream(
     mut rx: NativeStreamReceiver,
     mut spend_guard: RequestSpendGuard,
+    side_ctx: Option<SideRequestCapture>,
     cancel: &CancellationToken,
 ) -> Result<ModelRequestOutput, ModelRequestError> {
     let mut acc = RequestStreamAccumulator::default();
@@ -341,7 +391,7 @@ async fn collect_native_request_stream(
         let next = tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                drop(spend_guard.finalize(true));
+                drop(finalize_with_side_capture(spend_guard, true, side_ctx));
                 return Err(ModelRequestError::Cancelled);
             }
             item = rx.recv() => item,
@@ -354,19 +404,19 @@ async fn collect_native_request_stream(
                 Ok(true) => break,
                 Ok(false) => {}
                 Err(err) => {
-                    drop(spend_guard.finalize(true));
+                    drop(finalize_with_side_capture(spend_guard, true, side_ctx));
                     return Err(err);
                 }
             },
             Err(err) => {
-                drop(spend_guard.finalize(true));
+                drop(finalize_with_side_capture(spend_guard, true, side_ctx));
                 return Err(map_native_turn_err(err));
             }
         }
     }
 
     if !acc.received_finish {
-        drop(spend_guard.finalize(true));
+        drop(finalize_with_side_capture(spend_guard, true, side_ctx));
         return Err(ModelRequestError::Native(
             NativeTurnError::StreamClosedUnexpectedly {
                 message: String::from("Provider stream closed without a terminal finish event."),
@@ -374,11 +424,11 @@ async fn collect_native_request_stream(
         ));
     }
     if matches!(acc.finish_reason, Some(NativeFinishReason::Cancelled)) {
-        drop(spend_guard.finalize(true));
+        drop(finalize_with_side_capture(spend_guard, true, side_ctx));
         return Err(ModelRequestError::Cancelled);
     }
     if matches!(acc.finish_reason, Some(NativeFinishReason::ContentFilter)) {
-        drop(spend_guard.finalize(true));
+        drop(finalize_with_side_capture(spend_guard, true, side_ctx));
         return Err(ModelRequestError::Native(
             NativeTurnError::ContentFiltered {
                 message: String::from("Response terminated by provider content filter."),
@@ -386,7 +436,7 @@ async fn collect_native_request_stream(
         ));
     }
 
-    let recorded_spend = spend_guard.finalize(false);
+    let recorded_spend = finalize_with_side_capture(spend_guard, false, side_ctx);
     let usage = recorded_spend.as_ref().map(|rec| rec.usage.clone());
     let text = if acc.finalized_segments.is_empty() {
         acc.output_text

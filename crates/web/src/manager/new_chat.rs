@@ -253,21 +253,9 @@ pub(super) fn apply_materialized_conversation_to_snapshot(
             *snapshot = Some(ManagerConversationResponse {
                 conversations: vec![created.clone()],
                 active_conversation: Some(created),
-                blocks: Vec::new(),
-                history: ManagerHistoryWindowDto::default(),
-                streaming_tails: Vec::new(),
-                queued_messages: Vec::new(),
-                queued_parked_by_stop: false,
                 latest_project_settings: settings.clone(),
                 settings,
-                available_commands: Vec::new(),
-                is_running: false,
-                has_background_work: false,
-                background_tasks: Vec::new(),
-                run_status: None,
-                subagents: Vec::new(),
-                recovery: None,
-                owning_vm: None,
+                ..ManagerConversationResponse::default()
             });
         }
     }
@@ -687,8 +675,7 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     use beamshift_contracts::{
-        ManagerConversationDto, ManagerConversationResponse, ManagerHistoryWindowDto,
-        SlashCommandDescriptor,
+        ManagerConversationDto, ManagerConversationResponse, SlashCommandDescriptor,
     };
 
     use super::{
@@ -1222,13 +1209,6 @@ mod tests {
         let mut snapshot = Some(ManagerConversationResponse {
             conversations: vec![sample_conversation(10)],
             active_conversation: Some(sample_conversation(10)),
-            blocks: Vec::new(),
-            history: ManagerHistoryWindowDto::default(),
-            streaming_tails: Vec::new(),
-            queued_messages: Vec::new(),
-            queued_parked_by_stop: false,
-            settings: None,
-            latest_project_settings: None,
             available_commands: vec![SlashCommandDescriptor {
                 name: String::from("compact"),
                 description: String::from("Compact context"),
@@ -1236,11 +1216,7 @@ mod tests {
             }],
             is_running: true,
             has_background_work: true,
-            background_tasks: Vec::new(),
-            run_status: None,
-            subagents: Vec::new(),
-            recovery: None,
-            owning_vm: None,
+            ..ManagerConversationResponse::default()
         });
         append_conversation_to_snapshot(&mut snapshot, sample_conversation(77));
         assert!(snapshot.as_ref().is_some_and(|resp| {

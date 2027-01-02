@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use beamshift_core::ledger::{Block, BlockId, Role};
 use beamshift_core::llm::ReasoningOrigin;
 
-use super::parts::ContentPart;
+use super::parts::{ContentPart, content_part_char_count};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnPart {
@@ -397,8 +397,39 @@ impl<'a> FoldState<'a> {
 }
 
 #[must_use]
+pub fn folded_history_char_count(history: &FoldedHistory) -> u64 {
+    let mut total: u64 = 0;
+    for prefix in &history.system_prefix {
+        total = total.saturating_add(u64::try_from(prefix.chars().count()).unwrap_or(u64::MAX));
+    }
+    for message in &history.messages {
+        for part in &message.parts {
+            total = total.saturating_add(content_part_char_count(part));
+        }
+    }
+    total
+}
+
+#[must_use]
 pub fn fold_history<B: ProjectionBlock>(
     blocks: &[B],
+    project: impl Fn(&B) -> Option<LlmProjection>,
+) -> FoldedHistory {
+    fold_history_bounded(blocks, None, project)
+}
+
+#[must_use]
+pub fn fold_history_through<B: ProjectionBlock>(
+    blocks: &[B],
+    through_cut: BlockId,
+    project: impl Fn(&B) -> Option<LlmProjection>,
+) -> FoldedHistory {
+    fold_history_bounded(blocks, Some(through_cut), project)
+}
+
+fn fold_history_bounded<B: ProjectionBlock>(
+    blocks: &[B],
+    through_cut: Option<BlockId>,
     project: impl Fn(&B) -> Option<LlmProjection>,
 ) -> FoldedHistory {
     let ordered = projection_order(blocks);
@@ -414,9 +445,19 @@ pub fn fold_history<B: ProjectionBlock>(
         }
     }
 
+    let max_pos = through_cut.map(|cut_id| {
+        block_positions
+            .get(&cut_id)
+            .copied()
+            .unwrap_or_else(|| cut_id.as_i64())
+    });
+
     let scan = scan_history(&projected, &block_positions);
     let mut state = FoldState::new(&scan);
     for (idx, (effective_pos, item)) in projected.into_iter().enumerate() {
+        if max_pos.is_some_and(|bound| effective_pos > bound) {
+            continue;
+        }
         state.apply_item(idx, effective_pos, item);
     }
     emit_compaction_summary_if_pending(

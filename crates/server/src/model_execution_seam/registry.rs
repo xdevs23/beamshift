@@ -17,7 +17,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
-use super::spend::{NoopSpendSink, SpendSink};
+use super::spend::{
+    ConversationAccountingState, ConversationSideRequestRecord, NoopSpendSink, SpendSink,
+};
 use super::types::{NativeStreamEvent, NativeTurnError, NativeTurnRequest};
 
 const DEFAULT_TURN_METADATA_CAPACITY: usize = 2048;
@@ -265,6 +267,7 @@ struct RegistryInner {
 
 pub struct ProviderRegistry {
     inner: StdMutex<RegistryInner>,
+    accounting: ConversationAccountingState,
 }
 
 impl Default for ProviderRegistry {
@@ -282,7 +285,41 @@ impl ProviderRegistry {
                 factories: HashMap::new(),
                 spend_sink: Arc::new(NoopSpendSink),
             }),
+            accounting: ConversationAccountingState::new(),
         }
+    }
+
+    pub fn record_side_request(&self, record: ConversationSideRequestRecord) {
+        self.accounting.record_side_request(record);
+    }
+
+    #[must_use]
+    pub fn side_request_records(
+        &self,
+        conv_id: ConversationId,
+    ) -> Vec<ConversationSideRequestRecord> {
+        self.accounting.side_requests(conv_id)
+    }
+
+    pub fn record_compaction_failure(&self, conv_id: ConversationId, failed_at_history_chars: u64) {
+        self.accounting
+            .record_compaction_failure(conv_id, failed_at_history_chars);
+    }
+
+    pub fn clear_compaction_failure(&self, conv_id: ConversationId) {
+        self.accounting.clear_compaction_failure(conv_id);
+    }
+
+    #[must_use]
+    pub fn compaction_failure_backoff(
+        &self,
+        conv_id: ConversationId,
+    ) -> Option<beamshift_ledger::compaction::CompactionFailureBackoff> {
+        self.accounting.compaction_failure_backoff(conv_id)
+    }
+
+    pub fn forget_conversation_accounting(&self, conv_id: ConversationId) {
+        self.accounting.forget_conversation(conv_id);
     }
 
     pub fn register_backend(&self, backend: Arc<dyn NativeProviderBackend>) {

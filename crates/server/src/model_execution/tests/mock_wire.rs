@@ -47,6 +47,8 @@ pub(super) struct RecordedHttpRequest {
     pub(super) system_prefix: Vec<String>,
     pub(super) messages: Vec<WireMessage>,
     pub(super) tool_names: Vec<String>,
+    pub(super) tool_choice: Option<String>,
+    pub(super) structured_output_name: Option<String>,
 }
 
 impl RecordedHttpRequest {
@@ -106,6 +108,14 @@ pub(super) enum MockWireEvent {
         input_tokens: u64,
         output_tokens: u64,
     },
+    DetailedUsage {
+        input_tokens: u64,
+        output_tokens: u64,
+        history_characters: Option<u64>,
+        price_version: Option<String>,
+        reported_cost_currency: Option<String>,
+        reported_cost_picos: Option<i64>,
+    },
     Finish {
         response_id: Option<String>,
     },
@@ -124,6 +134,9 @@ pub(super) enum MockWireError {
     },
     TooManyImages {
         limit: Option<u32>,
+        message: String,
+    },
+    ContextOverflow {
         message: String,
     },
     Auth {
@@ -157,6 +170,8 @@ pub(super) fn encode_request(req: &NativeTurnRequest) -> RecordedHttpRequest {
         system_prefix: req.system_prefix.clone(),
         messages,
         tool_names: req.tools.iter().map(|t| t.name.clone()).collect(),
+        tool_choice: req.tool_choice.map(|c| c.as_str().to_owned()),
+        structured_output_name: req.structured_output.as_ref().map(|s| s.name.clone()),
     }
 }
 
@@ -241,6 +256,7 @@ pub(super) fn decode_wire_error(err: MockWireError) -> NativeTurnError {
             origin: None,
             message,
         },
+        MockWireError::ContextOverflow { message } => NativeTurnError::ContextOverflow { message },
         MockWireError::Auth { message } => NativeTurnError::Auth { message },
         MockWireError::ClientError {
             status_code,
@@ -291,6 +307,39 @@ fn decode_thinking_event(
         },
         NativeStreamEvent::ThinkingEnd { stream_id, part },
     ])
+}
+
+fn decode_detailed_usage(
+    input_tokens: u64,
+    output_tokens: u64,
+    history_characters: Option<u64>,
+    price_version: Option<String>,
+    reported_cost_currency: Option<String>,
+    reported_cost_picos: Option<i64>,
+) -> Result<Vec<NativeStreamEvent>, NativeTurnError> {
+    let reported_cost = match (reported_cost_currency, reported_cost_picos) {
+        (Some(raw_currency), Some(picos)) => {
+            let currency = raw_currency
+                .parse()
+                .map_err(|err| NativeTurnError::ClientError {
+                    status_code: None,
+                    message: format!("invalid mock currency: {err}"),
+                })?;
+            Some(beamshift_contracts::llm::ReportedCost {
+                currency,
+                amount: beamshift_contracts::llm::MoneyAmount::from_picos(i128::from(picos)),
+            })
+        }
+        _ => None,
+    };
+    Ok(vec![NativeStreamEvent::Usage(RequestUsage {
+        input_tokens,
+        output_tokens,
+        history_characters,
+        price_version,
+        reported_cost,
+        ..RequestUsage::default()
+    })])
 }
 
 pub(super) fn decode_wire_event(
@@ -363,6 +412,21 @@ pub(super) fn decode_wire_event(
             output_tokens,
             ..RequestUsage::default()
         })]),
+        MockWireEvent::DetailedUsage {
+            input_tokens,
+            output_tokens,
+            history_characters,
+            price_version,
+            reported_cost_currency,
+            reported_cost_picos,
+        } => decode_detailed_usage(
+            input_tokens,
+            output_tokens,
+            history_characters,
+            price_version,
+            reported_cost_currency,
+            reported_cost_picos,
+        ),
         MockWireEvent::Finish { response_id } => Ok(vec![NativeStreamEvent::Finish {
             response_id,
             finish_reason: NativeFinishReason::Stop,

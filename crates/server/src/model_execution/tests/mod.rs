@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod accounting_tests;
+mod compaction_tests;
+mod compaction_trigger_tests;
 mod curation_tests;
 mod loop_hardening_tests;
 mod media_hardening_tests;

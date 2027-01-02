@@ -95,6 +95,7 @@ mod tests {
             recovery: None,
             owning_vm: None,
             available_commands: Vec::new(),
+            ..ManagerBlocksTailResponse::default()
         }
     }
 

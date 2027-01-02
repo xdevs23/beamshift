@@ -9,8 +9,9 @@ mod tests;
 
 pub use fold::{
     FoldedHistory, HistoryPartFilter, LlmProjection, NeutralMessage, ProjectionBlock, TurnPart,
-    fold_history, projection_order,
+    fold_history, fold_history_through, folded_history_char_count, projection_order,
 };
 pub use parts::{
-    ContentPart, InlineMedia, MediaReference, ReasoningPart, ReasoningPartError, ReasoningPartInput,
+    ContentPart, InlineMedia, MediaReference, ReasoningPart, ReasoningPartError,
+    ReasoningPartInput, content_part_char_count,
 };

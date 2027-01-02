@@ -10,6 +10,7 @@ use crate::openai::{
     encode_data_url, format_media_reference_fallback, reasoning_effort_wire_str,
     validate_llm_request,
 };
+use crate::openrouter::routing::ProviderRoutingPreferences;
 use crate::refusals::AppliedRefusals;
 use crate::types::{LlmRequest, StructuredOutputSpec, ToolDefinition};
 
@@ -34,6 +35,8 @@ pub(crate) struct ResponsesRequest {
     temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning: Option<ResponsesReasoningConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<ProviderRoutingPreferences>,
     #[serde(skip_serializing_if = "Option::is_none")]
     safety_identifier: Option<String>,
 }
@@ -135,16 +138,28 @@ pub fn render_responses_json(
     request: &LlmRequest,
     applied: &AppliedRefusals,
 ) -> Result<String, LlmError> {
-    let payload = build_responses_request(request, applied)?;
+    let payload = build_responses_request_with_stream(request, applied, true)?;
     serde_json::to_string(&payload).map_err(|err| LlmError::ProtocolError {
         operation: "serialize_responses_request",
         detail: ProtocolErrorDetail::InvalidJson(err),
     })
 }
 
-pub(crate) fn build_responses_request(
+pub fn render_responses_non_streaming_json(
     request: &LlmRequest,
     applied: &AppliedRefusals,
+) -> Result<String, LlmError> {
+    let payload = build_responses_request_with_stream(request, applied, false)?;
+    serde_json::to_string(&payload).map_err(|err| LlmError::ProtocolError {
+        operation: "serialize_responses_request",
+        detail: ProtocolErrorDetail::InvalidJson(err),
+    })
+}
+
+pub(crate) fn build_responses_request_with_stream(
+    request: &LlmRequest,
+    applied: &AppliedRefusals,
+    stream: bool,
 ) -> Result<ResponsesRequest, LlmError> {
     validate_llm_request(request)?;
 
@@ -204,18 +219,25 @@ pub(crate) fn build_responses_request(
         })
     });
 
+    let provider = request
+        .provider_routing
+        .as_ref()
+        .filter(|prefs| !prefs.is_empty())
+        .cloned();
+
     Ok(ResponsesRequest {
         model: request.model.clone(),
         instructions,
         input,
         store: false,
-        stream: true,
+        stream,
         include: vec![INCLUDE_REASONING_ENCRYPTED_CONTENT],
         tools,
         text,
         max_output_tokens: request.max_output_tokens,
         temperature: request.temperature,
         reasoning,
+        provider,
         safety_identifier: request
             .context
             .as_ref()

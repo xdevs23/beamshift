@@ -18,8 +18,10 @@ use crate::health::{ProviderHealthTracker, SharedInFlightGuard};
 use crate::http_client::{HttpClient, HttpRequestParams, HttpResponseStream, HttpTransportConfig};
 use crate::openai::chat_render::render_chat_completions_json;
 use crate::openai::models::parse_models_response;
+use crate::openai::non_streaming::{CompletionResponse, execute_non_streaming_completion};
 use crate::openai::responses_render::render_responses_json;
 use crate::openai::{extract_active_reasoning_origin, validate_llm_request};
+use crate::openrouter::routing::ProviderRoutingPreferences;
 use crate::refusals::{
     AppliedRefusals, LearnedRefusalFlag, LearnedRefusals, quirk_applies_to_request,
 };
@@ -39,6 +41,7 @@ pub struct ProviderWireConfig {
     pub custom_headers: Vec<ProviderHeader>,
     pub declared_capabilities: Option<DeclaredCapabilities>,
     pub default_wire_format: Option<WireFormat>,
+    pub provider_routing: Option<ProviderRoutingPreferences>,
     pub transport: HttpTransportConfig,
 }
 
@@ -52,6 +55,7 @@ impl ProviderWireConfig {
             custom_headers: Vec::new(),
             declared_capabilities: None,
             default_wire_format: None,
+            provider_routing: None,
             transport: HttpTransportConfig::default(),
         }
     }
@@ -108,6 +112,16 @@ impl ProviderWire {
     }
 
     #[must_use]
+    pub(crate) const fn http(&self) -> &HttpClient {
+        &self.http
+    }
+
+    #[must_use]
+    pub(crate) const fn enricher(&self) -> &Arc<dyn ModelMetadataEnricher> {
+        &self.enricher
+    }
+
+    #[must_use]
     pub fn resolve_model_capabilities(
         &self,
         wire_format: WireFormat,
@@ -135,6 +149,18 @@ impl ProviderWire {
         &self,
         cancellation: CancellationToken,
     ) -> Result<Vec<DiscoveredModel>, LlmError> {
+        let body = self.fetch_models_raw(cancellation).await?;
+        parse_models_response(
+            &body,
+            self.enricher.as_ref(),
+            self.config.default_wire_format,
+        )
+    }
+
+    pub(crate) async fn fetch_models_raw(
+        &self,
+        cancellation: CancellationToken,
+    ) -> Result<Vec<u8>, LlmError> {
         let in_flight_guard = self.health.acquire_in_flight();
         let response = self
             .http
@@ -190,18 +216,19 @@ impl ProviderWire {
                 return Err(err);
             }
         };
-        let models = parse_models_response(
-            &body,
-            self.enricher.as_ref(),
-            self.config.default_wire_format,
-        )?;
         self.health
             .record_discovery_success(&self.config.instance_id);
         drop(in_flight_guard);
-        Ok(models)
+        Ok(body)
+    }
+
+    pub async fn complete(&self, request: LlmRequest) -> Result<CompletionResponse, LlmError> {
+        let effective = self.apply_default_routing(request);
+        execute_non_streaming_completion(self, effective).await
     }
 
     pub async fn stream(&self, request: LlmRequest) -> Result<StreamBoundary, LlmError> {
+        let request = self.apply_default_routing(request);
         validate_llm_request(&request)?;
         let category = request.request_kind.health_category();
         let reasoning_origin = extract_active_reasoning_origin(&request.history);
@@ -359,5 +386,14 @@ impl ProviderWire {
         }
 
         Ok(response.stream)
+    }
+
+    fn apply_default_routing(&self, mut request: LlmRequest) -> LlmRequest {
+        if request.provider_routing.is_none()
+            && let Some(ref routing) = self.config.provider_routing
+        {
+            request.provider_routing = Some(routing.clone());
+        }
+        request
     }
 }

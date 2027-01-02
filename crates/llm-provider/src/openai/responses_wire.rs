@@ -4,13 +4,14 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use beamshift_contracts::llm::RequestUsage;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 
 use crate::error::{LlmError, ProtocolErrorDetail};
 use crate::error_classify::StringOrInt;
 use crate::openai::{
-    MAX_TOOL_CALL_TOTAL_BYTES, MAX_TOOL_CALLS_PER_STREAM, parse_reported_usd_cost,
-    validate_tool_arguments,
+    MAX_TOOL_CALL_TOTAL_BYTES, MAX_TOOL_CALLS_PER_STREAM, validate_tool_arguments,
 };
+use crate::openrouter::pricing::parse_reported_usd_cost_raw;
 use crate::types::StreamEvent;
 
 #[derive(Debug, Deserialize)]
@@ -74,7 +75,7 @@ pub(crate) struct ResponsesUsage {
     pub cache_creation_input_tokens: Option<u64>,
     pub input_tokens_details: Option<ResponsesInputDetails>,
     pub output_tokens_details: Option<ResponsesOutputDetails>,
-    pub cost: Option<f64>,
+    pub cost: Option<Box<RawValue>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -116,7 +117,7 @@ pub(crate) fn convert_responses_usage(raw: &ResponsesUsage) -> RequestUsage {
         cached_audio_input: input_details.and_then(|d| d.cached_audio),
         cached_image_input: input_details.and_then(|d| d.cached_image),
         audio_output: output_details.and_then(|d| d.audio_tokens),
-        reported_cost: parse_reported_usd_cost(raw.cost),
+        reported_cost: parse_reported_usd_cost_raw(raw.cost.as_deref()),
         ..RequestUsage::default()
     }
 }

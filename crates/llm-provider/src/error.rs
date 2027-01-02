@@ -73,20 +73,88 @@ pub enum ProtocolErrorDetail {
         code: Option<String>,
         message: String,
     },
+    InvalidProbability {
+        question_id: String,
+        reason: &'static str,
+    },
+    MissingDecisionAnswer {
+        question_id: String,
+    },
+    DuplicateDecisionAnswer {
+        question_id: String,
+    },
+    UnexpectedDecisionAnswer {
+        question_id: String,
+    },
+    MismatchedDecisionOptions {
+        question_id: String,
+    },
+    InvalidDecisionAnswerShape {
+        question_id: String,
+        expected: &'static str,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequestValidationError {
     EmptyModel,
-    ModelTooLong { len: usize, max: usize },
+    ModelTooLong {
+        len: usize,
+        max: usize,
+    },
     InvalidModelCharacter,
     EmptyHistory,
     NonFiniteTemperature,
     InvalidToolName,
     InvalidStructuredOutputName,
-    ForbiddenCustomHeader { name: String },
-    InvalidCustomHeader { name: String },
-    InvalidBaseUrl { reason: String },
+    ForbiddenCustomHeader {
+        name: String,
+    },
+    InvalidCustomHeader {
+        name: String,
+    },
+    InvalidBaseUrl {
+        reason: String,
+    },
+    InvalidProviderRoutingSlug,
+    InvalidAttributionHeader {
+        name: &'static str,
+        reason: &'static str,
+    },
+    InvalidEndpointPath {
+        reason: &'static str,
+    },
+    EmptyDecisionState,
+    DecisionStateTooLarge {
+        len: usize,
+        max: usize,
+    },
+    EmptyDecisionQuestions,
+    TooManyDecisionQuestions {
+        count: usize,
+        max: usize,
+    },
+    InvalidDecisionQuestionId,
+    DuplicateDecisionQuestionId {
+        id: String,
+    },
+    EmptyDecisionPrompt {
+        question_id: String,
+    },
+    TooFewDecisionOptions {
+        question_id: String,
+        min: usize,
+    },
+    TooManyDecisionOptions {
+        question_id: String,
+        max: usize,
+    },
+    InvalidDecisionOption {
+        question_id: String,
+    },
+    DuplicateDecisionOption {
+        question_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

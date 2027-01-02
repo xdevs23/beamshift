@@ -25,16 +25,28 @@ pub fn render_chat_completions_json(
     request: &LlmRequest,
     applied: &AppliedRefusals,
 ) -> Result<String, LlmError> {
-    let payload = build_chat_completions_request(request, applied)?;
+    let payload = build_chat_completions_request_with_stream(request, applied, true)?;
     serde_json::to_string(&payload).map_err(|err| LlmError::ProtocolError {
         operation: "serialize_chat_completions_request",
         detail: ProtocolErrorDetail::InvalidJson(err),
     })
 }
 
-pub(crate) fn build_chat_completions_request(
+pub fn render_chat_completions_non_streaming_json(
     request: &LlmRequest,
     applied: &AppliedRefusals,
+) -> Result<String, LlmError> {
+    let payload = build_chat_completions_request_with_stream(request, applied, false)?;
+    serde_json::to_string(&payload).map_err(|err| LlmError::ProtocolError {
+        operation: "serialize_chat_completions_request",
+        detail: ProtocolErrorDetail::InvalidJson(err),
+    })
+}
+
+pub(crate) fn build_chat_completions_request_with_stream(
+    request: &LlmRequest,
+    applied: &AppliedRefusals,
+    stream: bool,
 ) -> Result<ChatCompletionsRequest, LlmError> {
     validate_llm_request(request)?;
 
@@ -98,7 +110,7 @@ pub(crate) fn build_chat_completions_request(
 
     let (reasoning_effort, reasoning) = build_chat_reasoning_fields(request.reasoning.as_ref());
 
-    let stream_options = if applied.omit_stream_options() {
+    let stream_options = if !stream || applied.omit_stream_options() {
         None
     } else {
         Some(ChatStreamOptions {
@@ -106,10 +118,16 @@ pub(crate) fn build_chat_completions_request(
         })
     };
 
+    let provider = request
+        .provider_routing
+        .as_ref()
+        .filter(|prefs| !prefs.is_empty())
+        .cloned();
+
     Ok(ChatCompletionsRequest {
         model: request.model.clone(),
         messages,
-        stream: true,
+        stream,
         stream_options,
         tools,
         response_format,
@@ -117,6 +135,7 @@ pub(crate) fn build_chat_completions_request(
         temperature: request.temperature,
         reasoning_effort,
         reasoning,
+        provider,
         user: request
             .context
             .as_ref()

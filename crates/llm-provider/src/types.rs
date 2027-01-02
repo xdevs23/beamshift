@@ -11,6 +11,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+use crate::openrouter::routing::ProviderRoutingPreferences;
 use crate::request_context::RequestContext;
 
 #[derive(Debug)]
@@ -119,6 +120,7 @@ pub struct LlmRequest {
     pub max_output_tokens: Option<u64>,
     pub temperature: Option<f32>,
     pub reasoning: Option<ReasoningRequestConfig>,
+    pub provider_routing: Option<ProviderRoutingPreferences>,
     pub context: Option<RequestContext>,
     pub cancellation: CancellationToken,
 }
@@ -136,6 +138,7 @@ impl LlmRequest {
             max_output_tokens: None,
             temperature: None,
             reasoning: None,
+            provider_routing: None,
             context: None,
             cancellation: CancellationToken::new(),
         }
@@ -231,6 +234,14 @@ pub enum StreamEvent {
     },
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReasoningDescriptor {
+    pub supported_efforts: Vec<ReasoningEffort>,
+    pub default_effort: Option<ReasoningEffort>,
+    pub supports_reasoning_details_echo: bool,
+    pub supports_enabled_toggle: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredModel {
     pub id: String,
@@ -238,6 +249,7 @@ pub struct DiscoveredModel {
     pub owned_by: Option<String>,
     pub created: Option<i64>,
     pub metadata: CatalogModelMetadata,
+    pub reasoning: Option<ReasoningDescriptor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

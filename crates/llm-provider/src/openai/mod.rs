@@ -5,12 +5,13 @@ pub mod chat_stream;
 mod chat_stream_wire;
 mod chat_wire;
 pub mod models;
+pub mod non_streaming;
 pub mod responses_render;
 pub mod responses_stream;
 mod responses_wire;
 
 use base64::Engine as _;
-use beamshift_contracts::llm::{Currency, MoneyAmount, ReasoningOrigin, ReportedCost};
+use beamshift_contracts::llm::ReasoningOrigin;
 use beamshift_core::ledger::ReasoningEffort;
 use beamshift_ledger::projection::{ContentPart, FoldedHistory, InlineMedia, MediaReference};
 
@@ -88,6 +89,9 @@ pub(crate) fn validate_llm_request(request: &LlmRequest) -> Result<(), LlmError>
             reason: RequestValidationError::InvalidStructuredOutputName,
         });
     }
+    if let Some(routing) = &request.provider_routing {
+        routing.validate()?;
+    }
     Ok(())
 }
 
@@ -133,21 +137,6 @@ pub(crate) fn validate_tool_arguments(
         });
     }
     Ok(trimmed.to_owned())
-}
-
-#[must_use]
-pub(crate) fn parse_reported_usd_cost(cost: Option<f64>) -> Option<ReportedCost> {
-    let cost_usd = cost?;
-    if !cost_usd.is_finite() || cost_usd < 0.0 {
-        return None;
-    }
-    let formatted = format!("{cost_usd:.12}");
-    MoneyAmount::from_decimal_str(&formatted)
-        .ok()
-        .map(|amount| ReportedCost {
-            currency: Currency::Usd,
-            amount,
-        })
 }
 
 #[must_use]

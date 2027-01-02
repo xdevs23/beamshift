@@ -60,6 +60,7 @@ pub fn parse_models_response(
             owned_by: basic.owned_by,
             created: basic.created,
             metadata: baseline_openai_metadata(default_wire_format),
+            reasoning: None,
         };
         enricher.enrich(&raw_entry, &mut model);
         discovered.push(model);

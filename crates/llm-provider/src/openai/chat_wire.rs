@@ -2,6 +2,8 @@
 
 use serde::Serialize;
 
+use crate::openrouter::routing::ProviderRoutingPreferences;
+
 #[derive(Debug, Serialize)]
 pub(crate) struct ChatCompletionsRequest {
     pub model: String,
@@ -21,6 +23,8 @@ pub(crate) struct ChatCompletionsRequest {
     pub reasoning_effort: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<ChatReasoningObject>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderRoutingPreferences>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
 }

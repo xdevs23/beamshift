@@ -73,6 +73,44 @@ impl fmt::Display for ProtocolErrorDetail {
                 Some(code) => write!(formatter, "remote stream error ({code}): {message}"),
                 None => write!(formatter, "remote stream error: {message}"),
             },
+            Self::InvalidProbability {
+                question_id,
+                reason,
+            } => write!(
+                formatter,
+                "invalid decision probability for question {question_id}: {reason}"
+            ),
+            Self::MissingDecisionAnswer { question_id } => {
+                write!(
+                    formatter,
+                    "missing decision answer for question {question_id}"
+                )
+            }
+            Self::DuplicateDecisionAnswer { question_id } => {
+                write!(
+                    formatter,
+                    "duplicate decision answer for question {question_id}"
+                )
+            }
+            Self::UnexpectedDecisionAnswer { question_id } => {
+                write!(
+                    formatter,
+                    "unexpected decision answer for unknown question {question_id}"
+                )
+            }
+            Self::MismatchedDecisionOptions { question_id } => {
+                write!(
+                    formatter,
+                    "decision answer options do not match request for question {question_id}"
+                )
+            }
+            Self::InvalidDecisionAnswerShape {
+                question_id,
+                expected,
+            } => write!(
+                formatter,
+                "decision answer for question {question_id} has invalid shape (expected {expected})"
+            ),
         }
     }
 }
@@ -87,7 +125,13 @@ impl Error for ProtocolErrorDetail {
             | Self::ToolCallBufferOverflow { .. }
             | Self::UnexpectedEof
             | Self::MissingField { .. }
-            | Self::RemoteStreamError { .. } => None,
+            | Self::RemoteStreamError { .. }
+            | Self::InvalidProbability { .. }
+            | Self::MissingDecisionAnswer { .. }
+            | Self::DuplicateDecisionAnswer { .. }
+            | Self::UnexpectedDecisionAnswer { .. }
+            | Self::MismatchedDecisionOptions { .. }
+            | Self::InvalidDecisionAnswerShape { .. } => None,
         }
     }
 }
@@ -126,6 +170,69 @@ impl fmt::Display for RequestValidationError {
             }
             Self::InvalidBaseUrl { reason } => {
                 write!(formatter, "invalid provider base URL: {reason}")
+            }
+            Self::InvalidProviderRoutingSlug => {
+                formatter.write_str("provider routing slug list contains an invalid entry")
+            }
+            Self::InvalidAttributionHeader { name, reason } => {
+                write!(formatter, "invalid attribution header {name}: {reason}")
+            }
+            Self::InvalidEndpointPath { reason } => {
+                write!(formatter, "invalid endpoint path: {reason}")
+            }
+            Self::EmptyDecisionState => {
+                formatter.write_str("decision request state must not be empty")
+            }
+            Self::DecisionStateTooLarge { len, max } => {
+                write!(
+                    formatter,
+                    "decision request state length {len} exceeds maximum {max}"
+                )
+            }
+            Self::EmptyDecisionQuestions => {
+                formatter.write_str("decision request must contain at least one question")
+            }
+            Self::TooManyDecisionQuestions { count, max } => {
+                write!(
+                    formatter,
+                    "decision request question count {count} exceeds maximum {max}"
+                )
+            }
+            Self::InvalidDecisionQuestionId => {
+                formatter.write_str("decision question identifier is empty or invalid")
+            }
+            Self::DuplicateDecisionQuestionId { id } => {
+                write!(formatter, "duplicate decision question identifier: {id}")
+            }
+            Self::EmptyDecisionPrompt { question_id } => {
+                write!(
+                    formatter,
+                    "decision question {question_id} prompt must not be empty"
+                )
+            }
+            Self::TooFewDecisionOptions { question_id, min } => {
+                write!(
+                    formatter,
+                    "decision question {question_id} requires at least {min} options"
+                )
+            }
+            Self::TooManyDecisionOptions { question_id, max } => {
+                write!(
+                    formatter,
+                    "decision question {question_id} exceeds maximum of {max} options"
+                )
+            }
+            Self::InvalidDecisionOption { question_id } => {
+                write!(
+                    formatter,
+                    "decision question {question_id} contains an empty or invalid option"
+                )
+            }
+            Self::DuplicateDecisionOption { question_id } => {
+                write!(
+                    formatter,
+                    "decision question {question_id} contains duplicate option labels"
+                )
             }
         }
     }

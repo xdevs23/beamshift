@@ -13,12 +13,15 @@ use tokio_util::sync::CancellationToken;
 use crate::error::{LlmError, RequestValidationError};
 use crate::http_client::HttpTransportConfig;
 use crate::openai::MAX_MODEL_NAME_BYTES;
+use crate::openrouter::routing::ProviderRoutingPreferences;
 use crate::provider::ProviderWireConfig;
 use crate::request_context::RequestContext;
 
 pub const MAX_DECISION_STATE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_DECISION_QUESTIONS: usize = 256;
 pub const MAX_DECISION_QUESTION_ID_BYTES: usize = 128;
+pub const MAX_DECISION_PROMPT_BYTES: usize = 16_384;
+pub const MAX_DECISION_OPTION_BYTES: usize = 256;
 pub const MAX_DECISION_OPTIONS: usize = 256;
 pub const MIN_DECISION_OPTIONS: usize = 2;
 
@@ -194,34 +197,42 @@ fn validate_decision_question(
     seen_ids: &mut HashSet<String>,
 ) -> Result<(), LlmError> {
     let id = question.id();
-    let trimmed_id = id.trim();
-    if trimmed_id.is_empty()
-        || trimmed_id.len() > MAX_DECISION_QUESTION_ID_BYTES
-        || trimmed_id.chars().any(char::is_control)
+    if id.is_empty()
+        || id.len() > MAX_DECISION_QUESTION_ID_BYTES
+        || id.trim() != id
+        || id.chars().any(char::is_control)
     {
         return Err(LlmError::InvalidRequest {
             reason: RequestValidationError::InvalidDecisionQuestionId,
         });
     }
-    if !seen_ids.insert(trimmed_id.to_owned()) {
+    if !seen_ids.insert(id.to_owned()) {
         return Err(LlmError::InvalidRequest {
-            reason: RequestValidationError::DuplicateDecisionQuestionId {
-                id: trimmed_id.to_owned(),
+            reason: RequestValidationError::DuplicateDecisionQuestionId { id: id.to_owned() },
+        });
+    }
+    let prompt = question.prompt();
+    if prompt.trim().is_empty() {
+        return Err(LlmError::InvalidRequest {
+            reason: RequestValidationError::EmptyDecisionPrompt {
+                question_id: id.to_owned(),
             },
         });
     }
-    if question.prompt().trim().is_empty() {
+    if prompt.len() > MAX_DECISION_PROMPT_BYTES {
         return Err(LlmError::InvalidRequest {
-            reason: RequestValidationError::EmptyDecisionPrompt {
-                question_id: trimmed_id.to_owned(),
+            reason: RequestValidationError::DecisionPromptTooLarge {
+                question_id: id.to_owned(),
+                len: prompt.len(),
+                max: MAX_DECISION_PROMPT_BYTES,
             },
         });
     }
 
     match question {
         DecisionQuestion::Noul { .. } => Ok(()),
-        DecisionQuestion::Choice { options, .. } => validate_option_list(trimmed_id, options),
-        DecisionQuestion::Score { rubric, .. } => validate_option_list(trimmed_id, rubric),
+        DecisionQuestion::Choice { options, .. } => validate_option_list(id, options),
+        DecisionQuestion::Score { rubric, .. } => validate_option_list(id, rubric),
     }
 }
 
@@ -244,15 +255,18 @@ fn validate_option_list(question_id: &str, options: &[String]) -> Result<(), Llm
     }
     let mut seen_labels = HashSet::with_capacity(options.len());
     for label in options {
-        let trimmed = label.trim();
-        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        if label.is_empty()
+            || label.len() > MAX_DECISION_OPTION_BYTES
+            || label.trim() != label
+            || label.chars().any(char::is_control)
+        {
             return Err(LlmError::InvalidRequest {
                 reason: RequestValidationError::InvalidDecisionOption {
                     question_id: question_id.to_owned(),
                 },
             });
         }
-        if !seen_labels.insert(trimmed.to_owned()) {
+        if !seen_labels.insert(label.clone()) {
             return Err(LlmError::InvalidRequest {
                 reason: RequestValidationError::DuplicateDecisionOption {
                     question_id: question_id.to_owned(),
@@ -376,6 +390,7 @@ pub struct DecisionClientConfig {
     pub custom_headers: Vec<ProviderHeader>,
     pub wire_format: DecisionWireFormat,
     pub endpoint_path: Option<String>,
+    pub provider_routing: Option<ProviderRoutingPreferences>,
     pub transport: HttpTransportConfig,
 }
 
@@ -393,6 +408,7 @@ impl DecisionClientConfig {
             custom_headers: Vec::new(),
             wire_format,
             endpoint_path: None,
+            provider_routing: None,
             transport: HttpTransportConfig::default(),
         }
     }
@@ -410,6 +426,7 @@ impl DecisionClientConfig {
             custom_headers: wire_config.custom_headers.clone(),
             wire_format,
             endpoint_path,
+            provider_routing: wire_config.provider_routing.clone(),
             transport: wire_config.transport.clone(),
         }
     }

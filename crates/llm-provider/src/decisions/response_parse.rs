@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use beamshift_contracts::llm::RequestUsage;
+use beamshift_core::llm::SecretString;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -11,6 +12,7 @@ use crate::decisions::types::{
 };
 use crate::error::{LlmError, ProtocolErrorDetail};
 use crate::openrouter::pricing::parse_reported_usd_cost_raw;
+use crate::sanitize::{MAX_ERROR_CODE_CHARS, sanitize_and_bound};
 
 const PROBABILITY_EDGE_TOLERANCE: f64 = 1e-6;
 const PROBABILITY_SUM_TOLERANCE: f64 = 1e-2;
@@ -76,6 +78,7 @@ pub fn parse_decision_response(
     request: &DecisionRequest,
     body: &[u8],
     latency_ms: u64,
+    api_key: Option<&SecretString>,
 ) -> Result<DecisionResponse, LlmError> {
     let envelope: RawDecisionResponseEnvelope =
         serde_json::from_slice(body).map_err(|err| LlmError::ProtocolError {
@@ -101,34 +104,40 @@ pub fn parse_decision_response(
     let mut parsed_by_id: HashMap<String, DecisionAnswer> =
         HashMap::with_capacity(request.questions.len());
     for raw_answer in raw_answers {
-        let Some(answer_id) = raw_answer.id.as_deref().map(|id| id.trim().to_owned()) else {
+        let Some(raw_id) = raw_answer.id.as_deref() else {
             return Err(LlmError::ProtocolError {
                 operation: "parse_decision_response",
                 detail: ProtocolErrorDetail::MissingField { field: "id" },
             });
         };
-        if answer_id.is_empty() {
+        if raw_id.trim().is_empty() {
             return Err(LlmError::ProtocolError {
                 operation: "parse_decision_response",
                 detail: ProtocolErrorDetail::MissingField { field: "id" },
             });
         }
-        let Some(question) = expected_questions.get(answer_id.as_str()) else {
+        let Some(question) = expected_questions.get(raw_id) else {
+            let sanitized_id = sanitize_and_bound(
+                raw_id,
+                api_key.map(SecretString::expose_secret),
+                MAX_ERROR_CODE_CHARS,
+            );
             return Err(LlmError::ProtocolError {
                 operation: "parse_decision_response",
                 detail: ProtocolErrorDetail::UnexpectedDecisionAnswer {
-                    question_id: answer_id,
+                    question_id: sanitized_id,
                 },
             });
         };
-        if parsed_by_id.contains_key(answer_id.as_str()) {
+        if parsed_by_id.contains_key(raw_id) {
             return Err(LlmError::ProtocolError {
                 operation: "parse_decision_response",
                 detail: ProtocolErrorDetail::DuplicateDecisionAnswer {
-                    question_id: answer_id,
+                    question_id: raw_id.to_owned(),
                 },
             });
         }
+        let answer_id = raw_id.to_owned();
         let answer = decode_answer_for_question(question, raw_answer)?;
         drop(parsed_by_id.insert(answer_id, answer));
     }

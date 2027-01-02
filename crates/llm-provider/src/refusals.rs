@@ -213,7 +213,11 @@ impl LearnedRefusals {
 }
 
 #[must_use]
-pub(crate) fn quirk_applies_to_request(flag: LearnedRefusalFlag, request: &LlmRequest) -> bool {
+pub(crate) fn quirk_applies_to_request(
+    flag: LearnedRefusalFlag,
+    request: &LlmRequest,
+    stream: bool,
+) -> bool {
     match flag {
         LearnedRefusalFlag::LaterSystemAsUser => request
             .history
@@ -224,7 +228,9 @@ pub(crate) fn quirk_applies_to_request(flag: LearnedRefusalFlag, request: &LlmRe
             request.wire_format == WireFormat::Responses
                 && has_multipart_tool_output(&request.history)
         }
-        LearnedRefusalFlag::OmitStreamOptions => request.wire_format == WireFormat::ChatCompletions,
+        LearnedRefusalFlag::OmitStreamOptions => {
+            stream && request.wire_format == WireFormat::ChatCompletions
+        }
     }
 }
 

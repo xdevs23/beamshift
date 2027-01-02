@@ -98,24 +98,29 @@ pub(crate) fn parse_openrouter_pricing(
     raw: &RawOpenRouterPricing,
 ) -> Option<ParsedOpenRouterPricing> {
     let input_per_token = parse_raw_decimal_picos(raw.prompt.as_deref());
-    let output_per_token = parse_raw_decimal_picos(raw.completion.as_deref());
+    let mut output_per_token = parse_raw_decimal_picos(raw.completion.as_deref());
     let cached_input_per_token = parse_raw_decimal_picos(raw.input_cache_read.as_deref());
     let cache_write_per_token = parse_raw_decimal_picos(raw.input_cache_write.as_deref());
-    let image_input_per_token = parse_raw_decimal_picos(raw.image.as_deref());
+    let image_per_unit = parse_raw_decimal_picos(raw.image.as_deref());
     let audio_input_per_token = parse_raw_decimal_picos(raw.audio.as_deref());
     let per_request = parse_raw_decimal_picos(raw.request.as_deref());
     let internal_reasoning_per_token = parse_raw_decimal_picos(raw.internal_reasoning.as_deref());
 
-    let any_rate = input_per_token.is_some()
+    if let Some(ir_rate) = internal_reasoning_per_token
+        && ir_rate != MoneyAmount::ZERO
+        && output_per_token.is_some_and(|comp_rate| comp_rate != ir_rate)
+    {
+        output_per_token = None;
+    }
+
+    let any_usable_rate = input_per_token.is_some()
         || output_per_token.is_some()
         || cached_input_per_token.is_some()
         || cache_write_per_token.is_some()
-        || image_input_per_token.is_some()
         || audio_input_per_token.is_some()
-        || per_request.is_some()
-        || internal_reasoning_per_token.is_some();
+        || per_request.is_some();
 
-    if !any_rate {
+    if !any_usable_rate {
         return None;
     }
 
@@ -125,7 +130,7 @@ pub(crate) fn parse_openrouter_pricing(
         output_per_token,
         cached_input_per_token,
         cache_write_per_token,
-        image_input_per_token,
+        image_per_unit,
         audio_input_per_token,
         per_request,
         internal_reasoning_per_token,
@@ -140,7 +145,7 @@ pub(crate) fn parse_openrouter_pricing(
             cached_input_per_token,
             cache_write_per_token,
             audio_input_per_token,
-            image_input_per_token,
+            image_input_per_token: None,
             cached_audio_input_per_token: None,
             cached_image_input_per_token: None,
             audio_output_per_token: None,

@@ -202,7 +202,7 @@ impl StreamDriver {
                     if !self.begun
                         && let Some(flag) = err.wire_quirk_flag()
                         && !applied.contains(flag)
-                        && quirk_applies_to_request(flag, &self.request)
+                        && quirk_applies_to_request(flag, &self.request, true)
                     {
                         let newly_learned = self.wire.learned_refusals().learn(
                             &self.wire.config().instance_id,

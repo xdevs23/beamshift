@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use beamshift_contracts::llm::{ReasoningOrigin, RequestKind, WireFormat};
 
+use crate::decisions::types::DecisionWireFormat;
 use crate::refusals::LearnedRefusalFlag;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -141,6 +142,11 @@ pub enum RequestValidationError {
     EmptyDecisionPrompt {
         question_id: String,
     },
+    DecisionPromptTooLarge {
+        question_id: String,
+        len: usize,
+        max: usize,
+    },
     TooFewDecisionOptions {
         question_id: String,
         min: usize,
@@ -154,6 +160,9 @@ pub enum RequestValidationError {
     },
     DuplicateDecisionOption {
         question_id: String,
+    },
+    UnsupportedStrictPrivacyRouting {
+        wire_format: DecisionWireFormat,
     },
 }
 

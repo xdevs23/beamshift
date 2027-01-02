@@ -6,6 +6,8 @@ mod chat_stream_wire;
 mod chat_wire;
 pub mod models;
 pub mod non_streaming;
+mod non_streaming_parse;
+mod non_streaming_responses_parse;
 pub mod responses_render;
 pub mod responses_stream;
 mod responses_wire;

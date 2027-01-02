@@ -278,6 +278,11 @@ impl RawModelEntry {
     pub fn deserialize_raw<T: DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
         serde_json::from_str(&self.raw_json)
     }
+
+    #[must_use]
+    pub(crate) fn raw_json(&self) -> &str {
+        &self.raw_json
+    }
 }
 
 pub trait ModelMetadataEnricher: Send + Sync {

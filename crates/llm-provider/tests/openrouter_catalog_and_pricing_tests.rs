@@ -275,10 +275,7 @@ fn openrouter_catalog_parses_multimodal_pdf_reasoning_and_detailed_pricing() -> 
         pricing.cache_write_per_token,
         Some(MoneyAmount::from_picos(3_750_000))
     );
-    assert_eq!(
-        pricing.image_input_per_token,
-        Some(MoneyAmount::from_picos(4_800_000_000))
-    );
+    assert_eq!(pricing.image_input_per_token, None);
     assert_eq!(
         pricing.per_request,
         Some(MoneyAmount::from_picos(100_000_000))

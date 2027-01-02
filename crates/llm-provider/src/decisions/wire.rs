@@ -5,51 +5,49 @@ use serde::Serialize;
 
 use crate::decisions::types::{DecisionQuestion, DecisionRequest, DecisionWireFormat};
 use crate::error::{LlmError, ProtocolErrorDetail, RequestValidationError};
+use crate::openrouter::routing::ProviderRoutingPreferences;
+use crate::target_url::contains_encoded_path_delimiter_or_dot;
 
 const OPENROUTER_DECISIONS_PATH: &str = "/api/alpha/decisions";
 
 pub(crate) fn validate_endpoint_path(path: &str) -> Result<String, LlmError> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() || !trimmed.starts_with('/') {
+    if path.is_empty() || !path.starts_with('/') {
         return Err(LlmError::InvalidRequest {
             reason: RequestValidationError::InvalidEndpointPath {
                 reason: "endpoint path must start with '/'",
             },
         });
     }
-    if trimmed.starts_with("//") {
+    if path.starts_with("//") {
         return Err(LlmError::InvalidRequest {
             reason: RequestValidationError::InvalidEndpointPath {
                 reason: "endpoint path must not start with '//'",
             },
         });
     }
-    if trimmed.contains('?') || trimmed.contains('#') {
+    if path.contains('?') || path.contains('#') {
         return Err(LlmError::InvalidRequest {
             reason: RequestValidationError::InvalidEndpointPath {
                 reason: "endpoint path must not contain query or fragment",
             },
         });
     }
-    if trimmed
-        .chars()
-        .any(|ch| ch.is_control() || ch.is_whitespace())
-    {
+    if path.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
         return Err(LlmError::InvalidRequest {
             reason: RequestValidationError::InvalidEndpointPath {
                 reason: "endpoint path contains invalid characters",
             },
         });
     }
-    for segment in trimmed.trim_start_matches('/').split('/') {
-        if segment.is_empty()
-            || segment == "."
-            || segment == ".."
-            || segment.eq_ignore_ascii_case("%2e")
-            || segment.eq_ignore_ascii_case("%2e%2e")
-            || segment.eq_ignore_ascii_case(".%2e")
-            || segment.eq_ignore_ascii_case("%2e.")
-        {
+    if contains_encoded_path_delimiter_or_dot(path) {
+        return Err(LlmError::InvalidRequest {
+            reason: RequestValidationError::InvalidEndpointPath {
+                reason: "endpoint path must not contain percent-encoded traversal characters",
+            },
+        });
+    }
+    for segment in path.trim_start_matches('/').split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
             return Err(LlmError::InvalidRequest {
                 reason: RequestValidationError::InvalidEndpointPath {
                     reason: "endpoint path must not contain empty or traversal segments",
@@ -57,7 +55,21 @@ pub(crate) fn validate_endpoint_path(path: &str) -> Result<String, LlmError> {
             });
         }
     }
-    Ok(trimmed.to_owned())
+    Ok(path.to_owned())
+}
+
+fn origin_prefix(raw_base: &str) -> Option<&str> {
+    let scheme_end = raw_base.find("://")?;
+    let after_scheme = &raw_base[scheme_end + 3..];
+    let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+    Some(&raw_base[..scheme_end + 3 + authority_end])
+}
+
+fn base_path_portion(raw_base: &str) -> &str {
+    let Some(origin) = origin_prefix(raw_base) else {
+        return "";
+    };
+    &raw_base[origin.len()..]
 }
 
 pub fn resolve_decision_target(
@@ -80,18 +92,28 @@ pub fn resolve_decision_target(
         },
     };
 
-    let adjusted_base = if endpoint_path.starts_with("/api/")
+    let endpoint_has_version_root =
+        endpoint_path.starts_with("/api/") || endpoint_path.starts_with("/v1/");
+
+    let adjusted_base = if (endpoint_has_version_root
+        || wire_format == DecisionWireFormat::OpenRouterAlpha)
         && let Some(prefix) = raw_base.strip_suffix("/api/v1")
     {
         prefix
-    } else if endpoint_path.starts_with("/v1/")
+    } else if (endpoint_has_version_root || wire_format == DecisionWireFormat::OpenRouterAlpha)
         && let Some(prefix) = raw_base.strip_suffix("/v1")
     {
         prefix
-    } else if wire_format == DecisionWireFormat::OpenRouterAlpha
-        && let Some(prefix) = raw_base.strip_suffix("/api/v1")
+    } else if endpoint_path.starts_with("/api/")
+        && let Some(prefix) = raw_base.strip_suffix("/api")
     {
         prefix
+    } else if endpoint_has_version_root
+        && (base_path_portion(raw_base).starts_with("/api/")
+            || base_path_portion(raw_base).starts_with("/v1/"))
+        && let Some(origin) = origin_prefix(raw_base)
+    {
+        origin
     } else {
         raw_base
     };
@@ -110,6 +132,8 @@ struct OpenRouterDecisionPayload<'a> {
     model: &'a str,
     state: &'a str,
     questions: Vec<OpenRouterQuestionWire<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<&'a ProviderRoutingPreferences>,
     #[serde(skip_serializing_if = "Option::is_none")]
     user: Option<&'a str>,
 }
@@ -161,11 +185,36 @@ enum OpenDecisionQuestionWire<'a> {
     },
 }
 
+pub(crate) fn validate_decision_provider_routing(
+    wire_format: DecisionWireFormat,
+    provider_routing: Option<&ProviderRoutingPreferences>,
+) -> Result<(), LlmError> {
+    let Some(routing) = provider_routing else {
+        return Ok(());
+    };
+    routing.validate()?;
+    if wire_format == DecisionWireFormat::OpenDecision && routing.enforces_strict_privacy() {
+        return Err(LlmError::InvalidRequest {
+            reason: RequestValidationError::UnsupportedStrictPrivacyRouting { wire_format },
+        });
+    }
+    Ok(())
+}
+
 pub fn encode_decision_request(
     wire_format: DecisionWireFormat,
     request: &DecisionRequest,
 ) -> Result<String, LlmError> {
+    encode_decision_request_with_routing(wire_format, request, None)
+}
+
+pub fn encode_decision_request_with_routing(
+    wire_format: DecisionWireFormat,
+    request: &DecisionRequest,
+    provider_routing: Option<&ProviderRoutingPreferences>,
+) -> Result<String, LlmError> {
     request.validate()?;
+    validate_decision_provider_routing(wire_format, provider_routing)?;
     let user = request
         .request_context
         .as_ref()
@@ -194,10 +243,12 @@ pub fn encode_decision_request(
                     }
                 })
                 .collect();
+            let provider = provider_routing.filter(|prefs| !prefs.is_empty());
             let payload = OpenRouterDecisionPayload {
                 model: &request.model,
                 state: &request.state,
                 questions,
+                provider,
                 user,
             };
             serde_json::to_string(&payload).map_err(|err| LlmError::ProtocolError {

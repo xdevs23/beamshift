@@ -94,7 +94,7 @@ fn decision_parser_rejects_invalid_probabilities_missing_ids_and_mismatched_labe
         {"id":"risk","probabilities":{"none":0.2,"low":0.2,"medium":0.2,"high":0.2,"critical":0.2}}
     ]}"#;
     assert!(matches!(
-        parse_decision_response(&req, negative_prob, 5),
+        parse_decision_response(&req, negative_prob, 5, None),
         Err(LlmError::ProtocolError {
             detail: ProtocolErrorDetail::InvalidProbability { .. },
             ..
@@ -107,7 +107,7 @@ fn decision_parser_rejects_invalid_probabilities_missing_ids_and_mismatched_labe
         {"id":"risk","probabilities":{"none":0.2,"low":0.2,"medium":0.2,"high":0.2,"critical":0.2}}
     ]}"#;
     assert!(matches!(
-        parse_decision_response(&req, out_of_range, 5),
+        parse_decision_response(&req, out_of_range, 5, None),
         Err(LlmError::ProtocolError {
             detail: ProtocolErrorDetail::InvalidProbability { .. },
             ..
@@ -116,7 +116,7 @@ fn decision_parser_rejects_invalid_probabilities_missing_ids_and_mismatched_labe
 
     let nan_json = br#"{"answers":[{"id":"destructive","p_yes":NaN,"p_no":1.0}]}"#;
     assert!(matches!(
-        parse_decision_response(&req, nan_json, 5),
+        parse_decision_response(&req, nan_json, 5, None),
         Err(LlmError::ProtocolError {
             detail: ProtocolErrorDetail::InvalidJson(_),
             ..
@@ -129,7 +129,7 @@ fn decision_parser_rejects_invalid_probabilities_missing_ids_and_mismatched_labe
         {"id":"risk","probabilities":{"none":0.2,"low":0.2,"medium":0.2,"high":0.2,"critical":0.2}}
     ]}"#;
     assert!(matches!(
-        parse_decision_response(&req, bad_sum, 5),
+        parse_decision_response(&req, bad_sum, 5, None),
         Err(LlmError::ProtocolError {
             detail: ProtocolErrorDetail::InvalidProbability { .. },
             ..
@@ -141,7 +141,7 @@ fn decision_parser_rejects_invalid_probabilities_missing_ids_and_mismatched_labe
         {"id":"lane","probabilities":{"fast":0.5,"safe":0.3,"escalate":0.2}}
     ]}"#;
     assert!(matches!(
-        parse_decision_response(&req, missing_question, 5),
+        parse_decision_response(&req, missing_question, 5, None),
         Err(LlmError::ProtocolError {
             detail: ProtocolErrorDetail::MissingDecisionAnswer { .. },
             ..
@@ -155,7 +155,7 @@ fn decision_parser_rejects_invalid_probabilities_missing_ids_and_mismatched_labe
         {"id":"risk","probabilities":{"none":0.2,"low":0.2,"medium":0.2,"high":0.2,"critical":0.2}}
     ]}"#;
     assert!(matches!(
-        parse_decision_response(&req, duplicate_question, 5),
+        parse_decision_response(&req, duplicate_question, 5, None),
         Err(LlmError::ProtocolError {
             detail: ProtocolErrorDetail::DuplicateDecisionAnswer { .. },
             ..
@@ -169,7 +169,7 @@ fn decision_parser_rejects_invalid_probabilities_missing_ids_and_mismatched_labe
         {"id":"risk","probabilities":{"none":0.2,"low":0.2,"medium":0.2,"high":0.2,"critical":0.2}}
     ]}"#;
     assert!(matches!(
-        parse_decision_response(&req, unknown_question, 5),
+        parse_decision_response(&req, unknown_question, 5, None),
         Err(LlmError::ProtocolError {
             detail: ProtocolErrorDetail::UnexpectedDecisionAnswer { .. },
             ..
@@ -182,7 +182,7 @@ fn decision_parser_rejects_invalid_probabilities_missing_ids_and_mismatched_labe
         {"id":"risk","probabilities":{"none":0.2,"low":0.2,"medium":0.2,"high":0.2,"critical":0.2}}
     ]}"#;
     assert!(matches!(
-        parse_decision_response(&req, mismatched_options, 5),
+        parse_decision_response(&req, mismatched_options, 5, None),
         Err(LlmError::ProtocolError {
             detail: ProtocolErrorDetail::MismatchedDecisionOptions { .. },
             ..

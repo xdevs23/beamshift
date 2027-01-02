@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use beamshift_contracts::llm::ProviderInstanceId;
+use beamshift_contracts::llm::{ProviderInstanceId, RequestKind, WireFormat};
 use beamshift_core::llm::NormalizedBaseUrl;
 use http::{HeaderMap, Method, StatusCode};
 use serde::Deserialize;
@@ -20,7 +20,7 @@ use crate::openrouter::capabilities::{
 };
 use crate::openrouter::model_schema::{
     RawOpenRouterModel, classify_decision_model, has_openrouter_pricing, is_rich_openrouter_model,
-    model_advertises_responses,
+    model_advertises_responses, parse_raw_openrouter_model,
 };
 use crate::openrouter::models_enricher::OpenRouterModelMetadataEnricher;
 use crate::provider::ProviderWire;
@@ -54,7 +54,7 @@ pub fn discover_from_models_payload(
     let mut explicit_decision_path: Option<String> = None;
 
     for raw_item in envelope.data {
-        let Ok(model) = serde_json::from_str::<RawOpenRouterModel>(raw_item.get()) else {
+        let Some(model) = parse_raw_openrouter_model(raw_item.get(), None) else {
             continue;
         };
         if is_rich_openrouter_model(&model) {
@@ -80,11 +80,13 @@ pub fn discover_from_models_payload(
         }
     }
 
-    let openrouter_layout = has_openrouter_url_layout(base_url);
-    let supports_usage_cost = has_pricing_schema || (has_rich_schema && openrouter_layout);
-    let supports_provider_routing = has_rich_schema && (openrouter_layout || has_pricing_schema);
+    let openrouter_host = is_openrouter_host(base_url);
+    let openrouter_api_path = has_openrouter_api_v1_path(base_url);
+    let openrouter_gateway = openrouter_host || (has_rich_schema && openrouter_api_path);
+    let supports_usage_cost = has_pricing_schema || openrouter_gateway;
+    let supports_provider_routing = openrouter_gateway || (has_rich_schema && has_pricing_schema);
     let supports_reasoning_details = has_reasoning_params || supports_provider_routing;
-    let supports_responses = has_explicit_responses || (has_rich_schema && openrouter_layout);
+    let supports_responses = has_explicit_responses || openrouter_gateway;
 
     let mut features = BTreeSet::new();
     if has_rich_schema {
@@ -108,8 +110,7 @@ pub fn discover_from_models_payload(
 
     let (decision_wire_format, decision_endpoint_path) = if has_decision_model {
         resolve_discovered_decision_endpoint(
-            openrouter_layout,
-            has_rich_schema,
+            openrouter_gateway,
             has_openrouter_decision_model,
             explicit_decision_path,
         )
@@ -126,14 +127,13 @@ pub fn discover_from_models_payload(
 }
 
 fn resolve_discovered_decision_endpoint(
-    openrouter_layout: bool,
-    has_rich_schema: bool,
+    openrouter_gateway: bool,
     has_openrouter_decision_model: bool,
     explicit_decision_path: Option<String>,
 ) -> (Option<DecisionWireFormat>, Option<String>) {
     if let Some(path) = explicit_decision_path {
-        let format = if path.contains("/api/alpha/decisions")
-            || (openrouter_layout && has_rich_schema)
+        let format = if path == OPENROUTER_DECISIONS_PATH
+            || openrouter_gateway
             || has_openrouter_decision_model
         {
             DecisionWireFormat::OpenRouterAlpha
@@ -142,7 +142,7 @@ fn resolve_discovered_decision_endpoint(
         };
         return (Some(format), Some(path));
     }
-    if has_openrouter_decision_model || (has_rich_schema && openrouter_layout) {
+    if has_openrouter_decision_model || openrouter_gateway {
         return (
             Some(DecisionWireFormat::OpenRouterAlpha),
             Some(OPENROUTER_DECISIONS_PATH.to_owned()),
@@ -166,11 +166,12 @@ fn model_has_reasoning_signal(model: &RawOpenRouterModel) -> bool {
         })
 }
 
-fn has_openrouter_url_layout(base_url: &NormalizedBaseUrl) -> bool {
+fn has_openrouter_api_v1_path(base_url: &NormalizedBaseUrl) -> bool {
+    base_url.as_str().trim_end_matches('/').ends_with("/api/v1")
+}
+
+fn is_openrouter_host(base_url: &NormalizedBaseUrl) -> bool {
     let raw = base_url.as_str().trim_end_matches('/');
-    if raw.ends_with("/api/v1") {
-        return true;
-    }
     let rest = raw
         .strip_prefix("https://")
         .or_else(|| raw.strip_prefix("http://"))
@@ -224,7 +225,7 @@ impl CapabilityAutodiscovery {
             probe_missing_endpoints(wire, &mut capabilities, &cancellation).await?;
         }
 
-        let models = if capabilities.rich_model_catalog() || capabilities.supports_decisions() {
+        let mut models = if capabilities.rich_model_catalog() || capabilities.supports_decisions() {
             let enricher = OpenRouterModelMetadataEnricher::with_responses_support(
                 capabilities.supports_responses(),
             );
@@ -236,6 +237,23 @@ impl CapabilityAutodiscovery {
                 wire.config().default_wire_format,
             )?
         };
+
+        if capabilities.supports_responses() {
+            for model in &mut models {
+                if model
+                    .metadata
+                    .capabilities
+                    .request_kinds
+                    .contains(&RequestKind::Chat)
+                {
+                    model
+                        .metadata
+                        .capabilities
+                        .supported_wire_formats
+                        .extend([WireFormat::Responses]);
+                }
+            }
+        }
 
         self.cache
             .insert(wire.config().instance_id.clone(), capabilities.clone());
@@ -255,7 +273,10 @@ async fn probe_missing_endpoints(
     }
 
     if !capabilities.supports_decisions() {
-        let (candidate_format, candidate_path) = if capabilities.rich_model_catalog() {
+        let is_openrouter_gateway = is_openrouter_host(&wire.config().base_url)
+            || (capabilities.rich_model_catalog()
+                && has_openrouter_api_v1_path(&wire.config().base_url));
+        let (candidate_format, candidate_path) = if is_openrouter_gateway {
             (
                 DecisionWireFormat::OpenRouterAlpha,
                 OPENROUTER_DECISIONS_PATH,
@@ -311,21 +332,16 @@ async fn probe_options_endpoint(
 }
 
 fn options_probe_indicates_post_support(status: StatusCode, headers: &HeaderMap) -> bool {
-    if matches!(
-        status,
-        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
-    ) {
+    if !status.is_success() {
         return false;
     }
-    if let Some(allow) = headers
-        .get(http::header::ALLOW)
-        .and_then(|val| val.to_str().ok())
-    {
-        return allow
-            .split(',')
-            .any(|method| method.trim().eq_ignore_ascii_case("POST"));
-    }
-    status.is_success()
+    headers.get_all(http::header::ALLOW).iter().any(|val| {
+        val.to_str().is_ok_and(|allow| {
+            allow
+                .split(',')
+                .any(|method| method.trim().eq_ignore_ascii_case("POST"))
+        })
+    })
 }
 
 fn current_unix_ms() -> u64 {

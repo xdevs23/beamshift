@@ -223,12 +223,12 @@ impl ProviderWire {
     }
 
     pub async fn complete(&self, request: LlmRequest) -> Result<CompletionResponse, LlmError> {
-        let effective = self.apply_default_routing(request);
+        let effective = self.apply_default_routing(request)?;
         execute_non_streaming_completion(self, effective).await
     }
 
     pub async fn stream(&self, request: LlmRequest) -> Result<StreamBoundary, LlmError> {
-        let request = self.apply_default_routing(request);
+        let request = self.apply_default_routing(request)?;
         validate_llm_request(&request)?;
         let category = request.request_kind.health_category();
         let reasoning_origin = extract_active_reasoning_origin(&request.history);
@@ -305,7 +305,7 @@ impl ProviderWire {
                 Err(err) => {
                     if let Some(flag) = err.wire_quirk_flag()
                         && !applied.contains(flag)
-                        && quirk_applies_to_request(flag, request)
+                        && quirk_applies_to_request(flag, request, true)
                     {
                         let newly_learned = self.learned_refusals.learn(
                             &self.config.instance_id,
@@ -388,12 +388,20 @@ impl ProviderWire {
         Ok(response.stream)
     }
 
-    fn apply_default_routing(&self, mut request: LlmRequest) -> LlmRequest {
-        if request.provider_routing.is_none()
-            && let Some(ref routing) = self.config.provider_routing
-        {
-            request.provider_routing = Some(routing.clone());
+    fn apply_default_routing(&self, mut request: LlmRequest) -> Result<LlmRequest, LlmError> {
+        if let Some(ref req_routing) = request.provider_routing {
+            req_routing.validate()?;
         }
-        request
+        if let Some(ref instance_routing) = self.config.provider_routing {
+            instance_routing.validate()?;
+            request.provider_routing = Some(match &request.provider_routing {
+                Some(req_routing) => ProviderRoutingPreferences::merge_with_instance_defaults(
+                    instance_routing,
+                    req_routing,
+                ),
+                None => instance_routing.clone(),
+            });
+        }
+        Ok(request)
     }
 }

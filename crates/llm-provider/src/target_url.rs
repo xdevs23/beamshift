@@ -48,6 +48,11 @@ pub(crate) fn parse_target_endpoint(
 
     let (host, port, is_ipv6) = parse_authority(authority, default_port)?;
     validate_base_path(base_path)?;
+    if contains_encoded_path_delimiter_or_dot(endpoint_path) {
+        return Err(invalid_base_url(
+            "endpoint path must not contain percent-encoded traversal characters",
+        ));
+    }
     let host_header = format_host_header(&host, port, default_port, is_ipv6);
 
     let trimmed_base = base_path.trim_end_matches('/');
@@ -76,9 +81,36 @@ pub(crate) fn parse_target_endpoint(
     })
 }
 
+#[must_use]
+pub(crate) fn contains_encoded_path_delimiter_or_dot(path: &str) -> bool {
+    if path.contains('\\') {
+        return true;
+    }
+    let bytes = path.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = [
+                bytes[i + 1].to_ascii_lowercase(),
+                bytes[i + 2].to_ascii_lowercase(),
+            ];
+            if matches!(&hex, b"2f" | b"5c" | b"2e") {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn validate_base_path(base_path: &str) -> Result<(), LlmError> {
     if base_path.is_empty() {
         return Ok(());
+    }
+    if contains_encoded_path_delimiter_or_dot(base_path) {
+        return Err(invalid_base_url(
+            "base path must not contain percent-encoded traversal characters",
+        ));
     }
     let Some(without_leading) = base_path.strip_prefix('/') else {
         return Err(invalid_base_url("base path must start with '/'"));
@@ -92,13 +124,7 @@ fn validate_base_path(base_path: &str) -> Result<(), LlmError> {
                 "base path must not contain empty '//' segments",
             ));
         }
-        if segment == "."
-            || segment == ".."
-            || segment.eq_ignore_ascii_case("%2e")
-            || segment.eq_ignore_ascii_case("%2e%2e")
-            || segment.eq_ignore_ascii_case(".%2e")
-            || segment.eq_ignore_ascii_case("%2e.")
-        {
+        if segment == "." || segment == ".." {
             return Err(invalid_base_url(
                 "base path must not contain '.' or '..' traversal segments",
             ));

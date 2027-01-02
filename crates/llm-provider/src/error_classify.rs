@@ -133,7 +133,7 @@ pub(crate) fn classify_http_error(
             .and_then(|_| parse_retry_after(headers)),
         &parsed,
         model,
-        instance_id,
+        Some(instance_id),
         reasoning_origin,
     )
 }
@@ -145,6 +145,27 @@ pub(crate) fn classify_stream_error(
     message: &str,
     model: &str,
     instance_id: &ProviderInstanceId,
+    reasoning_origin: Option<&ReasoningOrigin>,
+    api_key: Option<&SecretString>,
+) -> LlmError {
+    classify_inline_error(
+        code,
+        error_type,
+        message,
+        model,
+        Some(instance_id),
+        reasoning_origin,
+        api_key,
+    )
+}
+
+#[must_use]
+pub(crate) fn classify_inline_error(
+    code: Option<&str>,
+    error_type: Option<&str>,
+    message: &str,
+    model: &str,
+    instance_id: Option<&ProviderInstanceId>,
     reasoning_origin: Option<&ReasoningOrigin>,
     api_key: Option<&SecretString>,
 ) -> LlmError {
@@ -169,7 +190,7 @@ fn classify_parsed_error(
     retry_after: Option<Duration>,
     parsed: &ParsedRemoteError,
     model: &str,
-    instance_id: &ProviderInstanceId,
+    instance_id: Option<&ProviderInstanceId>,
     reasoning_origin: Option<&ReasoningOrigin>,
 ) -> LlmError {
     let effective_status = effective_inline_status(status, parsed.code.as_deref());
@@ -226,7 +247,7 @@ fn classify_parsed_error(
     if let Some(limit) = detect_too_many_images(code_lower.as_deref(), &msg_lower) {
         return LlmError::TooManyImages {
             limit,
-            origin: ReasoningOrigin::try_new(instance_id.as_str(), model).ok(),
+            origin: instance_id.and_then(|id| ReasoningOrigin::try_new(id.as_str(), model).ok()),
             message,
         };
     }
@@ -234,7 +255,7 @@ fn classify_parsed_error(
     if is_reasoning_refusal(code_lower.as_deref(), &msg_lower) {
         if let Some(origin) = reasoning_origin
             .cloned()
-            .or_else(|| build_reasoning_origin(instance_id, model))
+            .or_else(|| instance_id.and_then(|id| build_reasoning_origin(id, model)))
         {
             return LlmError::ReasoningRefused { origin, message };
         }

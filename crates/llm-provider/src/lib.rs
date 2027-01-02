@@ -23,8 +23,8 @@ pub mod types;
 pub use decisions::{
     DecisionAnswer, DecisionClient, DecisionClientConfig, DecisionQuestion, DecisionRequest,
     DecisionResponse, DecisionSpendEstimate, DecisionWireFormat, DecisionWireFormatParseError,
-    ScoredOption, encode_decision_request, estimate_decision_spend, parse_decision_response,
-    resolve_decision_target,
+    ScoredOption, encode_decision_request, encode_decision_request_with_routing,
+    estimate_decision_spend, parse_decision_response, resolve_decision_target,
 };
 pub use error::{
     ErrorClass, LlmError, MediaCountLimit, MediaLimitKind, OutageKind, ProtocolErrorDetail,
@@ -40,7 +40,8 @@ pub use openai::chat_render::{
 };
 pub use openai::models::parse_models_response;
 pub use openai::non_streaming::{
-    CompletedToolCall, CompletionResponse, parse_chat_completion_response, parse_responses_response,
+    CompletedToolCall, CompletionResponse, ToolCallErrorRecord, parse_chat_completion_response,
+    parse_responses_response,
 };
 pub use openai::responses_render::{render_responses_json, render_responses_non_streaming_json};
 pub use openrouter::{

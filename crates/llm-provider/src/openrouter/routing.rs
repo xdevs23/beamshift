@@ -4,7 +4,7 @@ use std::error::Error;
 use std::fmt;
 use std::str::FromStr;
 
-use beamshift_core::llm::ProviderHeader;
+use beamshift_core::llm::{NormalizedBaseUrl, ProviderHeader};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{LlmError, RequestValidationError};
@@ -13,6 +13,7 @@ const MAX_PROVIDER_SLUG_LEN: usize = 128;
 const MAX_ROUTING_SLUGS: usize = 64;
 const MAX_REFERER_LEN: usize = 256;
 const MAX_TITLE_LEN: usize = 128;
+const MIN_GENERIC_SK_TOKEN_LEN: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutingPolicyParseError {
@@ -141,6 +142,83 @@ impl ProviderRoutingPreferences {
             && self.sort.is_none()
     }
 
+    #[must_use]
+    pub const fn enforces_strict_privacy(&self) -> bool {
+        matches!(self.zdr, Some(true))
+            || matches!(self.data_collection, Some(DataCollectionPolicy::Deny))
+    }
+
+    #[must_use]
+    pub fn merge_with_instance_defaults(instance: &Self, request: &Self) -> Self {
+        let order = if request.order.is_empty() {
+            instance.order.clone()
+        } else {
+            request.order.clone()
+        };
+
+        let only = if instance.only.is_empty() {
+            request.only.clone()
+        } else if request.only.is_empty() {
+            instance.only.clone()
+        } else {
+            let mut narrowed = Vec::new();
+            for slug in &request.only {
+                if instance.only.contains(slug) && !narrowed.contains(slug) {
+                    narrowed.push(slug.clone());
+                }
+            }
+            if narrowed.is_empty() {
+                instance.only.clone()
+            } else {
+                narrowed
+            }
+        };
+
+        let mut ignore = instance.ignore.clone();
+        for slug in &request.ignore {
+            if !ignore.contains(slug) {
+                ignore.push(slug.clone());
+            }
+        }
+
+        let allow_fallbacks = if instance.allow_fallbacks == Some(false) {
+            Some(false)
+        } else {
+            request.allow_fallbacks.or(instance.allow_fallbacks)
+        };
+
+        let require_parameters = if instance.require_parameters == Some(true) {
+            Some(true)
+        } else {
+            request.require_parameters.or(instance.require_parameters)
+        };
+
+        let data_collection = if instance.data_collection == Some(DataCollectionPolicy::Deny) {
+            Some(DataCollectionPolicy::Deny)
+        } else {
+            request.data_collection.or(instance.data_collection)
+        };
+
+        let zdr = if instance.zdr == Some(true) {
+            Some(true)
+        } else {
+            request.zdr.or(instance.zdr)
+        };
+
+        let sort = request.sort.or(instance.sort);
+
+        Self {
+            order,
+            only,
+            ignore,
+            allow_fallbacks,
+            require_parameters,
+            data_collection,
+            zdr,
+            sort,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), LlmError> {
         validate_slug_list(&self.order)?;
         validate_slug_list(&self.only)?;
@@ -156,10 +234,10 @@ fn validate_slug_list(slugs: &[String]) -> Result<(), LlmError> {
         });
     }
     for slug in slugs {
-        let trimmed = slug.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > MAX_PROVIDER_SLUG_LEN
-            || trimmed.chars().any(char::is_control)
+        if slug.is_empty()
+            || slug.len() > MAX_PROVIDER_SLUG_LEN
+            || slug.trim() != slug
+            || slug.chars().any(char::is_control)
         {
             return Err(LlmError::InvalidRequest {
                 reason: RequestValidationError::InvalidProviderRoutingSlug,
@@ -216,29 +294,94 @@ impl OpenRouterAttribution {
 
 fn contains_secret_like_pattern(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
-    lower.contains("bearer ") || lower.contains("sk-") || lower.contains("api_key=")
+    if lower.contains("bearer ") || lower.contains("bearer\t") || lower.contains("api_key=") {
+        return true;
+    }
+    contains_sk_secret(&lower)
+}
+
+fn contains_sk_secret(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i + 3 < len {
+        if &bytes[i..i + 3] == b"sk-" && is_secret_token_boundary(bytes, i) {
+            let mut end = i + 3;
+            while end < len
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_' | b'.'))
+            {
+                end += 1;
+            }
+            let suffix = &lower[i + 3..end];
+            let known_prefix = (suffix.starts_with("or-") && suffix.len() > 3)
+                || (suffix.starts_with("proj-") && suffix.len() > 5)
+                || (suffix.starts_with("ant-") && suffix.len() > 4)
+                || (suffix.starts_with("live-") && suffix.len() > 5)
+                || (suffix.starts_with("test-") && suffix.len() > 5);
+            if known_prefix || suffix.len() >= MIN_GENERIC_SK_TOKEN_LEN {
+                return true;
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_secret_token_boundary(bytes: &[u8], idx: usize) -> bool {
+    if idx == 0 {
+        return true;
+    }
+    let prev = bytes[idx - 1];
+    !(prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'-')
+}
+
+fn contains_url_userinfo(value: &str) -> bool {
+    let mut rest = value;
+    while let Some(pos) = rest.find("://") {
+        let after = &rest[pos + 3..];
+        let authority_end = after
+            .find(|ch: char| matches!(ch, '/' | '?' | '#') || ch.is_whitespace())
+            .unwrap_or(after.len());
+        if after[..authority_end].contains('@') {
+            return true;
+        }
+        rest = &after[authority_end..];
+    }
+    false
 }
 
 fn contains_local_path_pattern(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
-    if lower.starts_with("file://")
-        || lower.starts_with("/home/")
-        || lower.starts_with("/users/")
-        || lower.starts_with("/root/")
-        || lower.starts_with("/tmp/")
-        || lower.starts_with("/var/")
-        || lower.starts_with("/etc/")
+    if lower.contains("file://")
+        || lower.contains("/home/")
+        || lower.contains("/users/")
+        || lower.contains("/root/")
+        || lower.contains("/tmp/")
+        || lower.contains("/var/")
+        || lower.contains("/etc/")
         || lower.contains("\\users\\")
     {
         return true;
     }
     let bytes = value.as_bytes();
-    bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && matches!(bytes[i + 2], b'\\' | b'/')
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn validate_http_referer(raw: &str) -> Result<String, LlmError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.is_empty() || raw.trim().is_empty() {
         return Err(LlmError::InvalidRequest {
             reason: RequestValidationError::InvalidAttributionHeader {
                 name: "HTTP-Referer",
@@ -246,7 +389,7 @@ fn validate_http_referer(raw: &str) -> Result<String, LlmError> {
             },
         });
     }
-    if trimmed.len() > MAX_REFERER_LEN {
+    if raw.len() > MAX_REFERER_LEN {
         return Err(LlmError::InvalidRequest {
             reason: RequestValidationError::InvalidAttributionHeader {
                 name: "HTTP-Referer",
@@ -254,22 +397,7 @@ fn validate_http_referer(raw: &str) -> Result<String, LlmError> {
             },
         });
     }
-    let Some(rest) = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-    else {
-        return Err(LlmError::InvalidRequest {
-            reason: RequestValidationError::InvalidAttributionHeader {
-                name: "HTTP-Referer",
-                reason: "must use http or https URL",
-            },
-        });
-    };
-    if trimmed
-        .chars()
-        .any(|ch| ch.is_control() || ch.is_whitespace())
-        || rest.contains('\\')
-    {
+    if raw.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
         return Err(LlmError::InvalidRequest {
             reason: RequestValidationError::InvalidAttributionHeader {
                 name: "HTTP-Referer",
@@ -277,16 +405,31 @@ fn validate_http_referer(raw: &str) -> Result<String, LlmError> {
             },
         });
     }
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
+    if NormalizedBaseUrl::parse(raw).is_err() {
         return Err(LlmError::InvalidRequest {
             reason: RequestValidationError::InvalidAttributionHeader {
                 name: "HTTP-Referer",
-                reason: "invalid authority or embedded credentials",
+                reason: "must be a valid http or https URL without query, fragment, or userinfo",
             },
         });
     }
-    if contains_secret_like_pattern(trimmed) {
+    if contains_url_userinfo(raw) {
+        return Err(LlmError::InvalidRequest {
+            reason: RequestValidationError::InvalidAttributionHeader {
+                name: "HTTP-Referer",
+                reason: "must not contain embedded URL credentials",
+            },
+        });
+    }
+    if contains_local_path_pattern(raw) {
+        return Err(LlmError::InvalidRequest {
+            reason: RequestValidationError::InvalidAttributionHeader {
+                name: "HTTP-Referer",
+                reason: "must not contain local path patterns",
+            },
+        });
+    }
+    if contains_secret_like_pattern(raw) {
         return Err(LlmError::InvalidRequest {
             reason: RequestValidationError::InvalidAttributionHeader {
                 name: "HTTP-Referer",
@@ -294,10 +437,26 @@ fn validate_http_referer(raw: &str) -> Result<String, LlmError> {
             },
         });
     }
-    Ok(trimmed.to_owned())
+    Ok(raw.to_owned())
 }
 
 fn validate_title(raw: &str) -> Result<String, LlmError> {
+    if raw.chars().any(char::is_control) {
+        return Err(LlmError::InvalidRequest {
+            reason: RequestValidationError::InvalidAttributionHeader {
+                name: "X-Title",
+                reason: "contains control characters",
+            },
+        });
+    }
+    if raw.len() > MAX_TITLE_LEN {
+        return Err(LlmError::InvalidRequest {
+            reason: RequestValidationError::InvalidAttributionHeader {
+                name: "X-Title",
+                reason: "exceeds maximum length",
+            },
+        });
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(LlmError::InvalidRequest {
@@ -307,23 +466,10 @@ fn validate_title(raw: &str) -> Result<String, LlmError> {
             },
         });
     }
-    if trimmed.len() > MAX_TITLE_LEN {
-        return Err(LlmError::InvalidRequest {
-            reason: RequestValidationError::InvalidAttributionHeader {
-                name: "X-Title",
-                reason: "exceeds maximum length",
-            },
-        });
-    }
-    if trimmed.chars().any(char::is_control) {
-        return Err(LlmError::InvalidRequest {
-            reason: RequestValidationError::InvalidAttributionHeader {
-                name: "X-Title",
-                reason: "contains control characters",
-            },
-        });
-    }
-    if contains_secret_like_pattern(trimmed) || contains_local_path_pattern(trimmed) {
+    if contains_url_userinfo(trimmed)
+        || contains_secret_like_pattern(trimmed)
+        || contains_local_path_pattern(trimmed)
+    {
         return Err(LlmError::InvalidRequest {
             reason: RequestValidationError::InvalidAttributionHeader {
                 name: "X-Title",

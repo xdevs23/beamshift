@@ -136,8 +136,73 @@ impl Error for ProtocolErrorDetail {
     }
 }
 
+fn fmt_decision_validation_error(
+    error: &RequestValidationError,
+    formatter: &mut fmt::Formatter<'_>,
+) -> Option<fmt::Result> {
+    let res = match error {
+        RequestValidationError::EmptyDecisionState => {
+            formatter.write_str("decision request state must not be empty")
+        }
+        RequestValidationError::DecisionStateTooLarge { len, max } => write!(
+            formatter,
+            "decision request state length {len} exceeds maximum {max}"
+        ),
+        RequestValidationError::EmptyDecisionQuestions => {
+            formatter.write_str("decision request must contain at least one question")
+        }
+        RequestValidationError::TooManyDecisionQuestions { count, max } => write!(
+            formatter,
+            "decision request question count {count} exceeds maximum {max}"
+        ),
+        RequestValidationError::InvalidDecisionQuestionId => {
+            formatter.write_str("decision question identifier is empty or invalid")
+        }
+        RequestValidationError::DuplicateDecisionQuestionId { id } => {
+            write!(formatter, "duplicate decision question identifier: {id}")
+        }
+        RequestValidationError::EmptyDecisionPrompt { question_id } => write!(
+            formatter,
+            "decision question {question_id} prompt must not be empty"
+        ),
+        RequestValidationError::DecisionPromptTooLarge {
+            question_id,
+            len,
+            max,
+        } => write!(
+            formatter,
+            "decision question {question_id} prompt length {len} exceeds maximum {max}"
+        ),
+        RequestValidationError::TooFewDecisionOptions { question_id, min } => write!(
+            formatter,
+            "decision question {question_id} requires at least {min} options"
+        ),
+        RequestValidationError::TooManyDecisionOptions { question_id, max } => write!(
+            formatter,
+            "decision question {question_id} exceeds maximum of {max} options"
+        ),
+        RequestValidationError::InvalidDecisionOption { question_id } => write!(
+            formatter,
+            "decision question {question_id} contains an empty or invalid option"
+        ),
+        RequestValidationError::DuplicateDecisionOption { question_id } => write!(
+            formatter,
+            "decision question {question_id} contains duplicate option labels"
+        ),
+        RequestValidationError::UnsupportedStrictPrivacyRouting { wire_format } => write!(
+            formatter,
+            "strict privacy routing is not supported on decision wire format {wire_format}"
+        ),
+        _ => return None,
+    };
+    Some(res)
+}
+
 impl fmt::Display for RequestValidationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(res) = fmt_decision_validation_error(self, formatter) {
+            return res;
+        }
         match self {
             Self::EmptyModel => formatter.write_str("request model identifier must not be empty"),
             Self::ModelTooLong { len, max } => {
@@ -180,60 +245,19 @@ impl fmt::Display for RequestValidationError {
             Self::InvalidEndpointPath { reason } => {
                 write!(formatter, "invalid endpoint path: {reason}")
             }
-            Self::EmptyDecisionState => {
-                formatter.write_str("decision request state must not be empty")
-            }
-            Self::DecisionStateTooLarge { len, max } => {
-                write!(
-                    formatter,
-                    "decision request state length {len} exceeds maximum {max}"
-                )
-            }
-            Self::EmptyDecisionQuestions => {
-                formatter.write_str("decision request must contain at least one question")
-            }
-            Self::TooManyDecisionQuestions { count, max } => {
-                write!(
-                    formatter,
-                    "decision request question count {count} exceeds maximum {max}"
-                )
-            }
-            Self::InvalidDecisionQuestionId => {
-                formatter.write_str("decision question identifier is empty or invalid")
-            }
-            Self::DuplicateDecisionQuestionId { id } => {
-                write!(formatter, "duplicate decision question identifier: {id}")
-            }
-            Self::EmptyDecisionPrompt { question_id } => {
-                write!(
-                    formatter,
-                    "decision question {question_id} prompt must not be empty"
-                )
-            }
-            Self::TooFewDecisionOptions { question_id, min } => {
-                write!(
-                    formatter,
-                    "decision question {question_id} requires at least {min} options"
-                )
-            }
-            Self::TooManyDecisionOptions { question_id, max } => {
-                write!(
-                    formatter,
-                    "decision question {question_id} exceeds maximum of {max} options"
-                )
-            }
-            Self::InvalidDecisionOption { question_id } => {
-                write!(
-                    formatter,
-                    "decision question {question_id} contains an empty or invalid option"
-                )
-            }
-            Self::DuplicateDecisionOption { question_id } => {
-                write!(
-                    formatter,
-                    "decision question {question_id} contains duplicate option labels"
-                )
-            }
+            Self::EmptyDecisionState
+            | Self::DecisionStateTooLarge { .. }
+            | Self::EmptyDecisionQuestions
+            | Self::TooManyDecisionQuestions { .. }
+            | Self::InvalidDecisionQuestionId
+            | Self::DuplicateDecisionQuestionId { .. }
+            | Self::EmptyDecisionPrompt { .. }
+            | Self::DecisionPromptTooLarge { .. }
+            | Self::TooFewDecisionOptions { .. }
+            | Self::TooManyDecisionOptions { .. }
+            | Self::InvalidDecisionOption { .. }
+            | Self::DuplicateDecisionOption { .. }
+            | Self::UnsupportedStrictPrivacyRouting { .. } => Ok(()),
         }
     }
 }

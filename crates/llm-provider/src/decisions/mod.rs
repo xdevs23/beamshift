@@ -13,11 +13,13 @@ pub use client::DecisionClient;
 pub use response_parse::parse_decision_response;
 pub use types::{
     DecisionAnswer, DecisionClientConfig, DecisionQuestion, DecisionRequest, DecisionResponse,
-    DecisionWireFormat, DecisionWireFormatParseError, MAX_DECISION_OPTIONS,
-    MAX_DECISION_QUESTION_ID_BYTES, MAX_DECISION_QUESTIONS, MAX_DECISION_STATE_BYTES,
-    MIN_DECISION_OPTIONS, ScoredOption,
+    DecisionWireFormat, DecisionWireFormatParseError, MAX_DECISION_OPTION_BYTES,
+    MAX_DECISION_OPTIONS, MAX_DECISION_PROMPT_BYTES, MAX_DECISION_QUESTION_ID_BYTES,
+    MAX_DECISION_QUESTIONS, MAX_DECISION_STATE_BYTES, MIN_DECISION_OPTIONS, ScoredOption,
 };
-pub use wire::{encode_decision_request, resolve_decision_target};
+pub use wire::{
+    encode_decision_request, encode_decision_request_with_routing, resolve_decision_target,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecisionSpendEstimate {

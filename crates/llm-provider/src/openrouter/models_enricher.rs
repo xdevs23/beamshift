@@ -9,7 +9,7 @@ use beamshift_core::ledger::ReasoningEffort;
 
 use crate::openrouter::model_schema::{
     RawOpenRouterArchitecture, RawOpenRouterModel, RawReasoningField, classify_decision_model,
-    is_rich_openrouter_model, model_advertises_responses,
+    is_rich_openrouter_model, model_advertises_responses, parse_raw_openrouter_model,
 };
 use crate::openrouter::pricing::parse_openrouter_pricing;
 use crate::types::{DiscoveredModel, ModelMetadataEnricher, RawModelEntry, ReasoningDescriptor};
@@ -35,7 +35,7 @@ impl OpenRouterModelMetadataEnricher {
 
 impl ModelMetadataEnricher for OpenRouterModelMetadataEnricher {
     fn enrich(&self, raw: &RawModelEntry, model: &mut DiscoveredModel) {
-        let Ok(parsed) = raw.deserialize_raw::<RawOpenRouterModel>() else {
+        let Some(parsed) = parse_raw_openrouter_model(raw.raw_json(), Some(&raw.id)) else {
             return;
         };
         enrich_from_openrouter_model(&parsed, self.supports_responses, model);
@@ -78,9 +78,11 @@ pub(crate) fn enrich_from_openrouter_model(
         model.metadata.capabilities.max_output_tokens = Some(limit);
     }
 
-    if let Some(ref arch) = raw.architecture {
-        apply_architecture_modalities(arch, model);
-    }
+    let outputs_declared = if let Some(ref arch) = raw.architecture {
+        apply_architecture_modalities(arch, model)
+    } else {
+        false
+    };
 
     apply_supported_parameters_and_reasoning(raw, rich, model);
     apply_pricing(raw, model);
@@ -89,14 +91,36 @@ pub(crate) fn enrich_from_openrouter_model(
         apply_decision_classification(model);
     } else if is_embedding_only(model) {
         apply_embedding_classification(model);
+    } else if is_speech_only(model) {
+        apply_speech_classification(model);
+    } else if outputs_declared
+        && !model
+            .metadata
+            .capabilities
+            .output_modalities
+            .contains(&Modality::Text)
+    {
+        apply_non_chat_classification(model);
     } else {
         apply_chat_classification(raw, supports_responses, model);
     }
 }
 
-fn apply_architecture_modalities(arch: &RawOpenRouterArchitecture, model: &mut DiscoveredModel) {
+fn apply_architecture_modalities(
+    arch: &RawOpenRouterArchitecture,
+    model: &mut DiscoveredModel,
+) -> bool {
     let mut parsed_inputs = parse_modality_list(arch.input_modalities.as_deref());
     let mut parsed_outputs = parse_modality_list(arch.output_modalities.as_deref());
+    let outputs_declared = arch
+        .output_modalities
+        .as_ref()
+        .is_some_and(|list| !list.is_empty())
+        || arch
+            .modality
+            .as_deref()
+            .and_then(|m| m.split_once("->"))
+            .is_some_and(|(_, rhs)| !rhs.trim().is_empty());
 
     if (parsed_inputs.is_empty() || parsed_outputs.is_empty())
         && let Some(ref modality_str) = arch.modality
@@ -121,7 +145,7 @@ fn apply_architecture_modalities(arch: &RawOpenRouterArchitecture, model: &mut D
     if !parsed_inputs.is_empty() {
         model.metadata.capabilities.input_modalities = parsed_inputs;
     }
-    if !parsed_outputs.is_empty() {
+    if outputs_declared {
         model.metadata.capabilities.output_modalities = parsed_outputs;
     }
     if model
@@ -135,6 +159,7 @@ fn apply_architecture_modalities(arch: &RawOpenRouterArchitecture, model: &mut D
             .capabilities
             .set_feature(CapabilityFeature::NativePdf, true);
     }
+    outputs_declared
 }
 
 fn parse_modality_list(raw: Option<&[String]>) -> BTreeSet<Modality> {
@@ -325,6 +350,24 @@ fn apply_embedding_classification(model: &mut DiscoveredModel) {
     caps.supported_wire_formats.clear();
     caps.specializations
         .extend([ModelSpecialization::Embedding]);
+}
+
+fn is_speech_only(model: &DiscoveredModel) -> bool {
+    let outputs = &model.metadata.capabilities.output_modalities;
+    outputs.contains(&Modality::Audio) && !outputs.contains(&Modality::Text)
+}
+
+fn apply_speech_classification(model: &mut DiscoveredModel) {
+    let caps = &mut model.metadata.capabilities;
+    caps.request_kinds = BTreeSet::from([RequestKind::Speech]);
+    caps.supported_wire_formats.clear();
+    caps.specializations.extend([ModelSpecialization::Audio]);
+}
+
+fn apply_non_chat_classification(model: &mut DiscoveredModel) {
+    let caps = &mut model.metadata.capabilities;
+    caps.request_kinds.clear();
+    caps.supported_wire_formats.clear();
 }
 
 fn apply_chat_classification(

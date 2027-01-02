@@ -1,45 +1,48 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use beamshift_contracts::ReasoningEffortLevel;
 use beamshift_contracts::llm::{
-    LearnedCapabilityLimits, ProviderInstanceId, ReasoningOrigin, RequestKind, RequestUsage,
-    WireFormat,
+    LearnedCapabilityLimits, ProviderInstanceId, ProviderKind, ReasoningOrigin, RequestKind,
+    RequestUsage, WireFormat,
 };
-use beamshift_core::ledger::{
-    BlockId, BlockPayload, BlockRef, ConversationId, LedgerStore, NewBlock, RenderVersion,
-};
+use beamshift_core::ledger::{BlockId, ConversationId};
 use beamshift_ledger::projection::InlineMedia;
 use beamshift_store::SqliteStore;
-use futures_util::future::join_all;
+use tokio::task;
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
 
-use crate::bus::{ChangeHub, push_conversation_ledger};
+use crate::bus::ChangeHub;
 
 use super::frontier::{assert_forward_frontier_clean, history_character_count};
 use super::media::{MediaFallbackCache, MediaTransportResolver};
 use super::media_select::{MediaSelectionSummary, select_native_media};
 use super::native_recovery::{
-    append_unresolved_tool_errors, clear_tails, load_blocks_with_clean_frontier,
+    RecoveryContext, clear_tails, collect_sent_reasoning_origins, load_blocks_with_clean_frontier,
     stamp_capability_if_changed, try_recover_error,
 };
-use super::native_stream::{StreamRoundState, consume_stream_round, run_store};
+use super::native_stream::{StreamRoundState, consume_stream_round};
+use super::native_tool_round::{
+    CANCELLED_TOOL_ERROR, INTERRUPTED_TOOL_ERROR, close_committed_calls, execute_tool_round,
+    finalize_and_persist_spend,
+};
 use super::projection::fold_native_history;
 use super::registry::{NativeProviderBackend, ProviderRegistry, TurnMetadataStore};
 use super::spend::RequestSpendGuard;
 use super::target::{
     ResolvedNativeModelInfo, latest_learned_limits_from_blocks, resolve_native_model_info,
 };
-use super::tools::{NativeToolExecutionResult, NativeToolExecutor, NativeToolScope};
-use super::types::{NativeToolCall, NativeTurnError, NativeTurnOutcome, NativeTurnRequest};
+use super::tools::{NativeToolExecutor, NativeToolScope};
+use super::types::{
+    NativeFinishReason, NativeToolCall, NativeTurnError, NativeTurnOutcome, NativeTurnRequest,
+};
 
 pub use super::native_recovery::NativeLoopError;
 
-const INTERRUPTED_TOOL_ERROR: &str = "Interrupted before tool execution completed.";
-const CANCELLED_TOOL_ERROR: &str = "Cancelled.";
+const TOOL_ROUND_LIMIT_ERROR: &str = "Maximum native tool rounds exceeded.";
+pub const MAX_NATIVE_TOOL_ROUNDS: u32 = 64;
 
 pub struct NativeTurnContext {
     pub conversation_id: ConversationId,
@@ -63,13 +66,16 @@ struct LoopState {
     tool_media_by_block: HashMap<BlockId, Vec<InlineMedia>>,
     total_usage: RequestUsage,
     tool_rounds: u32,
+    recovery_attempts: u32,
     emitted_assistant_text: bool,
     final_response_id: Option<String>,
+    finish_reason: Option<NativeFinishReason>,
+    last_folded_block_id: Option<BlockId>,
 }
 
 impl LoopState {
-    fn into_outcome(
-        self,
+    fn snapshot_outcome(
+        &self,
         completed: bool,
         cancelled: bool,
         failure: Option<NativeTurnError>,
@@ -79,8 +85,10 @@ impl LoopState {
             cancelled,
             emitted_assistant_text: self.emitted_assistant_text,
             tool_rounds: self.tool_rounds,
-            final_response_id: self.final_response_id,
-            total_usage: self.total_usage,
+            final_response_id: self.final_response_id.clone(),
+            finish_reason: self.finish_reason.clone(),
+            last_folded_block_id: self.last_folded_block_id,
+            total_usage: self.total_usage.clone(),
             failure,
         }
     }
@@ -92,104 +100,43 @@ enum RoundControl {
     ExecuteTools(Vec<(BlockId, NativeToolCall)>),
 }
 
-fn add_usage(total: &mut RequestUsage, delta: &RequestUsage) {
-    total.input_tokens = total.input_tokens.saturating_add(delta.input_tokens);
-    total.output_tokens = total.output_tokens.saturating_add(delta.output_tokens);
-    if let Some(reasoning) = delta.reasoning_tokens {
-        total.reasoning_tokens = Some(
-            total
-                .reasoning_tokens
-                .unwrap_or(0)
-                .saturating_add(reasoning),
-        );
-    }
-    if let Some(cached) = delta.cached_input {
-        total.cached_input = Some(total.cached_input.unwrap_or(0).saturating_add(cached));
-    }
-    if let Some(write) = delta.cache_write {
-        total.cache_write = Some(total.cache_write.unwrap_or(0).saturating_add(write));
-    }
-}
-
-async fn execute_tool_round(
-    ctx: &NativeTurnContext,
-    committed_calls: &[(BlockId, NativeToolCall)],
-    tool_media_by_block: &mut HashMap<BlockId, Vec<InlineMedia>>,
-    cancel: &CancellationToken,
-) -> Result<(), NativeLoopError> {
-    let futures = committed_calls.iter().map(|(block_id, call)| {
-        let cancel_clone = cancel.clone();
-        async move {
-            let result = ctx
-                .tool_executor
-                .execute_tool(&ctx.tool_scope, call, cancel_clone)
-                .await;
-            (*block_id, call, result)
-        }
-    });
-    let results: Vec<(BlockId, &NativeToolCall, NativeToolExecutionResult)> =
-        join_all(futures).await;
-
-    let mut new_blocks: Vec<NewBlock> = Vec::with_capacity(results.len());
-    let mut media_slots: Vec<Vec<InlineMedia>> = Vec::with_capacity(results.len());
-    for (call_block_id, call, outcome) in results {
-        let payload = if outcome.is_error {
-            BlockPayload::ToolError {
-                call_id: call.call_id.clone(),
-                source_block_id: BlockRef::Stored(call_block_id),
-                message: outcome.content,
-            }
-        } else {
-            BlockPayload::ToolResult {
-                call_id: call.call_id.clone(),
-                source_block_id: BlockRef::Stored(call_block_id),
-                content: outcome.content,
-                render_version: RenderVersion::new(1),
-            }
-        };
-        new_blocks.push(NewBlock::visible(payload));
-        media_slots.push(outcome.inline_media);
-    }
-
-    let conv_id = ctx.conversation_id;
-    let appended_ids = run_store(&ctx.store, "append native tool results", move |s| {
-        s.append_blocks(conv_id, &new_blocks)
-    })
-    .await?;
-
-    for (block_id, media) in appended_ids.into_iter().zip(media_slots) {
-        if !media.is_empty() && tool_media_by_block.insert(block_id, media).is_some() {
-            debug!(
-                block_id = block_id.as_i64(),
-                "replaced tool media cache entry"
-            );
-        }
-    }
-    push_conversation_ledger(&ctx.store, &ctx.bus, conv_id).await;
-    Ok(())
+struct PreparedRound {
+    request: NativeTurnRequest,
+    model_info: ResolvedNativeModelInfo,
+    media_summary: MediaSelectionSummary,
+    sent_reasoning_origins: HashSet<ReasoningOrigin>,
+    history_chars: u64,
+    last_block_id: Option<BlockId>,
 }
 
 async fn prepare_round_request(
     ctx: &NativeTurnContext,
+    expected_kind: ProviderKind,
     current_origin: &ReasoningOrigin,
     state: &LoopState,
-) -> Result<
-    (
-        NativeTurnRequest,
-        ResolvedNativeModelInfo,
-        MediaSelectionSummary,
-        u64,
-    ),
-    NativeLoopError,
-> {
+) -> Result<PreparedRound, NativeLoopError> {
     let blocks = load_blocks_with_clean_frontier(&ctx.store, &ctx.bus, ctx.conversation_id).await?;
-    let model_info = resolve_native_model_info(
-        &ctx.store,
-        &ctx.provider_instance_id,
-        &ctx.model_id,
-        ctx.wire_format,
-        Some(&state.learned_limits),
-    )
+    let last_block_id = blocks.last().map(|block| block.id);
+    let store = Arc::clone(&ctx.store);
+    let provider_id = ctx.provider_instance_id.clone();
+    let model_id = ctx.model_id.clone();
+    let wire_format = ctx.wire_format;
+    let learned = state.learned_limits.clone();
+    let model_info = task::spawn_blocking(move || {
+        resolve_native_model_info(
+            &store,
+            &provider_id,
+            Some(expected_kind),
+            &model_id,
+            wire_format,
+            Some(&learned),
+        )
+    })
+    .await
+    .map_err(|source| NativeLoopError::BlockingTask {
+        operation: "resolve native model info",
+        source,
+    })?
     .map_err(NativeLoopError::Target)?;
     stamp_capability_if_changed(ctx, &blocks, &model_info).await?;
 
@@ -205,15 +152,32 @@ async fn prepare_round_request(
         return Err(NativeLoopError::UnresolvedToolFrontier { call_ids });
     }
 
-    let media_summary = select_native_media(
-        &mut folded.messages,
-        &model_info.capabilities.capabilities,
-        ctx.media_resolver.as_ref(),
-        &ctx.media_cache,
-    );
+    let conv_id = ctx.conversation_id;
+    let caps_for_media = model_info.capabilities.capabilities.clone();
+    let resolver = Arc::clone(&ctx.media_resolver);
+    let media_cache = Arc::clone(&ctx.media_cache);
+    let mut messages = folded.messages;
+    let (messages, media_summary) = task::spawn_blocking(move || {
+        let summary = select_native_media(
+            conv_id,
+            &mut messages,
+            &caps_for_media,
+            resolver.as_ref(),
+            &media_cache,
+        );
+        (messages, summary)
+    })
+    .await
+    .map_err(|source| NativeLoopError::BlockingTask {
+        operation: "select native media",
+        source,
+    })?;
+    folded.messages = messages;
+
+    let sent_reasoning_origins = collect_sent_reasoning_origins(&folded.messages);
     let history_chars = history_character_count(&folded);
     let tools = if model_info.capabilities.capabilities.supports_tool_calls() {
-        ctx.tool_executor.list_tools(&ctx.tool_scope)
+        ctx.tool_executor.list_tools(&ctx.tool_scope).await
     } else {
         Vec::new()
     };
@@ -228,15 +192,21 @@ async fn prepare_round_request(
         tools,
         capabilities: model_info.capabilities.capabilities.clone(),
     };
-    Ok((request, model_info, media_summary, history_chars))
+    Ok(PreparedRound {
+        request,
+        model_info,
+        media_summary,
+        sent_reasoning_origins,
+        history_chars,
+        last_block_id,
+    })
 }
 
 async fn finish_round_stream(
     ctx: &NativeTurnContext,
     round: StreamRoundState,
     mut spend_guard: RequestSpendGuard,
-    media_summary: &MediaSelectionSummary,
-    max_images: Option<u32>,
+    recovery_ctx: &RecoveryContext<'_>,
     state: &mut LoopState,
     cancel: &CancellationToken,
 ) -> Result<RoundControl, NativeLoopError> {
@@ -248,44 +218,34 @@ async fn finish_round_stream(
         spend_guard.set_target_block(ctx.conversation_id, block_id);
     }
     spend_guard.set_response_id(round.response_id.clone());
+    state.finish_reason.clone_from(&round.finish_reason);
 
-    if round.cancelled || cancel.is_cancelled() {
-        let unresolved: BTreeMap<BlockId, String> = round
-            .committed_tool_calls
-            .into_iter()
-            .map(|(id, call)| (id, call.call_id))
-            .collect();
-        append_unresolved_tool_errors(
-            &ctx.store,
-            &ctx.bus,
-            ctx.conversation_id,
-            unresolved,
-            CANCELLED_TOOL_ERROR,
-        )
-        .await?;
-        if let Some(recorded) = spend_guard.finalize(true) {
-            add_usage(&mut state.total_usage, &recorded.usage);
-        }
+    let finish_cancelled = matches!(round.finish_reason, Some(NativeFinishReason::Cancelled));
+    if round.cancelled || cancel.is_cancelled() || finish_cancelled {
+        close_committed_calls(ctx, round.committed_tool_calls, CANCELLED_TOOL_ERROR).await?;
+        finalize_and_persist_spend(&ctx.store, spend_guard, true, &mut state.total_usage).await;
         state.final_response_id = Some(round.response_id);
-        return Ok(RoundControl::Finish(Box::new(NativeTurnOutcome {
-            completed: false,
-            cancelled: true,
-            emitted_assistant_text: state.emitted_assistant_text,
-            tool_rounds: state.tool_rounds,
-            final_response_id: state.final_response_id.clone(),
-            total_usage: state.total_usage.clone(),
-            failure: None,
-        })));
+        return Ok(RoundControl::Finish(Box::new(
+            state.snapshot_outcome(false, true, None),
+        )));
     }
 
-    if let Some(err) = round.stream_error {
+    let stream_error = round.stream_error.or_else(|| {
+        matches!(round.finish_reason, Some(NativeFinishReason::ContentFilter)).then(|| {
+            NativeTurnError::ContentFiltered {
+                message: String::from("Response terminated by provider content filter."),
+            }
+        })
+    });
+
+    if let Some(err) = stream_error {
         let can_recover = !spend_guard.has_begun() && round.committed_tool_calls.is_empty();
         if can_recover
             && try_recover_error(
                 ctx,
                 &err,
-                media_summary.selected_images,
-                max_images,
+                recovery_ctx,
+                &mut state.recovery_attempts,
                 &mut state.refused_origins,
                 &mut state.learned_limits,
             )
@@ -294,48 +254,33 @@ async fn finish_round_stream(
             drop(spend_guard.finalize(true));
             return Ok(RoundControl::Retry);
         }
-        let unresolved: BTreeMap<BlockId, String> = round
-            .committed_tool_calls
-            .into_iter()
-            .map(|(id, call)| (id, call.call_id))
-            .collect();
-        append_unresolved_tool_errors(
-            &ctx.store,
-            &ctx.bus,
-            ctx.conversation_id,
-            unresolved,
-            INTERRUPTED_TOOL_ERROR,
-        )
-        .await?;
-        if let Some(recorded) = spend_guard.finalize(true) {
-            add_usage(&mut state.total_usage, &recorded.usage);
-        }
+        close_committed_calls(ctx, round.committed_tool_calls, INTERRUPTED_TOOL_ERROR).await?;
+        finalize_and_persist_spend(&ctx.store, spend_guard, true, &mut state.total_usage).await;
         state.final_response_id = Some(round.response_id);
-        return Ok(RoundControl::Finish(Box::new(NativeTurnOutcome {
-            completed: false,
-            cancelled: matches!(err, NativeTurnError::Cancelled),
-            emitted_assistant_text: state.emitted_assistant_text,
-            tool_rounds: state.tool_rounds,
-            final_response_id: state.final_response_id.clone(),
-            total_usage: state.total_usage.clone(),
-            failure: Some(err),
-        })));
+        let cancelled = matches!(err, NativeTurnError::Cancelled);
+        return Ok(RoundControl::Finish(Box::new(state.snapshot_outcome(
+            false,
+            cancelled,
+            Some(err),
+        ))));
     }
 
     state.final_response_id = Some(round.response_id);
-    if let Some(recorded) = spend_guard.finalize(false) {
-        add_usage(&mut state.total_usage, &recorded.usage);
-    }
+    finalize_and_persist_spend(&ctx.store, spend_guard, false, &mut state.total_usage).await;
     if round.committed_tool_calls.is_empty() {
-        return Ok(RoundControl::Finish(Box::new(NativeTurnOutcome {
-            completed: true,
-            cancelled: false,
-            emitted_assistant_text: state.emitted_assistant_text,
-            tool_rounds: state.tool_rounds,
-            final_response_id: state.final_response_id.clone(),
-            total_usage: state.total_usage.clone(),
-            failure: None,
-        })));
+        return Ok(RoundControl::Finish(Box::new(
+            state.snapshot_outcome(true, false, None),
+        )));
+    }
+    if state.tool_rounds >= MAX_NATIVE_TOOL_ROUNDS {
+        close_committed_calls(ctx, round.committed_tool_calls, TOOL_ROUND_LIMIT_ERROR).await?;
+        return Ok(RoundControl::Finish(Box::new(state.snapshot_outcome(
+            false,
+            false,
+            Some(NativeTurnError::ToolRoundLimitExceeded {
+                max_rounds: MAX_NATIVE_TOOL_ROUNDS,
+            }),
+        ))));
     }
     Ok(RoundControl::ExecuteTools(round.committed_tool_calls))
 }
@@ -347,26 +292,34 @@ async fn run_single_round(
     state: &mut LoopState,
     cancel: &CancellationToken,
 ) -> Result<RoundControl, NativeLoopError> {
-    let (request, model_info, media_summary, history_chars) =
-        prepare_round_request(ctx, current_origin, state).await?;
-    let max_images = model_info.capabilities.capabilities.max_images_per_request;
+    let prepared =
+        prepare_round_request(ctx, backend.provider_kind(), current_origin, state).await?;
+    state.last_folded_block_id = prepared.last_block_id;
+    let recovery_ctx = RecoveryContext {
+        sent_images: prepared.media_summary.selected_images,
+        current_max_images: prepared
+            .model_info
+            .capabilities
+            .capabilities
+            .max_images_per_request,
+        sent_reasoning_origins: &prepared.sent_reasoning_origins,
+    };
     let mut spend_guard = RequestSpendGuard::new(
         ctx.provider_instance_id.clone(),
         ctx.model_id.clone(),
         RequestKind::Chat,
-        model_info.pricing,
-        history_chars,
-        Some(Arc::clone(&ctx.store)),
+        prepared.model_info.pricing,
+        prepared.history_chars,
         ctx.providers.spend_sink(),
     );
-    let stream_rx = match backend.stream_turn(request, cancel.clone()).await {
+    let stream_rx = match backend.stream_turn(prepared.request, cancel.clone()).await {
         Ok(rx) => rx,
         Err(err) => {
             let recovered = try_recover_error(
                 ctx,
                 &err,
-                media_summary.selected_images,
-                max_images,
+                &recovery_ctx,
+                &mut state.recovery_attempts,
                 &mut state.refused_origins,
                 &mut state.learned_limits,
             )
@@ -377,38 +330,31 @@ async fn run_single_round(
             }
             clear_tails(ctx).await;
             let cancelled = matches!(err, NativeTurnError::Cancelled) || cancel.is_cancelled();
-            return Ok(RoundControl::Finish(Box::new(NativeTurnOutcome {
-                completed: false,
+            return Ok(RoundControl::Finish(Box::new(state.snapshot_outcome(
+                false,
                 cancelled,
-                emitted_assistant_text: state.emitted_assistant_text,
-                tool_rounds: state.tool_rounds,
-                final_response_id: state.final_response_id.clone(),
-                total_usage: state.total_usage.clone(),
-                failure: (!cancelled).then_some(err),
-            })));
+                (!cancelled).then_some(err),
+            ))));
         }
     };
     let round =
         consume_stream_round(ctx, current_origin, stream_rx, &mut spend_guard, cancel).await?;
-    finish_round_stream(
-        ctx,
-        round,
-        spend_guard,
-        &media_summary,
-        max_images,
-        state,
-        cancel,
-    )
-    .await
+    finish_round_stream(ctx, round, spend_guard, &recovery_ctx, state, cancel).await
 }
 
 pub async fn run_native_turn(
     ctx: &NativeTurnContext,
     cancel: CancellationToken,
 ) -> Result<NativeTurnOutcome, NativeLoopError> {
-    let backend = ctx
-        .providers
-        .resolve_backend(&ctx.store, &ctx.provider_instance_id)
+    let providers = Arc::clone(&ctx.providers);
+    let store = Arc::clone(&ctx.store);
+    let provider_id = ctx.provider_instance_id.clone();
+    let backend = task::spawn_blocking(move || providers.resolve_backend(&store, &provider_id))
+        .await
+        .map_err(|source| NativeLoopError::BlockingTask {
+            operation: "resolve native provider backend",
+            source,
+        })?
         .map_err(NativeLoopError::ProviderBuild)?
         .ok_or_else(|| NativeLoopError::MissingProviderBackend {
             provider_instance_id: ctx.provider_instance_id.clone(),
@@ -431,19 +377,23 @@ pub async fn run_native_turn(
         tool_media_by_block: HashMap::new(),
         total_usage: RequestUsage::default(),
         tool_rounds: 0,
+        recovery_attempts: 0,
         emitted_assistant_text: false,
         final_response_id: None,
+        finish_reason: None,
+        last_folded_block_id: initial_blocks.last().map(|block| block.id),
     };
 
     loop {
         if cancel.is_cancelled() {
             clear_tails(ctx).await;
-            return Ok(state.into_outcome(false, true, None));
+            return Ok(state.snapshot_outcome(false, true, None));
         }
         match run_single_round(ctx, &backend, &current_origin, &mut state, &cancel).await? {
             RoundControl::Retry => {}
             RoundControl::Finish(outcome) => return Ok(*outcome),
             RoundControl::ExecuteTools(calls) => {
+                state.recovery_attempts = 0;
                 state.tool_rounds = state.tool_rounds.saturating_add(1);
                 execute_tool_round(ctx, &calls, &mut state.tool_media_by_block, &cancel).await?;
             }

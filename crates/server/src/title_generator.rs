@@ -53,7 +53,10 @@ use crate::manager_conversation::{
 use crate::manager_records::active_conversation_config;
 use crate::manager_runner::ManagerRunnerError;
 use crate::manager_vm::ManagerVmLeaseError;
-use crate::model_execution::{ProviderRegistry, resolve_role_chain_with_providers};
+use crate::model_execution::{
+    ProviderRegistry, allowed_harnesses_with_providers, is_native_model_allowed_by_curation,
+    resolve_role_chain_with_providers,
+};
 use crate::model_identity::ModelAliasIndex;
 use crate::model_roles::{
     ResolvedRoleTarget, RoleResolutionContext, RoleSkipReason, execute_role_chain,
@@ -615,8 +618,7 @@ impl TitleGenerator {
         let harnesses = Arc::clone(&self.harnesses);
         let providers = self.deriver.provider_registry();
         task::spawn_blocking(move || {
-            let allowed = harnesses
-                .allowed_harnesses(&store)
+            let allowed = allowed_harnesses_with_providers(&store, &harnesses)
                 .map_err(TitleDeriveError::Store)?;
             let catalog_data =
                 load_catalog_curation_data(&store).map_err(TitleDeriveError::Store)?;
@@ -969,8 +971,7 @@ impl TitleGenerator {
             let Some(tail_block_id) = blocks.last().map(|block| block.id) else {
                 return Err(TitleRegenerateError::NoProse);
             };
-            let allowed = harnesses
-                .allowed_harnesses(&store)
+            let allowed = allowed_harnesses_with_providers(&store, &harnesses)
                 .map_err(TitleRegenerateError::Store)?;
             let catalog_data =
                 load_catalog_curation_data(&store).map_err(TitleRegenerateError::Store)?;
@@ -1180,6 +1181,7 @@ fn resolve_default_conversation_title_target(
     let curation = catalog.curation;
     let selection_ctx = CatalogSelectionContext {
         harnesses,
+        allowed,
         models: allowed_models,
         uncurated_models: catalog.discovered_models,
         curation,
@@ -1188,45 +1190,63 @@ fn resolve_default_conversation_title_target(
     if let Some(active) = active_conversation_config(blocks) {
         if native::is_native_provider_harness(store, harnesses, catalog.providers, &active.harness)
         {
-            return Ok(ResolvedRoleTarget {
-                harness: active.harness,
-                model_id: active.model,
-                reasoning_effort: native::native_title_effort(),
-            });
+            if is_native_model_allowed_by_curation(
+                harnesses,
+                catalog.aliases,
+                curation,
+                &active.harness,
+                &active.model,
+            ) {
+                return Ok(ResolvedRoleTarget {
+                    harness: active.harness,
+                    model_id: active.model,
+                    reasoning_effort: native::native_title_effort(),
+                });
+            }
+            if let Some((model, effort)) =
+                select_title_model_and_effort(allowed_models, &active.harness, None)
+            {
+                return Ok(ResolvedRoleTarget {
+                    harness: active.harness,
+                    model_id: model,
+                    reasoning_effort: wire_to_effort(effort).unwrap_or(ReasoningEffort::None),
+                });
+            }
+        } else {
+            ensure_manager_harness_allowed(harnesses, allowed, &active.harness)
+                .map_err(map_service_error)?;
+            if is_model_permitted_by_curation(
+                harnesses,
+                allowed_models,
+                curation,
+                catalog.aliases,
+                &active.harness,
+                &active.model,
+            ) {
+                let effort =
+                    effort_for_title_model_core(allowed_models, &active.harness, &active.model);
+                return Ok(ResolvedRoleTarget {
+                    harness: active.harness,
+                    model_id: active.model,
+                    reasoning_effort: effort,
+                });
+            }
+            if let Some((model, effort)) =
+                select_title_model_and_effort(allowed_models, &active.harness, None)
+            {
+                return Ok(ResolvedRoleTarget {
+                    harness: active.harness,
+                    model_id: model,
+                    reasoning_effort: wire_to_effort(effort).unwrap_or(ReasoningEffort::None),
+                });
+            }
+            debug!(
+                conversation_id = conv_id.as_i64(),
+                harness = active.harness.as_str(),
+                model = active.model.as_str(),
+                "conversation model is disallowed by curation and harness has no allowed models; falling back to catalog"
+            );
         }
-        ensure_manager_harness_allowed(harnesses, allowed, &active.harness)
-            .map_err(map_service_error)?;
-        if is_model_permitted_by_curation(
-            harnesses,
-            allowed_models,
-            curation,
-            catalog.aliases,
-            &active.harness,
-            &active.model,
-        ) {
-            let effort =
-                effort_for_title_model_core(allowed_models, &active.harness, &active.model);
-            return Ok(ResolvedRoleTarget {
-                harness: active.harness,
-                model_id: active.model,
-                reasoning_effort: effort,
-            });
-        }
-        if let Some((model, effort)) =
-            select_title_model_and_effort(allowed_models, &active.harness, None)
-        {
-            return Ok(ResolvedRoleTarget {
-                harness: active.harness,
-                model_id: model,
-                reasoning_effort: wire_to_effort(effort).unwrap_or(ReasoningEffort::None),
-            });
-        }
-        debug!(
-            conversation_id = conv_id.as_i64(),
-            harness = active.harness.as_str(),
-            model = active.model.as_str(),
-            "conversation model is disallowed by curation and harness has no allowed models; falling back to catalog"
-        );
     }
 
     if let Some(session) = store

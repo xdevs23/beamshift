@@ -2,10 +2,15 @@
 
 use beamshift_contracts::llm::{
     CapabilityFeature, CapabilitySource, CatalogModelMetadata, Modality, ModelCapabilities,
-    ModelPricing, ReasoningOrigin, RequestKind, RequestUsage, WireFormat,
+    ModelPricing, ProviderInstanceId, ProviderKind, ReasoningOrigin, RequestKind, RequestUsage,
+    WireFormat,
 };
 use beamshift_core::ledger::Role;
+use beamshift_core::llm::{
+    NewProviderInstance, NormalizedBaseUrl, ProviderInstanceConfig, ProviderInstanceStore,
+};
 use beamshift_ledger::projection::{ContentPart, ReasoningPart, ReasoningPartInput};
+use beamshift_store::SqliteStore;
 use serde::{Deserialize, Serialize};
 
 use crate::model_execution::types::{
@@ -364,6 +369,30 @@ pub(super) fn decode_wire_event(
         }]),
         MockWireEvent::StreamError { error } => Err(decode_wire_error(error)),
     }
+}
+
+pub(super) fn seed_provider_instance(
+    store: &SqliteStore,
+    id: &ProviderInstanceId,
+    kind: ProviderKind,
+    enabled: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let base_url = NormalizedBaseUrl::parse("http://127.0.0.1:18080/v1")?;
+    let record = store.upsert_provider_instance(&NewProviderInstance {
+        id: id.clone(),
+        kind,
+        display_name: id.as_str().to_owned(),
+        enabled,
+        config: ProviderInstanceConfig {
+            base_url,
+            custom_headers: Vec::new(),
+            default_wire_format: None,
+            declared_capabilities: None,
+        },
+        api_key: None,
+    })?;
+    assert_eq!(record.id, *id);
+    Ok(())
 }
 
 pub(super) fn image_capabilities_metadata(pricing: Option<ModelPricing>) -> CatalogModelMetadata {

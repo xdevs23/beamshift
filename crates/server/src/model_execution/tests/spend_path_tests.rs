@@ -24,7 +24,9 @@ use crate::model_execution::spend::{InMemorySpendSink, SpendSink};
 use crate::model_execution::target::ModelTarget;
 
 use super::mock_http_provider::{LoopbackMockServer, MockHttpReply};
-use super::mock_wire::{MockWireError, MockWireEvent, image_capabilities_metadata};
+use super::mock_wire::{
+    MockWireError, MockWireEvent, image_capabilities_metadata, seed_provider_instance,
+};
 use super::turn_loop_tests::TempDir;
 
 fn seed_spend_model(store: &SqliteStore, harness_id: &HarnessId) -> Result<(), Box<dyn Error>> {
@@ -147,6 +149,7 @@ async fn non_agent_request_path_charges_only_when_answer_has_begun() -> Result<(
     let server = LoopbackMockServer::start().await?;
     let provider_id = ProviderInstanceId::parse("native-spend")?;
     let harness_id = HarnessId::parse("native-spend")?;
+    seed_provider_instance(&store, &provider_id, ProviderKind::OpenAiCompatible, true)?;
     let spend_sink = Arc::new(InMemorySpendSink::new());
     let providers = Arc::new(ProviderRegistry::new());
     providers.set_spend_sink(Arc::clone(&spend_sink) as Arc<dyn SpendSink>);

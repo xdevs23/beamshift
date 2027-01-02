@@ -128,6 +128,18 @@ pub enum NativeTurnError {
     Connectivity {
         message: String,
     },
+    StreamClosedUnexpectedly {
+        message: String,
+    },
+    ContentFiltered {
+        message: String,
+    },
+    ToolRoundLimitExceeded {
+        max_rounds: u32,
+    },
+    TooManyToolCalls {
+        max_calls: usize,
+    },
     ClientError {
         status_code: Option<u16>,
         message: String,
@@ -191,6 +203,20 @@ impl fmt::Display for NativeTurnError {
             Self::Connectivity { message } => {
                 write!(formatter, "provider connectivity error: {message}")
             }
+            Self::StreamClosedUnexpectedly { message } => {
+                write!(formatter, "provider stream closed unexpectedly: {message}")
+            }
+            Self::ContentFiltered { message } => {
+                write!(formatter, "provider filtered response content: {message}")
+            }
+            Self::ToolRoundLimitExceeded { max_rounds } => write!(
+                formatter,
+                "native turn exceeded maximum of {max_rounds} tool rounds"
+            ),
+            Self::TooManyToolCalls { max_calls } => write!(
+                formatter,
+                "provider emitted more than {max_calls} tool calls in a single round"
+            ),
             Self::ClientError {
                 status_code: Some(code),
                 message,
@@ -213,6 +239,8 @@ pub struct NativeTurnOutcome {
     pub emitted_assistant_text: bool,
     pub tool_rounds: u32,
     pub final_response_id: Option<String>,
+    pub finish_reason: Option<NativeFinishReason>,
+    pub last_folded_block_id: Option<beamshift_core::ledger::BlockId>,
     pub total_usage: RequestUsage,
     pub failure: Option<NativeTurnError>,
 }

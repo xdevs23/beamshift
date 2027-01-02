@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use beamshift_contracts::llm::{Modality, ReasoningOrigin};
 use beamshift_core::ledger::{Block, BlockId, BlockPayload, Role, SkillInjectionPhase};
@@ -18,14 +18,14 @@ pub fn modality_for_media_type(media_type: &str) -> Modality {
     let lower = media_type.trim().to_ascii_lowercase();
     if lower.starts_with("image/") {
         Modality::Image
-    } else if lower == "application/pdf" {
-        Modality::Document
     } else if lower.starts_with("audio/") {
         Modality::Audio
     } else if lower.starts_with("video/") {
         Modality::Video
-    } else {
+    } else if lower.starts_with("text/") {
         Modality::Text
+    } else {
+        Modality::Document
     }
 }
 
@@ -130,7 +130,7 @@ fn project_thinking_block(
         reasoning.clone()
     } else {
         let block_origin = origins.get(&block.id)?;
-        if block_origin != current_origin || content.is_empty() {
+        if block_origin != current_origin || content.trim().is_empty() {
             return None;
         }
         ReasoningPart::try_new(ReasoningPartInput {
@@ -370,6 +370,63 @@ fn project_block_for_native(
     }
 }
 
+fn message_tool_use_ids(message: &beamshift_ledger::projection::NeutralMessage) -> HashSet<String> {
+    if message.role != Role::Assistant {
+        return HashSet::new();
+    }
+    message
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::ToolUse { call_id, .. } => Some(call_id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn tool_message_matches_calls(
+    message: &beamshift_ledger::projection::NeutralMessage,
+    needed: &HashSet<String>,
+) -> bool {
+    message.role == Role::Tool
+        && message.parts.iter().any(|part| {
+            matches!(
+                part,
+                ContentPart::ToolResult { call_id, .. } if needed.contains(call_id)
+            )
+        })
+}
+
+fn enforce_tool_result_adjacency(
+    messages: Vec<beamshift_ledger::projection::NeutralMessage>,
+) -> Vec<beamshift_ledger::projection::NeutralMessage> {
+    let len = messages.len();
+    let mut slots: Vec<Option<beamshift_ledger::projection::NeutralMessage>> =
+        messages.into_iter().map(Some).collect();
+    let mut out = Vec::with_capacity(len);
+
+    for idx in 0..len {
+        let Some(message) = slots[idx].take() else {
+            continue;
+        };
+        let needed = message_tool_use_ids(&message);
+        out.push(message);
+        if needed.is_empty() {
+            continue;
+        }
+        for candidate_slot in slots.iter_mut().skip(idx + 1) {
+            let matches = candidate_slot
+                .as_ref()
+                .is_some_and(|candidate| tool_message_matches_calls(candidate, &needed));
+            if matches && let Some(tool_msg) = candidate_slot.take() {
+                out.push(tool_msg);
+            }
+        }
+    }
+
+    out
+}
+
 #[must_use]
 pub fn fold_native_history(
     blocks: &[Block],
@@ -378,7 +435,7 @@ pub fn fold_native_history(
     current_origin: &ReasoningOrigin,
 ) -> FoldedHistory {
     let (origins, response_ids) = build_block_origins_and_responses(blocks, metadata);
-    fold_history(blocks, |block| {
+    let mut folded = fold_history(blocks, |block| {
         project_block_for_native(
             block,
             metadata,
@@ -387,5 +444,7 @@ pub fn fold_native_history(
             tool_media,
             current_origin,
         )
-    })
+    });
+    folded.messages = enforce_tool_result_adjacency(folded.messages);
+    folded
 }

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use beamshift_contracts::HarnessId;
 use beamshift_contracts::llm::{ProviderInstanceId, ProviderKind};
+use beamshift_core::access::{AccessStore, McpSubjectKind, SEEDED_OWNER_ROLE_NAME};
 use beamshift_core::board::BoardStore;
 use beamshift_core::ledger::{
     BlockPayload, ConversationId, ConversationKind, LedgerStore, NewBlock, ReasoningEffort, Role,
@@ -20,7 +21,6 @@ use beamshift_core::manager_catalog::{
 use beamshift_core::model_roles::{ModelRole, ModelRolesStore, RoleModelEntry};
 use beamshift_core::project::{NewProject, ProjectId, ProjectSourceKind, ProjectStore};
 use beamshift_core::subagent::{SubagentAttenuation, SubagentStatus, SubagentStore};
-use beamshift_guest_wire::McpBridgeConfig;
 use beamshift_store::SqliteStore;
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
@@ -37,17 +37,19 @@ use crate::subagent_manager::test_support::TestSubagentRuntime;
 use crate::title_generator::{AgentdTitleDeriver, TitleGenerator, TitleGeneratorConfig};
 
 use super::mock_http_provider::{LoopbackMockServer, MockHttpReply};
-use super::mock_wire::{MockWireEvent, image_capabilities_metadata};
+use super::mock_wire::{MockWireEvent, image_capabilities_metadata, seed_provider_instance};
 use super::turn_loop_tests::TempDir;
 
 fn run_git(dir: &Path, args: &[&str]) -> Result<(), Box<dyn Error>> {
     let status = Command::new("git")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_AUTHOR_NAME", "Test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.com")
-        .env("GIT_COMMITTER_NAME", "Test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .envs([
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_AUTHOR_NAME", "Test"),
+            ("GIT_AUTHOR_EMAIL", "test@example.com"),
+            ("GIT_COMMITTER_NAME", "Test"),
+            ("GIT_COMMITTER_EMAIL", "test@example.com"),
+        ])
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -99,6 +101,14 @@ async fn wait_for_subagent_terminal(
         }
     })
     .await?
+}
+
+fn user_text_block(text: &str) -> NewBlock {
+    NewBlock::visible(BlockPayload::Text {
+        role: Role::User,
+        content: text.to_owned(),
+        queued_from: None,
+    })
 }
 
 fn simple_text_reply(response_id: &str, stream_id: &str, content: &str) -> MockHttpReply {
@@ -175,17 +185,8 @@ async fn verify_pm_coding_and_scratch_native_turns(
         model: String::from("native-coder"),
         reasoning_effort: ReasoningEffort::Medium,
     });
-    let (pm_conv, _) = store.create_conversation_with_blocks(
-        project_id,
-        &[
-            cfg.clone(),
-            NewBlock::visible(BlockPayload::Text {
-                role: Role::User,
-                content: String::from("Hello PM"),
-                queued_from: None,
-            }),
-        ],
-    )?;
+    let (pm_conv, _) = store
+        .create_conversation_with_blocks(project_id, &[cfg.clone(), user_text_block("Hello PM")])?;
     server.push_reply(simple_text_reply("pm-1", "pm-t1", "PM native response"));
     runtime.manager_runner.wake(pm_conv.id);
     wait_for_assistant_text(store, pm_conv.id, "PM native response").await?;
@@ -194,14 +195,7 @@ async fn verify_pm_coding_and_scratch_native_turns(
         project_id,
         std::slice::from_ref(&cfg),
     )?;
-    let appended = store.append_blocks(
-        coding_conv.id,
-        &[NewBlock::visible(BlockPayload::Text {
-            role: Role::User,
-            content: String::from("Inspect workspace"),
-            queued_from: None,
-        })],
-    )?;
+    let appended = store.append_blocks(coding_conv.id, &[user_text_block("Inspect workspace")])?;
     assert_eq!(appended.len(), 1);
     server.push_reply(simple_text_reply(
         "code-1",
@@ -216,14 +210,7 @@ async fn verify_pm_coding_and_scratch_native_turns(
     let (scratch_conv, _) = store.create_scratch_conversation(
         "native-scratch",
         &scratch_dir.to_string_lossy(),
-        &[
-            cfg,
-            NewBlock::visible(BlockPayload::Text {
-                role: Role::User,
-                content: String::from("Quick scratch question"),
-                queued_from: None,
-            }),
-        ],
+        &[cfg, user_text_block("Quick scratch question")],
     )?;
     server.push_reply(simple_text_reply(
         "scr-1",
@@ -282,12 +269,30 @@ async fn verify_native_subagent_and_code_review(
     pm_conv_id: ConversationId,
     harness_id: &HarnessId,
 ) -> Result<(), Box<dyn Error>> {
-    let mcp_cfg_path = runtime
+    let owner = store
+        .get_role_by_name(SEEDED_OWNER_ROLE_NAME)?
+        .ok_or("missing seeded owner role")?;
+    store.set_mcp_subject_binding(
+        McpSubjectKind::Conversation,
+        &pm_conv_id.as_i64().to_string(),
+        owner.id,
+        None,
+    )?;
+    let policy = runtime
+        .manager_vms
+        .resolve_conversation_launch_policy(pm_conv_id)
+        .await;
+    let pm_principal = runtime
         .mcp_auth
-        .provision_manager_conversation(pm_conv_id, project_id, None)
-        .await?;
-    let mcp_cfg: McpBridgeConfig = serde_json::from_slice(&fs::read(mcp_cfg_path)?)?;
-    let pm_principal = runtime.mcp_auth.authenticate(&mcp_cfg.token)?;
+        .ensure_conversation_principal(
+            pm_conv_id,
+            ConversationKind::Manager,
+            project_id,
+            Some(&policy),
+        )
+        .await?
+        .ok_or("expected PM credential")?
+        .principal;
     install_subagent_submit_handler(server);
 
     let sub_run = runtime
@@ -423,6 +428,7 @@ async fn pm_coding_scratch_subagent_code_review_and_title_work_natively_without_
         subagents: Arc::clone(&runtime.subagents),
         claim_runtime: claim_runtime.clone(),
         draft_renderer: test_draft_renderer(&dir.path),
+        mcp_auth: Arc::clone(&runtime.mcp_auth),
     }));
     runtime
         .manager_runner
@@ -431,6 +437,7 @@ async fn pm_coding_scratch_subagent_code_review_and_title_work_natively_without_
     let server = LoopbackMockServer::start().await?;
     let provider_id = ProviderInstanceId::parse("native-http")?;
     let harness_id = HarnessId::parse("native-http")?;
+    seed_provider_instance(&store, &provider_id, ProviderKind::OpenAiCompatible, true)?;
     runtime
         .manager_runner
         .provider_registry()

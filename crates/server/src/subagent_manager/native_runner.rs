@@ -5,14 +5,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use beamshift_contracts::llm::{ProviderInstanceId, RequestKind, WireFormat};
-use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
-use beamshift_core::ledger::{
-    BlockPayload, ConversationId, LedgerStore, NewBlock, ReasoningEffort, Role,
-};
-use beamshift_core::mcp_auth::McpPrincipal;
+use beamshift_core::ledger::{BlockPayload, ConversationId, LedgerStore, NewBlock, Role};
+use beamshift_core::llm::SecretString;
 use beamshift_core::model_roles::ModelRole;
-use beamshift_core::subagent::{SubagentId, SubagentRun, SubagentStatus, SubagentStore};
+use beamshift_core::subagent::{SubagentId, SubagentRun};
 use beamshift_guest_wire::McpBridgeConfig;
 use tokio::sync::{mpsc, watch};
 use tokio::task;
@@ -20,13 +16,19 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::bus::push_conversation_ledger;
-use crate::manager_catalog::{ConversationConfig, config_block, effort_to_wire};
+use crate::manager_catalog::{ConversationConfig, config_block};
 use crate::model_execution::{
-    MediaFallbackCache, MediaTransportResolver, ModelTarget, NativeToolScope, NativeTurnContext,
-    NativeTurnOutcome, TurnMetadataStore, WorkspaceMediaTransportResolver,
+    LinkedCancelToken, MediaFallbackCache, MediaTransportResolver, NativeLoopError,
+    NativeToolScope, NativeTurnContext, TurnMetadataStore, WorkspaceMediaTransportResolver,
 };
 use crate::model_roles::ResolvedRoleTarget;
 
+use super::native_fallback::{
+    ActiveNativeModel, LiveNativeFallbackOutcome, NativeNudgeOutcome, NativeTargetResolution,
+    NativeWaitResolution, advance_native_watermark_in_store, increment_native_subagent_nudge,
+    is_native_subagent_running, resolve_native_subagent_target,
+    select_and_persist_live_native_fallback, wait_for_native_children_or_steering,
+};
 use super::prompt::{MAX_SUBAGENT_NUDGES, build_nudge_prompt};
 use super::{SubagentManager, SubagentSteering};
 
@@ -87,11 +89,11 @@ impl Drop for NativeSubagentDoneGuard {
     }
 }
 
-async fn load_subagent_principal(
+async fn load_subagent_bearer_token(
     manager: &SubagentManager,
     subagent_id: SubagentId,
     mcp_config_path: &str,
-) -> Option<McpPrincipal> {
+) -> Option<SecretString> {
     let path = PathBuf::from(mcp_config_path);
     let bytes = match task::spawn_blocking(move || fs::read(&path)).await {
         Ok(Ok(bytes)) => bytes,
@@ -123,8 +125,8 @@ async fn load_subagent_principal(
             return None;
         }
     };
-    match manager.mcp_auth.authenticate(&cfg.token) {
-        Ok(principal) => Some(principal),
+    match manager.mcp_auth.authenticate_live(&cfg.token).await {
+        Ok(_) => Some(SecretString::new(cfg.token)),
         Err(err) => {
             warn!(
                 subagent_id = subagent_id.as_i64(),
@@ -133,14 +135,6 @@ async fn load_subagent_principal(
             );
             None
         }
-    }
-}
-
-async fn is_subagent_running(manager: &SubagentManager, subagent_id: SubagentId) -> bool {
-    let store = Arc::clone(&manager.store);
-    match task::spawn_blocking(move || store.get_subagent(subagent_id)).await {
-        Ok(Ok(Some(run))) => run.status == SubagentStatus::Running,
-        Ok(Ok(None) | Err(_)) | Err(_) => false,
     }
 }
 
@@ -174,54 +168,11 @@ async fn append_subagent_blocks(
     }
 }
 
-struct ActiveNativeModel {
-    harness: HarnessId,
-    model: String,
-    effort: ReasoningEffort,
-}
-
-async fn resolve_native_subagent_target(
-    manager: &Arc<SubagentManager>,
-    subagent_id: SubagentId,
-    active: &ActiveNativeModel,
-) -> Option<(ProviderInstanceId, String, WireFormat, ReasoningEffortLevel)> {
-    match manager.turn_executor().resolve_target(
-        &active.harness,
-        &active.model,
-        effort_to_wire(active.effort),
-        RequestKind::Chat,
-    ) {
-        Ok(ModelTarget::NativeProvider {
-            provider_instance_id,
-            model_id,
-            wire_format,
-            effort,
-        }) => Some((provider_instance_id, model_id, wire_format, effort)),
-        Ok(ModelTarget::CliHarness { .. }) => {
-            manager
-                .fail_from_runner(
-                    subagent_id,
-                    String::from(
-                        "Native subagent fallback resolved to a CLI harness without a VM.",
-                    ),
-                )
-                .await;
-            None
-        }
-        Err(err) => {
-            manager
-                .fail_from_runner(subagent_id, format!("Subagent target error: {err}"))
-                .await;
-            None
-        }
-    }
-}
-
 struct NativeSubagentRuntimeState {
     subagent_id: SubagentId,
     ledger_conv_id: ConversationId,
     model_role: Option<ModelRole>,
-    principal: McpPrincipal,
+    bearer_token: SecretString,
     active: ActiveNativeModel,
     remaining_fallbacks: std::vec::IntoIter<ResolvedRoleTarget>,
     nudge_count: u32,
@@ -229,27 +180,68 @@ struct NativeSubagentRuntimeState {
     turn_metadata: Arc<TurnMetadataStore>,
     media_cache: Arc<MediaFallbackCache>,
     media_resolver: Arc<dyn MediaTransportResolver>,
+    completed_any_progress: bool,
+}
+
+enum FallbackAdvanceResult {
+    Advanced,
+    AlreadyTerminal,
+    Exhausted,
 }
 
 async fn try_advance_native_fallback(
     manager: &SubagentManager,
     state: &mut NativeSubagentRuntimeState,
-    turn: &NativeTurnOutcome,
-) -> bool {
-    let Some(err) = turn.failure.as_ref() else {
-        return false;
-    };
-    let can_fallback = err.is_fallbackable_for_role()
-        && !turn.emitted_assistant_text
-        && turn.tool_rounds == 0
-        && state.steering_rx.is_empty();
-    if !can_fallback {
-        return false;
+    failure_detail: &str,
+) -> FallbackAdvanceResult {
+    if state.completed_any_progress
+        || manager.has_active_children(state.subagent_id)
+        || !state.steering_rx.is_empty()
+    {
+        return FallbackAdvanceResult::Exhausted;
     }
-    let Some(next_target) = state.remaining_fallbacks.next() else {
-        return false;
-    };
+    let remaining: Vec<ResolvedRoleTarget> = state.remaining_fallbacks.by_ref().collect();
+    if remaining.is_empty() {
+        return FallbackAdvanceResult::Exhausted;
+    }
+    let store = Arc::clone(&manager.store);
+    let harnesses = Arc::clone(&manager.harnesses);
+    let providers = Arc::clone(manager.provider_registry());
     let subagent_id = state.subagent_id;
+    let selection = task::spawn_blocking(move || {
+        select_and_persist_live_native_fallback(
+            &store,
+            &harnesses,
+            &providers,
+            subagent_id,
+            remaining,
+        )
+    })
+    .await;
+    let (next_target, unconsumed) = match selection {
+        Ok(LiveNativeFallbackOutcome::Selected { target, remaining }) => (target, remaining),
+        Ok(LiveNativeFallbackOutcome::AlreadyTerminal) => {
+            return FallbackAdvanceResult::AlreadyTerminal;
+        }
+        Ok(LiveNativeFallbackOutcome::Exhausted) => return FallbackAdvanceResult::Exhausted,
+        Ok(LiveNativeFallbackOutcome::StoreFailed(err)) => {
+            warn!(
+                subagent_id = subagent_id.as_i64(),
+                error = err.as_str(),
+                "failed to validate or persist native subagent fallback candidate"
+            );
+            return FallbackAdvanceResult::Exhausted;
+        }
+        Err(err) => {
+            warn!(
+                subagent_id = subagent_id.as_i64(),
+                %err,
+                "native subagent fallback validation task failed"
+            );
+            return FallbackAdvanceResult::Exhausted;
+        }
+    };
+    state.remaining_fallbacks = unconsumed.into_iter();
     warn!(
         subagent_id = subagent_id.as_i64(),
         role = state.model_role.map_or("unassigned", ModelRole::as_str),
@@ -257,7 +249,7 @@ async fn try_advance_native_fallback(
         failed_model = state.active.model.as_str(),
         next_harness = next_target.harness.as_str(),
         next_model = next_target.model_id.as_str(),
-        error = %err,
+        error = failure_detail,
         "native subagent attempt failed; falling back to next candidate"
     );
     state.active = ActiveNativeModel {
@@ -265,21 +257,7 @@ async fn try_advance_native_fallback(
         model: next_target.model_id,
         effort: next_target.reasoning_effort,
     };
-    let store = Arc::clone(&manager.store);
-    let h = state.active.harness.clone();
-    let m = state.active.model.clone();
-    let e = state.active.effort;
-    if let Err(update_err) =
-        task::spawn_blocking(move || store.update_subagent_execution_model(subagent_id, &h, &m, e))
-            .await
-    {
-        warn!(
-            subagent_id = subagent_id.as_i64(),
-            %update_err,
-            "failed to persist fallback model"
-        );
-    }
-    append_subagent_blocks(
+    if append_subagent_blocks(
         manager,
         state.ledger_conv_id,
         vec![config_block(ConversationConfig {
@@ -289,6 +267,11 @@ async fn try_advance_native_fallback(
         })],
     )
     .await
+    {
+        FallbackAdvanceResult::Advanced
+    } else {
+        FallbackAdvanceResult::Exhausted
+    }
 }
 
 async fn advance_subagent_nudge(
@@ -303,23 +286,43 @@ async fn advance_subagent_nudge(
             .await;
         return false;
     }
-    *nudge_count = nudge_count.saturating_add(1);
-    let store = Arc::clone(&manager.store);
-    if let Err(err) =
-        task::spawn_blocking(move || store.increment_subagent_nudge(subagent_id)).await
-    {
-        warn!(subagent_id = subagent_id.as_i64(), %err, "failed to update subagent nudge count");
+    match increment_native_subagent_nudge(manager, subagent_id).await {
+        NativeNudgeOutcome::Updated(updated_count) => {
+            *nudge_count = updated_count;
+            let nudge_block = NewBlock::visible(BlockPayload::Text {
+                role: Role::User,
+                content: build_nudge_prompt(*nudge_count, MAX_SUBAGENT_NUDGES),
+                queued_from: None,
+            });
+            append_subagent_blocks(manager, ledger_conv_id, vec![nudge_block]).await
+        }
+        NativeNudgeOutcome::AlreadyTerminal => false,
+        NativeNudgeOutcome::Failed(message) => {
+            manager.fail_from_runner(subagent_id, message).await;
+            false
+        }
     }
-    let nudge_block = NewBlock::visible(BlockPayload::Text {
-        role: Role::User,
-        content: build_nudge_prompt(*nudge_count, MAX_SUBAGENT_NUDGES),
-        queued_from: None,
-    });
-    append_subagent_blocks(manager, ledger_conv_id, vec![nudge_block]).await
 }
 
 fn should_stop_native_subagent(manager: &SubagentManager, cancel: &CancellationToken) -> bool {
     cancel.is_cancelled() || manager.detach_signal.is_cancelled() || manager.shutdown.is_cancelled()
+}
+
+async fn handle_fallback_or_fail(
+    manager: &Arc<SubagentManager>,
+    state: &mut NativeSubagentRuntimeState,
+    can_fallback: bool,
+    detail: String,
+) -> bool {
+    if can_fallback {
+        match try_advance_native_fallback(manager, state, &detail).await {
+            FallbackAdvanceResult::Advanced => return true,
+            FallbackAdvanceResult::AlreadyTerminal => return false,
+            FallbackAdvanceResult::Exhausted => {}
+        }
+    }
+    manager.fail_from_runner(state.subagent_id, detail).await;
+    false
 }
 
 async fn run_native_subagent_step(
@@ -329,20 +332,30 @@ async fn run_native_subagent_step(
 ) -> bool {
     let subagent_id = state.subagent_id;
     let ledger_conv_id = state.ledger_conv_id;
-    let Some((provider_instance_id, model_id, wire_format, effort)) =
-        resolve_native_subagent_target(manager, subagent_id, &state.active).await
-    else {
-        return false;
-    };
+    let (provider_instance_id, model_id, wire_format, effort) =
+        match resolve_native_subagent_target(manager, &state.active).await {
+            NativeTargetResolution::Ready {
+                provider_instance_id,
+                model_id,
+                wire_format,
+                effort,
+            } => (provider_instance_id, model_id, wire_format, effort),
+            NativeTargetResolution::Unavailable(detail) => {
+                return handle_fallback_or_fail(manager, state, true, detail).await;
+            }
+        };
+
+    let linked_cancel = LinkedCancelToken::new(cancel, &manager.detach_signal, &manager.shutdown);
     let ctx = NativeTurnContext {
         conversation_id: ledger_conv_id,
         provider_instance_id,
         model_id,
         wire_format,
         effort,
-        tool_scope: NativeToolScope {
-            principal: Some(state.principal.clone()),
-        },
+        tool_scope: NativeToolScope::live(
+            state.bearer_token.clone(),
+            Arc::clone(&manager.mcp_auth),
+        ),
         media_resolver: Arc::clone(&state.media_resolver),
         media_cache: Arc::clone(&state.media_cache),
         tool_executor: manager.native_tool_executor(),
@@ -353,43 +366,67 @@ async fn run_native_subagent_step(
     };
     let outcome = manager
         .turn_executor()
-        .execute_native_turn(&ctx, cancel.clone())
+        .execute_native_turn(&ctx, linked_cancel.token())
         .await;
+    drop(linked_cancel);
     if should_stop_native_subagent(manager, cancel) {
         return false;
     }
     match outcome {
         Ok(turn) if turn.cancelled => return false,
-        Ok(turn) if turn.failure.is_some() => {
-            if try_advance_native_fallback(manager, state, &turn).await {
-                return true;
-            }
-            if let Some(err) = turn.failure {
-                manager
-                    .fail_from_runner(subagent_id, format!("Native subagent turn failed: {err}"))
+        Ok(turn) => {
+            if let Some(block_id) = turn.last_folded_block_id {
+                advance_native_watermark_in_store(manager, subagent_id, ledger_conv_id, block_id)
                     .await;
             }
-            return false;
-        }
-        Ok(_) => {}
-        Err(err) => {
-            manager
-                .fail_from_runner(
-                    subagent_id,
-                    format!("Native subagent execution error: {err}"),
+            if turn.emitted_assistant_text || turn.tool_rounds > 0 {
+                state.completed_any_progress = true;
+            }
+            if let Some(err) = turn.failure {
+                let can_fallback = err.is_fallbackable_for_role()
+                    && !turn.emitted_assistant_text
+                    && turn.tool_rounds == 0;
+                return handle_fallback_or_fail(
+                    manager,
+                    state,
+                    can_fallback,
+                    format!("Native subagent turn failed: {err}"),
                 )
                 .await;
-            return false;
+            }
+        }
+        Err(err) => {
+            let can_fallback = matches!(
+                err,
+                NativeLoopError::ProviderBuild(_)
+                    | NativeLoopError::MissingProviderBackend { .. }
+                    | NativeLoopError::Target(_)
+            );
+            return handle_fallback_or_fail(
+                manager,
+                state,
+                can_fallback,
+                format!("Native subagent execution error: {err}"),
+            )
+            .await;
         }
     }
-    if !is_subagent_running(manager, subagent_id).await {
-        return false;
+    match wait_for_native_children_or_steering(
+        manager,
+        subagent_id,
+        ledger_conv_id,
+        cancel,
+        &mut state.steering_rx,
+    )
+    .await
+    {
+        NativeWaitResolution::RunNextTurn => true,
+        NativeWaitResolution::ProceedToNudge => {
+            advance_subagent_nudge(manager, subagent_id, ledger_conv_id, &mut state.nudge_count)
+                .await
+        }
+        NativeWaitResolution::Stop => false,
     }
-    if state.steering_rx.try_recv().is_ok() {
-        while state.steering_rx.try_recv().is_ok() {}
-        return true;
-    }
-    advance_subagent_nudge(manager, subagent_id, ledger_conv_id, &mut state.nudge_count).await
 }
 
 pub(super) async fn run_native_subagent_lifecycle(
@@ -418,7 +455,8 @@ pub(super) async fn run_native_subagent_lifecycle(
         finished: false,
     };
 
-    let Some(principal) = load_subagent_principal(&manager, subagent_id, &mcp_config_path).await
+    let Some(bearer_token) =
+        load_subagent_bearer_token(&manager, subagent_id, &mcp_config_path).await
     else {
         manager
             .fail_from_runner(
@@ -434,7 +472,7 @@ pub(super) async fn run_native_subagent_lifecycle(
         subagent_id,
         ledger_conv_id,
         model_role,
-        principal,
+        bearer_token,
         active: ActiveNativeModel {
             harness: run.harness,
             model: run.model,
@@ -446,10 +484,11 @@ pub(super) async fn run_native_subagent_lifecycle(
         turn_metadata: Arc::new(TurnMetadataStore::new()),
         media_cache: Arc::new(MediaFallbackCache::default()),
         media_resolver: Arc::new(WorkspaceMediaTransportResolver::new(Some(workspace_dir))),
+        completed_any_progress: false,
     };
 
     while !should_stop_native_subagent(&manager, &cancel)
-        && is_subagent_running(&manager, subagent_id).await
+        && is_native_subagent_running(&manager, subagent_id).await
     {
         if !run_native_subagent_step(&manager, &mut state, &cancel).await {
             break;

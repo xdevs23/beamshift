@@ -169,6 +169,7 @@ fn turn_selection_ctx<'a>(
 ) -> CatalogSelectionContext<'a> {
     CatalogSelectionContext {
         harnesses,
+        allowed: &ctx.allowed_harnesses,
         models: &ctx.models,
         uncurated_models: &ctx.discovered_models,
         curation: &ctx.curation,
@@ -180,30 +181,25 @@ pub(super) fn resolve_turn_config(
     ctx: &TurnContext,
 ) -> Result<ResolvedTurnConfig, ManagerRunnerError> {
     let selection_ctx = turn_selection_ctx(harnesses, ctx);
-    if let Some(cfg) = active_conversation_config(&ctx.blocks) {
+    let config = if let Some(cfg) = active_conversation_config(&ctx.blocks) {
         ensure_turn_harness_usable(harnesses, &ctx.allowed_harnesses, &cfg.harness)?;
-        let validated = validate_existing_config(&selection_ctx, &cfg)
+        validate_existing_config(&selection_ctx, &cfg)
+            .map_err(|source| ManagerRunnerError::ConfigSelection { source })?
+    } else {
+        let pinned_harness = ctx
+            .existing_session
+            .as_ref()
+            .filter(|session| session.harness_session_id.is_some())
+            .map(|session| {
+                ensure_turn_harness_usable(harnesses, &ctx.allowed_harnesses, &session.harness)?;
+                Ok(&session.harness)
+            })
+            .transpose()?;
+        let resolved = resolve_config(&selection_ctx, None, pinned_harness, None, None)
             .map_err(|source| ManagerRunnerError::ConfigSelection { source })?;
-        return Ok(ResolvedTurnConfig {
-            harness: validated.harness,
-            model: validated.model,
-            effort: effort_to_wire(validated.reasoning_effort),
-        });
-    }
-    let pinned_harness = match ctx
-        .existing_session
-        .as_ref()
-        .filter(|session| session.harness_session_id.is_some())
-    {
-        Some(session) => {
-            ensure_turn_harness_usable(harnesses, &ctx.allowed_harnesses, &session.harness)?;
-            Some(&session.harness)
-        }
-        None => None,
+        ensure_turn_harness_usable(harnesses, &ctx.allowed_harnesses, &resolved.harness)?;
+        resolved
     };
-    let config = resolve_config(&selection_ctx, None, pinned_harness, None, None)
-        .map_err(|source| ManagerRunnerError::ConfigSelection { source })?;
-    ensure_turn_harness_usable(harnesses, &ctx.allowed_harnesses, &config.harness)?;
     Ok(ResolvedTurnConfig {
         harness: config.harness,
         model: config.model,

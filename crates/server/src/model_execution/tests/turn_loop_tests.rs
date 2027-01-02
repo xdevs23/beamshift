@@ -25,13 +25,13 @@ use crate::model_execution::media::{MediaFallbackCache, WorkspaceMediaTransportR
 use crate::model_execution::native_loop::{NativeTurnContext, run_native_turn};
 use crate::model_execution::registry::{ProviderRegistry, TurnMetadataStore};
 use crate::model_execution::tools::{
-    NativeToolExecutionResult, NativeToolExecutor, NativeToolFuture, NativeToolScope,
-    NoopNativeToolExecutor,
+    NativeToolExecutionResult, NativeToolExecutor, NativeToolFuture, NativeToolListFuture,
+    NativeToolScope, NoopNativeToolExecutor,
 };
 use crate::model_execution::types::{NativeToolCall, NativeToolSpec};
 
 use super::mock_http_provider::{LoopbackMockServer, MockHttpReply};
-use super::mock_wire::{MockWireError, MockWireEvent};
+use super::mock_wire::{MockWireError, MockWireEvent, seed_provider_instance};
 
 pub(super) struct TempDir {
     pub(super) path: PathBuf,
@@ -61,8 +61,9 @@ pub(super) struct ScriptedToolExecutor {
 }
 
 impl NativeToolExecutor for ScriptedToolExecutor {
-    fn list_tools(&self, _scope: &NativeToolScope) -> Vec<NativeToolSpec> {
-        self.specs.clone()
+    fn list_tools<'a>(&'a self, _scope: &'a NativeToolScope) -> NativeToolListFuture<'a> {
+        let specs = self.specs.clone();
+        Box::pin(async move { specs })
     }
 
     fn execute_tool<'a>(
@@ -218,6 +219,7 @@ async fn parallel_tools_failure_and_interrupted_turn_preserve_forward_frontier()
 
     let server = LoopbackMockServer::start().await?;
     let provider_id = ProviderInstanceId::parse("mock-native")?;
+    seed_provider_instance(&store, &provider_id, ProviderKind::OpenAiCompatible, true)?;
     let providers = Arc::new(ProviderRegistry::new());
     providers.register_backend(server.backend(provider_id.clone(), ProviderKind::OpenAiCompatible));
 
@@ -390,6 +392,8 @@ async fn mid_session_switching_cli_to_native_a_to_native_b_strips_foreign_reason
     let server = LoopbackMockServer::start().await?;
     let provider_a = ProviderInstanceId::parse("native-a")?;
     let provider_b = ProviderInstanceId::parse("native-b")?;
+    seed_provider_instance(&store, &provider_a, ProviderKind::OpenAiCompatible, true)?;
+    seed_provider_instance(&store, &provider_b, ProviderKind::OpenRouter, true)?;
     let providers = Arc::new(ProviderRegistry::new());
     providers.register_backend(server.backend(provider_a.clone(), ProviderKind::OpenAiCompatible));
     providers.register_backend(server.backend(provider_b.clone(), ProviderKind::OpenRouter));

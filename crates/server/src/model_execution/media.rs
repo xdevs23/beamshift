@@ -2,42 +2,73 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;
-use std::ffi::OsStr;
 use std::fmt;
-use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::PathBuf;
 use std::sync::Mutex as StdMutex;
 
 use beamshift_actor::lock_unpoison;
-use beamshift_confined_fs::{ConfinedDir, ConfinedPathError};
+use beamshift_confined_fs::ConfinedPathError;
 use beamshift_contracts::llm::Modality;
+use beamshift_core::ledger::ConversationId;
 use beamshift_ledger::projection::MediaReference;
 use sha2::{Digest, Sha256};
 use tracing::debug;
 
-use crate::manager_attachments::WORKSPACE_ATTACHMENTS_DIR;
+pub use super::media_fs::WorkspaceMediaTransportResolver;
 
 pub const MEDIA_FALLBACK_HANDLER_VERSION: u32 = 1;
+pub const MAX_INLINE_MEDIA_BYTES: u64 = 20 * 1024 * 1024;
+pub const MAX_TEXT_FALLBACK_BYTES: usize = 16 * 1024;
 const DEFAULT_FALLBACK_CACHE_ENTRIES: usize = 256;
-const MAX_TEXT_FALLBACK_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MediaReferenceStat {
+    pub size_bytes: u64,
+    pub modified_ns: Option<i128>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaResolvedAttachment {
+    pub bytes: Vec<u8>,
+    pub stat: MediaReferenceStat,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MediaObjectKey {
+    pub conversation_id: ConversationId,
     pub object_key: String,
+    pub file_size: u64,
+    pub file_mtime_ns: Option<i128>,
+    pub demotion_reason: MediaDemotionReason,
     pub handler_version: u32,
 }
 
 impl MediaObjectKey {
     #[must_use]
-    pub fn for_reference(storage_name: &str) -> Self {
+    pub fn for_reference(
+        conversation_id: ConversationId,
+        storage_name: &str,
+        stat: MediaReferenceStat,
+        demotion_reason: MediaDemotionReason,
+    ) -> Self {
         Self {
+            conversation_id,
             object_key: storage_name.to_owned(),
+            file_size: stat.size_bytes,
+            file_mtime_ns: stat.modified_ns,
+            demotion_reason,
             handler_version: MEDIA_FALLBACK_HANDLER_VERSION,
         }
     }
 
     #[must_use]
-    pub fn for_inline(media_type: &str, bytes: &[u8]) -> Self {
+    pub fn for_inline(
+        conversation_id: ConversationId,
+        media_type: &str,
+        bytes: &[u8],
+        demotion_reason: MediaDemotionReason,
+    ) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(media_type.as_bytes());
         hasher.update([0]);
@@ -52,13 +83,17 @@ impl MediaObjectKey {
             }
         }
         Self {
+            conversation_id,
             object_key: hex,
+            file_size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            file_mtime_ns: None,
+            demotion_reason,
             handler_version: MEDIA_FALLBACK_HANDLER_VERSION,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MediaDemotionReason {
     UnsupportedModality,
     UnsupportedNativePdf,
@@ -84,6 +119,11 @@ impl MediaDemotionReason {
             Self::UnreadableReference => "attachment payload could not be read",
         }
     }
+
+    #[must_use]
+    pub const fn is_cacheable(self) -> bool {
+        !matches!(self, Self::UnreadableReference)
+    }
 }
 
 #[derive(Debug)]
@@ -94,6 +134,12 @@ pub enum MediaResolveError {
     Confined {
         path: PathBuf,
         source: ConfinedPathError,
+    },
+    TooLarge {
+        path: PathBuf,
+        actual_bytes: u64,
+        max_bytes: u64,
+        stat: MediaReferenceStat,
     },
     Io {
         path: PathBuf,
@@ -115,6 +161,16 @@ impl fmt::Display for MediaResolveError {
                     path.display()
                 )
             }
+            Self::TooLarge {
+                path,
+                actual_bytes,
+                max_bytes,
+                ..
+            } => write!(
+                formatter,
+                "media {} ({actual_bytes} bytes) exceeds limit of {max_bytes} bytes",
+                path.display()
+            ),
             Self::Io { path, source } => {
                 write!(
                     formatter,
@@ -132,7 +188,7 @@ impl Error for MediaResolveError {
         match self {
             Self::Confined { source, .. } => Some(source),
             Self::Io { source, .. } => Some(source),
-            Self::InvalidName { .. } | Self::MissingWorkspace => None,
+            Self::InvalidName { .. } | Self::TooLarge { .. } | Self::MissingWorkspace => None,
         }
     }
 }
@@ -171,6 +227,9 @@ impl MediaFallbackCache {
     }
 
     pub fn insert(&self, key: MediaObjectKey, value: String) {
+        if !key.demotion_reason.is_cacheable() {
+            return;
+        }
         let mut guard = lock_unpoison(&self.inner);
         if guard.max_entries == 0 {
             return;
@@ -192,6 +251,24 @@ impl MediaFallbackCache {
             debug!("replaced media fallback cache entry");
         }
     }
+
+    pub fn forget_conversation(&self, conversation_id: ConversationId) {
+        let mut guard = lock_unpoison(&self.inner);
+        let before = guard.entries.len();
+        guard
+            .entries
+            .retain(|key, _| key.conversation_id != conversation_id);
+        let removed = before.saturating_sub(guard.entries.len());
+        if removed > 0 {
+            guard
+                .order
+                .retain(|key| key.conversation_id != conversation_id);
+            debug!(
+                conversation_id = conversation_id.as_i64(),
+                removed, "evicted media fallback cache entries for forgotten conversation"
+            );
+        }
+    }
 }
 
 pub struct FallbackInput<'a> {
@@ -205,30 +282,64 @@ pub struct FallbackInput<'a> {
 }
 
 pub trait MediaTransportResolver: Send + Sync {
-    fn resolve_reference(&self, reference: &MediaReference) -> Result<Vec<u8>, MediaResolveError>;
+    fn stat_reference(
+        &self,
+        reference: &MediaReference,
+    ) -> Result<MediaReferenceStat, MediaResolveError> {
+        Ok(MediaReferenceStat {
+            size_bytes: reference.size_bytes,
+            modified_ns: None,
+        })
+    }
+
+    fn resolve_reference(
+        &self,
+        reference: &MediaReference,
+        max_bytes: u64,
+    ) -> Result<MediaResolvedAttachment, MediaResolveError>;
 
     fn build_fallback(&self, input: &FallbackInput<'_>) -> String {
         default_media_fallback(input)
     }
 }
 
+fn prefix_utf8_on_char_boundary(bytes: &[u8], max_bytes: usize) -> Option<(&str, bool)> {
+    let over_limit = bytes.len() > max_bytes;
+    let slice = &bytes[..bytes.len().min(max_bytes)];
+    match std::str::from_utf8(slice) {
+        Ok(text) => Some((text, over_limit)),
+        Err(err) => {
+            if err.error_len().is_none() {
+                let valid = std::str::from_utf8(&slice[..err.valid_up_to()]).ok()?;
+                Some((valid, true))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 #[must_use]
 pub fn default_media_fallback(input: &FallbackInput<'_>) -> String {
-    if input.media_type.starts_with("text/")
+    if input
+        .media_type
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("text/")
         && let Some(bytes) = input.inline_bytes
+        && let Some((text, prefix_truncated)) =
+            prefix_utf8_on_char_boundary(bytes, MAX_TEXT_FALLBACK_BYTES)
     {
-        let slice = &bytes[..bytes.len().min(MAX_TEXT_FALLBACK_BYTES)];
-        if let Ok(text) = std::str::from_utf8(slice) {
-            let truncated = if bytes.len() > MAX_TEXT_FALLBACK_BYTES {
-                " [truncated]"
-            } else {
-                ""
-            };
-            return format!(
-                "[Attachment text fallback: {} ({}, {} bytes){truncated}]\n{text}",
-                input.display_name, input.media_type, input.size_bytes
-            );
-        }
+        let valid_len = u64::try_from(text.len()).unwrap_or(u64::MAX);
+        let truncated = if prefix_truncated || input.size_bytes > valid_len {
+            " [truncated]"
+        } else {
+            ""
+        };
+        return format!(
+            "[Attachment text fallback: {} ({}, {} bytes){truncated}]\n{text}",
+            input.display_name, input.media_type, input.size_bytes
+        );
     }
     format!(
         "[Demoted {} attachment: {} ({}, {} bytes) — {}]",
@@ -238,96 +349,4 @@ pub fn default_media_fallback(input: &FallbackInput<'_>) -> String {
         input.size_bytes,
         input.reason.as_str()
     )
-}
-
-pub struct WorkspaceMediaTransportResolver {
-    workspace_dir: Option<PathBuf>,
-}
-
-impl WorkspaceMediaTransportResolver {
-    #[must_use]
-    pub const fn new(workspace_dir: Option<PathBuf>) -> Self {
-        Self { workspace_dir }
-    }
-
-    fn open_attachment_bytes(&self, storage_name: &str) -> Result<Vec<u8>, MediaResolveError> {
-        let Some(workspace_dir) = self.workspace_dir.as_deref() else {
-            return Err(MediaResolveError::MissingWorkspace);
-        };
-        if !is_valid_storage_name(storage_name) {
-            return Err(MediaResolveError::InvalidName {
-                name: storage_name.to_owned(),
-            });
-        }
-        let attachments_path = workspace_dir.join(WORKSPACE_ATTACHMENTS_DIR);
-        let dir = open_attachments_dir(workspace_dir, &attachments_path)?;
-        let file_path = attachments_path.join(storage_name);
-        let Some(mut file) = dir
-            .open_regular_file_nofollow(OsStr::new(storage_name))
-            .map_err(|source| MediaResolveError::Io {
-                path: file_path.clone(),
-                source,
-            })?
-        else {
-            return Err(MediaResolveError::Confined {
-                path: file_path,
-                source: ConfinedPathError::NotFound,
-            });
-        };
-        let mut bytes = Vec::new();
-        let read_bytes = file
-            .read_to_end(&mut bytes)
-            .map_err(|source| MediaResolveError::Io {
-                path: file_path,
-                source,
-            })?;
-        debug!(read_bytes, "loaded workspace attachment bytes");
-        Ok(bytes)
-    }
-}
-
-fn is_valid_storage_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains('\0')
-}
-
-fn open_attachments_dir(
-    workspace_dir: &Path,
-    attachments_path: &Path,
-) -> Result<ConfinedDir, MediaResolveError> {
-    let root = ConfinedDir::open_nofollow(workspace_dir).map_err(|source| {
-        MediaResolveError::Confined {
-            path: workspace_dir.to_path_buf(),
-            source,
-        }
-    })?;
-    root.open_subdir_nofollow(OsStr::new(WORKSPACE_ATTACHMENTS_DIR))
-        .map_err(|source| MediaResolveError::Confined {
-            path: attachments_path.to_path_buf(),
-            source,
-        })
-}
-
-impl MediaTransportResolver for WorkspaceMediaTransportResolver {
-    fn resolve_reference(&self, reference: &MediaReference) -> Result<Vec<u8>, MediaResolveError> {
-        self.open_attachment_bytes(&reference.storage_name)
-    }
-
-    fn build_fallback(&self, input: &FallbackInput<'_>) -> String {
-        if input.inline_bytes.is_none()
-            && input.media_type.starts_with("text/")
-            && let Ok(bytes) = self.open_attachment_bytes(input.object_key)
-        {
-            let with_bytes = FallbackInput {
-                inline_bytes: Some(&bytes),
-                ..*input
-            };
-            return default_media_fallback(&with_bytes);
-        }
-        default_media_fallback(input)
-    }
 }

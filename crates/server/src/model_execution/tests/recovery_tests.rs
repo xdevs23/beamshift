@@ -25,7 +25,8 @@ use crate::bus::ChangeHub;
 use crate::manager_attachments::WORKSPACE_ATTACHMENTS_DIR;
 use crate::manager_catalog::{ConversationConfig, config_block};
 use crate::model_execution::media::{
-    MediaFallbackCache, MediaObjectKey, WorkspaceMediaTransportResolver,
+    MediaDemotionReason, MediaFallbackCache, MediaObjectKey, MediaTransportResolver,
+    WorkspaceMediaTransportResolver,
 };
 use crate::model_execution::native_loop::{NativeTurnContext, run_native_turn};
 use crate::model_execution::registry::{ProviderRegistry, TurnMetadataStore};
@@ -34,7 +35,9 @@ use crate::model_execution::tools::NativeToolScope;
 use crate::model_execution::types::NativeToolSpec;
 
 use super::mock_http_provider::{LoopbackMockServer, MockHttpReply};
-use super::mock_wire::{MockWireError, MockWireEvent, image_capabilities_metadata};
+use super::mock_wire::{
+    MockWireError, MockWireEvent, image_capabilities_metadata, seed_provider_instance,
+};
 use super::turn_loop_tests::{ScriptedToolExecutor, TempDir, seed_project_and_conversation};
 
 fn register_catalog_model_with_meta(
@@ -248,6 +251,7 @@ async fn reasoning_refused_and_too_many_images_recover_and_record_spend_accurate
 
     let server = LoopbackMockServer::start().await?;
     let provider_id = ProviderInstanceId::parse("native-rec")?;
+    seed_provider_instance(&store, &provider_id, ProviderKind::OpenRouter, true)?;
     let spend_sink = Arc::new(InMemorySpendSink::new());
     let providers = Arc::new(ProviderRegistry::new());
     providers.set_spend_sink(Arc::clone(&spend_sink) as Arc<dyn SpendSink>);
@@ -263,6 +267,7 @@ async fn reasoning_refused_and_too_many_images_recover_and_record_spend_accurate
     push_recovery_replies(&server);
 
     let media_cache = Arc::new(MediaFallbackCache::default());
+    let resolver = Arc::new(WorkspaceMediaTransportResolver::new(Some(workspace)));
     let ctx = NativeTurnContext {
         conversation_id: conv_id,
         provider_instance_id: provider_id,
@@ -270,7 +275,7 @@ async fn reasoning_refused_and_too_many_images_recover_and_record_spend_accurate
         wire_format: WireFormat::Responses,
         effort: ReasoningEffortLevel::Medium,
         tool_scope: NativeToolScope::default(),
-        media_resolver: Arc::new(WorkspaceMediaTransportResolver::new(Some(workspace))),
+        media_resolver: Arc::clone(&resolver) as Arc<dyn MediaTransportResolver>,
         media_cache: Arc::clone(&media_cache),
         tool_executor: Arc::new(ScriptedToolExecutor {
             specs: vec![NativeToolSpec {
@@ -301,14 +306,38 @@ async fn reasoning_refused_and_too_many_images_recover_and_record_spend_accurate
     assert_eq!(recorded[2].image_count(), 3);
     assert!(recorded[3].reasoning_parts().is_empty());
     assert_eq!(recorded[3].image_count(), 1);
+    let old_stat = resolver.stat_reference(&beamshift_ledger::projection::MediaReference {
+        storage_name: String::from("img-old.png"),
+        display_name: String::from("img-old.png"),
+        media_type: String::from("image/png"),
+        size_bytes: 8,
+        modality: beamshift_contracts::llm::Modality::Image,
+    })?;
+    let mid_stat = resolver.stat_reference(&beamshift_ledger::projection::MediaReference {
+        storage_name: String::from("img-mid.png"),
+        display_name: String::from("img-mid.png"),
+        media_type: String::from("image/png"),
+        size_bytes: 8,
+        modality: beamshift_contracts::llm::Modality::Image,
+    })?;
     assert!(
         media_cache
-            .get(&MediaObjectKey::for_reference("img-old.png"))
+            .get(&MediaObjectKey::for_reference(
+                conv_id,
+                "img-old.png",
+                old_stat,
+                MediaDemotionReason::ExceedsImageCountLimit,
+            ))
             .is_some()
     );
     assert!(
         media_cache
-            .get(&MediaObjectKey::for_reference("img-mid.png"))
+            .get(&MediaObjectKey::for_reference(
+                conv_id,
+                "img-mid.png",
+                mid_stat,
+                MediaDemotionReason::ExceedsImageCountLimit,
+            ))
             .is_some()
     );
 

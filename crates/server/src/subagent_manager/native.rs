@@ -10,14 +10,14 @@ use beamshift_core::subagent_invocation::{SubagentEffortSource, SubagentModelSou
 use beamshift_store::SqliteStore;
 
 use crate::harness_policy::HarnessPolicy;
-use crate::manager_catalog::{ConversationConfig, effort_to_wire, wire_to_effort};
+use crate::manager_catalog::{
+    CatalogSelectionError, ConversationConfig, effort_to_wire, wire_to_effort,
+};
 use crate::model_execution::{
-    NativeToolExecutor, ProviderRegistry, TurnExecutor, resolve_role_chain_with_providers,
+    NativeToolExecutor, ProviderRegistry, TurnExecutor, is_native_model_allowed_by_curation,
+    resolve_role_chain_with_providers,
 };
-use crate::model_roles::{
-    ResolvedRoleTarget, RoleResolutionContext, effective_role_entries,
-    is_model_disabled_for_harness,
-};
+use crate::model_roles::{ResolvedRoleTarget, RoleResolutionContext, effective_role_entries};
 
 use super::{
     ResolvedSubagentModelPlan, SubagentManager, SubagentRuntimeError,
@@ -46,6 +46,31 @@ impl SubagentManager {
         self.turn_executor()
             .resolve_target(&config.harness, &config.model, effort, RequestKind::Chat)
             .is_ok_and(|target| target.is_native())
+    }
+
+    pub(super) fn promote_native_fallback_when_no_vm(
+        &self,
+        model_plan: &mut ResolvedSubagentModelPlan,
+    ) -> bool {
+        let mut iter = std::mem::take(&mut model_plan.fallback_candidates).into_iter();
+        let mut promoted = None;
+        for candidate in &mut iter {
+            let cfg = ConversationConfig {
+                harness: candidate.harness.clone(),
+                model: candidate.model_id.clone(),
+                reasoning_effort: candidate.reasoning_effort,
+            };
+            if self.is_native_target_config(&cfg) {
+                promoted = Some(cfg);
+                break;
+            }
+        }
+        if let Some(cfg) = promoted {
+            model_plan.config = cfg;
+            model_plan.fallback_candidates = iter.collect();
+            return true;
+        }
+        false
     }
 
     pub(super) fn spawn_native_lifecycle_task(self: &Arc<Self>, launch: NativeSubagentLaunch) {
@@ -96,7 +121,7 @@ pub(super) fn try_resolve_native_explicit_model(
         && providers.is_instance_available(store, &instance_id)
         && let Ok(harness) = HarnessId::parse(instance_id.as_str())
     {
-        if is_model_disabled_for_harness(
+        if !is_native_model_allowed_by_curation(
             harnesses,
             role_ctx.aliases,
             role_ctx.curation,
@@ -104,7 +129,7 @@ pub(super) fn try_resolve_native_explicit_model(
             rest,
         ) {
             return Err(SubagentRuntimeError::ConfigSelection {
-                source: crate::manager_catalog::CatalogSelectionError::ModelNotAllowed,
+                source: CatalogSelectionError::ModelNotAllowed,
             });
         }
         let effort = requested_effort.unwrap_or(ReasoningEffort::Medium);
@@ -131,7 +156,7 @@ pub(super) fn try_resolve_native_explicit_model(
         && providers.is_instance_available(store, &instance_id)
         && !harnesses.is_registered(&parent.harness)
     {
-        if is_model_disabled_for_harness(
+        if !is_native_model_allowed_by_curation(
             harnesses,
             role_ctx.aliases,
             role_ctx.curation,
@@ -139,7 +164,7 @@ pub(super) fn try_resolve_native_explicit_model(
             trimmed,
         ) {
             return Err(SubagentRuntimeError::ConfigSelection {
-                source: crate::manager_catalog::CatalogSelectionError::ModelNotAllowed,
+                source: CatalogSelectionError::ModelNotAllowed,
             });
         }
         let effort = requested_effort.unwrap_or(parent.reasoning_effort);
@@ -272,6 +297,7 @@ pub(super) fn try_resolve_native_parent_default(
     let store = ctx.store;
     let harnesses = ctx.harnesses;
     let providers = ctx.providers;
+    let role_ctx = ctx.role_ctx;
     let parent_config = ctx.parent_config;
     let reasoning_effort = ctx.reasoning_effort;
     let Some(parent) = parent_config else {
@@ -285,6 +311,17 @@ pub(super) fn try_resolve_native_parent_default(
     };
     if !providers.is_instance_available(store, &instance_id) {
         return Ok(None);
+    }
+    if !is_native_model_allowed_by_curation(
+        harnesses,
+        role_ctx.aliases,
+        role_ctx.curation,
+        &parent.harness,
+        &parent.model,
+    ) {
+        return Err(SubagentRuntimeError::ConfigSelection {
+            source: CatalogSelectionError::ModelNotAllowed,
+        });
     }
     let requested_effort = reasoning_effort
         .map(wire_to_effort)

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -8,6 +9,7 @@ use std::sync::Arc;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use beamshift_contracts::llm::Modality;
+use beamshift_core::llm::SecretString;
 use beamshift_core::mcp_auth::McpPrincipal;
 use beamshift_ledger::projection::InlineMedia;
 use beamshift_store::SqliteStore;
@@ -17,15 +19,39 @@ use tokio_util::sync::CancellationToken;
 
 use crate::bus::ChangeHub;
 use crate::draft_renderer::DraftHtmlRenderer;
+use crate::mcp_auth::McpTokenBroker;
 use crate::mcp_tools::{self, McpToolContext, ToolContent, ToolInvocation};
 use crate::subagent_manager::SubagentManager;
 use crate::task_claims::ClaimRuntime;
 
 use super::types::{NativeToolCall, NativeToolSpec};
 
-#[derive(Debug, Clone, Default)]
+const SUBMIT_RESULT_TOOL_NAME: &str = "subagent_submit_result";
+
+#[derive(Clone, Default)]
 pub struct NativeToolScope {
-    pub principal: Option<McpPrincipal>,
+    pub bearer_token: Option<SecretString>,
+    pub mcp_auth: Option<Arc<McpTokenBroker>>,
+}
+
+impl NativeToolScope {
+    #[must_use]
+    pub const fn live(bearer_token: SecretString, mcp_auth: Arc<McpTokenBroker>) -> Self {
+        Self {
+            bearer_token: Some(bearer_token),
+            mcp_auth: Some(mcp_auth),
+        }
+    }
+}
+
+impl fmt::Debug for NativeToolScope {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("NativeToolScope")
+            .field("has_bearer_token", &self.bearer_token.is_some())
+            .field("has_mcp_auth", &self.mcp_auth.is_some())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,11 +61,13 @@ pub struct NativeToolExecutionResult {
     pub is_error: bool,
 }
 
+pub type NativeToolListFuture<'a> = Pin<Box<dyn Future<Output = Vec<NativeToolSpec>> + Send + 'a>>;
+
 pub type NativeToolFuture<'a> =
     Pin<Box<dyn Future<Output = NativeToolExecutionResult> + Send + 'a>>;
 
 pub trait NativeToolExecutor: Send + Sync {
-    fn list_tools(&self, scope: &NativeToolScope) -> Vec<NativeToolSpec>;
+    fn list_tools<'a>(&'a self, scope: &'a NativeToolScope) -> NativeToolListFuture<'a>;
 
     fn execute_tool<'a>(
         &'a self,
@@ -53,8 +81,8 @@ pub trait NativeToolExecutor: Send + Sync {
 pub struct NoopNativeToolExecutor;
 
 impl NativeToolExecutor for NoopNativeToolExecutor {
-    fn list_tools(&self, _scope: &NativeToolScope) -> Vec<NativeToolSpec> {
-        Vec::new()
+    fn list_tools<'a>(&'a self, _scope: &'a NativeToolScope) -> NativeToolListFuture<'a> {
+        Box::pin(async { Vec::new() })
     }
 
     fn execute_tool<'a>(
@@ -82,6 +110,7 @@ pub struct BeamshiftMcpToolHost {
     pub subagents: Arc<SubagentManager>,
     pub claim_runtime: ClaimRuntime,
     pub draft_renderer: Arc<dyn DraftHtmlRenderer>,
+    pub mcp_auth: Arc<McpTokenBroker>,
 }
 
 pub struct BeamshiftMcpToolExecutor {
@@ -92,6 +121,21 @@ impl BeamshiftMcpToolExecutor {
     #[must_use]
     pub const fn new(host: BeamshiftMcpToolHost) -> Self {
         Self { host }
+    }
+
+    async fn authenticate_scope(&self, scope: &NativeToolScope) -> Option<McpPrincipal> {
+        let token = scope.bearer_token.as_ref()?;
+        let broker = scope.mcp_auth.as_ref().unwrap_or(&self.host.mcp_auth);
+        match broker.authenticate_live(token.expose_secret()).await {
+            Ok(principal) => Some(principal),
+            Err(err) => {
+                tracing::debug!(
+                    error = &err as &dyn std::error::Error,
+                    "live MCP authentication denied for native tool request"
+                );
+                None
+            }
+        }
     }
 }
 
@@ -104,6 +148,7 @@ pub fn wire_native_tool_executor(context: &crate::routes::ServerContext) {
         subagents: Arc::clone(&context.subagents),
         claim_runtime: ClaimRuntime::from_context(context),
         draft_renderer: Arc::clone(&context.draft_renderer),
+        mcp_auth: Arc::clone(&context.mcp_auth),
     }));
     tracing::debug!(
         has_spend_sink = Arc::strong_count(&context.provider_registry().spend_sink()) > 0,
@@ -163,18 +208,20 @@ fn convert_mcp_result(result: mcp_tools::CallToolResult) -> NativeToolExecutionR
 }
 
 impl NativeToolExecutor for BeamshiftMcpToolExecutor {
-    fn list_tools(&self, scope: &NativeToolScope) -> Vec<NativeToolSpec> {
-        let Some(principal) = scope.principal.as_ref() else {
-            return Vec::new();
-        };
-        mcp_tools::list_tools(principal)
-            .into_iter()
-            .map(|def| NativeToolSpec {
-                name: def.name.to_owned(),
-                description: def.description.into_owned(),
-                input_schema: def.input_schema,
-            })
-            .collect()
+    fn list_tools<'a>(&'a self, scope: &'a NativeToolScope) -> NativeToolListFuture<'a> {
+        Box::pin(async move {
+            let Some(principal) = self.authenticate_scope(scope).await else {
+                return Vec::new();
+            };
+            mcp_tools::list_tools(&principal)
+                .into_iter()
+                .map(|def| NativeToolSpec {
+                    name: def.name.to_owned(),
+                    description: def.description.into_owned(),
+                    input_schema: def.input_schema,
+                })
+                .collect()
+        })
     }
 
     fn execute_tool<'a>(
@@ -191,10 +238,10 @@ impl NativeToolExecutor for BeamshiftMcpToolExecutor {
                     is_error: true,
                 };
             }
-            let Some(principal) = scope.principal.as_ref() else {
+            let Some(principal) = self.authenticate_scope(scope).await else {
                 return NativeToolExecutionResult {
                     content: format!(
-                        "Tool '{}' is not authorized without a project MCP principal.",
+                        "Tool '{}' is not authorized: MCP session credentials are missing, invalid, or revoked.",
                         call.name
                     ),
                     inline_media: Vec::new(),
@@ -220,16 +267,22 @@ impl NativeToolExecutor for BeamshiftMcpToolExecutor {
                 claim_runtime: self.host.claim_runtime.clone(),
                 draft_renderer: Arc::clone(&self.host.draft_renderer),
             };
-            let outcome = tokio::select! {
-                biased;
-                () = cancel.cancelled() => {
-                    return NativeToolExecutionResult {
-                        content: String::from("Cancelled."),
-                        inline_media: Vec::new(),
-                        is_error: true,
-                    };
+            let outcome = if call.name == SUBMIT_RESULT_TOOL_NAME {
+                mcp_tools::call_tool(&tool_ctx, &principal, &call.name, args).await
+            } else {
+                tokio::select! {
+                    biased;
+                    invocation = mcp_tools::call_tool(&tool_ctx, &principal, &call.name, args) => {
+                        invocation
+                    }
+                    () = cancel.cancelled() => {
+                        return NativeToolExecutionResult {
+                            content: String::from("Cancelled."),
+                            inline_media: Vec::new(),
+                            is_error: true,
+                        };
+                    }
                 }
-                invocation = mcp_tools::call_tool(&tool_ctx, principal, &call.name, args) => invocation,
             };
             match outcome {
                 ToolInvocation::Result(result) => convert_mcp_result(result),

@@ -10,8 +10,8 @@ use beamshift_core::ledger::{
     BlockPayload, ConversationId, ConversationKind, NewBlock, StatusKind,
 };
 use beamshift_core::manager_session::TurnId;
-use beamshift_core::mcp_auth::McpPrincipal;
 use beamshift_core::project::ProjectId;
+use tokio::task;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -20,8 +20,9 @@ use crate::manager_catalog::{ConversationConfig, effort_to_wire};
 use crate::manager_records::active_conversation_config;
 use crate::manager_vm::workspace_dir_for;
 use crate::model_execution::{
-    ModelTarget, NativeToolExecutor, NativeToolScope, NativeTurnContext, NoopNativeToolExecutor,
-    ProviderRegistry, TurnExecutor, WorkspaceMediaTransportResolver,
+    LinkedCancelToken, ModelTarget, NativeToolExecutor, NativeToolScope, NativeTurnContext,
+    NoopNativeToolExecutor, ProviderRegistry, TargetResolutionError, TurnExecutor,
+    WorkspaceMediaTransportResolver,
 };
 
 use super::events::TurnDispatchKind;
@@ -30,6 +31,26 @@ use super::{ManagerRunner, TurnContext, mark_turn_accepted, preparing_session_st
 
 const EMPTY_NATIVE_RESPONSE_ERROR: &str =
     "Native model provider ended the turn without producing a response.";
+
+struct NativeResolvedTurnTarget {
+    active_cfg: ConversationConfig,
+    provider_instance_id: ProviderInstanceId,
+    model_id: String,
+    wire_format: WireFormat,
+    effort: ReasoningEffortLevel,
+}
+
+enum NativeTurnTargetResolution {
+    NotNative,
+    Native {
+        cfg: ConversationConfig,
+        provider_instance_id: ProviderInstanceId,
+        model_id: String,
+        wire_format: WireFormat,
+        effort: ReasoningEffortLevel,
+    },
+    Refused(TargetResolutionError),
+}
 
 impl ManagerRunner {
     #[must_use]
@@ -68,22 +89,73 @@ impl ManagerRunner {
         turn_id: &TurnId,
         turn_cancel: &CancellationToken,
     ) -> bool {
-        if turn_cancel.is_cancelled() || self.shutdown.is_cancelled() {
+        if turn_cancel.is_cancelled()
+            || self.shutdown.is_cancelled()
+            || self.detach_signal.is_cancelled()
+        {
             return false;
         }
         let Some(mut ctx) = self.load_native_candidate_context(conv_id).await else {
             return false;
         };
-        let Some((active_cfg, provider_instance_id, model_id, wire_format, effort)) =
-            self.resolve_native_turn_target(&ctx)
-        else {
-            return false;
-        };
+        let (active_cfg, provider_instance_id, model_id, wire_format, effort) =
+            match self.resolve_native_turn_target(&ctx).await {
+                NativeTurnTargetResolution::NotNative => return false,
+                NativeTurnTargetResolution::Refused(err) => {
+                    self.record_turn_error(conv_id, err.to_string()).await;
+                    return true;
+                }
+                NativeTurnTargetResolution::Native {
+                    cfg,
+                    provider_instance_id,
+                    model_id,
+                    wire_format,
+                    effort,
+                } => (cfg, provider_instance_id, model_id, wire_format, effort),
+            };
+
+        let linked_cancel =
+            LinkedCancelToken::new(turn_cancel, &self.detach_signal, &self.shutdown);
+        self.dispatch_native_turn_for_target(
+            conv_id,
+            turn_id,
+            &mut ctx,
+            NativeResolvedTurnTarget {
+                active_cfg,
+                provider_instance_id,
+                model_id,
+                wire_format,
+                effort,
+            },
+            turn_cancel,
+            &linked_cancel.token(),
+        )
+        .await;
+        drop(linked_cancel);
+        true
+    }
+
+    async fn dispatch_native_turn_for_target(
+        self: &Arc<Self>,
+        conv_id: ConversationId,
+        turn_id: &TurnId,
+        ctx: &mut TurnContext,
+        target: NativeResolvedTurnTarget,
+        turn_cancel: &CancellationToken,
+        effective_cancel: &CancellationToken,
+    ) {
+        let NativeResolvedTurnTarget {
+            active_cfg,
+            provider_instance_id,
+            model_id,
+            wire_format,
+            effort,
+        } = target;
 
         self.set_run_status(conv_id, turn_id, preparing_session_status());
         self.record_turn_harness(conv_id, turn_id, active_cfg.harness.clone());
         let Some(trigger) = extract_trailing_turn_trigger(&ctx.blocks) else {
-            return true;
+            return;
         };
         let TurnTrigger::Prompt(mut trailing_prompt) = trigger else {
             self.record_turn_error(
@@ -91,22 +163,22 @@ impl ManagerRunner {
                 String::from("Slash commands are not supported for native HTTP API providers."),
             )
             .await;
-            return true;
+            return;
         };
 
         if let Err(err) = self
             .flush_board_notifications_before_prompt(
                 conv_id,
-                &mut ctx,
+                ctx,
                 &mut trailing_prompt,
-                turn_cancel,
+                effective_cancel,
             )
             .await
         {
-            if !turn_cancel.is_cancelled() && !self.shutdown.is_cancelled() {
+            if !effective_cancel.is_cancelled() {
                 self.record_turn_error(conv_id, err.to_string()).await;
             }
-            return true;
+            return;
         }
 
         let last_block_id = ctx.blocks.last().map(|block| block.id);
@@ -127,8 +199,8 @@ impl ManagerRunner {
             push_conversation_ledger(&self.store, &self.bus, conv_id).await;
         }
 
-        let principal = self
-            .resolve_native_conversation_principal(
+        let tool_scope = self
+            .resolve_native_conversation_tool_scope(
                 conv_id,
                 ctx.conversation.kind,
                 ctx.conversation.project_id.as_ref(),
@@ -141,7 +213,7 @@ impl ManagerRunner {
             model_id,
             wire_format,
             effort,
-            tool_scope: NativeToolScope { principal },
+            tool_scope,
             media_resolver: Arc::new(WorkspaceMediaTransportResolver::new(Some(workspace_dir))),
             media_cache: Arc::clone(&self.media_cache),
             tool_executor: self.native_tool_executor(),
@@ -153,11 +225,10 @@ impl ManagerRunner {
 
         let result = self
             .turn_executor()
-            .execute_native_turn(&native_ctx, turn_cancel.clone())
+            .execute_native_turn(&native_ctx, effective_cancel.clone())
             .await;
         self.finalize_native_turn_result(conv_id, result, turn_cancel)
             .await;
-        true
     }
 
     async fn load_native_candidate_context(&self, conv_id: ConversationId) -> Option<TurnContext> {
@@ -167,40 +238,52 @@ impl ManagerRunner {
         }
     }
 
-    fn resolve_native_turn_target(
-        &self,
-        ctx: &TurnContext,
-    ) -> Option<(
-        ConversationConfig,
-        ProviderInstanceId,
-        String,
-        WireFormat,
-        ReasoningEffortLevel,
-    )> {
-        let cfg = active_conversation_config(&ctx.blocks)?;
+    async fn resolve_native_turn_target(&self, ctx: &TurnContext) -> NativeTurnTargetResolution {
+        let Some(cfg) = active_conversation_config(&ctx.blocks) else {
+            return NativeTurnTargetResolution::NotNative;
+        };
         let effort = effort_to_wire(cfg.reasoning_effort);
-        let target = self
-            .turn_executor()
-            .resolve_target(&cfg.harness, &cfg.model, effort, RequestKind::Chat)
-            .ok()?;
-        match target {
-            ModelTarget::NativeProvider {
+        let executor = self.turn_executor();
+        let harness = cfg.harness.clone();
+        let model = cfg.model.clone();
+        let resolved = task::spawn_blocking(move || {
+            executor.resolve_target(&harness, &model, effort, RequestKind::Chat)
+        })
+        .await;
+        match resolved {
+            Ok(Ok(ModelTarget::NativeProvider {
                 provider_instance_id,
                 model_id,
                 wire_format,
                 effort,
-            } => Some((cfg, provider_instance_id, model_id, wire_format, effort)),
-            ModelTarget::CliHarness { .. } => None,
+            })) => NativeTurnTargetResolution::Native {
+                cfg,
+                provider_instance_id,
+                model_id,
+                wire_format,
+                effort,
+            },
+            Ok(
+                Ok(ModelTarget::CliHarness { .. })
+                | Err(TargetResolutionError::UnknownTarget { .. }),
+            ) => NativeTurnTargetResolution::NotNative,
+            Ok(Err(err)) => NativeTurnTargetResolution::Refused(err),
+            Err(err) => {
+                warn!(%err, "native turn target resolution task failed");
+                NativeTurnTargetResolution::NotNative
+            }
         }
     }
 
-    async fn resolve_native_conversation_principal(
+    async fn resolve_native_conversation_tool_scope(
         &self,
         conv_id: ConversationId,
         kind: ConversationKind,
         project_id: Option<&ProjectId>,
-    ) -> Option<McpPrincipal> {
-        let project_id = project_id?;
+    ) -> NativeToolScope {
+        let Some(project_id) = project_id else {
+            return NativeToolScope::default();
+        };
         let mcp_auth = self.manager_vms.mcp_auth();
         let policy = self
             .manager_vms
@@ -210,14 +293,22 @@ impl ManagerRunner {
             .ensure_conversation_principal(conv_id, kind, project_id, Some(&policy))
             .await
         {
-            Ok(principal) => principal,
+            Ok(Some(credential)) => {
+                debug!(
+                    conversation_id = conv_id.as_i64(),
+                    role = ?credential.principal.role,
+                    "resolved live MCP credential for native conversation"
+                );
+                NativeToolScope::live(credential.bearer_token, Arc::clone(mcp_auth))
+            }
+            Ok(None) => NativeToolScope::default(),
             Err(err) => {
                 warn!(
                     conversation_id = conv_id.as_i64(),
                     error = &err as &dyn Error,
-                    "failed to resolve MCP principal for native conversation"
+                    "failed to resolve live MCP credential for native conversation"
                 );
-                None
+                NativeToolScope::default()
             }
         }
     }
@@ -232,10 +323,16 @@ impl ManagerRunner {
         turn_cancel: &CancellationToken,
     ) {
         self.clear_streaming_tails(conv_id).await;
+        let detaching = self.detach_signal.is_cancelled() && !turn_cancel.is_cancelled();
         match result {
             Ok(outcome) => {
-                if outcome.cancelled || turn_cancel.is_cancelled() {
-                    if self.shutdown.is_cancelled()
+                if outcome.cancelled
+                    || turn_cancel.is_cancelled()
+                    || self.detach_signal.is_cancelled()
+                    || self.shutdown.is_cancelled()
+                {
+                    if !detaching
+                        && self.shutdown.is_cancelled()
                         && self.conversation_fires_model_turn(conv_id).await
                     {
                         self.append_blocks_logged(
@@ -257,7 +354,10 @@ impl ManagerRunner {
                 }
             }
             Err(err) => {
-                if !turn_cancel.is_cancelled() && !self.shutdown.is_cancelled() {
+                if !turn_cancel.is_cancelled()
+                    && !self.shutdown.is_cancelled()
+                    && !self.detach_signal.is_cancelled()
+                {
                     self.record_turn_error(conv_id, err.to_string()).await;
                 }
             }

@@ -60,6 +60,7 @@ impl AllowedCatalog<'_> {
     pub(crate) fn selection_ctx(&self) -> CatalogSelectionContext<'_> {
         CatalogSelectionContext {
             harnesses: self.harnesses,
+            allowed: self.allowed,
             models: self.models,
             uncurated_models: self.discovered,
             curation: self.curation,
@@ -170,14 +171,11 @@ pub(crate) fn ensure_manager_harness_allowed(
     harness: &HarnessId,
 ) -> Result<(), ConversationServiceError> {
     if !harnesses.is_registered(harness) {
-        return Err(ConversationServiceError::InvalidSelection(
-            CatalogSelectionError::UnknownHarness,
-        ));
+        return allowed.contains(harness).then_some(()).ok_or(
+            ConversationServiceError::InvalidSelection(CatalogSelectionError::UnknownHarness),
+        );
     }
-    if !harnesses.is_nonfree(harness) {
-        return Ok(());
-    }
-    if !allowed.contains(harness) {
+    if harnesses.is_nonfree(harness) && !allowed.contains(harness) {
         return Err(ConversationServiceError::HarnessConsentRequired {
             harness: harness.clone(),
             display_name: harnesses.display_name(harness).to_owned(),
@@ -190,8 +188,7 @@ pub(crate) fn load_allowed_catalog_models(
     store: &SqliteStore,
     harnesses: &HarnessPolicy,
 ) -> Result<LoadedAllowedCatalog, ConversationServiceError> {
-    let allowed = harnesses
-        .allowed_harnesses(store)
+    let allowed = crate::model_execution::allowed_harnesses_with_providers(store, harnesses)
         .map_err(ConversationServiceError::Store)?;
     let data = load_catalog_curation_data(store).map_err(ConversationServiceError::Store)?;
     let models = filter_allowed_models(harnesses, data.effective.clone(), &allowed);

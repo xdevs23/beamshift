@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod curation_tests;
+mod loop_hardening_tests;
+mod media_hardening_tests;
 mod mock_http_provider;
 mod mock_wire;
+mod rbac_tests;
 mod recovery_tests;
 mod spend_path_tests;
 mod turn_loop_tests;

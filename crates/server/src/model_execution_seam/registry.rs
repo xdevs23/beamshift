@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use beamshift_actor::lock_unpoison;
 use beamshift_contracts::llm::{ProviderInstanceId, ProviderKind, ReasoningOrigin};
-use beamshift_core::ledger::BlockId;
+use beamshift_core::ledger::{BlockId, ConversationId};
 use beamshift_core::llm::{ProviderInstanceRecord, ProviderInstanceStore, SecretString};
 use beamshift_ledger::projection::ReasoningPart;
 use beamshift_store::{ProviderInstanceStoreError, SqliteStore};
@@ -17,8 +17,10 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
-use super::spend::{InMemorySpendSink, SpendSink};
+use super::spend::{NoopSpendSink, SpendSink};
 use super::types::{NativeStreamEvent, NativeTurnError, NativeTurnRequest};
+
+const DEFAULT_TURN_METADATA_CAPACITY: usize = 2048;
 
 pub type NativeStreamReceiver = mpsc::Receiver<Result<NativeStreamEvent, NativeTurnError>>;
 
@@ -48,10 +50,15 @@ pub enum NativeProviderBuildError {
     Disabled {
         instance_id: ProviderInstanceId,
     },
+    KindMismatch {
+        instance_id: ProviderInstanceId,
+        expected: ProviderKind,
+        actual: ProviderKind,
+    },
     Store(ProviderInstanceStoreError),
     Backend {
         instance_id: ProviderInstanceId,
-        source: Box<dyn Error + Send + Sync>,
+        detail: String,
     },
 }
 
@@ -73,13 +80,21 @@ impl fmt::Display for NativeProviderBuildError {
             Self::Disabled { instance_id } => {
                 write!(formatter, "provider instance '{instance_id}' is disabled")
             }
+            Self::KindMismatch {
+                instance_id,
+                expected,
+                actual,
+            } => write!(
+                formatter,
+                "provider instance '{instance_id}' kind mismatch: expected '{expected}', got '{actual}'"
+            ),
             Self::Store(err) => write!(formatter, "failed to load provider instance: {err}"),
             Self::Backend {
                 instance_id,
-                source,
+                detail,
             } => write!(
                 formatter,
-                "failed to initialize provider backend '{instance_id}': {source}"
+                "failed to initialize provider backend '{instance_id}': {detail}"
             ),
         }
     }
@@ -89,10 +104,11 @@ impl Error for NativeProviderBuildError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Store(err) => Some(err),
-            Self::Backend { source, .. } => Some(source.as_ref()),
-            Self::MissingSecret { .. } | Self::UnsupportedKind { .. } | Self::Disabled { .. } => {
-                None
-            }
+            Self::MissingSecret { .. }
+            | Self::UnsupportedKind { .. }
+            | Self::Disabled { .. }
+            | Self::KindMismatch { .. }
+            | Self::Backend { .. } => None,
         }
     }
 }
@@ -115,9 +131,20 @@ pub struct BlockTurnMetadata {
     pub reasoning: Option<ReasoningPart>,
 }
 
-#[derive(Default)]
+struct TurnMetadataInner {
+    max_entries: usize,
+    by_block: HashMap<BlockId, (ConversationId, BlockTurnMetadata)>,
+    order: VecDeque<BlockId>,
+}
+
 pub struct TurnMetadataStore {
-    by_block: StdMutex<HashMap<BlockId, BlockTurnMetadata>>,
+    inner: StdMutex<TurnMetadataInner>,
+}
+
+impl Default for TurnMetadataStore {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_TURN_METADATA_CAPACITY)
+    }
 }
 
 impl TurnMetadataStore {
@@ -126,9 +153,50 @@ impl TurnMetadataStore {
         Self::default()
     }
 
-    pub fn record(&self, block_id: BlockId, metadata: BlockTurnMetadata) {
-        if lock_unpoison(&self.by_block)
-            .insert(block_id, metadata)
+    #[must_use]
+    pub fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            inner: StdMutex::new(TurnMetadataInner {
+                max_entries,
+                by_block: HashMap::new(),
+                order: VecDeque::new(),
+            }),
+        }
+    }
+
+    pub fn record(
+        &self,
+        conversation_id: ConversationId,
+        block_id: BlockId,
+        metadata: BlockTurnMetadata,
+    ) {
+        let mut guard = lock_unpoison(&self.inner);
+        if guard.max_entries == 0 {
+            return;
+        }
+        if let Some(existing) = guard.by_block.get_mut(&block_id) {
+            *existing = (conversation_id, metadata);
+            debug!(
+                block_id = block_id.as_i64(),
+                "replaced existing native turn metadata entry"
+            );
+            return;
+        }
+        while guard.by_block.len() >= guard.max_entries {
+            let Some(evicted_id) = guard.order.pop_front() else {
+                break;
+            };
+            if guard.by_block.remove(&evicted_id).is_none() {
+                debug!(
+                    block_id = evicted_id.as_i64(),
+                    "evicted turn metadata block was already absent"
+                );
+            }
+        }
+        guard.order.push_back(block_id);
+        if guard
+            .by_block
+            .insert(block_id, (conversation_id, metadata))
             .is_some()
         {
             debug!(
@@ -138,12 +206,45 @@ impl TurnMetadataStore {
         }
     }
 
+    pub fn forget_conversation(&self, conversation_id: ConversationId) {
+        let mut guard = lock_unpoison(&self.inner);
+        let before = guard.by_block.len();
+        guard
+            .by_block
+            .retain(|_, (conv_id, _)| *conv_id != conversation_id);
+        let removed = before.saturating_sub(guard.by_block.len());
+        if removed > 0 {
+            let remaining = &guard.by_block;
+            let mut new_order = VecDeque::with_capacity(remaining.len());
+            for id in guard.order.iter().copied() {
+                if remaining.contains_key(&id) {
+                    new_order.push_back(id);
+                }
+            }
+            guard.order = new_order;
+            debug!(
+                conversation_id = conversation_id.as_i64(),
+                removed, "evicted native turn metadata for forgotten conversation"
+            );
+        }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        lock_unpoison(&self.inner).by_block.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        lock_unpoison(&self.inner).by_block.is_empty()
+    }
+
     #[must_use]
     pub fn snapshot(&self, block_ids: &[BlockId]) -> HashMap<BlockId, BlockTurnMetadata> {
-        let guard = lock_unpoison(&self.by_block);
+        let guard = lock_unpoison(&self.inner);
         let mut out = HashMap::new();
         for &block_id in block_ids {
-            if let Some(meta) = guard.get(&block_id)
+            if let Some((_, meta)) = guard.by_block.get(&block_id)
                 && out.insert(block_id, meta.clone()).is_some()
             {
                 debug!(
@@ -179,7 +280,7 @@ impl ProviderRegistry {
             inner: StdMutex::new(RegistryInner {
                 instances: HashMap::new(),
                 factories: HashMap::new(),
-                spend_sink: Arc::new(InMemorySpendSink::new()),
+                spend_sink: Arc::new(NoopSpendSink),
             }),
         }
     }
@@ -239,13 +340,16 @@ impl ProviderRegistry {
 
     #[must_use]
     pub fn is_instance_available(&self, store: &SqliteStore, id: &ProviderInstanceId) -> bool {
-        if self.has_registered_instance(id) {
-            return true;
+        let Ok(Some(record)) = store.get_provider_instance(id) else {
+            return false;
+        };
+        if !record.enabled {
+            return false;
         }
-        match store.get_provider_instance(id) {
-            Ok(Some(record)) if record.enabled => self.has_factory(record.kind),
-            Ok(_) | Err(_) => false,
+        if let Some(existing) = self.get_registered_backend(id) {
+            return existing.provider_kind() == record.kind;
         }
+        self.has_factory(record.kind)
     }
 
     pub fn resolve_backend(
@@ -253,9 +357,6 @@ impl ProviderRegistry {
         store: &SqliteStore,
         id: &ProviderInstanceId,
     ) -> Result<Option<Arc<dyn NativeProviderBackend>>, NativeProviderBuildError> {
-        if let Some(existing) = self.get_registered_backend(id) {
-            return Ok(Some(existing));
-        }
         let Some(record) = store
             .get_provider_instance(id)
             .map_err(NativeProviderBuildError::Store)?
@@ -266,6 +367,16 @@ impl ProviderRegistry {
             return Err(NativeProviderBuildError::Disabled {
                 instance_id: id.clone(),
             });
+        }
+        if let Some(existing) = self.get_registered_backend(id) {
+            if existing.provider_kind() != record.kind {
+                return Err(NativeProviderBuildError::KindMismatch {
+                    instance_id: id.clone(),
+                    expected: record.kind,
+                    actual: existing.provider_kind(),
+                });
+            }
+            return Ok(Some(existing));
         }
         let factory = {
             let guard = lock_unpoison(&self.inner);

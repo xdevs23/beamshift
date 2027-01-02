@@ -10,8 +10,10 @@ use beamshift_core::ledger::{
     Block, BlockId, BlockPayload, BlockRef, ConversationId, LedgerStore, ModelCapabilityBlock,
     NewBlock, ReasoningRefusalBlock,
 };
+use beamshift_ledger::projection::{ContentPart, NeutralMessage};
 use beamshift_store::{SqliteStore, StoreError};
 use tokio::task;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::bus::{ChangeHub, push_conversation_ledger};
@@ -20,10 +22,57 @@ use super::frontier::{find_unresolved_ledger_tool_calls, should_stamp_capability
 use super::native_loop::NativeTurnContext;
 use super::native_stream::run_store;
 use super::registry::NativeProviderBuildError;
+use super::spend::{RecordedSpend, persist_recorded_spend_usage};
 use super::target::{ResolvedNativeModelInfo, TargetResolutionError};
 use super::types::NativeTurnError;
 
 const PRIOR_UNRESOLVED_TOOL_ERROR: &str = "Previous turn ended before this tool call finished.";
+pub(super) const MAX_RECOVERY_ATTEMPTS_PER_ROUND: u32 = 6;
+
+pub(crate) struct LinkedCancelToken {
+    effective: CancellationToken,
+    stop: CancellationToken,
+}
+
+impl LinkedCancelToken {
+    #[must_use]
+    pub(crate) fn new(
+        primary: &CancellationToken,
+        detach: &CancellationToken,
+        shutdown: &CancellationToken,
+    ) -> Self {
+        let effective = primary.child_token();
+        let stop = CancellationToken::new();
+        if detach.is_cancelled() || shutdown.is_cancelled() {
+            effective.cancel();
+            return Self { effective, stop };
+        }
+        let eff_clone = effective.clone();
+        let stop_clone = stop.clone();
+        let detach_clone = detach.clone();
+        let shutdown_clone = shutdown.clone();
+        drop(tokio::spawn(async move {
+            tokio::select! {
+                () = stop_clone.cancelled() => {}
+                () = eff_clone.cancelled() => {}
+                () = detach_clone.cancelled() => eff_clone.cancel(),
+                () = shutdown_clone.cancelled() => eff_clone.cancel(),
+            }
+        }));
+        Self { effective, stop }
+    }
+
+    #[must_use]
+    pub(crate) fn token(&self) -> CancellationToken {
+        self.effective.clone()
+    }
+}
+
+impl Drop for LinkedCancelToken {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
 
 #[derive(Debug)]
 pub enum NativeLoopError {
@@ -88,6 +137,36 @@ impl Error for NativeLoopError {
             | Self::InvalidOrigin { .. }
             | Self::UnresolvedToolFrontier { .. } => None,
         }
+    }
+}
+
+pub(super) fn collect_sent_reasoning_origins(
+    messages: &[NeutralMessage],
+) -> HashSet<ReasoningOrigin> {
+    let mut origins = HashSet::new();
+    for message in messages {
+        for part in &message.parts {
+            if let ContentPart::ReasoningPart(reasoning) = part {
+                origins.extend([reasoning.origin().clone()]);
+            }
+        }
+    }
+    origins
+}
+
+pub(super) async fn persist_recorded_spend_async(
+    store: &Arc<SqliteStore>,
+    recorded: &RecordedSpend,
+) {
+    if recorded.conversation_id.is_none() || recorded.block_id.is_none() {
+        return;
+    }
+    let store = Arc::clone(store);
+    let record = recorded.clone();
+    if let Err(err) =
+        task::spawn_blocking(move || persist_recorded_spend_usage(&store, &record)).await
+    {
+        warn!(%err, "failed to join block request usage persistence task");
     }
 }
 
@@ -190,19 +269,32 @@ pub(super) async fn clear_tails(ctx: &NativeTurnContext) {
     }
 }
 
+pub(super) struct RecoveryContext<'a> {
+    pub(super) sent_images: u32,
+    pub(super) current_max_images: Option<u32>,
+    pub(super) sent_reasoning_origins: &'a HashSet<ReasoningOrigin>,
+}
+
 pub(super) async fn try_recover_error(
     ctx: &NativeTurnContext,
     err: &NativeTurnError,
-    sent_images: u32,
-    current_max_images: Option<u32>,
+    recovery_ctx: &RecoveryContext<'_>,
+    recovery_attempts: &mut u32,
     refused_origins: &mut HashSet<ReasoningOrigin>,
     learned_limits: &mut LearnedCapabilityLimits,
 ) -> Result<bool, NativeLoopError> {
+    if *recovery_attempts >= MAX_RECOVERY_ATTEMPTS_PER_ROUND {
+        return Ok(false);
+    }
     match err {
         NativeTurnError::ReasoningRefused { origin, message } => {
+            if !recovery_ctx.sent_reasoning_origins.contains(origin) {
+                return Ok(false);
+            }
             if !refused_origins.insert(origin.clone()) {
                 return Ok(false);
             }
+            *recovery_attempts = recovery_attempts.saturating_add(1);
             let refusal = ReasoningRefusalBlock {
                 origin: origin.clone(),
                 reason: (!message.trim().is_empty()).then(|| message.clone()),
@@ -221,18 +313,23 @@ pub(super) async fn try_recover_error(
             Ok(true)
         }
         NativeTurnError::TooManyImages { limit, .. } => {
-            let candidate_limit = match *limit {
-                Some(reported) => reported,
-                None if sent_images > 0 => sent_images.saturating_sub(1),
-                None => return Ok(false),
-            };
-            let tightens = match current_max_images {
-                Some(current) => candidate_limit < current,
-                None => candidate_limit < sent_images || sent_images > 0,
-            };
-            if !tightens {
+            let sent_images = recovery_ctx.sent_images;
+            if sent_images == 0 {
                 return Ok(false);
             }
+            let candidate_limit = match *limit {
+                Some(reported) => reported,
+                None => sent_images / 2,
+            };
+            if candidate_limit >= sent_images {
+                return Ok(false);
+            }
+            if let Some(current) = recovery_ctx.current_max_images
+                && candidate_limit >= current
+            {
+                return Ok(false);
+            }
+            *recovery_attempts = recovery_attempts.saturating_add(1);
             learned_limits.max_images_per_request = Some(candidate_limit);
             Ok(true)
         }
@@ -241,6 +338,10 @@ pub(super) async fn try_recover_error(
         | NativeTurnError::Auth { .. }
         | NativeTurnError::Quota { .. }
         | NativeTurnError::Connectivity { .. }
+        | NativeTurnError::StreamClosedUnexpectedly { .. }
+        | NativeTurnError::ContentFiltered { .. }
+        | NativeTurnError::ToolRoundLimitExceeded { .. }
+        | NativeTurnError::TooManyToolCalls { .. }
         | NativeTurnError::ClientError { .. }
         | NativeTurnError::Cancelled => Ok(false),
     }

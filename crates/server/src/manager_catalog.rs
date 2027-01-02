@@ -44,6 +44,7 @@ pub fn load_display_catalog_models(store: &SqliteStore) -> Result<Vec<CatalogMod
 #[derive(Clone, Copy)]
 pub struct CatalogSelectionContext<'a> {
     pub harnesses: &'a HarnessPolicy,
+    pub allowed: &'a [HarnessId],
     pub models: &'a [CatalogModel],
     pub uncurated_models: &'a [CatalogModel],
     pub curation: &'a ModelCurationConfig,
@@ -294,13 +295,11 @@ fn empty_catalog_error(
     if ctx.curation.enforce_allowlist {
         return CatalogSelectionError::AllowlistEmpty;
     }
-    let had_discovered = match harness {
-        Some(harness_id) => ctx
-            .uncurated_models
+    let had_discovered = harness.map_or(!ctx.uncurated_models.is_empty(), |harness_id| {
+        ctx.uncurated_models
             .iter()
-            .any(|model| model.harness == *harness_id),
-        None => !ctx.uncurated_models.is_empty(),
-    };
+            .any(|model| model.harness == *harness_id)
+    });
     if had_discovered {
         CatalogSelectionError::ModelNotAllowed
     } else {
@@ -366,11 +365,17 @@ fn resolve_model_spec(
     }
 }
 
+impl CatalogSelectionContext<'_> {
+    fn is_known_harness(&self, harness_id: &HarnessId) -> bool {
+        self.harnesses.is_registered(harness_id) || self.allowed.contains(harness_id)
+    }
+}
+
 fn resolve_existing_spec(
     ctx: &CatalogSelectionContext<'_>,
     current: &ConversationConfig,
 ) -> Result<ResolvedModelSpec, CatalogSelectionError> {
-    if !ctx.harnesses.is_registered(&current.harness) {
+    if !ctx.is_known_harness(&current.harness) {
         return Err(CatalogSelectionError::UnknownHarness);
     }
     resolve_model_spec(ctx, Some(&current.harness), &current.model)
@@ -385,9 +390,7 @@ pub fn validate_selection(
     if harness.is_none() && model.is_none() && reasoning_effort.is_none() {
         return Ok(());
     }
-    if let Some(harness_id) = harness
-        && !ctx.harnesses.is_registered(harness_id)
-    {
+    if harness.is_some_and(|harness_id| !ctx.is_known_harness(harness_id)) {
         return Err(CatalogSelectionError::UnknownHarness);
     }
 
@@ -490,16 +493,10 @@ pub(crate) fn find_model<'a>(
     harness: Option<&HarnessId>,
     id: &str,
 ) -> Result<&'a CatalogModel, CatalogSelectionError> {
-    match harness {
-        Some(harness_id) => models
-            .iter()
-            .find(|spec| spec.harness == *harness_id && spec.id == id)
-            .ok_or(CatalogSelectionError::UnknownModel),
-        None => models
-            .iter()
-            .find(|spec| spec.id == id)
-            .ok_or(CatalogSelectionError::UnknownModel),
-    }
+    models
+        .iter()
+        .find(|spec| harness.is_none_or(|h| spec.harness == *h) && spec.id == id)
+        .ok_or(CatalogSelectionError::UnknownModel)
 }
 
 fn default_model_for_harness<'a>(
@@ -511,9 +508,11 @@ fn default_model_for_harness<'a>(
 
 #[cfg(test)]
 mod tests {
-    use std::error::Error;
-    use std::fmt;
-
+    use super::{
+        CatalogSelectionContext, CatalogSelectionError, ConversationConfig, resolve_config,
+        validate_selection, wire_to_effort,
+    };
+    use crate::harness_policy::{HarnessPolicy, test_support::test_harness_policy};
     use beamshift_contracts::{
         CUSTOM_MODEL_DEFAULT_EFFORT, CUSTOM_MODEL_FALLBACK_EFFORTS, HarnessId, InvalidHarnessId,
         ReasoningEffortLevel,
@@ -524,21 +523,18 @@ mod tests {
         ModelCurationConfig, ModelCurationEntry, ModelCurationSource,
     };
     use beamshift_harness::HarnessLayerError;
-
-    use super::{
-        CatalogSelectionContext, CatalogSelectionError, ConversationConfig, resolve_config,
-        validate_selection, wire_to_effort,
-    };
-    use crate::harness_policy::test_support::test_harness_policy;
+    use std::error::Error;
+    use std::fmt;
 
     fn selection_ctx<'a>(
-        harnesses: &'a crate::harness_policy::HarnessPolicy,
+        harnesses: &'a HarnessPolicy,
         models: &'a [CatalogModel],
         uncurated_models: &'a [CatalogModel],
         curation: &'a ModelCurationConfig,
     ) -> CatalogSelectionContext<'a> {
         CatalogSelectionContext {
             harnesses,
+            allowed: &[],
             models,
             uncurated_models,
             curation,

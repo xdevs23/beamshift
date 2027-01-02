@@ -39,6 +39,9 @@ use crate::http_ranges::set_header;
 use crate::manager_catalog::{
     effort_to_wire, filter_allowed_models, load_catalog_curation_data, wire_to_effort,
 };
+use crate::model_execution::target::{
+    allowed_harnesses_with_providers, is_known_harness_or_enabled_provider,
+};
 use crate::model_identity::ModelAliasIndex;
 use crate::model_roles::{
     build_role_default_dtos, filter_disabled_canonical_models, is_model_permitted_by_curation,
@@ -155,15 +158,38 @@ fn map_role_validation_error(err: &ModelRoleValidationError) -> ApiError {
     }
 }
 
+fn require_non_empty_model_id(raw: &str) -> Result<&str, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Err(ApiError::bad_request(
+            "invalid_model",
+            "Invalid model identifier.",
+        ))
+    } else {
+        Ok(trimmed)
+    }
+}
+
+fn require_known_harness(
+    store: &SqliteStore,
+    harnesses: &HarnessPolicy,
+    harness: &HarnessId,
+) -> Result<(), ApiError> {
+    if is_known_harness_or_enabled_provider(store, harnesses, harness) {
+        Ok(())
+    } else {
+        Err(ApiError::bad_request("unknown_harness", "Unknown harness."))
+    }
+}
+
 fn validate_role_entries_against_catalog(
     store: &SqliteStore,
     harnesses: &HarnessPolicy,
     role: ModelRole,
     entries: &[RoleModelEntry],
 ) -> Result<(), ApiError> {
-    let allowed = harnesses
-        .allowed_harnesses(store)
-        .map_err(ApiError::from_store)?;
+    let allowed =
+        allowed_harnesses_with_providers(store, harnesses).map_err(ApiError::from_store)?;
     let data = load_catalog_curation_data(store).map_err(ApiError::from_store)?;
     let aliases = ModelAliasIndex::load(store).map_err(ApiError::from_store)?;
     let existing_keys: HashSet<(HarnessId, String)> = store
@@ -188,9 +214,7 @@ fn validate_role_entries_against_catalog(
         else {
             continue;
         };
-        if !harnesses.is_registered(harness) {
-            return Err(ApiError::bad_request("unknown_harness", "Unknown harness."));
-        }
+        require_known_harness(store, harnesses, harness)?;
         if harnesses.is_nonfree(harness) && !allowed.contains(harness) {
             return Err(ApiError::forbidden(
                 "harness_consent_required",
@@ -240,16 +264,8 @@ pub async fn update_discovered_model(
     session.require_untargeted(Permission::HostHarnessesManage)?;
     let harnesses = Arc::clone(&context.harnesses);
     let snapshot = run_storage(&context.store, move |store| {
-        if !harnesses.is_registered(&payload.harness) {
-            return Err(ApiError::bad_request("unknown_harness", "Unknown harness."));
-        }
-        let model_id = payload.model_id.trim();
-        if model_id.is_empty() {
-            return Err(ApiError::bad_request(
-                "invalid_model",
-                "Invalid model identifier.",
-            ));
-        }
+        require_known_harness(store, &harnesses, &payload.harness)?;
+        let model_id = require_non_empty_model_id(&payload.model_id)?;
         let discovered = store.list_catalog_models().map_err(ApiError::from_store)?;
         let existing_curation = store
             .get_model_curation_config()
@@ -298,16 +314,8 @@ pub async fn delete_discovered_model_override(
     session.require_untargeted(Permission::HostHarnessesManage)?;
     let harnesses = Arc::clone(&context.harnesses);
     let snapshot = run_storage(&context.store, move |store| {
-        if !harnesses.is_registered(&payload.harness) {
-            return Err(ApiError::bad_request("unknown_harness", "Unknown harness."));
-        }
-        let model_id = payload.model_id.trim();
-        if model_id.is_empty() {
-            return Err(ApiError::bad_request(
-                "invalid_model",
-                "Invalid model identifier.",
-            ));
-        }
+        require_known_harness(store, &harnesses, &payload.harness)?;
+        let model_id = require_non_empty_model_id(&payload.model_id)?;
         let deleted = store
             .delete_discovered_model_override(&payload.harness, model_id)
             .map_err(ApiError::from_store)?;
@@ -331,7 +339,7 @@ pub async fn create_custom_model(
     session.require_untargeted(Permission::HostHarnessesManage)?;
     let harnesses = Arc::clone(&context.harnesses);
     let snapshot = run_storage(&context.store, move |store| {
-        let spec = validate_custom_model_request(&harnesses, payload)?;
+        let spec = validate_custom_model_request(store, &harnesses, payload)?;
         let discovered = store.list_catalog_models().map_err(ApiError::from_store)?;
         let existing_curation = store
             .get_model_curation_config()
@@ -368,7 +376,7 @@ pub async fn upsert_custom_model(
     session.require_untargeted(Permission::HostHarnessesManage)?;
     let harnesses = Arc::clone(&context.harnesses);
     let snapshot = run_storage(&context.store, move |store| {
-        let spec = validate_custom_model_request(&harnesses, payload)?;
+        let spec = validate_custom_model_request(store, &harnesses, payload)?;
         let curation = store
             .upsert_custom_model_entry(&spec)
             .map_err(ApiError::from_store)?;
@@ -386,9 +394,7 @@ pub async fn update_custom_model(
     session.require_untargeted(Permission::HostHarnessesManage)?;
     let harnesses = Arc::clone(&context.harnesses);
     let snapshot = run_storage(&context.store, move |store| {
-        if !harnesses.is_registered(&payload.harness) {
-            return Err(ApiError::bad_request("unknown_harness", "Unknown harness."));
-        }
+        require_known_harness(store, &harnesses, &payload.harness)?;
         let Some(slug) = normalize_custom_model_slug(&payload.model_id) else {
             return Err(ApiError::bad_request(
                 "invalid_model",
@@ -411,6 +417,7 @@ pub async fn update_custom_model(
             .enabled
             .unwrap_or_else(|| existing.enabled.unwrap_or(true));
         let spec = validate_custom_model_request(
+            store,
             &harnesses,
             UpsertCustomModelRequest {
                 harness: payload.harness,
@@ -440,16 +447,8 @@ pub async fn delete_custom_model(
     session.require_untargeted(Permission::HostHarnessesManage)?;
     let harnesses = Arc::clone(&context.harnesses);
     let snapshot = run_storage(&context.store, move |store| {
-        if !harnesses.is_registered(&payload.harness) {
-            return Err(ApiError::bad_request("unknown_harness", "Unknown harness."));
-        }
-        let model_id = payload.model_id.trim();
-        if model_id.is_empty() {
-            return Err(ApiError::bad_request(
-                "invalid_model",
-                "Invalid model identifier.",
-            ));
-        }
+        require_known_harness(store, &harnesses, &payload.harness)?;
+        let model_id = require_non_empty_model_id(&payload.model_id)?;
         let deleted = store
             .delete_custom_model_entry(&payload.harness, model_id)
             .map_err(ApiError::from_store)?;
@@ -466,12 +465,11 @@ pub async fn delete_custom_model(
 }
 
 fn validate_custom_model_request(
+    store: &SqliteStore,
     harnesses: &HarnessPolicy,
     payload: UpsertCustomModelRequest,
 ) -> Result<CustomModelEntrySpec, ApiError> {
-    if !harnesses.is_registered(&payload.harness) {
-        return Err(ApiError::bad_request("unknown_harness", "Unknown harness."));
-    }
+    require_known_harness(store, harnesses, &payload.harness)?;
     let Some(slug) = normalize_custom_model_slug(&payload.model_id) else {
         return Err(ApiError::bad_request(
             "invalid_model",
@@ -545,9 +543,8 @@ fn build_snapshot_with_curation(
     harnesses: &HarnessPolicy,
     curation: &ModelCurationConfig,
 ) -> Result<ModelsSettingsResponse, ApiError> {
-    let allowed = harnesses
-        .allowed_harnesses(store)
-        .map_err(ApiError::from_store)?;
+    let allowed =
+        allowed_harnesses_with_providers(store, harnesses).map_err(ApiError::from_store)?;
     let discovered = store.list_catalog_models().map_err(ApiError::from_store)?;
     let effective = apply_model_curation(&discovered, curation);
     let aliases = ModelAliasIndex::load(store).map_err(ApiError::from_store)?;

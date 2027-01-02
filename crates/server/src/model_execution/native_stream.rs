@@ -19,7 +19,9 @@ use crate::bus::push_conversation_ledger;
 use super::native_loop::{NativeLoopError, NativeTurnContext};
 use super::registry::{BlockTurnMetadata, NativeStreamReceiver};
 use super::spend::RequestSpendGuard;
-use super::types::{NativeStreamEvent, NativeToolCall, NativeTurnError};
+use super::types::{NativeFinishReason, NativeStreamEvent, NativeToolCall, NativeTurnError};
+
+pub(super) const MAX_TOOL_CALLS_PER_ROUND: usize = 64;
 
 enum ThinkingBuffer {
     Buffered(String),
@@ -35,6 +37,8 @@ pub(super) struct StreamRoundState {
     pub(super) committed_tool_calls: Vec<(BlockId, NativeToolCall)>,
     pub(super) last_assistant_block_id: Option<BlockId>,
     pub(super) emitted_assistant_text: bool,
+    pub(super) received_finish: bool,
+    pub(super) finish_reason: Option<NativeFinishReason>,
     pub(super) stream_error: Option<NativeTurnError>,
     pub(super) cancelled: bool,
 }
@@ -50,6 +54,8 @@ impl StreamRoundState {
             committed_tool_calls: Vec::new(),
             last_assistant_block_id: None,
             emitted_assistant_text: false,
+            received_finish: false,
+            finish_reason: None,
             stream_error: None,
             cancelled: false,
         }
@@ -106,6 +112,11 @@ pub(super) async fn consume_stream_round(
                 break;
             }
         }
+    }
+    if !state.cancelled && state.stream_error.is_none() && !state.received_finish {
+        state.stream_error = Some(NativeTurnError::StreamClosedUnexpectedly {
+            message: String::from("Provider stream closed without a terminal finish event."),
+        });
     }
     Ok(state)
 }
@@ -167,51 +178,74 @@ async fn apply_stream_event(
             call_id,
             name,
             output_position,
-        } => {
-            if state
-                .tool_positions
-                .insert(stream_id.clone(), output_position)
-                .is_some()
-            {
-                debug!(%stream_id, "replaced native tool stream position");
-            }
-            upsert_tail_and_push(
-                ctx,
-                StreamId::new(stream_id),
-                StreamingKind::ToolCall { call_id, name },
-                String::new(),
-            )
-            .await?;
-        }
+        } => apply_tool_call_start(ctx, state, stream_id, call_id, name, output_position).await?,
         NativeStreamEvent::ToolCallDelta {
             stream_id,
             call_id,
             delta,
-        } => {
-            let conv_id = ctx.conversation_id;
-            let delta_msg = StreamingDelta {
-                stream_id: StreamId::new(stream_id),
-                kind: StreamingKind::ToolCall {
-                    call_id,
-                    name: String::new(),
-                },
-                delta,
-            };
-            run_store(&ctx.store, "upsert tool call tail", move |s| {
-                s.upsert_streaming_tail(conv_id, &delta_msg).map(|_| ())
-            })
-            .await?;
-        }
+        } => apply_tool_call_delta(ctx, stream_id, call_id, delta).await?,
         NativeStreamEvent::ToolCallEnd { stream_id, call } => {
-            apply_tool_call_end(ctx, current_origin, state, stream_id, call).await?;
+            if apply_tool_call_end(ctx, current_origin, state, stream_id, call).await? {
+                return Ok(true);
+            }
         }
         NativeStreamEvent::Usage(usage) => spend_guard.record_usage(usage),
-        NativeStreamEvent::Finish { response_id, .. } => {
+        NativeStreamEvent::Finish {
+            response_id,
+            finish_reason,
+        } => {
             record_response_id(state, spend_guard, response_id);
+            state.received_finish = true;
+            state.finish_reason = Some(finish_reason);
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+async fn apply_tool_call_start(
+    ctx: &NativeTurnContext,
+    state: &mut StreamRoundState,
+    stream_id: String,
+    call_id: String,
+    name: String,
+    output_position: Option<u32>,
+) -> Result<(), NativeLoopError> {
+    if state
+        .tool_positions
+        .insert(stream_id.clone(), output_position)
+        .is_some()
+    {
+        debug!(%stream_id, "replaced native tool stream position");
+    }
+    upsert_tail_and_push(
+        ctx,
+        StreamId::new(stream_id),
+        StreamingKind::ToolCall { call_id, name },
+        String::new(),
+    )
+    .await
+}
+
+async fn apply_tool_call_delta(
+    ctx: &NativeTurnContext,
+    stream_id: String,
+    call_id: String,
+    delta: String,
+) -> Result<(), NativeLoopError> {
+    let conv_id = ctx.conversation_id;
+    let delta_msg = StreamingDelta {
+        stream_id: StreamId::new(stream_id),
+        kind: StreamingKind::ToolCall {
+            call_id,
+            name: String::new(),
+        },
+        delta,
+    };
+    run_store(&ctx.store, "upsert tool call tail", move |s| {
+        s.upsert_streaming_tail(conv_id, &delta_msg).map(|_| ())
+    })
+    .await
 }
 
 fn record_response_id(
@@ -330,14 +364,7 @@ async fn apply_thinking_end(
         }
         return Ok(());
     }
-    let persisted_content = if display.is_empty() {
-        String::from("[reasoning]")
-    } else {
-        display
-    };
-    let block = NewBlock::visible(BlockPayload::Thinking {
-        content: persisted_content,
-    });
+    let block = NewBlock::visible(BlockPayload::Thinking { content: display });
     let block_id = run_store(&ctx.store, "finalize thinking block", move |s| {
         s.finalize_streaming_block(conv_id, &typed_stream_id, &block)
     })
@@ -346,6 +373,7 @@ async fn apply_thinking_end(
         .output_position()
         .or_else(|| origin_pos.as_ref().and_then(|(_, pos)| *pos));
     ctx.turn_metadata.record(
+        conv_id,
         block_id,
         BlockTurnMetadata {
             response_id: state.response_id.clone(),
@@ -387,6 +415,7 @@ async fn apply_text_end(
     })
     .await?;
     ctx.turn_metadata.record(
+        conv_id,
         block_id,
         BlockTurnMetadata {
             response_id: state.response_id.clone(),
@@ -407,12 +436,22 @@ async fn apply_tool_call_end(
     state: &mut StreamRoundState,
     stream_id: String,
     call: NativeToolCall,
-) -> Result<(), NativeLoopError> {
+) -> Result<bool, NativeLoopError> {
     let conv_id = ctx.conversation_id;
     let pos = call
         .output_position
         .or_else(|| state.tool_positions.remove(&stream_id).flatten());
     let typed_stream_id = StreamId::new(stream_id);
+    if state.committed_tool_calls.len() >= MAX_TOOL_CALLS_PER_ROUND {
+        run_store(&ctx.store, "delete excess tool call tail", move |s| {
+            s.delete_streaming_tail(conv_id, &typed_stream_id, StreamableBlockKind::ToolCall)
+        })
+        .await?;
+        state.stream_error = Some(NativeTurnError::TooManyToolCalls {
+            max_calls: MAX_TOOL_CALLS_PER_ROUND,
+        });
+        return Ok(true);
+    }
     let block = NewBlock::visible(BlockPayload::ToolCall {
         call_id: call.call_id.clone(),
         name: call.name.clone(),
@@ -424,6 +463,7 @@ async fn apply_tool_call_end(
     })
     .await?;
     ctx.turn_metadata.record(
+        conv_id,
         block_id,
         BlockTurnMetadata {
             response_id: state.response_id.clone(),
@@ -435,5 +475,5 @@ async fn apply_tool_call_end(
     state.last_assistant_block_id = Some(block_id);
     state.committed_tool_calls.push((block_id, call));
     push_conversation_ledger(&ctx.store, &ctx.bus, conv_id).await;
-    Ok(())
+    Ok(false)
 }

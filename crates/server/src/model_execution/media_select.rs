@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_contracts::llm::{Modality, ModelCapabilities};
+use beamshift_core::ledger::ConversationId;
 use beamshift_ledger::projection::{ContentPart, InlineMedia, NeutralMessage};
 
 use super::media::{
-    FallbackInput, MediaDemotionReason, MediaFallbackCache, MediaObjectKey, MediaTransportResolver,
+    FallbackInput, MAX_INLINE_MEDIA_BYTES, MediaDemotionReason, MediaFallbackCache, MediaObjectKey,
+    MediaReferenceStat, MediaResolveError, MediaTransportResolver,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -14,6 +16,12 @@ pub struct MediaSelectionSummary {
     pub selected_other: u32,
     pub selected_bytes: u64,
     pub demoted_count: u32,
+}
+
+#[derive(Default)]
+struct SelectionCursor {
+    summary: MediaSelectionSummary,
+    byte_budget_exhausted: bool,
 }
 
 enum MediaSlotDisposition {
@@ -30,7 +38,34 @@ enum MediaSlotDisposition {
 }
 
 fn is_pdf_media(media_type: &str, modality: Modality) -> bool {
-    modality == Modality::Document && media_type.eq_ignore_ascii_case("application/pdf")
+    modality == Modality::Document && media_type.trim().eq_ignore_ascii_case("application/pdf")
+}
+
+fn is_text_media_type(media_type: &str) -> bool {
+    media_type.trim().to_ascii_lowercase().starts_with("text/")
+}
+
+fn effective_max_read_bytes(
+    capabilities: &ModelCapabilities,
+    modality: Modality,
+    media_type: &str,
+    summary: &MediaSelectionSummary,
+) -> u64 {
+    let mut cap = MAX_INLINE_MEDIA_BYTES;
+    if modality == Modality::Image
+        && let Some(limit) = capabilities.max_image_bytes
+    {
+        cap = cap.min(limit);
+    }
+    if is_pdf_media(media_type, modality)
+        && let Some(limit) = capabilities.max_pdf_bytes
+    {
+        cap = cap.min(limit);
+    }
+    if let Some(max_total) = capabilities.max_request_media_bytes {
+        cap = cap.min(max_total.saturating_sub(summary.selected_bytes));
+    }
+    cap
 }
 
 fn check_media_eligibility(
@@ -38,13 +73,22 @@ fn check_media_eligibility(
     modality: Modality,
     media_type: &str,
     size_bytes: u64,
-    summary: &MediaSelectionSummary,
+    cursor: &SelectionCursor,
 ) -> Result<(), MediaDemotionReason> {
+    if modality == Modality::Document && !is_pdf_media(media_type, modality) {
+        return Err(MediaDemotionReason::UnsupportedModality);
+    }
+    if modality == Modality::Text && !is_text_media_type(media_type) {
+        return Err(MediaDemotionReason::UnsupportedModality);
+    }
     if !capabilities.input_modalities.contains(&modality) {
         return Err(MediaDemotionReason::UnsupportedModality);
     }
     if is_pdf_media(media_type, modality) && !capabilities.supports_native_pdf() {
         return Err(MediaDemotionReason::UnsupportedNativePdf);
+    }
+    if size_bytes > MAX_INLINE_MEDIA_BYTES {
+        return Err(MediaDemotionReason::ExceedsItemByteLimit);
     }
     if modality == Modality::Image
         && let Some(max_bytes) = capabilities.max_image_bytes
@@ -60,21 +104,25 @@ fn check_media_eligibility(
     }
     if modality == Modality::Image
         && let Some(max_images) = capabilities.max_images_per_request
-        && summary.selected_images >= max_images
+        && cursor.summary.selected_images >= max_images
     {
         return Err(MediaDemotionReason::ExceedsImageCountLimit);
     }
     if matches!(modality, Modality::Image | Modality::Document)
         && let Some(max_combined) = capabilities.max_images_and_documents_per_request
-        && summary
+        && cursor
+            .summary
             .selected_images
-            .saturating_add(summary.selected_documents)
+            .saturating_add(cursor.summary.selected_documents)
             >= max_combined
     {
         return Err(MediaDemotionReason::ExceedsCombinedMediaLimit);
     }
+    if cursor.byte_budget_exhausted {
+        return Err(MediaDemotionReason::ExceedsRequestByteBudget);
+    }
     if let Some(max_total) = capabilities.max_request_media_bytes
-        && summary.selected_bytes.saturating_add(size_bytes) > max_total
+        && cursor.summary.selected_bytes.saturating_add(size_bytes) > max_total
     {
         return Err(MediaDemotionReason::ExceedsRequestByteBudget);
     }
@@ -94,71 +142,156 @@ fn record_selected(summary: &mut MediaSelectionSummary, modality: Modality, size
     summary.selected_bytes = summary.selected_bytes.saturating_add(size_bytes);
 }
 
-fn evaluate_media_part(
-    part: &ContentPart,
+fn mark_reason_effects(cursor: &mut SelectionCursor, reason: MediaDemotionReason) {
+    if reason == MediaDemotionReason::ExceedsRequestByteBudget {
+        cursor.byte_budget_exhausted = true;
+    }
+}
+
+fn fallback_stat(
+    reference: &beamshift_ledger::projection::MediaReference,
+    resolver: &dyn MediaTransportResolver,
+) -> MediaReferenceStat {
+    resolver
+        .stat_reference(reference)
+        .unwrap_or(MediaReferenceStat {
+            size_bytes: reference.size_bytes,
+            modified_ns: None,
+        })
+}
+
+fn demote_reference(
+    conversation_id: ConversationId,
+    reference: &beamshift_ledger::projection::MediaReference,
+    stat: MediaReferenceStat,
+    size_bytes: u64,
+    reason: MediaDemotionReason,
+    inline_bytes: Option<Vec<u8>>,
+    cursor: &mut SelectionCursor,
+) -> MediaSlotDisposition {
+    mark_reason_effects(cursor, reason);
+    let key = MediaObjectKey::for_reference(conversation_id, &reference.storage_name, stat, reason);
+    MediaSlotDisposition::Demote {
+        key,
+        display_name: reference.display_name.clone(),
+        media_type: reference.media_type.clone(),
+        size_bytes,
+        modality: reference.modality,
+        reason,
+        inline_bytes,
+    }
+}
+
+fn evaluate_reference_part(
+    conversation_id: ConversationId,
+    reference: &beamshift_ledger::projection::MediaReference,
     capabilities: &ModelCapabilities,
     resolver: &dyn MediaTransportResolver,
-    summary: &mut MediaSelectionSummary,
-) -> Option<MediaSlotDisposition> {
-    match part {
-        ContentPart::MediaReference(reference) => {
-            let key = MediaObjectKey::for_reference(&reference.storage_name);
+    cursor: &mut SelectionCursor,
+) -> MediaSlotDisposition {
+    let pre_stat = fallback_stat(reference, resolver);
+    let effective_pre_size = pre_stat.size_bytes.max(reference.size_bytes);
+    if let Err(reason) = check_media_eligibility(
+        capabilities,
+        reference.modality,
+        &reference.media_type,
+        effective_pre_size,
+        cursor,
+    ) {
+        return demote_reference(
+            conversation_id,
+            reference,
+            pre_stat,
+            pre_stat.size_bytes,
+            reason,
+            None,
+            cursor,
+        );
+    }
+
+    let max_read = effective_max_read_bytes(
+        capabilities,
+        reference.modality,
+        &reference.media_type,
+        &cursor.summary,
+    );
+    match resolver.resolve_reference(reference, max_read) {
+        Ok(loaded) => {
+            let actual_len = u64::try_from(loaded.bytes.len()).unwrap_or(u64::MAX);
             if let Err(reason) = check_media_eligibility(
                 capabilities,
                 reference.modality,
                 &reference.media_type,
-                reference.size_bytes,
-                summary,
+                actual_len,
+                cursor,
             ) {
-                return Some(MediaSlotDisposition::Demote {
-                    key,
-                    display_name: reference.display_name.clone(),
-                    media_type: reference.media_type.clone(),
-                    size_bytes: reference.size_bytes,
-                    modality: reference.modality,
+                return demote_reference(
+                    conversation_id,
+                    reference,
+                    loaded.stat,
+                    actual_len,
                     reason,
-                    inline_bytes: None,
-                });
+                    Some(loaded.bytes),
+                    cursor,
+                );
             }
-            match resolver.resolve_reference(reference) {
-                Ok(bytes) => {
-                    let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                    if let Err(reason) = check_media_eligibility(
-                        capabilities,
-                        reference.modality,
-                        &reference.media_type,
-                        actual_len,
-                        summary,
-                    ) {
-                        return Some(MediaSlotDisposition::Demote {
-                            key,
-                            display_name: reference.display_name.clone(),
-                            media_type: reference.media_type.clone(),
-                            size_bytes: actual_len,
-                            modality: reference.modality,
-                            reason,
-                            inline_bytes: Some(bytes),
-                        });
-                    }
-                    record_selected(summary, reference.modality, actual_len);
-                    Some(MediaSlotDisposition::KeepInline(InlineMedia {
-                        media_type: reference.media_type.clone(),
-                        data: bytes,
-                        display_name: Some(reference.display_name.clone()),
-                        modality: reference.modality,
-                    }))
-                }
-                Err(_) => Some(MediaSlotDisposition::Demote {
-                    key,
-                    display_name: reference.display_name.clone(),
-                    media_type: reference.media_type.clone(),
-                    size_bytes: reference.size_bytes,
-                    modality: reference.modality,
-                    reason: MediaDemotionReason::UnreadableReference,
-                    inline_bytes: None,
-                }),
-            }
+            record_selected(&mut cursor.summary, reference.modality, actual_len);
+            MediaSlotDisposition::KeepInline(InlineMedia {
+                media_type: reference.media_type.clone(),
+                data: loaded.bytes,
+                display_name: Some(reference.display_name.clone()),
+                modality: reference.modality,
+            })
         }
+        Err(MediaResolveError::TooLarge {
+            actual_bytes, stat, ..
+        }) => {
+            let reason = check_media_eligibility(
+                capabilities,
+                reference.modality,
+                &reference.media_type,
+                actual_bytes,
+                cursor,
+            )
+            .err()
+            .unwrap_or(MediaDemotionReason::ExceedsItemByteLimit);
+            demote_reference(
+                conversation_id,
+                reference,
+                stat,
+                actual_bytes,
+                reason,
+                None,
+                cursor,
+            )
+        }
+        Err(_) => demote_reference(
+            conversation_id,
+            reference,
+            pre_stat,
+            reference.size_bytes,
+            MediaDemotionReason::UnreadableReference,
+            None,
+            cursor,
+        ),
+    }
+}
+
+fn evaluate_media_part(
+    conversation_id: ConversationId,
+    part: &ContentPart,
+    capabilities: &ModelCapabilities,
+    resolver: &dyn MediaTransportResolver,
+    cursor: &mut SelectionCursor,
+) -> Option<MediaSlotDisposition> {
+    match part {
+        ContentPart::MediaReference(reference) => Some(evaluate_reference_part(
+            conversation_id,
+            reference,
+            capabilities,
+            resolver,
+            cursor,
+        )),
         ContentPart::InlineMedia(inline) => {
             let size_bytes = u64::try_from(inline.data.len()).unwrap_or(u64::MAX);
             match check_media_eligibility(
@@ -166,24 +299,32 @@ fn evaluate_media_part(
                 inline.modality,
                 &inline.media_type,
                 size_bytes,
-                summary,
+                cursor,
             ) {
                 Ok(()) => {
-                    record_selected(summary, inline.modality, size_bytes);
+                    record_selected(&mut cursor.summary, inline.modality, size_bytes);
                     Some(MediaSlotDisposition::KeepInline(inline.clone()))
                 }
-                Err(reason) => Some(MediaSlotDisposition::Demote {
-                    key: MediaObjectKey::for_inline(&inline.media_type, &inline.data),
-                    display_name: inline
-                        .display_name
-                        .clone()
-                        .unwrap_or_else(|| String::from("inline-media")),
-                    media_type: inline.media_type.clone(),
-                    size_bytes,
-                    modality: inline.modality,
-                    reason,
-                    inline_bytes: Some(inline.data.clone()),
-                }),
+                Err(reason) => {
+                    mark_reason_effects(cursor, reason);
+                    Some(MediaSlotDisposition::Demote {
+                        key: MediaObjectKey::for_inline(
+                            conversation_id,
+                            &inline.media_type,
+                            &inline.data,
+                            reason,
+                        ),
+                        display_name: inline
+                            .display_name
+                            .clone()
+                            .unwrap_or_else(|| String::from("inline-media")),
+                        media_type: inline.media_type.clone(),
+                        size_bytes,
+                        modality: inline.modality,
+                        reason,
+                        inline_bytes: Some(inline.data.clone()),
+                    })
+                }
             }
         }
         ContentPart::Text(_)
@@ -194,12 +335,13 @@ fn evaluate_media_part(
 }
 
 pub fn select_native_media(
+    conversation_id: ConversationId,
     messages: &mut [NeutralMessage],
     capabilities: &ModelCapabilities,
     resolver: &dyn MediaTransportResolver,
     cache: &MediaFallbackCache,
 ) -> MediaSelectionSummary {
-    let mut summary = MediaSelectionSummary::default();
+    let mut cursor = SelectionCursor::default();
     let mut positions: Vec<(usize, usize)> = Vec::new();
     for (msg_idx, msg) in messages.iter().enumerate() {
         for (part_idx, part) in msg.parts.iter().enumerate() {
@@ -214,10 +356,11 @@ pub fn select_native_media(
 
     for (msg_idx, part_idx) in positions.into_iter().rev() {
         let Some(disposition) = evaluate_media_part(
+            conversation_id,
             &messages[msg_idx].parts[part_idx],
             capabilities,
             resolver,
-            &mut summary,
+            &mut cursor,
         ) else {
             continue;
         };
@@ -234,8 +377,10 @@ pub fn select_native_media(
                 reason,
                 inline_bytes,
             } => {
-                summary.demoted_count = summary.demoted_count.saturating_add(1);
-                let fallback = if let Some(cached) = cache.get(&key) {
+                cursor.summary.demoted_count = cursor.summary.demoted_count.saturating_add(1);
+                let fallback = if reason.is_cacheable()
+                    && let Some(cached) = cache.get(&key)
+                {
                     cached
                 } else {
                     let generated = resolver.build_fallback(&FallbackInput {
@@ -247,7 +392,9 @@ pub fn select_native_media(
                         reason,
                         inline_bytes: inline_bytes.as_deref(),
                     });
-                    cache.insert(key, generated.clone());
+                    if reason.is_cacheable() {
+                        cache.insert(key, generated.clone());
+                    }
                     generated
                 };
                 messages[msg_idx].parts[part_idx] = ContentPart::Text(fallback);
@@ -255,5 +402,5 @@ pub fn select_native_media(
         }
     }
 
-    summary
+    cursor.summary
 }

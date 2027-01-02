@@ -2,10 +2,12 @@
 
 pub mod frontier;
 pub mod media;
+mod media_fs;
 pub mod media_select;
 pub mod native_loop;
 mod native_recovery;
 mod native_stream;
+mod native_tool_round;
 pub mod projection;
 pub mod request_path;
 pub mod target;
@@ -27,12 +29,14 @@ use crate::harness_policy::HarnessPolicy;
 
 pub use media::{MediaFallbackCache, MediaTransportResolver, WorkspaceMediaTransportResolver};
 pub use native_loop::{NativeLoopError, NativeTurnContext, run_native_turn};
+pub(crate) use native_recovery::LinkedCancelToken;
 pub use registry::{ProviderRegistry, TurnMetadataStore};
 pub use request_path::{
     CliRequestFallback, ModelRequestError, ModelRequestInput, ModelRequestPath, ModelRequestSender,
 };
 pub use target::{
-    ModelTarget, TargetResolutionError, resolve_model_target, resolve_role_chain_with_providers,
+    ModelTarget, TargetResolutionError, allowed_harnesses_with_providers,
+    is_native_model_allowed_by_curation, resolve_model_target, resolve_role_chain_with_providers,
 };
 pub use tools::{
     NativeToolExecutor, NativeToolScope, NoopNativeToolExecutor, wire_native_tool_executor,

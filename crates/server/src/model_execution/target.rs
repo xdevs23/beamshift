@@ -1,22 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::BTreeSet;
-use std::error::Error;
-use std::fmt;
 
 use beamshift_contracts::llm::{
     CapabilityFeature, CapabilitySource, CatalogCapabilityRecord, LearnedCapabilityLimits,
-    Modality, ModelCapabilities, ModelPricing, ProviderInstanceId, RequestKind,
+    Modality, ModelCapabilities, ModelPricing, ProviderInstanceId, ProviderKind, RequestKind,
     ResolvedCapabilities, WireFormat, resolve_capabilities, wire_format_for,
 };
 use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
 use beamshift_core::ledger::{Block, BlockPayload, ReasoningEffort};
 use beamshift_core::llm::{ProviderInstanceRecord, ProviderInstanceStore};
 use beamshift_core::manager_catalog::CatalogModelMetadataStore;
+use beamshift_core::model_curation::{ModelCurationConfig, ModelCurationStore};
 use beamshift_core::model_roles::{ModelRole, RoleModelEntry};
-use beamshift_store::{ProviderInstanceStoreError, SqliteStore, StoreError};
+use beamshift_store::{SqliteStore, StoreError};
+
+pub use beamshift_server::model_execution_seam::request_types::TargetResolutionError;
 
 use crate::harness_policy::HarnessPolicy;
+use crate::model_identity::ModelAliasIndex;
 use crate::model_roles::{
     ResolvedRoleChain, ResolvedRoleTarget, RoleResolutionContext, RoleSkipReason,
     is_model_disabled_for_harness, resolve_role_chain,
@@ -46,62 +48,84 @@ impl ModelTarget {
     }
 }
 
-#[derive(Debug)]
-pub enum TargetResolutionError {
-    UnknownTarget {
-        harness: HarnessId,
-    },
-    ProviderDisabled {
-        provider_instance_id: ProviderInstanceId,
-    },
-    UnsupportedRequestKind {
-        provider_instance_id: ProviderInstanceId,
-        request_kind: RequestKind,
-    },
-    Store(StoreError),
-    ProviderStore(ProviderInstanceStoreError),
+#[must_use]
+pub fn is_native_model_allowed_by_curation(
+    harnesses: &HarnessPolicy,
+    aliases: &ModelAliasIndex,
+    curation: &ModelCurationConfig,
+    harness: &HarnessId,
+    model_id: &str,
+) -> bool {
+    if is_model_disabled_for_harness(harnesses, aliases, curation, harness, model_id) {
+        return false;
+    }
+    if curation.enforce_allowlist && !curation.is_explicitly_enabled(harness, model_id) {
+        return false;
+    }
+    true
 }
 
-impl fmt::Display for TargetResolutionError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnknownTarget { harness } => {
-                write!(
-                    formatter,
-                    "execution target '{harness}' is neither a registered CLI harness nor an active native provider"
-                )
-            }
-            Self::ProviderDisabled {
-                provider_instance_id,
-            } => write!(
-                formatter,
-                "native provider '{provider_instance_id}' is disabled"
-            ),
-            Self::UnsupportedRequestKind {
-                provider_instance_id,
-                request_kind,
-            } => write!(
-                formatter,
-                "native provider '{provider_instance_id}' does not support request kind '{request_kind}'"
-            ),
-            Self::Store(err) => write!(formatter, "failed to load model metadata: {err}"),
-            Self::ProviderStore(err) => {
-                write!(formatter, "failed to load provider instance record: {err}")
+#[must_use]
+pub fn is_native_model_allowed_by_curation_config(
+    curation: &ModelCurationConfig,
+    harness: &HarnessId,
+    model_id: &str,
+) -> bool {
+    if curation.is_explicitly_disabled(harness, model_id) {
+        return false;
+    }
+    let normalized = beamshift_harness::normalize_wire_model_id(model_id);
+    if !normalized.is_empty()
+        && curation.entries.iter().any(|entry| {
+            entry.harness == *harness
+                && entry.enabled == Some(false)
+                && beamshift_harness::normalize_wire_model_id(&entry.model_id) == normalized
+        })
+    {
+        return false;
+    }
+    if curation.enforce_allowlist && !curation.is_explicitly_enabled(harness, model_id) {
+        return false;
+    }
+    true
+}
+
+#[must_use]
+pub fn is_enabled_provider_harness(store: &SqliteStore, harness: &HarnessId) -> bool {
+    ProviderInstanceId::parse(harness.as_str()).is_ok_and(|id| {
+        store
+            .get_provider_instance(&id)
+            .ok()
+            .flatten()
+            .is_some_and(|record| record.enabled)
+    })
+}
+
+#[must_use]
+pub fn is_known_harness_or_enabled_provider(
+    store: &SqliteStore,
+    harnesses: &HarnessPolicy,
+    harness: &HarnessId,
+) -> bool {
+    harnesses.is_registered(harness) || is_enabled_provider_harness(store, harness)
+}
+
+pub fn allowed_harnesses_with_providers(
+    store: &SqliteStore,
+    harnesses: &HarnessPolicy,
+) -> Result<Vec<HarnessId>, StoreError> {
+    let mut allowed = harnesses.allowed_harnesses(store)?;
+    if let Ok(instances) = store.list_provider_instances() {
+        for instance in instances {
+            if instance.enabled
+                && let Ok(harness_id) = HarnessId::parse(instance.id.as_str())
+                && !allowed.contains(&harness_id)
+            {
+                allowed.push(harness_id);
             }
         }
     }
-}
-
-impl Error for TargetResolutionError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Store(err) => Some(err),
-            Self::ProviderStore(err) => Some(err),
-            Self::UnknownTarget { .. }
-            | Self::ProviderDisabled { .. }
-            | Self::UnsupportedRequestKind { .. } => None,
-        }
-    }
+    Ok(allowed)
 }
 
 pub fn resolve_model_target(
@@ -127,14 +151,41 @@ pub fn resolve_model_target(
         });
     };
 
-    let instance_record = store
+    let Some(instance_record) = store
         .get_provider_instance(&provider_instance_id)
-        .map_err(TargetResolutionError::ProviderStore)?;
-    let has_direct_backend = providers
-        .has_registered_backend_or_factory(&provider_instance_id, instance_record.as_ref())?;
-    if !has_direct_backend {
+        .map_err(TargetResolutionError::ProviderStore)?
+    else {
         return Err(TargetResolutionError::UnknownTarget {
             harness: harness.clone(),
+        });
+    };
+    if !instance_record.enabled {
+        return Err(TargetResolutionError::ProviderDisabled {
+            provider_instance_id,
+        });
+    }
+    if let Some(existing) = providers.get_registered_backend(&provider_instance_id) {
+        if existing.provider_kind() != instance_record.kind {
+            return Err(TargetResolutionError::ProviderKindMismatch {
+                provider_instance_id,
+                expected: instance_record.kind,
+                actual: existing.provider_kind(),
+            });
+        }
+    } else if !providers.has_factory(instance_record.kind) {
+        return Err(TargetResolutionError::UnknownTarget {
+            harness: harness.clone(),
+        });
+    }
+
+    let curation = store
+        .get_model_curation_config()
+        .map_err(TargetResolutionError::Store)?;
+    let aliases = ModelAliasIndex::load(store).map_err(TargetResolutionError::Store)?;
+    if !is_native_model_allowed_by_curation(harnesses, &aliases, &curation, harness, model_id) {
+        return Err(TargetResolutionError::ModelNotAllowed {
+            harness: harness.clone(),
+            model_id: model_id.to_owned(),
         });
     }
 
@@ -142,7 +193,7 @@ pub fn resolve_model_target(
         store,
         harness,
         model_id,
-        instance_record.as_ref(),
+        Some(&instance_record),
         request_kind,
     )?
     .ok_or_else(|| TargetResolutionError::UnsupportedRequestKind {
@@ -156,42 +207,6 @@ pub fn resolve_model_target(
         wire_format,
         effort,
     })
-}
-
-trait RegistryResolutionExt {
-    fn has_registered_backend_or_factory(
-        &self,
-        id: &ProviderInstanceId,
-        record: Option<&ProviderInstanceRecord>,
-    ) -> Result<bool, TargetResolutionError>;
-}
-
-impl RegistryResolutionExt for ProviderRegistry {
-    fn has_registered_backend_or_factory(
-        &self,
-        id: &ProviderInstanceId,
-        record: Option<&ProviderInstanceRecord>,
-    ) -> Result<bool, TargetResolutionError> {
-        if self.has_registered_instance(id) {
-            if let Some(rec) = record
-                && !rec.enabled
-            {
-                return Err(TargetResolutionError::ProviderDisabled {
-                    provider_instance_id: id.clone(),
-                });
-            }
-            return Ok(true);
-        }
-        let Some(rec) = record else {
-            return Ok(false);
-        };
-        if !rec.enabled {
-            return Err(TargetResolutionError::ProviderDisabled {
-                provider_instance_id: id.clone(),
-            });
-        }
-        Ok(self.has_factory(rec.kind))
-    }
 }
 
 fn select_wire_format(
@@ -292,6 +307,7 @@ pub fn latest_learned_limits_from_blocks(
 pub fn resolve_native_model_info(
     store: &SqliteStore,
     provider_instance_id: &ProviderInstanceId,
+    expected_kind: Option<ProviderKind>,
     model_id: &str,
     wire_format: WireFormat,
     extra_learned: Option<&LearnedCapabilityLimits>,
@@ -301,16 +317,42 @@ pub fn resolve_native_model_info(
             provider_instance_id: provider_instance_id.clone(),
         }
     })?;
-    let instance_record = store
+    let Some(instance_record) = store
         .get_provider_instance(provider_instance_id)
-        .map_err(TargetResolutionError::ProviderStore)?;
+        .map_err(TargetResolutionError::ProviderStore)?
+    else {
+        return Err(TargetResolutionError::ProviderDisabled {
+            provider_instance_id: provider_instance_id.clone(),
+        });
+    };
+    if !instance_record.enabled {
+        return Err(TargetResolutionError::ProviderDisabled {
+            provider_instance_id: provider_instance_id.clone(),
+        });
+    }
+    if let Some(kind) = expected_kind
+        && instance_record.kind != kind
+    {
+        return Err(TargetResolutionError::ProviderKindMismatch {
+            provider_instance_id: provider_instance_id.clone(),
+            expected: kind,
+            actual: instance_record.kind,
+        });
+    }
+    let curation = store
+        .get_model_curation_config()
+        .map_err(TargetResolutionError::Store)?;
+    if !is_native_model_allowed_by_curation_config(&curation, &harness, model_id) {
+        return Err(TargetResolutionError::ModelNotAllowed {
+            harness,
+            model_id: model_id.to_owned(),
+        });
+    }
     let catalog_meta = store
         .get_catalog_model_metadata(&harness, model_id)
         .map_err(TargetResolutionError::Store)?;
 
-    let declared = instance_record
-        .as_ref()
-        .and_then(|rec| rec.config.declared_capabilities.as_ref());
+    let declared = instance_record.config.declared_capabilities.as_ref();
     let catalog_record = match &catalog_meta {
         Some(meta) => CatalogCapabilityRecord {
             source: meta.capability_source,
@@ -387,7 +429,7 @@ pub fn resolve_role_chain_with_providers(
         if let Ok(instance_id) = ProviderInstanceId::parse(harness.as_str())
             && providers.is_instance_available(store, &instance_id)
         {
-            if is_model_disabled_for_harness(
+            if !is_native_model_allowed_by_curation(
                 ctx.harnesses,
                 ctx.aliases,
                 ctx.curation,

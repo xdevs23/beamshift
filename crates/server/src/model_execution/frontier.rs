@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use beamshift_core::ledger::{Block, BlockId, BlockPayload, ModelCapabilityBlock};
+use beamshift_core::ledger::{Block, BlockId, BlockPayload, ModelCapabilityBlock, Role};
 use beamshift_ledger::projection::{ContentPart, FoldedHistory, NeutralMessage};
 
 #[must_use]
@@ -67,18 +67,39 @@ pub fn find_unresolved_ledger_tool_calls(blocks: &[Block]) -> BTreeMap<BlockId, 
 pub fn assert_forward_frontier_clean(messages: &[NeutralMessage]) -> Result<(), Vec<String>> {
     let mut open_calls: Vec<String> = Vec::new();
     let mut open_set: HashSet<String> = HashSet::new();
+
     for message in messages {
+        if !open_calls.is_empty() && message.role != Role::Tool {
+            return Err(open_calls);
+        }
+        if message.role == Role::Tool {
+            let mut resolved_any = false;
+            for part in &message.parts {
+                if let ContentPart::ToolResult { call_id, .. } = part {
+                    if !open_set.remove(call_id) {
+                        return Err(vec![call_id.clone()]);
+                    }
+                    open_calls.retain(|id| id != call_id);
+                    resolved_any = true;
+                }
+            }
+            if !resolved_any {
+                return Err(open_calls);
+            }
+            continue;
+        }
         for part in &message.parts {
             match part {
                 ContentPart::ToolUse { call_id, .. } => {
+                    if message.role != Role::Assistant {
+                        return Err(vec![call_id.clone()]);
+                    }
                     if open_set.insert(call_id.clone()) {
                         open_calls.push(call_id.clone());
                     }
                 }
                 ContentPart::ToolResult { call_id, .. } => {
-                    if open_set.remove(call_id) {
-                        open_calls.retain(|id| id != call_id);
-                    }
+                    return Err(vec![call_id.clone()]);
                 }
                 ContentPart::Text(_)
                 | ContentPart::MediaReference(_)
@@ -87,6 +108,7 @@ pub fn assert_forward_frontier_clean(messages: &[NeutralMessage]) -> Result<(), 
             }
         }
     }
+
     if open_calls.is_empty() {
         Ok(())
     } else {

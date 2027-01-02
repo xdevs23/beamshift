@@ -1744,6 +1744,8 @@ impl ManagerRunner {
         }
         self.forget_peer_sessions(conv_id);
         self.session.forget_conversation(conv_id);
+        self.media_cache.forget_conversation(conv_id);
+        self.turn_metadata.forget_conversation(conv_id);
         if !self.has_in_flight_turn(conv_id) {
             self.notify_conversation_idle(conv_id);
         }

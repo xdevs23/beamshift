@@ -16,7 +16,7 @@ use crate::manager_runner::ManagerRunner;
 use crate::manager_vm::ManagerVmPool;
 use crate::model_execution::{
     ModelRequestError, ModelRequestInput, ModelRequestPath, ModelTarget, NativeTurnError,
-    ProviderRegistry, TurnExecutor,
+    ProviderRegistry, TargetResolutionError, TurnExecutor,
 };
 
 use super::{
@@ -77,7 +77,14 @@ pub(super) async fn derive_native_title_if_applicable(
         ModelRequestPath::TitleGeneration,
     ) {
         Ok(target @ ModelTarget::NativeProvider { .. }) => target,
-        Ok(ModelTarget::CliHarness { .. }) | Err(_) => return None,
+        Ok(ModelTarget::CliHarness { .. }) | Err(TargetResolutionError::UnknownTarget { .. }) => {
+            return None;
+        }
+        Err(err) => {
+            return Some(Err(TitleDeriveError::TurnFailed {
+                message: err.to_string(),
+            }));
+        }
     };
 
     let input = ModelRequestInput {

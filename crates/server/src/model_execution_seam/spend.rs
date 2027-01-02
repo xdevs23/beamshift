@@ -29,6 +29,13 @@ pub trait SpendSink: Send + Sync {
 }
 
 #[derive(Default)]
+pub struct NoopSpendSink;
+
+impl SpendSink for NoopSpendSink {
+    fn record_spend(&self, _record: RecordedSpend) {}
+}
+
+#[derive(Default)]
 pub struct InMemorySpendSink {
     records: StdMutex<Vec<RecordedSpend>>,
 }
@@ -61,7 +68,6 @@ pub struct RequestSpendGuard {
     usage: Option<RequestUsage>,
     response_id: Option<String>,
     target_block: Option<(ConversationId, BlockId)>,
-    store: Option<Arc<SqliteStore>>,
     sink: Arc<dyn SpendSink>,
     finalized: bool,
 }
@@ -74,7 +80,6 @@ impl RequestSpendGuard {
         request_kind: RequestKind,
         pricing_snapshot: Option<ModelPricing>,
         history_characters: u64,
-        store: Option<Arc<SqliteStore>>,
         sink: Arc<dyn SpendSink>,
     ) -> Self {
         Self {
@@ -87,7 +92,6 @@ impl RequestSpendGuard {
             usage: None,
             response_id: None,
             target_block: None,
-            store,
             sink,
             finalized: false,
         }
@@ -131,8 +135,9 @@ impl RequestSpendGuard {
             return None;
         }
 
+        let received_usage = self.usage.is_some();
         let mut usage = self.usage.take().unwrap_or_else(|| RequestUsage {
-            input_modality_incomplete: interrupted,
+            input_modality_incomplete: true,
             ..RequestUsage::default()
         });
         if usage.history_characters.is_none() {
@@ -144,7 +149,7 @@ impl RequestSpendGuard {
             usage.price_version = Some(pricing.price_version.clone());
         }
 
-        let spend = match calculate_request_spend(&usage, self.pricing_snapshot.as_ref()) {
+        let mut spend = match calculate_request_spend(&usage, self.pricing_snapshot.as_ref()) {
             Ok(totals) => totals,
             Err(err) => {
                 warn!(
@@ -159,21 +164,8 @@ impl RequestSpendGuard {
                 }
             }
         };
-
-        if let (Some(store), Some((conv_id, block_id))) = (&self.store, self.target_block) {
-            let usage_record = BlockRequestUsageRecord {
-                block_id,
-                response_id: self.response_id.clone(),
-                usage: usage.clone(),
-            };
-            if let Err(err) = store.attach_block_request_usage(conv_id, &usage_record) {
-                warn!(
-                    conversation_id = conv_id.as_i64(),
-                    block_id = block_id.as_i64(),
-                    %err,
-                    "failed to persist block request usage record"
-                );
-            }
+        if !received_usage {
+            spend.incomplete = true;
         }
 
         let recorded = RecordedSpend {
@@ -189,6 +181,25 @@ impl RequestSpendGuard {
         };
         self.sink.record_spend(recorded.clone());
         Some(recorded)
+    }
+}
+
+pub fn persist_recorded_spend_usage(store: &SqliteStore, recorded: &RecordedSpend) {
+    let (Some(conv_id), Some(block_id)) = (recorded.conversation_id, recorded.block_id) else {
+        return;
+    };
+    let usage_record = BlockRequestUsageRecord {
+        block_id,
+        response_id: recorded.response_id.clone(),
+        usage: recorded.usage.clone(),
+    };
+    if let Err(err) = store.attach_block_request_usage(conv_id, &usage_record) {
+        warn!(
+            conversation_id = conv_id.as_i64(),
+            block_id = block_id.as_i64(),
+            %err,
+            "failed to persist block request usage record"
+        );
     }
 }
 

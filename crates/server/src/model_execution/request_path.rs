@@ -8,20 +8,20 @@ use beamshift_core::ledger::{ConversationId, Role};
 use beamshift_core::project::ProjectId;
 use beamshift_ledger::projection::{ContentPart, NeutralMessage};
 use beamshift_store::SqliteStore;
+use tokio::task;
 use tokio_util::sync::CancellationToken;
 
 use crate::harness_policy::HarnessPolicy;
 
 pub use beamshift_server::model_execution_seam::request_types::{
     CliRequestFallback, CliRequestParams, ModelRequestError, ModelRequestOutput, ModelRequestPath,
+    TargetResolutionError,
 };
 
 use super::registry::{NativeStreamReceiver, ProviderRegistry};
 use super::spend::RequestSpendGuard;
-use super::target::{
-    ModelTarget, TargetResolutionError, resolve_model_target, resolve_native_model_info,
-};
-use super::types::{NativeStreamEvent, NativeTurnError, NativeTurnRequest};
+use super::target::{ModelTarget, resolve_model_target, resolve_native_model_info};
+use super::types::{NativeFinishReason, NativeStreamEvent, NativeTurnError, NativeTurnRequest};
 
 #[derive(Debug, Clone)]
 pub struct ModelRequestInput {
@@ -142,6 +142,7 @@ impl ModelRequestSender {
                 Ok(ModelRequestOutput {
                     text,
                     response_id: None,
+                    finish_reason: None,
                     usage: None,
                     recorded_spend: None,
                 })
@@ -183,21 +184,33 @@ impl ModelRequestSender {
             system_prompt,
             user_prompt,
         } = params;
-        let backend = self
-            .providers
-            .resolve_backend(&self.store, &provider_instance_id)
-            .map_err(ModelRequestError::ProviderBuild)?
-            .ok_or_else(|| ModelRequestError::MissingProviderBackend {
-                provider_instance_id: provider_instance_id.clone(),
-            })?;
-        let model_info = resolve_native_model_info(
-            &self.store,
-            &provider_instance_id,
-            &model_id,
-            wire_format,
-            None,
-        )
-        .map_err(|err| ModelRequestError::Target(Box::new(err)))?;
+        let providers = Arc::clone(&self.providers);
+        let store = Arc::clone(&self.store);
+        let provider_id_clone = provider_instance_id.clone();
+        let model_id_clone = model_id.clone();
+        let (backend, model_info) = task::spawn_blocking(move || {
+            let backend = providers
+                .resolve_backend(&store, &provider_id_clone)
+                .map_err(ModelRequestError::ProviderBuild)?
+                .ok_or_else(|| ModelRequestError::MissingProviderBackend {
+                    provider_instance_id: provider_id_clone.clone(),
+                })?;
+            let model_info = resolve_native_model_info(
+                &store,
+                &provider_id_clone,
+                Some(backend.provider_kind()),
+                &model_id_clone,
+                wire_format,
+                None,
+            )
+            .map_err(ModelRequestError::Target)?;
+            Ok::<_, ModelRequestError>((backend, model_info))
+        })
+        .await
+        .map_err(|source| ModelRequestError::BlockingTask {
+            operation: "resolve native request backend",
+            source,
+        })??;
 
         let system_prefix: Vec<String> = system_prompt
             .into_iter()
@@ -219,7 +232,6 @@ impl ModelRequestSender {
             request_kind,
             model_info.pricing,
             history_chars,
-            None,
             self.providers.spend_sink(),
         );
 
@@ -258,14 +270,72 @@ fn map_native_turn_err(err: NativeTurnError) -> ModelRequestError {
     }
 }
 
+#[derive(Default)]
+struct RequestStreamAccumulator {
+    output_text: String,
+    finalized_segments: Vec<String>,
+    response_id: Option<String>,
+    finish_reason: Option<NativeFinishReason>,
+    received_finish: bool,
+}
+
+fn apply_request_stream_event(
+    acc: &mut RequestStreamAccumulator,
+    spend_guard: &mut RequestSpendGuard,
+    event: NativeStreamEvent,
+) -> Result<bool, ModelRequestError> {
+    spend_guard.mark_begun();
+    match event {
+        NativeStreamEvent::ResponseStarted { response_id } => {
+            if let Some(id) = response_id.filter(|s| !s.trim().is_empty()) {
+                spend_guard.set_response_id(id.clone());
+                acc.response_id = Some(id);
+            }
+        }
+        NativeStreamEvent::TextDelta { delta, .. } => acc.output_text.push_str(&delta),
+        NativeStreamEvent::TextEnd { content, .. } => {
+            if !content.is_empty() {
+                acc.finalized_segments.push(content);
+            }
+        }
+        NativeStreamEvent::ToolCallStart { name, .. } => {
+            return Err(ModelRequestError::UnexpectedToolUse { name });
+        }
+        NativeStreamEvent::ToolCallEnd { call, .. } => {
+            return Err(ModelRequestError::UnexpectedToolUse { name: call.name });
+        }
+        NativeStreamEvent::ToolCallDelta { .. } => {
+            return Err(ModelRequestError::UnexpectedToolUse {
+                name: String::from("tool"),
+            });
+        }
+        NativeStreamEvent::Usage(usage) => spend_guard.record_usage(usage),
+        NativeStreamEvent::Finish {
+            response_id,
+            finish_reason,
+        } => {
+            if let Some(id) = response_id.filter(|s| !s.trim().is_empty()) {
+                spend_guard.set_response_id(id.clone());
+                acc.response_id = Some(id);
+            }
+            acc.finish_reason = Some(finish_reason);
+            acc.received_finish = true;
+            return Ok(true);
+        }
+        NativeStreamEvent::ThinkingStart { .. }
+        | NativeStreamEvent::ThinkingDelta { .. }
+        | NativeStreamEvent::ThinkingEnd { .. }
+        | NativeStreamEvent::TextStart { .. } => {}
+    }
+    Ok(false)
+}
+
 async fn collect_native_request_stream(
     mut rx: NativeStreamReceiver,
     mut spend_guard: RequestSpendGuard,
     cancel: &CancellationToken,
 ) -> Result<ModelRequestOutput, ModelRequestError> {
-    let mut output_text = String::new();
-    let mut finalized_segment: Option<String> = None;
-    let mut response_id: Option<String> = None;
+    let mut acc = RequestStreamAccumulator::default();
 
     loop {
         let next = tokio::select! {
@@ -280,54 +350,14 @@ async fn collect_native_request_stream(
             break;
         };
         match item {
-            Ok(event) => {
-                spend_guard.mark_begun();
-                match event {
-                    NativeStreamEvent::ResponseStarted {
-                        response_id: maybe_id,
-                    } => {
-                        if let Some(id) = maybe_id.filter(|s| !s.trim().is_empty()) {
-                            spend_guard.set_response_id(id.clone());
-                            response_id = Some(id);
-                        }
-                    }
-                    NativeStreamEvent::TextDelta { delta, .. } => output_text.push_str(&delta),
-                    NativeStreamEvent::TextEnd { content, .. } => {
-                        if !content.trim().is_empty() {
-                            finalized_segment = Some(content);
-                        }
-                    }
-                    NativeStreamEvent::ToolCallStart { name, .. } => {
-                        drop(spend_guard.finalize(true));
-                        return Err(ModelRequestError::UnexpectedToolUse { name });
-                    }
-                    NativeStreamEvent::ToolCallEnd { call, .. } => {
-                        drop(spend_guard.finalize(true));
-                        return Err(ModelRequestError::UnexpectedToolUse { name: call.name });
-                    }
-                    NativeStreamEvent::ToolCallDelta { .. } => {
-                        drop(spend_guard.finalize(true));
-                        return Err(ModelRequestError::UnexpectedToolUse {
-                            name: String::from("tool"),
-                        });
-                    }
-                    NativeStreamEvent::Usage(usage) => spend_guard.record_usage(usage),
-                    NativeStreamEvent::Finish {
-                        response_id: maybe_id,
-                        ..
-                    } => {
-                        if let Some(id) = maybe_id.filter(|s| !s.trim().is_empty()) {
-                            spend_guard.set_response_id(id.clone());
-                            response_id = Some(id);
-                        }
-                        break;
-                    }
-                    NativeStreamEvent::ThinkingStart { .. }
-                    | NativeStreamEvent::ThinkingDelta { .. }
-                    | NativeStreamEvent::ThinkingEnd { .. }
-                    | NativeStreamEvent::TextStart { .. } => {}
+            Ok(event) => match apply_request_stream_event(&mut acc, &mut spend_guard, event) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(err) => {
+                    drop(spend_guard.finalize(true));
+                    return Err(err);
                 }
-            }
+            },
             Err(err) => {
                 drop(spend_guard.finalize(true));
                 return Err(map_native_turn_err(err));
@@ -335,15 +365,41 @@ async fn collect_native_request_stream(
         }
     }
 
+    if !acc.received_finish {
+        drop(spend_guard.finalize(true));
+        return Err(ModelRequestError::Native(
+            NativeTurnError::StreamClosedUnexpectedly {
+                message: String::from("Provider stream closed without a terminal finish event."),
+            },
+        ));
+    }
+    if matches!(acc.finish_reason, Some(NativeFinishReason::Cancelled)) {
+        drop(spend_guard.finalize(true));
+        return Err(ModelRequestError::Cancelled);
+    }
+    if matches!(acc.finish_reason, Some(NativeFinishReason::ContentFilter)) {
+        drop(spend_guard.finalize(true));
+        return Err(ModelRequestError::Native(
+            NativeTurnError::ContentFiltered {
+                message: String::from("Response terminated by provider content filter."),
+            },
+        ));
+    }
+
     let recorded_spend = spend_guard.finalize(false);
     let usage = recorded_spend.as_ref().map(|rec| rec.usage.clone());
-    let text = finalized_segment.unwrap_or(output_text);
+    let text = if acc.finalized_segments.is_empty() {
+        acc.output_text
+    } else {
+        acc.finalized_segments.concat()
+    };
     if text.trim().is_empty() {
         return Err(ModelRequestError::EmptyOutput);
     }
     Ok(ModelRequestOutput {
         text,
-        response_id,
+        response_id: acc.response_id,
+        finish_reason: acc.finish_reason,
         usage,
         recorded_spend,
     })

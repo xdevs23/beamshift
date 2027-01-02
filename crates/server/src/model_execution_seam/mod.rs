@@ -10,10 +10,13 @@ pub use registry::{
     NativeStreamFuture, NativeStreamReceiver, ProviderRegistry, TurnMetadataStore,
 };
 pub use request_types::{
-    CliRequestFallback, CliRequestFuture, CliRequestParams, ModelRequestError, ModelRequestOutput,
-    ModelRequestPath,
+    CliRequestError, CliRequestFallback, CliRequestFuture, CliRequestParams, ModelRequestError,
+    ModelRequestOutput, ModelRequestPath, TargetResolutionError,
 };
-pub use spend::{InMemorySpendSink, RecordedSpend, RequestSpendGuard, SpendSink};
+pub use spend::{
+    InMemorySpendSink, NoopSpendSink, RecordedSpend, RequestSpendGuard, SpendSink,
+    persist_recorded_spend_usage,
+};
 pub use types::{
     NativeFinishReason, NativeStreamEvent, NativeToolCall, NativeToolSpec, NativeTurnError,
     NativeTurnOutcome, NativeTurnRequest,

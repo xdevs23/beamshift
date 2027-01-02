@@ -5,6 +5,7 @@ mod guards;
 pub(crate) mod invocation;
 mod ledger_delivery;
 mod native;
+mod native_fallback;
 mod native_runner;
 mod prompt;
 mod runner;
@@ -1087,7 +1088,7 @@ impl SubagentManager {
             ReadOnlyEnforcementOutcome::default()
         };
         let target_model_role = resolve_subagent_model_role(resolved_skill_role, &actions);
-        let model_plan = self
+        let mut model_plan = self
             .resolve_subagent_config(
                 caller.parent_conversation_id,
                 request.model.as_deref(),
@@ -1095,6 +1096,21 @@ impl SubagentManager {
                 target_model_role,
             )
             .await?;
+
+        let peer_id = if self.is_native_target_config(&model_plan.config) {
+            None
+        } else if let Some(peer_id) = self
+            .agentd
+            .connected_peer_for_conversation(caller.parent_conversation_id)
+        {
+            Some(peer_id)
+        } else if self.promote_native_fallback_when_no_vm(&mut model_plan) {
+            None
+        } else {
+            return Err(SubagentRuntimeError::ParentVmUnavailable {
+                conversation_id: caller.parent_conversation_id,
+            });
+        };
 
         let skip_default_skills = request.skip_default_skills;
         let extra_context_items = request.extra_context_items.clone();
@@ -1114,20 +1130,6 @@ impl SubagentManager {
                 attenuation: &attenuation,
                 model_plan: &model_plan,
             })?;
-
-        let peer_id = if self.is_native_target_config(&model_plan.config) {
-            None
-        } else {
-            let Some(peer_id) = self
-                .agentd
-                .connected_peer_for_conversation(caller.parent_conversation_id)
-            else {
-                return Err(SubagentRuntimeError::ParentVmUnavailable {
-                    conversation_id: caller.parent_conversation_id,
-                });
-            };
-            Some(peer_id)
-        };
 
         Ok(ValidatedSpawnPlan {
             new_run,
@@ -3390,6 +3392,7 @@ fn resolve_default_subagent_config(
         .map_err(|source| SubagentRuntimeError::ConfigSelection { source })?;
     let selection_ctx = CatalogSelectionContext {
         harnesses: ctx.harnesses,
+        allowed: ctx.allowed,
         models: ctx.allowed_models,
         uncurated_models: &ctx.data.discovered,
         curation: &ctx.data.curation,
@@ -3978,6 +3981,7 @@ fn resolve_canonical_subagent_model(
     }
     let selection_ctx = CatalogSelectionContext {
         harnesses: ctx.harnesses,
+        allowed: ctx.allowed,
         models: ctx.allowed_models,
         uncurated_models: &ctx.data.discovered,
         curation: &ctx.data.curation,

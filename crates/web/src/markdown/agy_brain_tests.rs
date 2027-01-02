@@ -5,9 +5,9 @@ use crate::markdown::{
     MarkdownFileScope, MdNode, decode_preview_relative_path, parse_markdown, safe_project_file_href,
 };
 
-const SAMPLE_AGY_CONV_ID: &str = "297d9df3-8fb4-4fc5-8fc0-d3e8a3af3f59";
-const SAMPLE_ROOT_PNG: &str = "/root/.gemini/antigravity-cli/brain/297d9df3-8fb4-4fc5-8fc0-d3e8a3af3f59/scratch/live4/04-garage-crafts.png";
-const SAMPLE_HOME_PNG: &str = "/home/simao/.gemini/antigravity-cli/brain/297d9df3-8fb4-4fc5-8fc0-d3e8a3af3f59/scratch/live4/04-garage-crafts.png";
+const SAMPLE_AGY_CONV_ID: &str = "00000000-0000-4000-8000-000000000001";
+const SAMPLE_ROOT_PNG: &str = "/root/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000001/scratch/capture/04-preview.png";
+const SAMPLE_HOME_PNG: &str = "/home/user/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000001/scratch/capture/04-preview.png";
 
 #[test]
 fn resolves_agy_brain_markdown_autolink_and_inline_code_links() {
@@ -19,7 +19,7 @@ fn resolves_agy_brain_markdown_autolink_and_inline_code_links() {
         Some(77),
     );
     let expected = format!(
-        "/api/projects/proj%201/sessions/conversations/77/agy-brain/{SAMPLE_AGY_CONV_ID}/scratch/live4/04-garage-crafts.png"
+        "/api/projects/proj%201/sessions/conversations/77/agy-brain/{SAMPLE_AGY_CONV_ID}/scratch/capture/04-preview.png"
     );
 
     let md = format!(
@@ -53,21 +53,43 @@ fn resolves_agy_brain_markdown_autolink_and_inline_code_links() {
     assert_eq!(
         safe_project_file_href(SAMPLE_HOME_PNG, pm_scope),
         Some(format!(
-            "/api/projects/proj-1/manager/conversations/12/agy-brain/{SAMPLE_AGY_CONV_ID}/scratch/live4/04-garage-crafts.png"
+            "/api/projects/proj-1/manager/conversations/12/agy-brain/{SAMPLE_AGY_CONV_ID}/scratch/capture/04-preview.png"
         ))
     );
 
     let scratch_scope = MarkdownFileScope::scratch(9, "/tmp/beamshift-scratch/demo");
     let scratch_href = format!(
-        "/api/scratch/conversations/9/agy-brain/{SAMPLE_AGY_CONV_ID}/scratch/live4/04-garage-crafts.png"
+        "/api/scratch/conversations/9/agy-brain/{SAMPLE_AGY_CONV_ID}/scratch/capture/04-preview.png"
     );
     assert_eq!(
         safe_project_file_href(SAMPLE_ROOT_PNG, scratch_scope),
         Some(scratch_href.clone())
     );
     assert_eq!(
-        decode_preview_relative_path(&scratch_href, "04-garage-crafts.png"),
-        "scratch/live4/04-garage-crafts.png"
+        decode_preview_relative_path(&scratch_href, "04-preview.png"),
+        "scratch/capture/04-preview.png"
+    );
+}
+
+#[test]
+fn decodes_agy_brain_relative_paths_containing_files_segment() {
+    let href_one = format!(
+        "/api/projects/proj-1/sessions/conversations/77/agy-brain/{SAMPLE_AGY_CONV_ID}/scratch/one/files/a.png"
+    );
+    let href_two = format!(
+        "/api/projects/proj-1/sessions/conversations/77/agy-brain/{SAMPLE_AGY_CONV_ID}/scratch/two/files/a.png#zoom"
+    );
+    assert_eq!(
+        decode_preview_relative_path(&href_one, "a.png"),
+        "scratch/one/files/a.png"
+    );
+    assert_eq!(
+        decode_preview_relative_path(&href_two, "a.png"),
+        "scratch/two/files/a.png"
+    );
+    assert_eq!(
+        decode_preview_relative_path("/api/projects/proj-1/files/docs/a.png", "a.png"),
+        "docs/a.png"
     );
 }
 

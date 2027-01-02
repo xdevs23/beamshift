@@ -16,9 +16,9 @@ use super::{
     collect_chain_image_previews,
 };
 
-const SAMPLE_AGY_CONV_ID: &str = "297d9df3-8fb4-4fc5-8fc0-d3e8a3af3f59";
-const SAMPLE_ROOT_PNG: &str = "/root/.gemini/antigravity-cli/brain/297d9df3-8fb4-4fc5-8fc0-d3e8a3af3f59/scratch/live4/04-garage-crafts.png";
-const SAMPLE_HOME_PNG: &str = "/home/simao/.gemini/antigravity-cli/brain/297d9df3-8fb4-4fc5-8fc0-d3e8a3af3f59/scratch/live4/04-garage-crafts.png";
+const SAMPLE_AGY_CONV_ID: &str = "00000000-0000-4000-8000-000000000001";
+const SAMPLE_ROOT_PNG: &str = "/root/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000001/scratch/capture/04-preview.png";
+const SAMPLE_HOME_PNG: &str = "/home/user/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000001/scratch/capture/04-preview.png";
 
 fn agy_read_tool(block_id: i64, path: &str) -> ToolExecution {
     ToolExecution {
@@ -72,27 +72,27 @@ fn resolves_agy_brain_read_file_image_previews_across_all_chat_scopes() {
         resolve_read_file_image_preview(&root_tool, coding_scope),
         Some(ReadFileImagePreview {
             href: format!(
-                "/api/projects/proj-1/sessions/conversations/301/agy-brain/{SAMPLE_AGY_CONV_ID}/scratch/live4/04-garage-crafts.png"
+                "/api/projects/proj-1/sessions/conversations/301/agy-brain/{SAMPLE_AGY_CONV_ID}/scratch/capture/04-preview.png"
             ),
-            alt: String::from("04-garage-crafts.png"),
+            alt: String::from("04-preview.png"),
         })
     );
     assert_eq!(
         resolve_read_file_image_preview(&root_tool, pm_scope),
         Some(ReadFileImagePreview {
             href: format!(
-                "/api/projects/proj-1/manager/conversations/12/agy-brain/{SAMPLE_AGY_CONV_ID}/scratch/live4/04-garage-crafts.png"
+                "/api/projects/proj-1/manager/conversations/12/agy-brain/{SAMPLE_AGY_CONV_ID}/scratch/capture/04-preview.png"
             ),
-            alt: String::from("04-garage-crafts.png"),
+            alt: String::from("04-preview.png"),
         })
     );
     assert_eq!(
         resolve_read_file_image_preview(&root_tool, scratch_scope),
         Some(ReadFileImagePreview {
             href: format!(
-                "/api/scratch/conversations/401/agy-brain/{SAMPLE_AGY_CONV_ID}/scratch/live4/04-garage-crafts.png"
+                "/api/scratch/conversations/401/agy-brain/{SAMPLE_AGY_CONV_ID}/scratch/capture/04-preview.png"
             ),
-            alt: String::from("04-garage-crafts.png"),
+            alt: String::from("04-preview.png"),
         })
     );
 
@@ -101,9 +101,9 @@ fn resolves_agy_brain_read_file_image_previews_across_all_chat_scopes() {
         resolve_read_file_image_preview(&home_tool, coding_scope),
         Some(ReadFileImagePreview {
             href: format!(
-                "/api/projects/proj-1/sessions/conversations/301/agy-brain/{SAMPLE_AGY_CONV_ID}/scratch/live4/04-garage-crafts.png"
+                "/api/projects/proj-1/sessions/conversations/301/agy-brain/{SAMPLE_AGY_CONV_ID}/scratch/capture/04-preview.png"
             ),
-            alt: String::from("04-garage-crafts.png"),
+            alt: String::from("04-preview.png"),
         })
     );
 
@@ -134,7 +134,7 @@ fn resolves_agy_brain_read_file_image_previews_across_all_chat_scopes() {
 #[test]
 fn collects_and_disambiguates_agy_brain_chain_image_previews_across_scopes() {
     let shot_b = format!(
-        "/root/.gemini/antigravity-cli/brain/{SAMPLE_AGY_CONV_ID}/scratch/live5/04-garage-crafts.png"
+        "/root/.gemini/antigravity-cli/brain/{SAMPLE_AGY_CONV_ID}/scratch/capture-b/04-preview.png"
     );
     let rejected_sysgen = format!(
         "/root/.gemini/antigravity-cli/brain/{SAMPLE_AGY_CONV_ID}/.system_generated/shot.png"
@@ -162,15 +162,15 @@ fn collects_and_disambiguates_agy_brain_chain_image_previews_across_scopes() {
         vec![
             ReadFileImagePreview {
                 href: format!(
-                    "/api/projects/proj-1/sessions/conversations/55/agy-brain/{SAMPLE_AGY_CONV_ID}/scratch/live4/04-garage-crafts.png"
+                    "/api/projects/proj-1/sessions/conversations/55/agy-brain/{SAMPLE_AGY_CONV_ID}/scratch/capture/04-preview.png"
                 ),
-                alt: String::from("04-garage-crafts.png"),
+                alt: String::from("04-preview.png"),
             },
             ReadFileImagePreview {
                 href: format!(
-                    "/api/projects/proj-1/sessions/conversations/55/agy-brain/{SAMPLE_AGY_CONV_ID}/scratch/live5/04-garage-crafts.png"
+                    "/api/projects/proj-1/sessions/conversations/55/agy-brain/{SAMPLE_AGY_CONV_ID}/scratch/capture-b/04-preview.png"
                 ),
-                alt: String::from("04-garage-crafts.png"),
+                alt: String::from("04-preview.png"),
             },
         ]
     );
@@ -180,11 +180,11 @@ fn collects_and_disambiguates_agy_brain_chain_image_previews_across_scopes() {
             visible: vec![
                 CollapsedImageThumbItem {
                     href: coding_previews[0].href.clone(),
-                    title: String::from("live4/04-garage-crafts.png"),
+                    title: String::from("capture/04-preview.png"),
                 },
                 CollapsedImageThumbItem {
                     href: coding_previews[1].href.clone(),
-                    title: String::from("live5/04-garage-crafts.png"),
+                    title: String::from("capture-b/04-preview.png"),
                 },
             ],
             overflow_count: 0,
@@ -199,9 +199,9 @@ fn collects_and_disambiguates_agy_brain_chain_image_previews_across_scopes() {
         pm_previews,
         vec![ReadFileImagePreview {
             href: format!(
-                "/api/projects/proj-1/manager/conversations/12/agy-brain/{SAMPLE_AGY_CONV_ID}/scratch/live4/04-garage-crafts.png"
+                "/api/projects/proj-1/manager/conversations/12/agy-brain/{SAMPLE_AGY_CONV_ID}/scratch/capture/04-preview.png"
             ),
-            alt: String::from("04-garage-crafts.png"),
+            alt: String::from("04-preview.png"),
         }]
     );
 
@@ -211,9 +211,43 @@ fn collects_and_disambiguates_agy_brain_chain_image_previews_across_scopes() {
         scratch_previews,
         vec![ReadFileImagePreview {
             href: format!(
-                "/api/scratch/conversations/88/agy-brain/{SAMPLE_AGY_CONV_ID}/scratch/live4/04-garage-crafts.png"
+                "/api/scratch/conversations/88/agy-brain/{SAMPLE_AGY_CONV_ID}/scratch/capture/04-preview.png"
             ),
-            alt: String::from("04-garage-crafts.png"),
+            alt: String::from("04-preview.png"),
         }]
+    );
+}
+
+#[test]
+fn disambiguates_agy_brain_chain_thumbs_whose_relative_paths_contain_files() {
+    let shot_one =
+        format!("/root/.gemini/antigravity-cli/brain/{SAMPLE_AGY_CONV_ID}/scratch/one/files/a.png");
+    let shot_two =
+        format!("/root/.gemini/antigravity-cli/brain/{SAMPLE_AGY_CONV_ID}/scratch/two/files/a.png");
+    let items = vec![agy_read_item(1, &shot_one), agy_read_item(2, &shot_two)];
+    let coding_scope = MarkdownFileScope::for_chat(
+        ChatSurfaceRole::CodingSession,
+        "proj-1",
+        "/repo",
+        None,
+        Some(55),
+    );
+    let previews = collect_chain_image_previews(&items, coding_scope);
+    assert_eq!(
+        build_collapsed_image_thumbs(&previews, &HashSet::new()),
+        Some(CollapsedImageThumbs {
+            visible: vec![
+                CollapsedImageThumbItem {
+                    href: previews[0].href.clone(),
+                    title: String::from("one/files/a.png"),
+                },
+                CollapsedImageThumbItem {
+                    href: previews[1].href.clone(),
+                    title: String::from("two/files/a.png"),
+                },
+            ],
+            overflow_count: 0,
+            overflow_tooltip: String::new(),
+        })
     );
 }

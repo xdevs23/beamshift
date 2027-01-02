@@ -91,13 +91,9 @@ pub(super) fn resolve_agy_brain_file_href(
 pub(crate) fn decode_preview_relative_path(href: &str, fallback_alt: &str) -> String {
     let without_fragment = href.split('#').next().unwrap_or(href);
     let encoded_rel = without_fragment
-        .split_once("/files/")
-        .map(|(_, rel)| rel)
-        .or_else(|| {
-            without_fragment
-                .split_once("/agy-brain/")
-                .and_then(|(_, rest)| rest.split_once('/').map(|(_, rel)| rel))
-        });
+        .split_once("/agy-brain/")
+        .and_then(|(_, rest)| rest.split_once('/').map(|(_, rel)| rel))
+        .or_else(|| without_fragment.split_once("/files/").map(|(_, rel)| rel));
     let Some(encoded_rel) = encoded_rel else {
         return fallback_alt.to_owned();
     };

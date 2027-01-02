@@ -103,6 +103,10 @@ pub(crate) fn build_chat_completions_request_with_stream(
     flush_tool_media(&mut pending_tool_media, &mut messages);
 
     let tools = build_tools(&request.tools)?;
+    let tool_choice = (!tools.is_empty())
+        .then_some(request.tool_choice)
+        .flatten()
+        .map(crate::types::ToolChoice::as_str);
     let response_format = match &request.response_format {
         Some(spec) => Some(build_response_format(spec)?),
         None => None,
@@ -130,6 +134,7 @@ pub(crate) fn build_chat_completions_request_with_stream(
         stream,
         stream_options,
         tools,
+        tool_choice,
         response_format,
         max_completion_tokens: request.max_output_tokens,
         temperature: request.temperature,

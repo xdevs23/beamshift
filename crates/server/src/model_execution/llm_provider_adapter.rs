@@ -12,8 +12,8 @@ use beamshift_llm_provider::{
     CapabilityAutodiscovery, DecisionClient, DecisionWireFormat, DefaultModelMetadataEnricher,
     JsonSchema, LearnedRefusals, LlmError, LlmRequest, OpenRouterAttribution,
     OpenRouterModelMetadataEnricher, ProviderHealthTracker, ProviderWire, ProviderWireConfig,
-    ReasoningEncoding, ReasoningRequestConfig, ToolDefinition, apply_openrouter_attribution,
-    build_openrouter_wire,
+    ReasoningEncoding, ReasoningRequestConfig, StructuredOutputSpec, ToolChoice, ToolDefinition,
+    apply_openrouter_attribution, build_openrouter_wire,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -26,7 +26,9 @@ use super::registry::{
     NativeProviderBackend, NativeProviderBuildError, NativeProviderFactory, NativeStreamFuture,
     ProviderRegistry,
 };
-use super::types::{NativeToolSpec, NativeTurnError, NativeTurnRequest};
+use super::types::{
+    NativeStructuredOutput, NativeToolChoice, NativeToolSpec, NativeTurnError, NativeTurnRequest,
+};
 
 const OPENROUTER_DEFAULT_DECISIONS_PATH: &str = "/api/alpha/decisions";
 
@@ -318,6 +320,15 @@ fn build_llm_request(
         echo_reasoning_details,
     );
     let tools = convert_tools(request.tools)?;
+    let tool_choice = request.tool_choice.map(|choice| match choice {
+        NativeToolChoice::Auto => ToolChoice::Auto,
+        NativeToolChoice::None => ToolChoice::None,
+        NativeToolChoice::Required => ToolChoice::Required,
+    });
+    let response_format = request
+        .structured_output
+        .map(convert_structured_output)
+        .transpose()?;
     let history = FoldedHistory {
         system_prefix: request.system_prefix,
         messages: request.messages,
@@ -326,10 +337,33 @@ fn build_llm_request(
     let mut llm_req = LlmRequest::new(request.model_id, request.wire_format, history);
     llm_req.request_kind = request.request_kind;
     llm_req.tools = tools;
+    llm_req.tool_choice = tool_choice;
+    llm_req.response_format = response_format;
     llm_req.max_output_tokens = request.capabilities.max_output_tokens;
     llm_req.reasoning = reasoning;
     llm_req.cancellation = cancel;
     Ok(llm_req)
+}
+
+fn convert_structured_output(
+    spec: NativeStructuredOutput,
+) -> Result<StructuredOutputSpec, NativeTurnError> {
+    let raw_schema =
+        serde_json::to_string(&spec.schema).map_err(|err| NativeTurnError::ClientError {
+            status_code: None,
+            message: err.to_string(),
+        })?;
+    let schema =
+        JsonSchema::parse_str(&raw_schema).map_err(|err| NativeTurnError::ClientError {
+            status_code: None,
+            message: err.to_string(),
+        })?;
+    Ok(StructuredOutputSpec {
+        name: spec.name,
+        description: None,
+        schema,
+        strict: spec.strict,
+    })
 }
 
 #[cfg(test)]

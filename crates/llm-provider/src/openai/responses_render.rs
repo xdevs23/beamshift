@@ -28,6 +28,8 @@ pub(crate) struct ResponsesRequest {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<ResponsesTool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     text: Option<ResponsesTextConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_output_tokens: Option<u64>,
@@ -204,6 +206,10 @@ pub(crate) fn build_responses_request_with_stream(
     flush_tool_media(&mut pending_tool_media, &mut input);
 
     let tools = build_tools(&request.tools)?;
+    let tool_choice = (!tools.is_empty())
+        .then_some(request.tool_choice)
+        .flatten()
+        .map(crate::types::ToolChoice::as_str);
     let text = match &request.response_format {
         Some(spec) => Some(build_text_config(spec)?),
         None => None,
@@ -233,6 +239,7 @@ pub(crate) fn build_responses_request_with_stream(
         stream,
         include: vec![INCLUDE_REASONING_ENCRYPTED_CONTENT],
         tools,
+        tool_choice,
         text,
         max_output_tokens: request.max_output_tokens,
         temperature: request.temperature,

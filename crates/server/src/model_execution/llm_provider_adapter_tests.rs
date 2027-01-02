@@ -111,6 +111,8 @@ async fn live_adapter_streams_chat_and_executes_decisions() -> Result<(), Box<dy
             parts: vec![ContentPart::Text(String::from("Hi"))],
         }],
         tools: Vec::new(),
+        tool_choice: None,
+        structured_output: None,
         capabilities: ModelCapabilities {
             input_modalities: BTreeSet::from([Modality::Text]),
             output_modalities: BTreeSet::from([Modality::Text]),
@@ -151,6 +153,8 @@ async fn live_adapter_streams_chat_and_executes_decisions() -> Result<(), Box<dy
             ))],
         }],
         tools: Vec::new(),
+        tool_choice: None,
+        structured_output: None,
         capabilities: ModelCapabilities::default(),
     };
     let mut dec_rx = backend

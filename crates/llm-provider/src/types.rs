@@ -109,6 +109,25 @@ impl Default for ReasoningRequestConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolChoice {
+    Auto,
+    None,
+    Required,
+}
+
+impl ToolChoice {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::None => "none",
+            Self::Required => "required",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LlmRequest {
     pub model: String,
@@ -116,6 +135,7 @@ pub struct LlmRequest {
     pub request_kind: RequestKind,
     pub history: FoldedHistory,
     pub tools: Vec<ToolDefinition>,
+    pub tool_choice: Option<ToolChoice>,
     pub response_format: Option<StructuredOutputSpec>,
     pub max_output_tokens: Option<u64>,
     pub temperature: Option<f32>,
@@ -134,6 +154,7 @@ impl LlmRequest {
             request_kind: RequestKind::Chat,
             history,
             tools: Vec::new(),
+            tool_choice: None,
             response_format: None,
             max_output_tokens: None,
             temperature: None,

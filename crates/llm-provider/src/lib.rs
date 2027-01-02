@@ -62,5 +62,6 @@ pub use stream_boundary::StreamBoundary;
 pub use types::{
     DefaultModelMetadataEnricher, DiscoveredModel, FinishReason, JsonSchema, JsonSchemaError,
     LlmRequest, ModelMetadataEnricher, RawModelEntry, ReasoningDelta, ReasoningDescriptor,
-    ReasoningEncoding, ReasoningRequestConfig, StreamEvent, StructuredOutputSpec, ToolDefinition,
+    ReasoningEncoding, ReasoningRequestConfig, StreamEvent, StructuredOutputSpec, ToolChoice,
+    ToolDefinition,
 };

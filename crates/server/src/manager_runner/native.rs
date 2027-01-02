@@ -21,9 +21,8 @@ use crate::manager_records::active_conversation_config;
 use crate::manager_vm::workspace_dir_for;
 use crate::model_execution::{
     CompactionTargetSpec, LinkedCancelToken, LlmProviderRuntime, ModelTarget, NativeToolExecutor,
-    NativeToolScope,
-    NativeTurnContext, NoopNativeToolExecutor, ProviderRegistry, TargetResolutionError,
-    TurnExecutor, WorkspaceMediaTransportResolver,
+    NativeToolScope, NativeTurnContext, NoopNativeToolExecutor, ProviderRegistry,
+    TargetResolutionError, TurnExecutor, WorkspaceMediaTransportResolver,
 };
 
 use super::events::TurnDispatchKind;

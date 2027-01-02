@@ -897,6 +897,10 @@ impl ManagerVmPool {
         &self.data_dir
     }
 
+    pub(crate) const fn mcp_auth(&self) -> &Arc<McpTokenBroker> {
+        &self.mcp_auth
+    }
+
     #[must_use]
     pub fn workspaces_root(&self) -> PathBuf {
         self.data_dir.join(MANAGER_WORKSPACES_DIR)
@@ -3821,7 +3825,10 @@ impl ManagerVmPool {
         vm_ops::persisted_vm_id(&self.store, conv_id).await
     }
 
-    async fn resolve_conversation_launch_policy(&self, conv_id: ConversationId) -> McpAccessPolicy {
+    pub(crate) async fn resolve_conversation_launch_policy(
+        &self,
+        conv_id: ConversationId,
+    ) -> McpAccessPolicy {
         let store = Arc::clone(&self.store);
         let subject_id = conv_id.as_i64().to_string();
         let loaded = task::spawn_blocking(move || {

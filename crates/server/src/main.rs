@@ -75,6 +75,7 @@ mod manager_vm;
 mod mcp_auth;
 mod mcp_server;
 mod mcp_tools;
+mod model_execution;
 mod model_identity;
 mod model_roles;
 mod models_settings_api;
@@ -192,7 +193,7 @@ use session_sockets::ActiveSessionSockets;
 use staged_attachment_store::{DEFAULT_STAGED_ATTACHMENT_TTL, STAGED_ATTACHMENT_CLEANUP_INTERVAL};
 use subagent_manager::{SubagentManager, SubagentManagerConfig};
 use tcp_listener::{adopt_tcp_listener, bind_tcp_listener, serve_http_with_handoff};
-use title_generator::{AgentdTitleDeriver, TitleGenerator, TitleGeneratorConfig};
+use title_generator::{TitleGenerator, build_default_title_generator};
 use vm_bridge::VmBridgeListener;
 use vm_files::VmFileBroker;
 
@@ -1677,6 +1678,7 @@ fn build_server_context(
         handoff_notice: inputs.handoff_notice,
         shutdown: inputs.shutdown,
     });
+    model_execution::wire_native_tool_executor(&context);
     Ok((context, manager_tasks, vm_bridge_listener))
 }
 
@@ -2060,7 +2062,7 @@ fn start_manager_runtime(
         debug!("shutdown manager runner hook was already initialized");
     }
     wire_dead_adopted_vm_listener(&pool, &runner, &subagents);
-    let title_generator = build_manager_title_generator(
+    let title_generator = build_default_title_generator(
         store,
         harnesses,
         bus,
@@ -2126,30 +2128,6 @@ fn spawn_manager_background_tasks(
         pressure_evictor,
         runner_loop,
         startup_recovery,
-    })
-}
-
-fn build_manager_title_generator(
-    store: &Arc<SqliteStore>,
-    harnesses: &Arc<HarnessPolicy>,
-    bus: &Arc<ChangeHub>,
-    agentd: &Arc<AgentdBroker>,
-    pool: &Arc<ManagerVmPool>,
-    runner: &Arc<ManagerRunner>,
-    shutdown: &CancellationToken,
-) -> Arc<TitleGenerator> {
-    let title_deriver = Arc::new(AgentdTitleDeriver::new(
-        Arc::clone(store),
-        Arc::clone(agentd),
-        Arc::clone(pool),
-        Arc::clone(runner),
-    ));
-    TitleGenerator::new(TitleGeneratorConfig {
-        store: Arc::clone(store),
-        harnesses: Arc::clone(harnesses),
-        bus: Arc::clone(bus),
-        deriver: title_deriver,
-        shutdown: shutdown.clone(),
     })
 }
 

@@ -6441,12 +6441,12 @@ async fn stopping_review_group_blocks_concurrent_lens_spawn_and_registration()
     })?;
     let session_key = SessionKey::parse(format!("subagent-{}", in_flight_run.id.as_i64()))
         .map_err(|_| SubagentTestError::Unexpected("invalid session key"))?;
-    let reg_err =
-        fx.runtime
-            .subagents
-            .register_active_subagent(&in_flight_run, Uuid::new_v4(), &session_key);
     assert!(matches!(
-        reg_err,
+        fx.runtime.subagents.register_active_subagent(
+            &in_flight_run,
+            Some(Uuid::new_v4()),
+            &session_key,
+        ),
         Err(SubagentRuntimeError::ReviewGroupStopping { id }) if id == group.id
     ));
 

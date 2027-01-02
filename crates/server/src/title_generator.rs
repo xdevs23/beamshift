@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod deriver;
+mod native;
 #[cfg(test)]
 mod tests;
+mod throttle;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 use std::future::{Future, pending};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use beamshift_actor::lock_unpoison;
 use beamshift_agent_protocol::{AgentErrorCode, InvalidSessionKey};
@@ -51,21 +53,21 @@ use crate::manager_conversation::{
 use crate::manager_records::active_conversation_config;
 use crate::manager_runner::ManagerRunnerError;
 use crate::manager_vm::ManagerVmLeaseError;
+use crate::model_execution::{ProviderRegistry, resolve_role_chain_with_providers};
 use crate::model_identity::ModelAliasIndex;
 use crate::model_roles::{
     ResolvedRoleTarget, RoleResolutionContext, RoleSkipReason, execute_role_chain,
-    filter_disabled_canonical_models, is_model_permitted_by_curation, resolve_role_chain,
+    filter_disabled_canonical_models, is_model_permitted_by_curation,
 };
 
 pub use deriver::AgentdTitleDeriver;
-pub(crate) use deriver::is_title_gen_session_key;
+pub(crate) use native::build_default_title_generator;
+pub(crate) use native::is_title_gen_session_key;
+pub(crate) use throttle::{FulfillmentThrottle, RetryDisposition, ThrottleStatus};
 
 pub(crate) const TITLE_DERIVE_INSTRUCTION: &str = "Generate a concise title (3-7 words) for this conversation. Return only the title text with no quotes, markdown, numbering, or explanation.";
 
 const MAX_TURN_EXCERPT_CHARS: usize = 1_000;
-const FULFILLMENT_BACKOFF_BASE: Duration = Duration::from_secs(1);
-const FULFILLMENT_BACKOFF_CAP: Duration = Duration::from_secs(60);
-const MAX_CONSECUTIVE_FAILURES: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TitleProseTurn {
@@ -164,6 +166,10 @@ pub(crate) trait TitleDeriver: Send + Sync {
         request: TitleDeriveRequest,
         cancel: CancellationToken,
     ) -> TitleDeriveFuture<'_>;
+
+    fn provider_registry(&self) -> Option<Arc<ProviderRegistry>> {
+        None
+    }
 }
 
 #[derive(Debug)]
@@ -231,108 +237,6 @@ impl Error for TitleRegenerateError {
             | Self::SupersededByManualTitle
             | Self::ShuttingDown => None,
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RetryDisposition {
-    RetryAt(Instant),
-    ExhaustedUntilNewBlocks,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ThrottleStatus {
-    Ready,
-    BackoffUntil(Instant),
-    Exhausted,
-}
-
-#[derive(Default)]
-struct ThrottleEntry {
-    consecutive_failures: u32,
-    not_before: Option<Instant>,
-    stalled_tail_block_id: Option<BlockId>,
-}
-
-#[derive(Default)]
-pub(crate) struct FulfillmentThrottle {
-    entries: StdMutex<HashMap<ConversationId, ThrottleEntry>>,
-}
-
-impl FulfillmentThrottle {
-    #[must_use]
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    #[must_use]
-    pub(crate) fn delay_after(failures: u32) -> Duration {
-        FULFILLMENT_BACKOFF_BASE
-            .saturating_mul(1_u32 << failures.saturating_sub(1).min(6))
-            .min(FULFILLMENT_BACKOFF_CAP)
-    }
-
-    pub(crate) fn record_failure_at(
-        &self,
-        conv_id: ConversationId,
-        tail_block_id: BlockId,
-        now: Instant,
-    ) -> (u32, RetryDisposition) {
-        let mut guard = lock_unpoison(&self.entries);
-        let entry = guard.entry(conv_id).or_default();
-        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-        if entry.consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
-            entry.not_before = None;
-            entry.stalled_tail_block_id = Some(tail_block_id);
-            return (
-                entry.consecutive_failures,
-                RetryDisposition::ExhaustedUntilNewBlocks,
-            );
-        }
-        let delay = Self::delay_after(entry.consecutive_failures);
-        let deadline = now + delay;
-        entry.not_before = Some(deadline);
-        entry.stalled_tail_block_id = None;
-        (
-            entry.consecutive_failures,
-            RetryDisposition::RetryAt(deadline),
-        )
-    }
-
-    pub(crate) fn record_success(&self, conv_id: ConversationId) {
-        if lock_unpoison(&self.entries).remove(&conv_id).is_some() {
-            debug!(
-                conversation_id = conv_id.as_i64(),
-                "cleared title derivation backoff after success"
-            );
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn check(
-        &self,
-        conv_id: ConversationId,
-        current_tail_block_id: BlockId,
-        now: Instant,
-    ) -> ThrottleStatus {
-        let mut guard = lock_unpoison(&self.entries);
-        let Some(entry) = guard.get(&conv_id) else {
-            return ThrottleStatus::Ready;
-        };
-        if let Some(stalled_tail) = entry.stalled_tail_block_id {
-            if current_tail_block_id > stalled_tail {
-                let removed = guard.remove(&conv_id);
-                debug_assert!(removed.is_some());
-                return ThrottleStatus::Ready;
-            }
-            return ThrottleStatus::Exhausted;
-        }
-        if let Some(not_before) = entry.not_before
-            && now < not_before
-        {
-            return ThrottleStatus::BackoffUntil(not_before);
-        }
-        ThrottleStatus::Ready
     }
 }
 
@@ -709,6 +613,7 @@ impl TitleGenerator {
     async fn load_auto_candidates(&self) -> Result<Vec<PreparedTitleDerivation>, TitleDeriveError> {
         let store = Arc::clone(&self.store);
         let harnesses = Arc::clone(&self.harnesses);
+        let providers = self.deriver.provider_registry();
         task::spawn_blocking(move || {
             let allowed = harnesses
                 .allowed_harnesses(&store)
@@ -751,6 +656,7 @@ impl TitleGenerator {
                     discovered_models: &catalog_data.discovered,
                     aliases: &aliases,
                     curation: &catalog_data.curation,
+                    providers: providers.as_deref(),
                 };
                 let targets = match resolve_derivation_targets(
                     &store,
@@ -1039,6 +945,7 @@ impl TitleGenerator {
     ) -> Result<PreparedTitleDerivation, TitleRegenerateError> {
         let store = Arc::clone(&self.store);
         let harnesses = Arc::clone(&self.harnesses);
+        let providers = self.deriver.provider_registry();
         task::spawn_blocking(move || {
             if let Some(pid) = project_id.as_ref() {
                 ensure_project_exists(&store, pid).map_err(map_service_error)?;
@@ -1084,6 +991,7 @@ impl TitleGenerator {
                 discovered_models: &catalog_data.discovered,
                 aliases: &aliases,
                 curation: &catalog_data.curation,
+                providers: providers.as_deref(),
             };
             let targets = resolve_derivation_targets(
                 &store,
@@ -1128,6 +1036,7 @@ struct TitleCatalogContext<'a> {
     discovered_models: &'a [CatalogModel],
     aliases: &'a ModelAliasIndex,
     curation: &'a ModelCurationConfig,
+    providers: Option<&'a ProviderRegistry>,
 }
 
 fn effort_for_title_model_core(
@@ -1227,9 +1136,11 @@ fn resolve_derivation_targets(
             aliases: catalog.aliases,
             curation: catalog.curation,
         };
-        let chain = resolve_role_chain(
+        let chain = resolve_role_chain_with_providers(
             ModelRole::TitleGeneration,
+            store,
             &role_ctx,
+            catalog.providers,
             entries,
             conv_target.as_ref(),
         );
@@ -1275,6 +1186,14 @@ fn resolve_default_conversation_title_target(
     };
 
     if let Some(active) = active_conversation_config(blocks) {
+        if native::is_native_provider_harness(store, harnesses, catalog.providers, &active.harness)
+        {
+            return Ok(ResolvedRoleTarget {
+                harness: active.harness,
+                model_id: active.model,
+                reasoning_effort: native::native_title_effort(),
+            });
+        }
         ensure_manager_harness_allowed(harnesses, allowed, &active.harness)
             .map_err(map_service_error)?;
         if is_model_permitted_by_curation(

@@ -10,6 +10,7 @@ pub mod component_rollout;
 pub mod control;
 pub mod ctl;
 pub mod ledger_projection;
+pub mod model_execution_seam;
 pub mod private_files;
 pub mod server_urls;
 pub mod tls;

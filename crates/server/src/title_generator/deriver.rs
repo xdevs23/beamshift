@@ -29,14 +29,7 @@ use super::{
 };
 
 const TITLE_GEN_SCRATCH_BASE: &str = "/tmp/beamshift-title-gen";
-pub(crate) const TITLE_GEN_SESSION_KEY_PREFIX: &str = "title-gen-";
-
-#[must_use]
-pub(crate) fn is_title_gen_session_key(session_key: &SessionKey) -> bool {
-    session_key
-        .as_str()
-        .starts_with(TITLE_GEN_SESSION_KEY_PREFIX)
-}
+use super::native::{TITLE_GEN_SESSION_KEY_PREFIX, cancel_and_unsubscribe};
 
 pub struct AgentdTitleDeriver {
     store: Arc<SqliteStore>,
@@ -205,6 +198,17 @@ impl AgentdTitleDeriver {
         request: TitleDeriveRequest,
         cancel: CancellationToken,
     ) -> Result<String, TitleDeriveError> {
+        if let Some(native_result) = super::native::derive_native_title_if_applicable(
+            &self.store,
+            self.manager_vms.harnesses(),
+            self.manager_runner.provider_registry(),
+            &request,
+            &cancel,
+        )
+        .await
+        {
+            return native_result;
+        }
         let (peer_id, vm_guard) = self.acquire_peer_with_guard(&request, &cancel).await?;
         let outcome = self.execute_on_peer(peer_id, request, &cancel).await;
         vm_guard.release().await;
@@ -280,6 +284,10 @@ impl TitleDeriver for AgentdTitleDeriver {
         cancel: CancellationToken,
     ) -> TitleDeriveFuture<'_> {
         Box::pin(async move { self.run_one_shot(request, cancel).await })
+    }
+
+    fn provider_registry(&self) -> Option<Arc<crate::model_execution::ProviderRegistry>> {
+        Some(Arc::clone(self.manager_runner.provider_registry()))
     }
 }
 
@@ -394,24 +402,6 @@ impl Drop for EphemeralSessionGuard {
             self.send_close();
         }
     }
-}
-
-fn cancel_and_unsubscribe(
-    agentd: &AgentdBroker,
-    peer_id: Uuid,
-    session_key: &SessionKey,
-    turn_id: &TurnId,
-) {
-    if let Err(err) = agentd.cancel_turn(peer_id, session_key, turn_id) {
-        debug!(
-            %peer_id,
-            %session_key,
-            %turn_id,
-            error = &err as &dyn Error,
-            "cancel_turn for title derivation failed"
-        );
-    }
-    agentd.unsubscribe_turn(peer_id, session_key, turn_id);
 }
 
 pub(super) async fn collect_turn_text(

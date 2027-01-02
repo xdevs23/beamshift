@@ -1480,7 +1480,7 @@ impl ManagerRunner {
         Ok(true)
     }
 
-    async fn append_blocks_logged(
+    pub(super) async fn append_blocks_logged(
         &self,
         conv_id: ConversationId,
         batch: Vec<NewBlock>,

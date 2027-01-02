@@ -1185,40 +1185,6 @@ impl McpTokenBroker {
         Ok(provisioned.path)
     }
 
-    pub async fn provision_manager_conversation(
-        &self,
-        conv_id: ConversationId,
-        project_id: &ProjectId,
-        policy: Option<&McpAccessPolicy>,
-    ) -> Result<PathBuf, McpAuthError> {
-        self.provision_conversation_session(
-            conv_id,
-            project_id,
-            McpSubject::ManagerConversation(conv_id),
-            McpRole::ProjectManager,
-            String::from("Project Manager"),
-            policy,
-        )
-        .await
-    }
-
-    pub async fn provision_coding_conversation(
-        &self,
-        conv_id: ConversationId,
-        project_id: &ProjectId,
-        policy: Option<&McpAccessPolicy>,
-    ) -> Result<PathBuf, McpAuthError> {
-        self.provision_conversation_session(
-            conv_id,
-            project_id,
-            McpSubject::CodingConversation(conv_id),
-            McpRole::ManualSession,
-            String::from("Session"),
-            policy,
-        )
-        .await
-    }
-
     async fn provision_conversation_session(
         &self,
         conv_id: ConversationId,
@@ -2380,6 +2346,8 @@ fn encode_config_json(
     })
     .map_err(|source| McpAuthError::EncodeConfig { source })
 }
+
+mod conversation_principal;
 
 #[cfg(test)]
 mod tests;

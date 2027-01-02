@@ -5,6 +5,7 @@ mod events;
 mod liveness;
 #[cfg(test)]
 pub(crate) mod liveness_tests;
+mod native;
 mod prompt;
 mod session;
 mod skill_injection;
@@ -84,14 +85,17 @@ use crate::manager_vm::{
     BootStatusSink, ConversationDirScope, EvictMatchingVmOutcome, ManagerVmLease,
     ManagerVmLeaseError, ManagerVmPool, VmLaunchMode, VmOwnership,
 };
+use crate::model_execution::{
+    MediaFallbackCache, NativeToolExecutor, ProviderRegistry, TurnMetadataStore,
+};
 use crate::model_identity::ModelAliasIndex;
 use crate::scratch_cleanup::ScratchCleanup;
 use crate::title_generator::is_title_gen_session_key;
 
 use events::{
-    ActiveSteerCommitGate, CANCELLED_TOOL_ERROR, SteerCommitGate, TurnDispatchKind,
-    TurnStreamState, harness_background_task_to_dto,
+    ActiveSteerCommitGate, CANCELLED_TOOL_ERROR, SteerCommitGate, TurnDispatchKind, TurnStreamState,
 };
+use liveness::{TurnActivityState, seed_turn_background_state};
 use prompt::{
     DirectSubagentStatus, ResolvedTurnConfig, SessionSeed, TrailingSlashCommand,
     TrailingUserPrompt, TurnTrigger, build_turn_attachments, build_turn_attachments_from_stored,
@@ -107,35 +111,6 @@ use skill_injection::WaitingGuidancePersistOutcome;
 const RESTART_INTERRUPTED_TOOL_ERROR: &str = "Interrupted by server restart.";
 const PANICKED_TURN_ERROR: &str = "Manager turn terminated unexpectedly.";
 const NIX_DOWNLOAD_QUANTIZE_BYTES: u64 = 1024 * 1024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TurnActivityState {
-    Foreground,
-    WaitingForBackground,
-}
-
-impl TurnActivityState {
-    const fn is_waiting_for_background(self) -> bool {
-        matches!(self, Self::WaitingForBackground)
-    }
-}
-
-fn seed_turn_background_state(
-    snapshot: &LiveTurnSnapshot,
-) -> (TurnActivityState, Vec<ManagerBackgroundTaskDto>) {
-    let activity_state = if snapshot.waiting_for_background {
-        TurnActivityState::WaitingForBackground
-    } else {
-        TurnActivityState::Foreground
-    };
-    let background_tasks = snapshot
-        .background_tasks
-        .iter()
-        .cloned()
-        .map(harness_background_task_to_dto)
-        .collect();
-    (activity_state, background_tasks)
-}
 
 struct ActiveTurnHandle {
     turn_id: TurnId,
@@ -475,6 +450,10 @@ pub struct ManagerRunner {
     bus: Arc<ChangeHub>,
     agentd: Arc<AgentdBroker>,
     manager_vms: Arc<ManagerVmPool>,
+    providers: Arc<ProviderRegistry>,
+    native_tools: StdMutex<Option<Arc<dyn NativeToolExecutor>>>,
+    turn_metadata: Arc<TurnMetadataStore>,
+    media_cache: Arc<MediaFallbackCache>,
     schedule_notify: Arc<Notify>,
     board_notify: Arc<Notify>,
     session: Arc<SessionActor<SqliteStore>>,
@@ -641,6 +620,10 @@ impl ManagerRunner {
             bus: config.bus,
             agentd: config.agentd,
             manager_vms: config.manager_vms,
+            providers: Arc::new(ProviderRegistry::new()),
+            native_tools: StdMutex::new(None),
+            turn_metadata: Arc::new(TurnMetadataStore::new()),
+            media_cache: Arc::new(MediaFallbackCache::default()),
             schedule_notify: config.schedule_notify,
             board_notify: config.board_notify,
             session,
@@ -3720,6 +3703,12 @@ impl ManagerRunner {
         steer_gate: Arc<SteerCommitGate>,
     ) {
         let active_gate = ActiveSteerCommitGate::new(steer_gate);
+        if self
+            .try_execute_native_turn(conv_id, turn_id, turn_cancel)
+            .await
+        {
+            return;
+        }
         let started = tokio::select! {
             biased;
             () = turn_cancel.cancelled() => return,

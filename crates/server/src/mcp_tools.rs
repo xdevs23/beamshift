@@ -100,7 +100,7 @@ use types::{
     schema_get_changes, schema_get_draft, schema_get_overview, schema_get_task, schema_list_drafts,
     schema_move_task_status, schema_release_claim, schema_update_milestone, schema_update_task,
 };
-pub use types::{CallToolResult, ToolDefinition};
+pub use types::{CallToolResult, ToolContent, ToolDefinition};
 
 pub struct McpToolContext<'a> {
     pub store: &'a Arc<SqliteStore>,

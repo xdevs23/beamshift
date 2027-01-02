@@ -131,6 +131,13 @@ pub struct ServerContext {
     pub shutdown: CancellationToken,
 }
 
+impl ServerContext {
+    #[must_use]
+    pub fn provider_registry(&self) -> &Arc<crate::model_execution::ProviderRegistry> {
+        self.manager_runner.provider_registry()
+    }
+}
+
 fn browser_socket_routes(context: &Arc<ServerContext>) -> Router<Arc<ServerContext>> {
     Router::new()
         .route("/ws", any(ws::upgrade))

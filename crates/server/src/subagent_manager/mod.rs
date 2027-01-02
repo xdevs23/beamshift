@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod error;
+mod guards;
 pub(crate) mod invocation;
 mod ledger_delivery;
+mod native;
+mod native_runner;
 mod prompt;
 mod runner;
 #[cfg(test)]
@@ -84,6 +87,9 @@ pub use error::SubagentRuntimeError;
 pub use invocation::SubagentInvocationCapture;
 pub(crate) use prompt::review_protocol_injection_item;
 
+use guards::{
+    PendingFlushTargets, SpawningSubagentGuard, StoppingConversationGuard, StoppingReviewGroupGuard,
+};
 use invocation::{InvocationBuildInput, build_subagent_invocation};
 
 use ledger_delivery::{
@@ -174,7 +180,7 @@ struct ActiveSubagentHandle {
     parent_conversation_id: ConversationId,
     parent_subagent_id: Option<SubagentId>,
     ledger_conversation_id: ConversationId,
-    peer_id: Uuid,
+    peer_id: Option<Uuid>,
     session_key: SessionKey,
     current_turn_id: Option<TurnId>,
     cancel: CancellationToken,
@@ -211,188 +217,6 @@ struct SubagentRuntimeState {
     stopping_review_groups: HashMap<ReviewGroupId, usize>,
     pending_child_deliveries: HashMap<SubagentId, usize>,
     shutting_down: bool,
-}
-
-struct PendingFlushTargets {
-    flush_all: bool,
-    conversations: HashSet<ConversationId>,
-}
-
-impl PendingFlushTargets {
-    fn initial() -> Self {
-        Self {
-            flush_all: true,
-            conversations: HashSet::new(),
-        }
-    }
-
-    fn take(&mut self) -> (bool, Vec<ConversationId>) {
-        let flush_all = std::mem::replace(&mut self.flush_all, false);
-        let mut conversations: Vec<ConversationId> = self.conversations.drain().collect();
-        conversations.sort_unstable();
-        (flush_all, conversations)
-    }
-}
-
-struct SpawningSubagentGuard {
-    state: Arc<StdMutex<SubagentRuntimeState>>,
-    subagent_id: SubagentId,
-    armed: bool,
-}
-
-impl SpawningSubagentGuard {
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for SpawningSubagentGuard {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        if lock_unpoison(&self.state)
-            .spawning_subagents
-            .remove(&self.subagent_id)
-        {
-            debug!(
-                subagent_id = self.subagent_id.as_i64(),
-                "cleared spawning subagent guard on drop"
-            );
-        }
-    }
-}
-
-struct StoppingConversationGuard<'a> {
-    state: &'a StdMutex<SubagentRuntimeState>,
-    conversation_id: ConversationId,
-    released: bool,
-}
-
-impl<'a> StoppingConversationGuard<'a> {
-    fn acquire(
-        state: &'a StdMutex<SubagentRuntimeState>,
-        conversation_id: ConversationId,
-    ) -> (Self, Vec<(SubagentId, ActiveSubagentHandle)>) {
-        let removed = {
-            let mut guard = lock_unpoison(state);
-            *guard
-                .stopping_conversations
-                .entry(conversation_id)
-                .or_insert(0) += 1;
-            let active_ids: Vec<SubagentId> = guard
-                .active
-                .iter()
-                .filter_map(|(&id, handle)| {
-                    (handle.parent_conversation_id == conversation_id).then_some(id)
-                })
-                .collect();
-            let mut extracted = Vec::with_capacity(active_ids.len());
-            for id in active_ids {
-                if let Some(handle) = guard.active.remove(&id) {
-                    extracted.push((id, handle));
-                }
-            }
-            extracted
-        };
-        (
-            Self {
-                state,
-                conversation_id,
-                released: false,
-            },
-            removed,
-        )
-    }
-
-    fn finish(mut self) {
-        self.release();
-        self.released = true;
-    }
-
-    fn release(&self) {
-        let mut guard = lock_unpoison(self.state);
-        if let Some(count) = guard.stopping_conversations.get_mut(&self.conversation_id) {
-            if *count <= 1 {
-                if guard
-                    .stopping_conversations
-                    .remove(&self.conversation_id)
-                    .is_none()
-                {
-                    debug!(
-                        conversation_id = self.conversation_id.as_i64(),
-                        "stopping conversation guard entry already removed"
-                    );
-                }
-            } else {
-                *count -= 1;
-            }
-        }
-    }
-}
-
-impl Drop for StoppingConversationGuard<'_> {
-    fn drop(&mut self) {
-        if !self.released {
-            self.release();
-        }
-    }
-}
-
-struct StoppingReviewGroupGuard<'a> {
-    state: &'a StdMutex<SubagentRuntimeState>,
-    review_group_id: ReviewGroupId,
-    released: bool,
-}
-
-impl<'a> StoppingReviewGroupGuard<'a> {
-    fn acquire(state: &'a StdMutex<SubagentRuntimeState>, review_group_id: ReviewGroupId) -> Self {
-        {
-            let mut guard = lock_unpoison(state);
-            *guard
-                .stopping_review_groups
-                .entry(review_group_id)
-                .or_insert(0) += 1;
-        }
-        Self {
-            state,
-            review_group_id,
-            released: false,
-        }
-    }
-
-    fn finish(mut self) {
-        self.release();
-        self.released = true;
-    }
-
-    fn release(&self) {
-        let mut guard = lock_unpoison(self.state);
-        if let Some(count) = guard.stopping_review_groups.get_mut(&self.review_group_id) {
-            if *count <= 1 {
-                if guard
-                    .stopping_review_groups
-                    .remove(&self.review_group_id)
-                    .is_none()
-                {
-                    debug!(
-                        review_group_id = self.review_group_id.as_i64(),
-                        "stopping review group guard entry already removed"
-                    );
-                }
-            } else {
-                *count -= 1;
-            }
-        }
-    }
-}
-
-impl Drop for StoppingReviewGroupGuard<'_> {
-    fn drop(&mut self) {
-        if !self.released {
-            self.release();
-        }
-    }
 }
 
 struct PendingChildDeliveryGuard {
@@ -1135,13 +959,6 @@ impl SubagentManager {
                 return Err(err);
             }
         };
-        let start_spec = build_subagent_start_spec(SubagentStartSpecInput {
-            config: &validated.config,
-            prepared,
-            system_prefix: &system_prefix,
-            read_only: validated.read_only,
-        });
-
         let (cancel, steering_rx, done_tx) =
             match self.register_active_subagent(&run, validated.peer_id, &session_key) {
                 Ok(channels) => {
@@ -1154,18 +971,37 @@ impl SubagentManager {
                 }
             };
 
-        self.spawn_lifecycle_task(SubagentLaunch {
-            run: run.clone(),
-            committed_blocks,
-            peer_id: validated.peer_id,
-            session_key,
-            start_spec,
-            fallback_candidates: validated.fallback_candidates,
-            model_role: validated.model_role,
-            cancel,
-            steering_rx,
-            done_tx,
-        });
+        if let Some(peer_id) = validated.peer_id {
+            let start_spec = build_subagent_start_spec(SubagentStartSpecInput {
+                config: &validated.config,
+                prepared,
+                system_prefix: &system_prefix,
+                read_only: validated.read_only,
+            });
+            self.spawn_lifecycle_task(SubagentLaunch {
+                run: run.clone(),
+                committed_blocks,
+                peer_id,
+                session_key,
+                start_spec,
+                fallback_candidates: validated.fallback_candidates,
+                model_role: validated.model_role,
+                cancel,
+                steering_rx,
+                done_tx,
+            });
+        } else {
+            self.spawn_native_lifecycle_task(native_runner::NativeSubagentLaunch {
+                run: run.clone(),
+                workspace_dir: PathBuf::from(&prepared.cwd),
+                mcp_config_path: prepared.mcp_config_path,
+                fallback_candidates: validated.fallback_candidates,
+                model_role: validated.model_role,
+                cancel,
+                steering_rx,
+                done_tx,
+            });
+        }
 
         self.manager_runner
             .notify_background_work_changed(run.parent_conversation_id)
@@ -1279,13 +1115,18 @@ impl SubagentManager {
                 model_plan: &model_plan,
             })?;
 
-        let Some(peer_id) = self
-            .agentd
-            .connected_peer_for_conversation(caller.parent_conversation_id)
-        else {
-            return Err(SubagentRuntimeError::ParentVmUnavailable {
-                conversation_id: caller.parent_conversation_id,
-            });
+        let peer_id = if self.is_native_target_config(&model_plan.config) {
+            None
+        } else {
+            let Some(peer_id) = self
+                .agentd
+                .connected_peer_for_conversation(caller.parent_conversation_id)
+            else {
+                return Err(SubagentRuntimeError::ParentVmUnavailable {
+                    conversation_id: caller.parent_conversation_id,
+                });
+            };
+            Some(peer_id)
         };
 
         Ok(ValidatedSpawnPlan {
@@ -1308,7 +1149,7 @@ impl SubagentManager {
     fn register_active_subagent(
         &self,
         run: &SubagentRun,
-        peer_id: Uuid,
+        peer_id: Option<Uuid>,
         session_key: &SessionKey,
     ) -> Result<
         (
@@ -2001,7 +1842,7 @@ impl SubagentManager {
             state
                 .active
                 .get(&subagent_id)
-                .map(|handle| (handle.peer_id, handle.session_key.clone()))
+                .and_then(|handle| handle.peer_id.map(|pid| (pid, handle.session_key.clone())))
         };
         if let Some((peer_id, session_key)) = active_session
             && let Err(err) = self.agentd.send_close_session_nowait(peer_id, &session_key)
@@ -2105,13 +1946,16 @@ impl SubagentManager {
     }
 
     fn close_agentd_session(&self, handle: &ActiveSubagentHandle) {
+        let Some(peer_id) = handle.peer_id else {
+            return;
+        };
         if let Some(ref turn_id) = handle.current_turn_id
             && let Err(err) = self
                 .agentd
-                .cancel_turn(handle.peer_id, &handle.session_key, turn_id)
+                .cancel_turn(peer_id, &handle.session_key, turn_id)
         {
             debug!(
-                peer_id = %handle.peer_id,
+                %peer_id,
                 session_key = %handle.session_key,
                 error = &err as &dyn Error,
                 "agentd cancel_turn for subagent returned error"
@@ -2119,10 +1963,10 @@ impl SubagentManager {
         }
         if let Err(err) = self
             .agentd
-            .send_close_session_nowait(handle.peer_id, &handle.session_key)
+            .send_close_session_nowait(peer_id, &handle.session_key)
         {
             debug!(
-                peer_id = %handle.peer_id,
+                %peer_id,
                 session_key = %handle.session_key,
                 error = &err as &dyn Error,
                 "agentd close_session for subagent returned error"
@@ -2439,6 +2283,7 @@ impl SubagentManager {
     ) -> Result<ResolvedSubagentModelPlan, SubagentRuntimeError> {
         let store = Arc::clone(&self.store);
         let harnesses = Arc::clone(&self.harnesses);
+        let providers = Arc::clone(self.provider_registry());
         let req_model = model.map(str::to_owned);
         task::spawn_blocking(
             move || -> Result<ResolvedSubagentModelPlan, SubagentRuntimeError> {
@@ -2466,8 +2311,29 @@ impl SubagentManager {
                     data: &data,
                     parent_config: parent_config.as_ref(),
                 };
+                let role_ctx = RoleResolutionContext {
+                    harnesses: &harnesses,
+                    allowed: &allowed,
+                    allowed_models: &allowed_models,
+                    aliases: &aliases,
+                    curation: &data.curation,
+                };
+
+                let native_ctx = native::NativeSubagentResolutionCtx {
+                    store: &store,
+                    harnesses: &harnesses,
+                    providers: &providers,
+                    role_ctx: &role_ctx,
+                    parent_config: parent_config.as_ref(),
+                    reasoning_effort,
+                };
 
                 if let Some(raw_model) = req_model.as_deref() {
+                    if let Some(native_plan) =
+                        native::try_resolve_native_explicit_model(&native_ctx, raw_model)?
+                    {
+                        return Ok(native_plan);
+                    }
                     let requested_effort = reasoning_effort
                         .map(wire_to_effort)
                         .transpose()
@@ -2485,13 +2351,11 @@ impl SubagentManager {
                 }
 
                 if let Some(role) = model_role {
-                    let role_ctx = RoleResolutionContext {
-                        harnesses: &harnesses,
-                        allowed: &allowed,
-                        allowed_models: &allowed_models,
-                        aliases: &aliases,
-                        curation: &data.curation,
-                    };
+                    if let Some(native_plan) =
+                        native::try_resolve_native_role_plan(&native_ctx, role)?
+                    {
+                        return Ok(native_plan);
+                    }
                     if let Some(plan) = resolve_role_subagent_plan(
                         &store,
                         role,
@@ -2501,6 +2365,12 @@ impl SubagentManager {
                     )? {
                         return Ok(plan);
                     }
+                }
+
+                if let Some(native_plan) =
+                    native::try_resolve_native_parent_default(&native_ctx, model_role)?
+                {
+                    return Ok(native_plan);
                 }
 
                 resolve_default_subagent_config(&model_ctx, reasoning_effort, model_role)
@@ -2943,7 +2813,7 @@ impl SubagentManager {
             let Some(snapshot) = snapshot else {
                 continue;
             };
-            match self.register_active_subagent(&run, peer_id, &session_key) {
+            match self.register_active_subagent(&run, Some(peer_id), &session_key) {
                 Ok((cancel, steering_rx, done_tx)) => {
                     let effort = effort_to_wire(run.reasoning_effort);
                     launches.push(SubagentReattachLaunch {
@@ -3233,7 +3103,7 @@ struct ValidatedSpawnPlan {
     fallback_candidates: Vec<ResolvedRoleTarget>,
     model_role: Option<ModelRole>,
     attenuation: SubagentAttenuation,
-    peer_id: Uuid,
+    peer_id: Option<Uuid>,
     can_spawn_nested: bool,
     read_only: bool,
     skip_default_skills: bool,

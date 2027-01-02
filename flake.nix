@@ -38,6 +38,7 @@
         "icon-tools"
         "isolated-vm"
         "ledger"
+        "llm-provider"
         "pty"
         "registry"
         "registry-build"
@@ -227,6 +228,7 @@
           beamshift_contracts beamshift-contracts \
           beamshift_http_range beamshift-http-range \
           beamshift_ledger beamshift-ledger \
+          beamshift_llm_provider beamshift-llm-provider \
           beamshift_store beamshift-store \
           beamshift_host_memory beamshift-host-memory \
           beamshift_pty beamshift-pty \

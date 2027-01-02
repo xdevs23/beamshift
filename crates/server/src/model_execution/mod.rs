@@ -5,6 +5,9 @@ pub mod compaction;
 mod compaction_prepare;
 mod compaction_stream;
 pub mod frontier;
+pub mod llm_provider_adapter;
+mod llm_provider_decisions;
+mod llm_provider_stream;
 pub mod media;
 mod media_fs;
 pub mod media_select;
@@ -36,6 +39,7 @@ pub use compaction::{
     CompactionTargetSpec, compact_for_model_switch, compact_for_model_switch_with_commit,
     history_exceeds_model_switch_threshold, run_manual_compaction, validate_compaction_effort,
 };
+pub use llm_provider_adapter::LlmProviderRuntime;
 pub use media::{MediaFallbackCache, MediaTransportResolver, WorkspaceMediaTransportResolver};
 pub use native_loop::{NativeLoopError, NativeTurnContext, run_native_turn};
 pub(crate) use native_recovery::LinkedCancelToken;

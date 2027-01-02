@@ -5,6 +5,7 @@ use std::future::Future;
 
 use beamshift_contracts::{
     HarnessId, ModelRoleDefaultDto, ModelRoleWire, RoleModelEntryWire, normalize_custom_model_slug,
+    role_generation_needs,
 };
 use beamshift_core::ledger::ReasoningEffort;
 use beamshift_core::manager_catalog::CatalogModel;
@@ -150,12 +151,14 @@ pub(crate) fn build_role_default_dtos(
                 .iter()
                 .map(entry_to_wire)
                 .collect();
+            let wire = role_to_wire(role);
             ModelRoleDefaultDto {
-                role: role_to_wire(role),
+                role: wire,
                 label: role.display_name().to_owned(),
                 description: role.description().to_owned(),
                 allow_same_as_conversation: role.allows_same_as_conversation(),
                 prefers_lowest_effort: role.prefers_lowest_effort(),
+                generation_needs: role_generation_needs(wire),
                 entries,
             }
         })
@@ -579,22 +582,17 @@ mod disabled_alias_tests {
             aliases: &aliases,
             curation: &curation,
         };
-        let chain = resolve_role_chain(
-            ModelRole::CodeReviewer,
-            &ctx,
-            &[RoleModelEntry::Specific {
-                harness: cc.clone(),
-                model_id: String::from("claude-opus-5-6[1m]"),
-                reasoning_effort: ReasoningEffort::High,
-            }],
-            None,
-        );
+        let target = RoleModelEntry::Specific {
+            harness: cc.clone(),
+            model_id: String::from("claude-opus-5-6[1m]"),
+            reasoning_effort: ReasoningEffort::High,
+        };
+        let chain = resolve_role_chain(ModelRole::CodeReviewer, &ctx, &[target], None);
         assert!(chain.candidates.is_empty());
         assert_eq!(chain.skipped.len(), 1);
-        assert!(matches!(
-            chain.skipped[0],
-            RoleSkipReason::ModelNotAllowed { ref harness, .. } if *harness == cc
-        ));
+        assert!(
+            matches!(chain.skipped[0], RoleSkipReason::ModelNotAllowed { ref harness, .. } if *harness == cc)
+        );
         Ok(())
     }
 }

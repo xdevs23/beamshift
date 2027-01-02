@@ -666,6 +666,7 @@ dependencies = [
  "beamshift-http-range",
  "beamshift-isolated-vm",
  "beamshift-ledger",
+ "beamshift-llm-provider",
  "beamshift-registry",
  "beamshift-skills",
  "beamshift-store",

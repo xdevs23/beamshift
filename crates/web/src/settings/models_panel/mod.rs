@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod badges;
 mod form;
 mod logic;
 mod role_defaults;
@@ -19,6 +20,7 @@ use crate::manager::discovery_status::{
 use crate::settings::{SettingsCtx, SettingsErrorBanner, SettingsProgressRail, tw};
 use crate::styles::{HSCROLL_ROW, RimTone, SCROLL_WELL};
 
+use badges::{CapabilityFilter, ModelCapabilityFilterBar, capability_filter_matches};
 use form::CustomModelForm;
 use logic::{HarnessFilter, count_enabled_models, filter_models};
 use role_defaults::{ROLE_SECTION_TITLE, ROLE_SECTION_TITLE_NEXT, RoleDefaultsSection};
@@ -55,14 +57,19 @@ pub(super) fn ModelsPanel(ctx: SettingsCtx) -> impl IntoView {
     let discovery_progress = Signal::derive(move || {
         active_discovery.with(|status| status.as_ref().and_then(|item| item.progress_bps))
     });
+    let capability_filter = RwSignal::new(CapabilityFilter::All);
     let enabled_count = Memo::new(move |_| state.models().with(|list| count_enabled_models(list)));
     let total_count = Memo::new(move |_| state.models().with(Vec::len));
     let filtered_models = Memo::new(move |_| {
         let filter = state.harness_filter().get();
+        let cap_filter = capability_filter.get();
         let query = state.search_query().get();
-        state
-            .models()
-            .with(|list| filter_models(list, &filter, &query))
+        state.models().with(|list| {
+            filter_models(list, &filter, &query)
+                .into_iter()
+                .filter(|item| capability_filter_matches(item, cap_filter))
+                .collect::<Vec<_>>()
+        })
     });
 
     view! {
@@ -101,6 +108,7 @@ pub(super) fn ModelsPanel(ctx: SettingsCtx) -> impl IntoView {
                         <ModelsPolicyRow state=state />
                         <ModelsAllowlistEmptyBanner state=state enabled_count=enabled_count />
                         <ModelsFilterBar state=state />
+                        <ModelCapabilityFilterBar capability_filter=capability_filter />
                         <CustomModelForm state=state />
                         <ModelsList state=state filtered_models=filtered_models />
                     </Show>

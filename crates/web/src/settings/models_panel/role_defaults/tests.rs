@@ -37,6 +37,9 @@ fn security_role_fixture() -> Result<SecurityRoleFixture, Box<dyn Error>> {
             ReasoningEffortLevel::Medium,
             ReasoningEffortLevel::High,
         ],
+        capabilities: None,
+        pricing: None,
+        provider_instance_id: None,
     };
     let backup_model = ManagerModelDto {
         id: String::from("sec-backup"),
@@ -46,6 +49,9 @@ fn security_role_fixture() -> Result<SecurityRoleFixture, Box<dyn Error>> {
         context: Some(String::from("200k")),
         default_effort: ReasoningEffortLevel::Medium,
         supported_efforts: vec![ReasoningEffortLevel::Low, ReasoningEffortLevel::Medium],
+        capabilities: None,
+        pricing: None,
+        provider_instance_id: None,
     };
     let curated = |model: &ManagerModelDto| CuratedModelEntryDto {
         harness: model.harness.clone(),
@@ -64,6 +70,9 @@ fn security_role_fixture() -> Result<SecurityRoleFixture, Box<dyn Error>> {
         enabled_override: None,
         has_override: false,
         undiscovered: false,
+        capabilities: None,
+        pricing: None,
+        provider_instance_id: None,
     };
     let models = vec![curated(&primary_model), curated(&backup_model)];
     let harnesses = vec![
@@ -72,12 +81,14 @@ fn security_role_fixture() -> Result<SecurityRoleFixture, Box<dyn Error>> {
             display_name: String::from("HA"),
             short_label: String::from("HA"),
             allowed: true,
+            is_native_provider: false,
         },
         ModelsSettingsHarnessDto {
             id: hb.clone(),
             display_name: String::from("HB"),
             short_label: String::from("HB"),
             allowed: true,
+            is_native_provider: false,
         },
     ];
     Ok(SecurityRoleFixture {
@@ -100,6 +111,7 @@ fn security_role_defaults_support_ordered_fallbacks_same_as_conversation_and_non
         description: String::from("Security audits, auth, crypto and safeguard-sensitive work"),
         allow_same_as_conversation: true,
         prefers_lowest_effort: false,
+        generation_needs: beamshift_contracts::role_generation_needs(ModelRoleWire::Security),
         entries: vec![RoleModelEntryWire::SameAsConversation],
     };
     assert!(has_remaining_fallback_options(
@@ -180,6 +192,9 @@ fn low_level_engineering_role_defaults_support_ordered_fallbacks_and_same_as_con
         description: String::from("Low-level details, no architecture, orchestrator reshapes"),
         allow_same_as_conversation: true,
         prefers_lowest_effort: false,
+        generation_needs: beamshift_contracts::role_generation_needs(
+            ModelRoleWire::LowLevelEngineering,
+        ),
         entries: vec![RoleModelEntryWire::SameAsConversation],
     };
     assert_eq!(initial.label, "Advanced/Low-Level Engineering");
@@ -218,5 +233,97 @@ fn low_level_engineering_role_defaults_support_ordered_fallbacks_and_same_as_con
     assert_eq!(formatted.primary, "Sec Primary");
     assert_eq!(formatted.effort, Some("High"));
     assert!(!formatted.hidden);
+    Ok(())
+}
+
+#[test]
+fn role_catalog_for_needs_excludes_decision_only_models_and_keeps_mixed_providers()
+-> Result<(), Box<dyn Error>> {
+    use std::collections::BTreeSet;
+
+    use beamshift_contracts::llm::{CapabilityFeature, Modality, RequestKind};
+    use beamshift_contracts::{ModelCapabilitiesDto, role_generation_needs};
+
+    use super::catalog::build_role_catalog_for_needs;
+
+    let cc = HarnessId::parse("cc")?;
+    let or = HarnessId::parse("openrouter")?;
+    let harnesses = vec![
+        ModelsSettingsHarnessDto {
+            id: cc.clone(),
+            display_name: String::from("Claude Code"),
+            short_label: String::from("CC"),
+            allowed: true,
+            is_native_provider: false,
+        },
+        ModelsSettingsHarnessDto {
+            id: or.clone(),
+            display_name: String::from("OpenRouter"),
+            short_label: String::from("OR"),
+            allowed: true,
+            is_native_provider: true,
+        },
+    ];
+    let mk = |harness: HarnessId, id: &str, caps: ModelCapabilitiesDto| CuratedModelEntryDto {
+        harness,
+        id: id.to_owned(),
+        name: id.to_owned(),
+        discovered_name: Some(id.to_owned()),
+        display_name_override: None,
+        provider: None,
+        context: None,
+        provider_override: None,
+        context_override: None,
+        default_effort: ReasoningEffortLevel::Medium,
+        supported_efforts: vec![ReasoningEffortLevel::Medium],
+        source: ModelEntrySourceWire::Discovered,
+        enabled: true,
+        enabled_override: None,
+        has_override: false,
+        undiscovered: false,
+        capabilities: Some(caps),
+        pricing: None,
+        provider_instance_id: None,
+    };
+    let cli_chat = mk(
+        cc,
+        "claude-sonnet-4-6",
+        ModelCapabilitiesDto::default_cli_harness(true),
+    );
+    let or_chat = mk(
+        or.clone(),
+        "anthropic/claude-sonnet-4",
+        ModelCapabilitiesDto {
+            input_modalities: BTreeSet::from([Modality::Text, Modality::Image]),
+            output_modalities: BTreeSet::from([Modality::Text]),
+            request_kinds: BTreeSet::from([RequestKind::Chat]),
+            features: BTreeSet::from([CapabilityFeature::ToolCalls]),
+            ..ModelCapabilitiesDto::default()
+        },
+    );
+    let or_decision = mk(
+        or,
+        "typesafe/jev-1",
+        ModelCapabilitiesDto {
+            input_modalities: BTreeSet::from([Modality::Text]),
+            output_modalities: BTreeSet::from([Modality::Text]),
+            request_kinds: BTreeSet::from([RequestKind::Decision]),
+            ..ModelCapabilitiesDto::default()
+        },
+    );
+    let models = [cli_chat, or_chat, or_decision];
+
+    let needs = role_generation_needs(ModelRoleWire::Implementer);
+    let catalog =
+        build_role_catalog_for_needs(&harnesses, &[], &models, &[], &[], false, Some(&needs));
+    let ids: Vec<&str> = catalog.models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, vec!["claude-sonnet-4-6", "anthropic/claude-sonnet-4"]);
+    assert!(!ids.contains(&"typesafe/jev-1"));
+    assert!(
+        catalog
+            .harnesses
+            .iter()
+            .any(|h| h.id.as_str() == "openrouter" && h.is_native_provider)
+    );
     Ok(())
 }

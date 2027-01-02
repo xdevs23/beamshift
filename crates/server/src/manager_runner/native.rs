@@ -20,7 +20,8 @@ use crate::manager_catalog::{ConversationConfig, effort_to_wire};
 use crate::manager_records::active_conversation_config;
 use crate::manager_vm::workspace_dir_for;
 use crate::model_execution::{
-    CompactionTargetSpec, LinkedCancelToken, ModelTarget, NativeToolExecutor, NativeToolScope,
+    CompactionTargetSpec, LinkedCancelToken, LlmProviderRuntime, ModelTarget, NativeToolExecutor,
+    NativeToolScope,
     NativeTurnContext, NoopNativeToolExecutor, ProviderRegistry, TargetResolutionError,
     TurnExecutor, WorkspaceMediaTransportResolver,
 };
@@ -53,9 +54,40 @@ pub(super) enum NativeTurnTargetResolution {
 }
 
 impl ManagerRunner {
+    pub(super) fn build_provider_runtime() -> (Arc<ProviderRegistry>, Arc<LlmProviderRuntime>) {
+        let providers = Arc::new(ProviderRegistry::new());
+        let llm_providers = Arc::new(LlmProviderRuntime::new());
+        llm_providers.register_factories(&providers);
+        (providers, llm_providers)
+    }
+
+    pub(super) fn attach_agentd_runner_listeners(runner: &Arc<Self>) {
+        let weak_reconnect = Arc::downgrade(runner);
+        runner
+            .agentd
+            .set_reconnect_listener(Arc::new(move |conv_id, peer_id, sessions| {
+                if let Some(active_runner) = weak_reconnect.upgrade() {
+                    active_runner.handle_peer_sessions_snapshot(conv_id, peer_id, sessions);
+                }
+            }));
+        let weak_unsolicited = Arc::downgrade(runner);
+        runner.agentd.set_unsolicited_turn_listener(Arc::new(
+            move |conv_id, peer_id, turn_id, event_rx| {
+                if let Some(active_runner) = weak_unsolicited.upgrade() {
+                    active_runner.handle_unsolicited_turn(conv_id, peer_id, turn_id, event_rx);
+                }
+            },
+        ));
+    }
+
     #[must_use]
     pub fn provider_registry(&self) -> &Arc<ProviderRegistry> {
         &self.providers
+    }
+
+    #[must_use]
+    pub fn llm_providers(&self) -> &Arc<LlmProviderRuntime> {
+        &self.llm_providers
     }
 
     #[must_use]

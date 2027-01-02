@@ -88,7 +88,7 @@ use crate::manager_vm::{
     ManagerVmLeaseError, ManagerVmPool, VmLaunchMode, VmOwnership,
 };
 use crate::model_execution::{
-    MediaFallbackCache, NativeToolExecutor, ProviderRegistry, TurnMetadataStore,
+    LlmProviderRuntime, MediaFallbackCache, NativeToolExecutor, ProviderRegistry, TurnMetadataStore,
 };
 use crate::model_identity::ModelAliasIndex;
 use crate::scratch_cleanup::ScratchCleanup;
@@ -453,6 +453,7 @@ pub struct ManagerRunner {
     agentd: Arc<AgentdBroker>,
     manager_vms: Arc<ManagerVmPool>,
     providers: Arc<ProviderRegistry>,
+    llm_providers: Arc<LlmProviderRuntime>,
     native_tools: StdMutex<Option<Arc<dyn NativeToolExecutor>>>,
     turn_metadata: Arc<TurnMetadataStore>,
     media_cache: Arc<MediaFallbackCache>,
@@ -616,13 +617,15 @@ impl ManagerRunner {
                     );
                 }));
         }
+        let (providers, llm_providers) = Self::build_provider_runtime();
         let runner = Arc::new(Self {
             store: config.store,
             harnesses: config.harnesses,
             bus: config.bus,
             agentd: config.agentd,
             manager_vms: config.manager_vms,
-            providers: Arc::new(ProviderRegistry::new()),
+            providers,
+            llm_providers,
             native_tools: StdMutex::new(None),
             turn_metadata: Arc::new(TurnMetadataStore::new()),
             media_cache: Arc::new(MediaFallbackCache::default()),
@@ -646,26 +649,7 @@ impl ManagerRunner {
             detach_signal: CancellationToken::new(),
             shutdown: config.shutdown,
         });
-        {
-            let weak_runner = Arc::downgrade(&runner);
-            runner
-                .agentd
-                .set_reconnect_listener(Arc::new(move |conv_id, peer_id, sessions| {
-                    if let Some(active_runner) = weak_runner.upgrade() {
-                        active_runner.handle_peer_sessions_snapshot(conv_id, peer_id, sessions);
-                    }
-                }));
-        }
-        {
-            let weak_runner = Arc::downgrade(&runner);
-            runner.agentd.set_unsolicited_turn_listener(Arc::new(
-                move |conv_id, peer_id, turn_id, event_rx| {
-                    if let Some(active_runner) = weak_runner.upgrade() {
-                        active_runner.handle_unsolicited_turn(conv_id, peer_id, turn_id, event_rx);
-                    }
-                },
-            ));
-        }
+        Self::attach_agentd_runner_listeners(&runner);
         (runner, wake_rx)
     }
 

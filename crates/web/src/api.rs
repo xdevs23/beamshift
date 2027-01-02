@@ -3,11 +3,16 @@
 mod body_prefix;
 mod deadline;
 mod evidence;
+mod providers;
 mod terminal_import;
 
 pub use evidence::{
     EvidenceTextBody, MAX_EVIDENCE_TEXT_PREVIEW_BYTES, board_evidence_content_url,
     fetch_evidence_text,
+};
+pub use providers::{
+    create_provider, delete_provider, list_providers, refresh_provider, test_provider,
+    update_provider,
 };
 pub use terminal_import::{
     import_terminal_session, list_terminal_import_sessions, preview_terminal_import_session,

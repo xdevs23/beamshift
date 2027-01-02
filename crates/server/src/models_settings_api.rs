@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -13,18 +13,16 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, post, put};
 use beamshift_contracts::{
-    CuratedModelEntryDto, DeleteCustomModelRequest, DeleteDiscoveredModelOverrideRequest,
-    HarnessId, ModelEntrySourceWire, ModelsSettingsHarnessDto, ModelsSettingsResponse,
-    ReasoningEffortLevel, UpdateCustomModelRequest, UpdateDiscoveredModelRequest,
-    UpdateModelRoleDefaultRequest, UpdateModelsPolicyRequest, UpsertCustomModelRequest,
-    normalize_custom_model_slug,
+    DeleteCustomModelRequest, DeleteDiscoveredModelOverrideRequest, HarnessId,
+    ModelsSettingsHarnessDto, ModelsSettingsResponse, UpdateCustomModelRequest,
+    UpdateDiscoveredModelRequest, UpdateModelRoleDefaultRequest, UpdateModelsPolicyRequest,
+    UpsertCustomModelRequest, normalize_custom_model_slug,
 };
 use beamshift_core::access::Permission;
-use beamshift_core::ledger::ReasoningEffort;
-use beamshift_core::manager_catalog::{CatalogModel, ManagerCatalogStore};
+use beamshift_core::manager_catalog::ManagerCatalogStore;
 use beamshift_core::model_curation::{
-    CustomModelEntrySpec, DiscoveredModelOverrideSpec, ModelCurationConfig, ModelCurationEntry,
-    ModelCurationSource, ModelCurationStore, apply_model_curation,
+    CustomModelEntrySpec, DiscoveredModelOverrideSpec, ModelCurationConfig, ModelCurationSource,
+    ModelCurationStore, apply_model_curation,
 };
 use beamshift_core::model_roles::{
     ModelRole, ModelRoleValidationError, ModelRolesStore, RoleModelEntry, validate_role_entries,
@@ -34,11 +32,10 @@ use tokio::task;
 
 use crate::api::ApiError;
 use crate::auth::AuthenticatedSession;
+use crate::catalog_capabilities::CatalogMetadataLookup;
 use crate::harness_policy::HarnessPolicy;
 use crate::http_ranges::set_header;
-use crate::manager_catalog::{
-    effort_to_wire, filter_allowed_models, load_catalog_curation_data, wire_to_effort,
-};
+use crate::manager_catalog::{filter_allowed_models, load_catalog_curation_data, wire_to_effort};
 use crate::model_execution::target::{
     allowed_harnesses_with_providers, is_known_harness_or_enabled_provider,
 };
@@ -47,6 +44,7 @@ use crate::model_roles::{
     build_role_default_dtos, filter_disabled_canonical_models, is_model_permitted_by_curation,
     wire_to_entry,
 };
+use crate::models_settings_snapshot::assemble_settings_models;
 use crate::routes::ServerContext;
 
 pub fn routes() -> Router<Arc<ServerContext>> {
@@ -192,6 +190,7 @@ fn validate_role_entries_against_catalog(
         allowed_harnesses_with_providers(store, harnesses).map_err(ApiError::from_store)?;
     let data = load_catalog_curation_data(store).map_err(ApiError::from_store)?;
     let aliases = ModelAliasIndex::load(store).map_err(ApiError::from_store)?;
+    let metadata_lookup = CatalogMetadataLookup::load(store).map_err(ApiError::from_store)?;
     let existing_keys: HashSet<(HarnessId, String)> = store
         .get_model_role_default(role)
         .map_err(ApiError::from_store)?
@@ -236,6 +235,13 @@ fn validate_role_entries_against_catalog(
                 "Selected reasoning effort is not supported by this model.",
             ));
         }
+        metadata_lookup.validate_role_entry_capabilities(
+            harnesses,
+            role,
+            harness,
+            model_id,
+            &data.effective,
+        )?;
         if existing_keys.contains(&(harness.clone(), model_id.clone())) {
             continue;
         }
@@ -566,216 +572,22 @@ fn build_snapshot_with_curation(
             display_name: entry.display_name,
             short_label: entry.short_label,
             allowed: entry.allowed,
+            is_native_provider: entry.is_native_provider,
         })
         .collect();
 
+    let metadata_lookup = CatalogMetadataLookup::load(store).map_err(ApiError::from_store)?;
     let models = assemble_settings_models(harnesses, &discovered, curation);
     let role_defaults = build_role_default_dtos(&stored_roles, &allowed_models);
-    Ok(ModelsSettingsResponse {
+    let response = ModelsSettingsResponse {
         enforce_allowlist: curation.enforce_allowlist,
         harnesses: harness_dtos,
         models,
         role_defaults,
         discovering_harnesses: Vec::new(),
         discovery_statuses: Vec::new(),
-    })
-}
-
-fn assemble_settings_models(
-    harnesses: &HarnessPolicy,
-    discovered: &[CatalogModel],
-    config: &ModelCurationConfig,
-) -> Vec<CuratedModelEntryDto> {
-    let entries_by_key: HashMap<(&HarnessId, &str), &ModelCurationEntry> = config
-        .entries
-        .iter()
-        .map(|entry| ((&entry.harness, entry.model_id.as_str()), entry))
-        .collect();
-    let mut seen: HashSet<(&HarnessId, &str)> = HashSet::with_capacity(discovered.len());
-    let mut out = Vec::with_capacity(discovered.len() + config.entries.len());
-
-    let mut sorted_discovered: Vec<&CatalogModel> = discovered.iter().collect();
-    sorted_discovered.sort_by_key(|model| harnesses.sort_index(&model.harness));
-
-    for model in sorted_discovered {
-        let key = (&model.harness, model.id.as_str());
-        if !seen.insert(key) {
-            continue;
-        }
-        let dto = match entries_by_key.get(&key).copied() {
-            Some(item) if item.source == ModelCurationSource::Custom => {
-                custom_entry_dto(item, Some(model))
-            }
-            entry => discovered_entry_dto(model, entry, config.enforce_allowlist),
-        };
-        out.push(dto);
-    }
-
-    let mut custom_only: Vec<&ModelCurationEntry> = config
-        .entries
-        .iter()
-        .filter(|entry| {
-            entry.source == ModelCurationSource::Custom
-                && !seen.contains(&(&entry.harness, entry.model_id.as_str()))
-        })
-        .collect();
-    custom_only.sort_by_key(|entry| {
-        (
-            harnesses.sort_index(&entry.harness),
-            entry.model_id.as_str(),
-        )
-    });
-    for entry in custom_only {
-        out.push(custom_entry_dto(entry, None));
-    }
-
-    let mut undiscovered_overrides: Vec<&ModelCurationEntry> = config
-        .entries
-        .iter()
-        .filter(|entry| {
-            entry.source == ModelCurationSource::DiscoveredOverride
-                && !seen.contains(&(&entry.harness, entry.model_id.as_str()))
-        })
-        .collect();
-    undiscovered_overrides.sort_by_key(|entry| {
-        (
-            harnesses.sort_index(&entry.harness),
-            entry.model_id.as_str(),
-        )
-    });
-    for entry in undiscovered_overrides {
-        out.push(undiscovered_override_dto(entry, config.enforce_allowlist));
-    }
-
-    out
-}
-
-fn discovered_entry_dto(
-    model: &CatalogModel,
-    override_entry: Option<&ModelCurationEntry>,
-    enforce_allowlist: bool,
-) -> CuratedModelEntryDto {
-    let display_name_override = override_entry.and_then(|item| item.display_name.clone());
-    let enabled_override = override_entry.and_then(|item| item.enabled);
-    CuratedModelEntryDto {
-        harness: model.harness.clone(),
-        id: model.id.clone(),
-        name: display_name_override
-            .clone()
-            .unwrap_or_else(|| model.name.clone()),
-        discovered_name: Some(model.name.clone()),
-        display_name_override,
-        provider: model.provider.clone(),
-        context: model.context.clone(),
-        provider_override: None,
-        context_override: None,
-        default_effort: effort_to_wire(model.default_effort),
-        supported_efforts: model
-            .supported_efforts
-            .iter()
-            .copied()
-            .map(effort_to_wire)
-            .collect(),
-        source: ModelEntrySourceWire::Discovered,
-        enabled: override_entry.map_or(!enforce_allowlist, |item| {
-            item.effective_enabled(enforce_allowlist)
-        }),
-        enabled_override,
-        has_override: override_entry.is_some(),
-        undiscovered: false,
-    }
-}
-
-fn undiscovered_override_dto(
-    entry: &ModelCurationEntry,
-    enforce_allowlist: bool,
-) -> CuratedModelEntryDto {
-    CuratedModelEntryDto {
-        harness: entry.harness.clone(),
-        id: entry.model_id.clone(),
-        name: entry
-            .display_name
-            .clone()
-            .unwrap_or_else(|| entry.model_id.clone()),
-        discovered_name: None,
-        display_name_override: entry.display_name.clone(),
-        provider: None,
-        context: None,
-        provider_override: None,
-        context_override: None,
-        default_effort: effort_to_wire(ReasoningEffort::Medium),
-        supported_efforts: Vec::new(),
-        source: ModelEntrySourceWire::Discovered,
-        enabled: entry.effective_enabled(enforce_allowlist),
-        enabled_override: entry.enabled,
-        has_override: true,
-        undiscovered: true,
-    }
-}
-
-fn custom_entry_dto(
-    entry: &ModelCurationEntry,
-    discovered: Option<&CatalogModel>,
-) -> CuratedModelEntryDto {
-    let supported_core = if !entry.supported_efforts.is_empty() {
-        entry.supported_efforts.clone()
-    } else if let Some(model) = discovered {
-        model.supported_efforts.clone()
-    } else {
-        ReasoningEffort::ALL.to_vec()
     };
-    let default_core = entry
-        .default_effort
-        .filter(|effort| supported_core.contains(effort))
-        .or_else(|| {
-            discovered
-                .map(|model| model.default_effort)
-                .filter(|effort| supported_core.contains(effort))
-        })
-        .or_else(|| {
-            supported_core
-                .contains(&ReasoningEffort::Medium)
-                .then_some(ReasoningEffort::Medium)
-        })
-        .or_else(|| supported_core.first().copied())
-        .unwrap_or(ReasoningEffort::Medium);
-
-    let name = entry
-        .display_name
-        .clone()
-        .or_else(|| discovered.map(|model| model.name.clone()))
-        .unwrap_or_else(|| entry.model_id.clone());
-    let provider = entry
-        .provider
-        .clone()
-        .or_else(|| discovered.and_then(|model| model.provider.clone()));
-    let context = entry
-        .context
-        .clone()
-        .or_else(|| discovered.and_then(|model| model.context.clone()));
-    let enabled = entry.enabled.unwrap_or(true);
-
-    CuratedModelEntryDto {
-        harness: entry.harness.clone(),
-        id: entry.model_id.clone(),
-        name,
-        discovered_name: discovered.map(|model| model.name.clone()),
-        display_name_override: entry.display_name.clone(),
-        provider,
-        context,
-        provider_override: entry.provider.clone(),
-        context_override: entry.context.clone(),
-        default_effort: effort_to_wire(default_core),
-        supported_efforts: supported_core
-            .into_iter()
-            .map(effort_to_wire)
-            .collect::<Vec<ReasoningEffortLevel>>(),
-        source: ModelEntrySourceWire::Custom,
-        enabled,
-        enabled_override: Some(enabled),
-        has_override: true,
-        undiscovered: false,
-    }
+    Ok(metadata_lookup.enrich_models_settings(harnesses, response))
 }
 
 async fn run_storage<T, F>(store: &Arc<SqliteStore>, work: F) -> Result<T, ApiError>

@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::harness::HarnessId;
+use crate::llm::GenerationNeeds;
 use crate::manager::ReasoningEffortLevel;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -76,6 +77,8 @@ pub struct ModelRoleDefaultDto {
     pub allow_same_as_conversation: bool,
     #[serde(default)]
     pub prefers_lowest_effort: bool,
+    #[serde(default)]
+    pub generation_needs: GenerationNeeds,
     pub entries: Vec<RoleModelEntryWire>,
 }
 
@@ -101,6 +104,7 @@ mod tests {
             description: String::from("Automatic and regenerated chat titles"),
             allow_same_as_conversation: true,
             prefers_lowest_effort: true,
+            generation_needs: crate::role_generation_needs(ModelRoleWire::TitleGeneration),
             entries: vec![
                 RoleModelEntryWire::SameAsConversation,
                 RoleModelEntryWire::Specific {

@@ -211,6 +211,9 @@ pub fn catalog_response(
                     .copied()
                     .map(effort_to_wire)
                     .collect(),
+                capabilities: None,
+                pricing: None,
+                provider_instance_id: None,
             })
             .collect(),
         discovering_harnesses: discovery.discovering_harnesses,

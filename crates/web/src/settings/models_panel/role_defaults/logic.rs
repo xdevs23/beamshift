@@ -3,7 +3,7 @@
 use beamshift_contracts::{
     CUSTOM_MODEL_DEFAULT_EFFORT, CUSTOM_MODEL_FALLBACK_EFFORTS, CuratedModelEntryDto, HarnessId,
     ManagerModelDto, ModelRoleDefaultDto, ModelsSettingsHarnessDto, ReasoningEffortLevel,
-    RoleModelEntryWire,
+    RoleModelEntryWire, role_generation_needs,
 };
 
 use super::super::logic::effort_label;
@@ -241,9 +241,20 @@ pub(in super::super) fn has_remaining_fallback_options(
     if role.allow_same_as_conversation && !is_same_used_elsewhere(&role.entries, None) {
         return true;
     }
+    let needs = if !role.generation_needs.requests.is_empty()
+        || !role.generation_needs.outputs.is_empty()
+    {
+        role.generation_needs.clone()
+    } else {
+        role_generation_needs(role.role)
+    };
     models.iter().any(|model| {
         model.enabled
             && !model.undiscovered
+            && model
+                .capabilities
+                .as_ref()
+                .is_none_or(|caps| caps.satisfies(&needs))
             && is_harness_allowed(harnesses, &model.harness)
             && !is_specific_used_elsewhere(&role.entries, None, &model.harness, &model.id)
     })

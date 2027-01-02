@@ -20,6 +20,7 @@ use crate::manager::discovery_status::{
     ModelDiscoveryStatusCard, ModelDiscoveryStatusStrip, format_discovery_detail,
     format_discovery_stage_label,
 };
+use crate::manager::picker_capabilities::{model_picker_row_subtitle, model_satisfies_chat_picker};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RailFilter {
@@ -714,7 +715,7 @@ fn handle_model_picker_keydown(
                         callback.run(());
                     }
                 }
-                Some(PickerRowTarget::Model(model)) => on_select.run(model),
+                Some(PickerRowTarget::Model(model)) => on_select.run(*model),
                 None => {}
             }
         }
@@ -1625,11 +1626,7 @@ fn ModelPickerRow(
                 <span class="text-[12px] text-text-muted leading-[1.3] truncate">
                     {move || {
                         let label = harness_label.get();
-                        live_model.with(|m| {
-                            let provider = m.as_ref().and_then(|item| item.provider.as_deref());
-                            let context = m.as_ref().and_then(|item| item.context.as_deref());
-                            model_row_subtitle(&label, provider, context)
-                        })
+                        live_model.with(|m| model_picker_row_subtitle(&label, m.as_ref()))
                     }}
                 </span>
             </div>
@@ -1718,25 +1715,6 @@ pub(in crate::manager) const fn model_row_class(selected: bool, highlighted: boo
     } else {
         "group w-full px-2.5 py-2 max-md:px-2 max-md:py-2 max-[820px]:min-h-11 [@media(pointer:coarse)]:min-h-11 rounded-[10px] flex items-center gap-2.5 max-md:gap-2 min-w-0 hover:bg-hover cursor-pointer transition-colors"
     }
-}
-
-fn model_row_subtitle(
-    harness_label: &str,
-    provider: Option<&str>,
-    context: Option<&str>,
-) -> String {
-    let mut parts = Vec::with_capacity(3);
-    let harness_label = harness_label.trim();
-    if !harness_label.is_empty() {
-        parts.push(harness_label.to_owned());
-    }
-    if let Some(provider) = provider.map(str::trim).filter(|value| !value.is_empty()) {
-        parts.push(provider.to_owned());
-    }
-    if let Some(ctx) = context.map(str::trim).filter(|value| !value.is_empty()) {
-        parts.push(format!("{ctx} context"));
-    }
-    parts.join(" · ")
 }
 
 fn handle_effort_picker_keydown(
@@ -1967,13 +1945,22 @@ pub(in crate::manager) fn custom_model_dto(
         context: None,
         default_effort,
         supported_efforts,
+        capabilities: None,
+        pricing: None,
+        provider_instance_id: None,
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PickerRowTarget {
     PinnedSame,
-    Model(ManagerModelDto),
+    Model(Box<ManagerModelDto>),
+}
+
+impl PickerRowTarget {
+    fn model(model: ManagerModelDto) -> Self {
+        Self::Model(Box::new(model))
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2051,7 +2038,7 @@ impl ModelSections {
         }
         let rem = index - self.pinned_offset();
         if rem < self.recent.len() {
-            return self.recent.get(rem).cloned().map(PickerRowTarget::Model);
+            return self.recent.get(rem).cloned().map(PickerRowTarget::model);
         }
         let all_rem = rem - self.recent.len();
         if let Some(model) = self
@@ -2060,10 +2047,10 @@ impl ModelSections {
             .filter(|model| !self.is_used(&model.harness, &model.id))
             .nth(all_rem)
         {
-            return Some(PickerRowTarget::Model(model.clone()));
+            return Some(PickerRowTarget::model(model.clone()));
         }
         if all_rem == self.selectable_all_count() {
-            self.custom.clone().map(PickerRowTarget::Model)
+            self.custom.clone().map(PickerRowTarget::model)
         } else {
             None
         }
@@ -2143,6 +2130,7 @@ fn resolve_harness_dtos(
                 accent_css_var: entry.accent_css_var,
                 nonfree: entry.nonfree,
                 allowed: entry.allowed,
+                is_native_provider: false,
                 commands: Vec::new(),
             })
             .collect()
@@ -2226,6 +2214,7 @@ fn filter_model_sections(
         .map(|cat| {
             cat.models
                 .iter()
+                .filter(|model| model_satisfies_chat_picker(model))
                 .filter(|model| match rail {
                     RailFilter::All => true,
                     RailFilter::Starred => prefs.is_starred(&model.harness, &model.id),
@@ -2357,7 +2346,8 @@ mod tests {
 
     use super::{
         ModelFilterOptions, PickerRowTarget, RailFilter, custom_model_dto, filter_model_sections,
-        match_count_label, model_row_subtitle, pinned_same_matches_filter, safe_accent_css_var,
+        match_count_label, model_picker_row_subtitle, pinned_same_matches_filter,
+        safe_accent_css_var,
     };
     use crate::client_state::ManagerModelPrefs;
 
@@ -2412,6 +2402,7 @@ mod tests {
             accent_css_var: String::from("--brand"),
             nonfree,
             allowed,
+            is_native_provider: false,
             commands: Vec::new(),
         }
     }
@@ -2431,7 +2422,21 @@ mod tests {
             context: Some(String::from("200k")),
             default_effort,
             supported_efforts,
+            capabilities: None,
+            pricing: None,
+            provider_instance_id: None,
         }
+    }
+
+    fn make_custom_expected(
+        harness: &HarnessId,
+        id: &str,
+        default_effort: ReasoningEffortLevel,
+        supported_efforts: Vec<ReasoningEffortLevel>,
+    ) -> ManagerModelDto {
+        let mut m = make_model(harness, id, id, default_effort, supported_efforts);
+        m.context = None;
+        m
     }
 
     #[test]
@@ -2506,23 +2511,20 @@ mod tests {
         assert_eq!(no_match_sections.all.len(), 0);
         assert_eq!(no_match_sections.total_rows(), 1);
         assert_eq!(no_match_sections.custom_index(), Some(0));
-        let enter_pick = no_match_sections.row_at(0);
+        let cc_efforts = vec![
+            ReasoningEffortLevel::Low,
+            ReasoningEffortLevel::Medium,
+            ReasoningEffortLevel::High,
+            ReasoningEffortLevel::Maximum,
+        ];
         assert_eq!(
-            enter_pick,
-            Some(PickerRowTarget::Model(ManagerModelDto {
-                id: String::from("deepseek/deepseek-v4.1-flash-1214"),
-                name: String::from("deepseek/deepseek-v4.1-flash-1214"),
-                harness: cc.clone(),
-                provider: None,
-                context: None,
-                default_effort: ReasoningEffortLevel::High,
-                supported_efforts: vec![
-                    ReasoningEffortLevel::Low,
-                    ReasoningEffortLevel::Medium,
-                    ReasoningEffortLevel::High,
-                    ReasoningEffortLevel::Maximum,
-                ],
-            }))
+            no_match_sections.row_at(0),
+            Some(PickerRowTarget::model(make_custom_expected(
+                &cc,
+                "deepseek/deepseek-v4.1-flash-1214",
+                ReasoningEffortLevel::High,
+                cc_efforts.clone(),
+            )))
         );
         assert_eq!(
             match_count_label(
@@ -2545,24 +2547,16 @@ mod tests {
         assert_eq!(partial_sections.custom_index(), Some(1));
         assert_eq!(
             partial_sections.row_at(0),
-            Some(PickerRowTarget::Model(catalog.models[0].clone()))
+            Some(PickerRowTarget::model(catalog.models[0].clone()))
         );
         assert_eq!(
             partial_sections.row_at(1),
-            Some(PickerRowTarget::Model(ManagerModelDto {
-                id: String::from("claude-sonnet"),
-                name: String::from("claude-sonnet"),
-                harness: cc.clone(),
-                provider: None,
-                context: None,
-                default_effort: ReasoningEffortLevel::High,
-                supported_efforts: vec![
-                    ReasoningEffortLevel::Low,
-                    ReasoningEffortLevel::Medium,
-                    ReasoningEffortLevel::High,
-                    ReasoningEffortLevel::Maximum,
-                ],
-            }))
+            Some(PickerRowTarget::model(make_custom_expected(
+                &cc,
+                "claude-sonnet",
+                ReasoningEffortLevel::High,
+                cc_efforts,
+            )))
         );
         assert_eq!(
             match_count_label(
@@ -2675,19 +2669,16 @@ mod tests {
         assert_eq!(all_rail.recent.len(), 2);
         assert_eq!(
             all_rail.recent[0],
-            ManagerModelDto {
-                id: String::from("deepseek/deepseek-v4.1-flash-1214"),
-                name: String::from("deepseek/deepseek-v4.1-flash-1214"),
-                harness: cc.clone(),
-                provider: None,
-                context: None,
-                default_effort: ReasoningEffortLevel::High,
-                supported_efforts: vec![
+            make_custom_expected(
+                &cc,
+                "deepseek/deepseek-v4.1-flash-1214",
+                ReasoningEffortLevel::High,
+                vec![
                     ReasoningEffortLevel::Low,
                     ReasoningEffortLevel::Medium,
                     ReasoningEffortLevel::High,
                 ],
-            }
+            )
         );
         assert_eq!(all_rail.recent[1].id, "pi-default");
         assert_eq!(all_rail.custom, None);
@@ -2697,7 +2688,7 @@ mod tests {
         );
         assert_eq!(
             all_rail.row_at(0),
-            Some(PickerRowTarget::Model(all_rail.recent[0].clone()))
+            Some(PickerRowTarget::model(all_rail.recent[0].clone()))
         );
 
         let cc_rail = filter_model_sections(
@@ -2764,7 +2755,7 @@ mod tests {
         assert_eq!(empty_catalog_recent.total_rows(), 1);
         assert_eq!(
             empty_catalog_recent.row_at(0),
-            Some(PickerRowTarget::Model(
+            Some(PickerRowTarget::model(
                 empty_catalog_recent.recent[0].clone()
             ))
         );
@@ -2785,31 +2776,9 @@ mod tests {
             searching_same_slug
                 .custom
                 .clone()
-                .map(PickerRowTarget::Model)
+                .map(PickerRowTarget::model)
         );
         Ok(())
-    }
-
-    #[test]
-    fn model_row_subtitle_formats_harness_provider_and_context() {
-        assert_eq!(
-            model_row_subtitle("Pi", Some("openrouter"), Some("1M")),
-            "Pi · openrouter · 1M context"
-        );
-        assert_eq!(
-            model_row_subtitle("Pi", Some("minimax"), Some("1M")),
-            "Pi · minimax · 1M context"
-        );
-        assert_eq!(
-            model_row_subtitle("Pi", Some("openrouter"), None),
-            "Pi · openrouter"
-        );
-        assert_eq!(
-            model_row_subtitle("Claude Code", None, Some("200k")),
-            "Claude Code · 200k context"
-        );
-        assert_eq!(model_row_subtitle("Codex", None, None), "Codex");
-        assert_eq!(model_row_subtitle("Pi", Some("   "), Some("  ")), "Pi");
     }
 
     #[test]
@@ -2820,22 +2789,25 @@ mod tests {
             harnesses: vec![make_harness(&pi, "Pi", false, true)],
             models: vec![
                 ManagerModelDto {
-                    id: String::from("openrouter/minimax/minimax-m2.5"),
-                    name: String::from("MiniMax M2.5"),
-                    harness: pi.clone(),
                     provider: Some(String::from("openrouter")),
                     context: Some(String::from("1M")),
-                    default_effort: ReasoningEffortLevel::High,
-                    supported_efforts: vec![ReasoningEffortLevel::High],
+                    ..make_model(
+                        &pi,
+                        "openrouter/minimax/minimax-m2.5",
+                        "MiniMax M2.5",
+                        ReasoningEffortLevel::High,
+                        vec![ReasoningEffortLevel::High],
+                    )
                 },
                 ManagerModelDto {
-                    id: String::from("provider-two/alpha"),
-                    name: String::from("Alpha"),
-                    harness: pi.clone(),
                     provider: Some(String::from("Gateway")),
-                    context: Some(String::from("200k")),
-                    default_effort: ReasoningEffortLevel::Medium,
-                    supported_efforts: vec![ReasoningEffortLevel::Medium],
+                    ..make_model(
+                        &pi,
+                        "provider-two/alpha",
+                        "Alpha",
+                        ReasoningEffortLevel::Medium,
+                        vec![ReasoningEffortLevel::Medium],
+                    )
                 },
             ],
             discovering_harnesses: Vec::new(),
@@ -3022,11 +2994,11 @@ mod tests {
         assert_eq!(with_pinned.total_rows(), 3);
         assert_eq!(
             with_pinned.row_at(1),
-            Some(PickerRowTarget::Model(catalog.models[1].clone()))
+            Some(PickerRowTarget::model(catalog.models[1].clone()))
         );
         assert_eq!(
             with_pinned.row_at(2),
-            Some(PickerRowTarget::Model(catalog.models[1].clone()))
+            Some(PickerRowTarget::model(catalog.models[1].clone()))
         );
         assert_eq!(with_pinned.row_at(3), None);
 

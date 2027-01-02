@@ -9,6 +9,7 @@ use crate::icons::{IconCheck, IconClose, IconPencil, IconRotateCcw, IconTrash};
 use crate::settings::tw;
 use crate::styles::RimTone;
 
+use super::badges::ModelCapabilityBadges;
 use super::logic::effort_label;
 use super::state::ModelsPanelState;
 
@@ -154,6 +155,7 @@ fn ModelRowSummary(
                 <span class="text-text-faint" aria-hidden="true">"·"</span>
                 <span class="text-text-faint truncate">{move || metadata_line.get()}</span>
             </div>
+            <ModelCapabilityBadges live_entry=live_entry />
         </div>
     }
 }

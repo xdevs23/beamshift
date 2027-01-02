@@ -6,6 +6,7 @@ mod boot_status;
 mod chain_summary;
 mod composer;
 mod composer_scroll;
+mod degraded_media;
 mod dictate;
 pub(crate) mod discovery_status;
 mod error_groups;
@@ -16,6 +17,7 @@ mod model_selection;
 mod new_chat;
 mod owning_vm;
 mod pagination;
+pub(crate) mod picker_capabilities;
 pub(crate) mod pickers;
 mod prefetch;
 mod railbar;
@@ -83,6 +85,7 @@ use crate::manager::attachments::new_chat_attachments;
 use crate::manager::composer::{
     ComposerActions, ComposerActivity, ComposerPopover, ComposerSignals, ManagerComposer,
 };
+use crate::manager::degraded_media::ComposerDegradedMediaNotice;
 use crate::manager::dictate::ManagerDictation;
 use crate::manager::live_tail::{LiveTail, LoaderTrigger, setup_live_tail};
 use crate::manager::loading_state::{
@@ -2030,13 +2033,9 @@ fn ChatSessionView(
                             on_withdraw=on_withdraw_queued
                         />
                     </Show>
-                    <div class="flex-none">
-                        <ManagerComposer
-                            role=role
-                            signals=StoredValue::new(ctx.composer)
-                            updating_worktree=ctx.updating_worktree
-                            actions=composer_actions
-                        />
+                    <div class="flex-none flex flex-col gap-1.5">
+                        <ComposerDegradedMediaNotice blocks=ctx.thread.blocks composer=StoredValue::new(ctx.composer) />
+                        <ManagerComposer role=role signals=StoredValue::new(ctx.composer) updating_worktree=ctx.updating_worktree actions=composer_actions />
                     </div>
                 </div>
             </div>

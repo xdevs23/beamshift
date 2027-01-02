@@ -213,6 +213,7 @@ pub enum ManagerApiError {
     TitleSuperseded,
     TitleGenerationFailed,
     Worktree(ApiError),
+    InvalidQuery(ApiError),
     Storage,
 }
 
@@ -422,7 +423,9 @@ impl ManagerApiError {
             }
             Self::TitleSuperseded => (StatusCode::CONFLICT, "title_superseded"),
             Self::TitleGenerationFailed => (StatusCode::BAD_GATEWAY, "title_generation_failed"),
-            Self::Auth(err) | Self::Worktree(err) => (err.status_code(), err.error_code()),
+            Self::Auth(err) | Self::Worktree(err) | Self::InvalidQuery(err) => {
+                (err.status_code(), err.error_code())
+            }
             Self::Storage => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
         }
     }
@@ -576,7 +579,9 @@ impl ManagerApiError {
             Self::VmEvictionFailed { id } => {
                 format!("Failed to stop the running VM for conversation {id}. Please retry.")
             }
-            Self::Auth(err) | Self::Worktree(err) => err.message().to_owned(),
+            Self::Auth(err) | Self::Worktree(err) | Self::InvalidQuery(err) => {
+                err.message().to_owned()
+            }
             Self::Storage => String::from("Failed to access manager conversation storage."),
             Self::InvalidAttachmentId { .. }
             | Self::DuplicateAttachmentId { .. }
@@ -621,27 +626,43 @@ const fn selection_error_details(
     (status, err.api_code(), err.user_message())
 }
 
-pub async fn get_catalog(
-    State(context): State<Arc<ServerContext>>,
-) -> Result<Json<ManagerCatalogResponse>, ManagerApiError> {
+async fn load_enriched_catalog(
+    context: &ServerContext,
+    filter: Option<&beamshift_contracts::llm::GenerationNeeds>,
+) -> Result<ManagerCatalogResponse, ManagerApiError> {
     let harnesses = Arc::clone(&context.harnesses);
-    let (loaded, commands) = run_storage(&context.store, move |store| {
+    let (loaded, commands, lookup) = run_storage(&context.store, move |store| {
         let loaded = load_allowed_catalog_models(store, &harnesses)?;
         let commands = store
             .list_catalog_commands()
             .map_err(|err| ManagerApiError::from_store(&err))?;
-        Ok((loaded, commands))
+        let lookup = crate::catalog_capabilities::CatalogMetadataLookup::load(store)
+            .map_err(|err| ManagerApiError::from_store(&err))?;
+        Ok((loaded, commands, lookup))
     })
     .await?;
     let discovery = context.manager_vms.in_flight_discovery_snapshot();
-    Ok(Json(catalog_response(
+    let base = catalog_response(
         &context.harnesses,
         &loaded.allowed,
         &loaded.models,
         &loaded.curation,
         &commands,
         discovery,
-    )))
+    );
+    Ok(lookup.enrich_manager_catalog(&context.harnesses, base, filter))
+}
+
+pub async fn get_catalog(
+    State(context): State<Arc<ServerContext>>,
+    Query(query): Query<crate::catalog_capabilities::CatalogQueryParams>,
+) -> Result<Json<ManagerCatalogResponse>, ManagerApiError> {
+    let filter = query.parse_generation_needs().map_err(|msg| {
+        ManagerApiError::InvalidQuery(ApiError::bad_request("invalid_catalog_query", msg))
+    })?;
+    Ok(Json(
+        load_enriched_catalog(&context, filter.as_ref()).await?,
+    ))
 }
 
 pub async fn refresh_catalog(
@@ -668,33 +689,12 @@ pub async fn refresh_catalog(
         }
     };
     for err in &report.errors {
-        warn!(
-            harness = %err.harness,
-            message = %err.message,
-            "manager catalog refresh reported harness error"
-        );
+        warn!(harness = %err.harness, message = %err.message, "manager catalog refresh reported harness error");
     }
     if !report.errors.is_empty() && report.updated_harnesses == 0 {
         return Err(ManagerApiError::CatalogRefreshFailed);
     }
-    let harnesses = Arc::clone(&context.harnesses);
-    let (loaded, commands) = run_storage(&context.store, move |store| {
-        let loaded = load_allowed_catalog_models(store, &harnesses)?;
-        let commands = store
-            .list_catalog_commands()
-            .map_err(|err| ManagerApiError::from_store(&err))?;
-        Ok((loaded, commands))
-    })
-    .await?;
-    let discovery = context.manager_vms.in_flight_discovery_snapshot();
-    Ok(Json(catalog_response(
-        &context.harnesses,
-        &loaded.allowed,
-        &loaded.models,
-        &loaded.curation,
-        &commands,
-        discovery,
-    )))
+    Ok(Json(load_enriched_catalog(&context, None).await?))
 }
 
 pub async fn get_conversation(

@@ -91,7 +91,7 @@ pub(super) fn RoleModelPicker(
     let placement = use_popover_placement(anchor_ref, popover_ref, ROLE_MODEL_POPOVER_CONFIG);
     let placement_class = Signal::derive(move || model_placement_class(placement.get()).to_owned());
 
-    let catalog = derive_role_catalog(state);
+    let catalog = derive_role_catalog(state, role);
     let prefs = SharedManagerModelPrefs::use_or_load();
     let pending_select_harness = RwSignal::new(None);
     watch_role_picker_unlocks(state, pending_select_harness);

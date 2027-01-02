@@ -364,20 +364,11 @@ fn parse_settings(raw: &str) -> Option<UrlSettingsOverlay> {
     let (section_str, item_str) = decoded
         .split_once(':')
         .map_or((decoded.as_str(), None), |(s, id)| (s, Some(id)));
-    let section = match section_str {
-        "roles" => SettingsSection::Roles,
-        "links" => SettingsSection::Links,
-        "appearance" | "1" => SettingsSection::Appearance,
-        "harnesses" => SettingsSection::Harnesses,
-        "models" => SettingsSection::Models,
-        _ => return None,
-    };
-    let selected_item_id = match section {
-        SettingsSection::Roles | SettingsSection::Links => {
-            item_str.and_then(|id| id.parse::<i64>().ok())
-        }
-        SettingsSection::Appearance | SettingsSection::Harnesses | SettingsSection::Models => None,
-    };
+    let section = SettingsSection::from_slug(section_str)?;
+    let selected_item_id = section
+        .supports_item_id()
+        .then(|| item_str.and_then(|id| id.parse::<i64>().ok()))
+        .flatten();
     Some(UrlSettingsOverlay {
         section,
         selected_item_id,
@@ -385,15 +376,12 @@ fn parse_settings(raw: &str) -> Option<UrlSettingsOverlay> {
 }
 
 fn encode_settings(settings: &UrlSettingsOverlay) -> String {
-    let base = match settings.section {
-        SettingsSection::Roles => "roles",
-        SettingsSection::Links => "links",
-        SettingsSection::Appearance => "appearance",
-        SettingsSection::Harnesses => "harnesses",
-        SettingsSection::Models => "models",
-    };
-    match (settings.section, settings.selected_item_id) {
-        (SettingsSection::Roles | SettingsSection::Links, Some(id)) => format!("{base}:{id}"),
+    let base = settings.section.slug();
+    match (
+        settings.section.supports_item_id(),
+        settings.selected_item_id,
+    ) {
+        (true, Some(id)) => format!("{base}:{id}"),
         _ => base.to_owned(),
     }
 }

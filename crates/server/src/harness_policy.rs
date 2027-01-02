@@ -457,7 +457,6 @@ impl HarnessPolicy {
                 continue;
             };
             let nonfree = self.is_nonfree(&id);
-            let is_allowed = !nonfree || allowed.contains(&id);
             let commands = normalize_slash_commands(
                 catalog_commands
                     .iter()
@@ -470,15 +469,16 @@ impl HarnessPolicy {
                 descriptor.capabilities.compact,
             );
             out.push(ManagerHarnessDto {
-                id,
                 display_name: descriptor.display_name.to_owned(),
                 short_label: descriptor.short_label.to_owned(),
                 vendor: descriptor.vendor.map(str::to_owned),
                 package_name: descriptor.package_name.to_owned(),
                 accent_css_var: descriptor.accent_css_var.to_owned(),
                 nonfree,
-                allowed: is_allowed,
+                allowed: !nonfree || allowed.contains(&id),
+                is_native_provider: false,
                 commands,
+                id,
             });
         }
         out

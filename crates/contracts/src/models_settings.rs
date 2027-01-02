@@ -3,7 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::harness::HarnessId;
+use crate::llm::ProviderInstanceId;
 use crate::manager::{ModelDiscoveryStatusDto, ReasoningEffortLevel};
+use crate::model_capabilities::{ModelCapabilitiesDto, ModelPricingSummaryDto};
 use crate::model_roles::ModelRoleDefaultDto;
 
 const fn default_enabled_true() -> bool {
@@ -25,6 +27,8 @@ pub struct ModelsSettingsHarnessDto {
     pub display_name: String,
     pub short_label: String,
     pub allowed: bool,
+    #[serde(default)]
+    pub is_native_provider: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +57,12 @@ pub struct CuratedModelEntryDto {
     pub has_override: bool,
     #[serde(default)]
     pub undiscovered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<ModelCapabilitiesDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<ModelPricingSummaryDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_instance_id: Option<ProviderInstanceId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +157,7 @@ mod tests {
                 display_name: String::from("Pi"),
                 short_label: String::from("Pi"),
                 allowed: true,
+                is_native_provider: false,
             }],
             models: vec![CuratedModelEntryDto {
                 harness: pi.clone(),
@@ -165,6 +176,9 @@ mod tests {
                 enabled_override: Some(true),
                 has_override: true,
                 undiscovered: false,
+                capabilities: None,
+                pricing: None,
+                provider_instance_id: None,
             }],
             role_defaults: Vec::new(),
             discovering_harnesses: vec![pi.clone()],

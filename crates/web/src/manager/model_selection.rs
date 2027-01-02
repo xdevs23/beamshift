@@ -294,85 +294,85 @@ mod tests {
         let pi = HarnessId::parse("pi")?;
         let cc = HarnessId::parse("cc")?;
         let agy = HarnessId::parse("agy")?;
-        let mut models = vec![ManagerModelDto {
-            id: String::from("kimi-k3"),
-            name: String::from("Kimi K3"),
-            harness: pi.clone(),
-            provider: None,
-            context: Some(String::from("256k")),
-            default_effort: ReasoningEffortLevel::Medium,
-            supported_efforts: vec![
-                ReasoningEffortLevel::Low,
-                ReasoningEffortLevel::Medium,
-                ReasoningEffortLevel::High,
-            ],
-        }];
-        if cc_allowed {
-            models.push(ManagerModelDto {
-                id: String::from("claude-opus-4-6"),
-                name: String::from("Claude Opus 4.6"),
-                harness: cc.clone(),
+        let mk_model = |h: &HarnessId,
+                        id: &str,
+                        name: &str,
+                        ctx: &str,
+                        def: ReasoningEffortLevel,
+                        sup: Vec<ReasoningEffortLevel>| {
+            ManagerModelDto {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                harness: h.clone(),
                 provider: None,
-                context: Some(String::from("200k")),
-                default_effort: ReasoningEffortLevel::High,
-                supported_efforts: vec![
-                    ReasoningEffortLevel::Low,
-                    ReasoningEffortLevel::Medium,
-                    ReasoningEffortLevel::High,
-                    ReasoningEffortLevel::XHigh,
-                ],
-            });
+                context: Some(ctx.to_owned()),
+                default_effort: def,
+                supported_efforts: sup,
+                capabilities: None,
+                pricing: None,
+                provider_instance_id: None,
+            }
+        };
+        let mk_harness = |id: HarnessId,
+                          name: &str,
+                          short: &str,
+                          pkg: &str,
+                          accent: &str,
+                          nonfree: bool,
+                          allowed: bool| {
+            ManagerHarnessDto {
+                id,
+                display_name: name.to_owned(),
+                short_label: short.to_owned(),
+                vendor: None,
+                package_name: pkg.to_owned(),
+                accent_css_var: accent.to_owned(),
+                nonfree,
+                allowed,
+                is_native_provider: false,
+                commands: Vec::new(),
+            }
+        };
+        let base_efforts = vec![
+            ReasoningEffortLevel::Low,
+            ReasoningEffortLevel::Medium,
+            ReasoningEffortLevel::High,
+        ];
+        let mut models = vec![mk_model(
+            &pi,
+            "kimi-k3",
+            "Kimi K3",
+            "256k",
+            ReasoningEffortLevel::Medium,
+            base_efforts.clone(),
+        )];
+        if cc_allowed {
+            let mut cc_efforts = base_efforts.clone();
+            cc_efforts.push(ReasoningEffortLevel::XHigh);
+            models.push(mk_model(
+                &cc,
+                "claude-opus-4-6",
+                "Claude Opus 4.6",
+                "200k",
+                ReasoningEffortLevel::High,
+                cc_efforts,
+            ));
         }
         if agy_allowed {
-            models.push(ManagerModelDto {
-                id: String::from("gemini-4-neon"),
-                name: String::from("Gemini 4 Neon"),
-                harness: agy.clone(),
-                provider: None,
-                context: Some(String::from("1M")),
-                default_effort: ReasoningEffortLevel::Medium,
-                supported_efforts: vec![
-                    ReasoningEffortLevel::Low,
-                    ReasoningEffortLevel::Medium,
-                    ReasoningEffortLevel::High,
-                ],
-            });
+            models.push(mk_model(
+                &agy,
+                "gemini-4-neon",
+                "Gemini 4 Neon",
+                "1M",
+                ReasoningEffortLevel::Medium,
+                base_efforts,
+            ));
         }
         Ok(ManagerCatalogResponse {
             harnesses: vec![
-                ManagerHarnessDto {
-                    id: pi,
-                    display_name: String::from("Pi"),
-                    short_label: String::from("PI"),
-                    vendor: None,
-                    package_name: String::from("pi"),
-                    accent_css_var: String::from("--pi"),
-                    nonfree: false,
-                    allowed: true,
-                    commands: Vec::new(),
-                },
-                ManagerHarnessDto {
-                    id: cc,
-                    display_name: String::from("Claude Code"),
-                    short_label: String::from("CC"),
-                    vendor: None,
-                    package_name: String::from("cc"),
-                    accent_css_var: String::from("--cc"),
-                    nonfree: true,
-                    allowed: cc_allowed,
-                    commands: Vec::new(),
-                },
-                ManagerHarnessDto {
-                    id: agy,
-                    display_name: String::from("Antigravity"),
-                    short_label: String::from("AGY"),
-                    vendor: None,
-                    package_name: String::from("agy"),
-                    accent_css_var: String::from("--agy"),
-                    nonfree: true,
-                    allowed: agy_allowed,
-                    commands: Vec::new(),
-                },
+                mk_harness(pi, "Pi", "PI", "pi", "--pi", false, true),
+                mk_harness(cc, "Claude Code", "CC", "cc", "--cc", true, cc_allowed),
+                mk_harness(agy, "Antigravity", "AGY", "agy", "--agy", true, agy_allowed),
             ],
             models,
             discovering_harnesses: Vec::new(),

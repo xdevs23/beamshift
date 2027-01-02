@@ -415,6 +415,7 @@ mod tests {
             accent_css_var: String::from("--brand"),
             nonfree: false,
             allowed: true,
+            is_native_provider: false,
             commands,
         }
     }
@@ -738,10 +739,9 @@ mod tests {
         assert!(resolve_available_commands(Some(&snapshot), Some(&catalog), Some(&pi)).is_empty());
         assert!(resolve_available_commands(Some(&snapshot), Some(&catalog), None).is_empty());
 
-        let empty_live_snapshot = make_snapshot(&cc, Vec::new());
+        let empty_snap = make_snapshot(&cc, Vec::new());
         assert!(
-            resolve_available_commands(Some(&empty_live_snapshot), Some(&catalog), Some(&cc))
-                .is_empty()
+            resolve_available_commands(Some(&empty_snap), Some(&catalog), Some(&cc)).is_empty()
         );
         assert_eq!(
             resolve_harness_display_name(Some(&catalog), Some(&cc)),

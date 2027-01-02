@@ -64,6 +64,7 @@ use crate::mcp_auth::McpTokenBroker;
 use crate::mcp_server;
 use crate::models_settings_api;
 use crate::opening_tabs::OpeningTabs;
+use crate::providers_api;
 use crate::schedules_api;
 use crate::scratch_cleanup::ScratchCleanup;
 use crate::session_git::SessionGitSyncLocks;
@@ -136,6 +137,11 @@ impl ServerContext {
     pub fn provider_registry(&self) -> &Arc<crate::model_execution::ProviderRegistry> {
         self.manager_runner.provider_registry()
     }
+
+    #[must_use]
+    pub fn llm_providers(&self) -> &Arc<crate::model_execution::LlmProviderRuntime> {
+        self.manager_runner.llm_providers()
+    }
 }
 
 fn browser_socket_routes(context: &Arc<ServerContext>) -> Router<Arc<ServerContext>> {
@@ -203,6 +209,7 @@ pub fn build_router(context: Arc<ServerContext>) -> Router {
         .merge(schedules_api::routes())
         .merge(access_api::routes())
         .merge(models_settings_api::routes())
+        .merge(providers_api::routes())
         .merge(harness_routes())
         .route("/api/tabs", get(api::list_tabs))
         .route("/api/tabs/{id}", delete(api::close_tab))

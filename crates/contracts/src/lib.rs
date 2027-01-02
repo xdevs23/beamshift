@@ -16,9 +16,11 @@ mod harness_consent;
 mod host_tls;
 pub mod llm;
 mod manager;
+mod model_capabilities;
 mod model_roles;
 mod models_settings;
 mod path_conflict;
+mod providers;
 mod realtime;
 mod schedules;
 mod subagent_invocation;
@@ -114,6 +116,10 @@ pub use manager::{
     normalize_custom_model_slug, normalize_manual_conversation_title, normalize_slash_command_name,
     progressive_tool_label, progressive_tool_label_for_kind,
 };
+pub use model_capabilities::{
+    ModelCapabilitiesDto, ModelPricingSummaryDto, chat_generation_needs, decision_generation_needs,
+    format_context_window, format_pricing_per_million, role_generation_needs,
+};
 pub use model_roles::{
     ModelRoleDefaultDto, ModelRoleWire, RoleModelEntryWire, UpdateModelRoleDefaultRequest,
 };
@@ -124,6 +130,11 @@ pub use models_settings::{
     UpsertCustomModelRequest,
 };
 pub use path_conflict::{PathConflictActionWire, PathConflictDetails, PathConflictKindWire};
+pub use providers::{
+    CreateProviderInstanceRequest, ProviderActionResponse, ProviderDiscoveredCapabilitiesDto,
+    ProviderEndpointCapability, ProviderHeaderDto, ProviderHealthStatusWire,
+    ProviderInstanceSummaryDto, ProvidersSettingsResponse, UpdateProviderInstanceRequest,
+};
 pub use realtime::{ChatSubscriptionScope, WsSaveDraftOutcome};
 pub use schedules::{
     CreateScheduleActionRequest, CreateScheduleRequest, CreateScheduleTriggerRequest,

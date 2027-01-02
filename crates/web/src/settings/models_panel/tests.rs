@@ -14,7 +14,7 @@ use super::logic::{
     HarnessFilter, ModelsPanelEscapeAction, build_toggle_custom_request, count_enabled_models,
     filter_models, reconcile_open_form_after_snapshot, resolve_models_panel_escape,
 };
-use super::role_defaults::catalog::build_role_catalog;
+use super::role_defaults::catalog::build_role_catalog_for_needs;
 use super::role_defaults::logic::{
     SlotEffortInfo, append_same_as_conversation, compute_drop_target_index,
     default_effort_for_role_spec, format_role_entry, has_remaining_fallback_options,
@@ -31,25 +31,27 @@ fn sample_entry(
     source: ModelEntrySourceWire,
     enabled: bool,
 ) -> Result<CuratedModelEntryDto, InvalidHarnessId> {
+    let custom = source == ModelEntrySourceWire::Custom;
     Ok(CuratedModelEntryDto {
         harness: HarnessId::parse(harness)?,
         id: id.to_owned(),
         name: name.to_owned(),
-        discovered_name: (source == ModelEntrySourceWire::Discovered).then(|| name.to_owned()),
-        display_name_override: (source == ModelEntrySourceWire::Custom).then(|| name.to_owned()),
+        discovered_name: (!custom).then(|| name.to_owned()),
+        display_name_override: custom.then(|| name.to_owned()),
         provider: provider.map(str::to_owned),
         context: Some(String::from("200K")),
-        provider_override: (source == ModelEntrySourceWire::Custom)
-            .then(|| provider.map(str::to_owned))
-            .flatten(),
-        context_override: (source == ModelEntrySourceWire::Custom).then(|| String::from("200K")),
+        provider_override: custom.then_some(provider).flatten().map(str::to_owned),
+        context_override: custom.then(|| String::from("200K")),
         default_effort: ReasoningEffortLevel::High,
         supported_efforts: vec![ReasoningEffortLevel::Medium, ReasoningEffortLevel::High],
         source,
         enabled,
-        enabled_override: (source == ModelEntrySourceWire::Custom).then_some(enabled),
-        has_override: source == ModelEntrySourceWire::Custom,
+        enabled_override: custom.then_some(enabled),
+        has_override: custom,
         undiscovered: false,
+        capabilities: None,
+        pricing: None,
+        provider_instance_id: None,
     })
 }
 
@@ -255,14 +257,8 @@ fn discovered(
     name: &str,
     enabled: bool,
 ) -> Result<CuratedModelEntryDto, InvalidHarnessId> {
-    sample_entry(
-        harness,
-        id,
-        name,
-        None,
-        ModelEntrySourceWire::Discovered,
-        enabled,
-    )
+    let source = ModelEntrySourceWire::Discovered;
+    sample_entry(harness, id, name, None, source, enabled)
 }
 
 fn specific(h: &HarnessId, id: &str, effort: ReasoningEffortLevel) -> RoleModelEntryWire {
@@ -279,6 +275,7 @@ fn harness_dto(id: &HarnessId, name: &str, allowed: bool) -> ModelsSettingsHarne
         display_name: name.to_owned(),
         short_label: name.to_owned(),
         allowed,
+        is_native_provider: false,
     }
 }
 
@@ -294,6 +291,7 @@ fn role_dto(
         description: String::new(),
         allow_same_as_conversation: allow_same,
         prefers_lowest_effort: prefers_lowest,
+        generation_needs: beamshift_contracts::role_generation_needs(role),
         entries,
     }
 }
@@ -329,7 +327,8 @@ fn role_catalog_adapter_filters_enabled_discovered_allowed_and_enriches_harnesse
         nix: None,
         progress_bps: beamshift_contracts::ModelDiscoveryStage::FetchingModels.progress_bps(),
     }];
-    let cat = build_role_catalog(&harnesses, &consent, &models, disc, &statuses, true);
+    let cat =
+        build_role_catalog_for_needs(&harnesses, &consent, &models, disc, &statuses, true, None);
     assert!(cat.enforce_allowlist && cat.harnesses.len() == 2);
     assert_eq!(cat.harnesses[0].accent_css_var, "--border-strong");
     assert!(!cat.harnesses[0].nonfree && cat.harnesses[0].allowed);
@@ -344,16 +343,16 @@ fn role_catalog_adapter_filters_enabled_discovered_allowed_and_enriches_harnesse
     assert_eq!(cat.models[0].provider.as_deref(), Some("openrouter"));
     assert_eq!(cat.disabled_models.len(), 2);
     assert!(cat.is_model_disabled(&pi, "pi-disabled") && cat.is_model_disabled(&pi, "pi-gone"));
-
     let mut unlocked_consent = consent;
     unlocked_consent[0].allowed = true;
-    let unlocked = build_role_catalog(
+    let unlocked = build_role_catalog_for_needs(
         &harnesses,
         &unlocked_consent,
         &models,
         disc,
         &statuses,
         true,
+        None,
     );
     assert!(unlocked.harnesses[1].allowed && unlocked.models.len() == 2);
     assert_eq!(unlocked.discovering_harnesses, vec![cc]);
@@ -377,6 +376,9 @@ fn role_same_as_conversation_and_used_model_exclusion_enforce_uniqueness()
         context: alpha.context,
         default_effort: ReasoningEffortLevel::High,
         supported_efforts: vec![ReasoningEffortLevel::Low, ReasoningEffortLevel::High],
+        capabilities: None,
+        pricing: None,
+        provider_instance_id: None,
     };
 
     let orch = role_dto(
@@ -447,7 +449,6 @@ fn role_effort_info_and_selection_handle_catalog_fallback_and_role_preferences()
     alpha.default_effort = ReasoningEffortLevel::High;
     let models = vec![alpha];
     let harnesses = vec![harness_dto(&ha, "HA", true), harness_dto(&hb, "HB", false)];
-
     assert_eq!(
         default_effort_for_role_spec(true, ReasoningEffortLevel::High, &two),
         ReasoningEffortLevel::Low
@@ -464,7 +465,6 @@ fn role_effort_info_and_selection_handle_catalog_fallback_and_role_preferences()
         slot_effort_info(&RoleModelEntryWire::SameAsConversation, &models, &harnesses),
         None
     );
-
     let entry = specific(&ha, "alpha", ReasoningEffortLevel::Low);
     assert_eq!(
         slot_effort_info(&entry, &models, &harnesses),
@@ -476,7 +476,6 @@ fn role_effort_info_and_selection_handle_catalog_fallback_and_role_preferences()
             harness_allowed: true,
         })
     );
-
     let missing = specific(&hb, "missing", ReasoningEffortLevel::Medium);
     assert_eq!(
         supported_efforts_for_model(&hb, "missing", &models),
@@ -494,7 +493,6 @@ fn role_effort_info_and_selection_handle_catalog_fallback_and_role_preferences()
     );
     let missing_fmt = format_role_entry(&missing, &models, &harnesses);
     assert!(missing_fmt.hidden && missing_fmt.aria_summary() == "missing Medium, Hidden");
-
     let role = role_dto(ModelRoleWire::CodeReviewer, true, false, vec![entry]);
     assert_eq!(set_slot_effort(&role, 0, ReasoningEffortLevel::Low), None);
     let updated = set_slot_effort(&role, 0, ReasoningEffortLevel::High).ok_or("expected effort")?;

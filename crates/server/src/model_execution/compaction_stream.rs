@@ -4,16 +4,17 @@ use std::sync::Arc;
 
 use beamshift_contracts::ReasoningEffortLevel;
 use beamshift_contracts::llm::{
-    COMPACTION_SUMMARY_JSON_SCHEMA, COMPACTION_SUMMARY_SCHEMA_NAME, CompactionSummary,
-    ModelPricing, ProviderInstanceId, RequestKind, RequestUsage, WireFormat,
+    CompactionSummary, ModelPricing, ProviderInstanceId, RequestKind, RequestUsage, WireFormat,
 };
 use beamshift_core::ledger::{
-    Block, BlockId, BlockPayload, BlockRef, BlockRequestUsageRecord, CompactionOutcome,
+    BlockId, BlockPayload, BlockRef, BlockRequestUsageRecord, CompactionOutcome,
     ContextCompactionBlock, LedgerStore, NewBlock, ReasoningEffort, RequestUsageStore, Role,
     StatusKind,
 };
 use beamshift_ledger::accounting::SideRequestKind;
-use beamshift_ledger::compaction::{CompactionTrigger, compaction_summary_to_structured_state};
+use beamshift_ledger::compaction::{
+    CompactionEnd, CompactionTrigger, compaction_summary_to_structured_state,
+};
 use beamshift_ledger::projection::{ContentPart, FoldedHistory, NeutralMessage};
 use tokio::task;
 use tokio_util::sync::CancellationToken;
@@ -27,13 +28,13 @@ use super::native_loop::{NativeLoopError, NativeTurnContext};
 use super::native_stream::run_store;
 use super::registry::{NativeProviderBackend, NativeStreamReceiver};
 use super::spend::{ConversationSideRequestRecord, RequestSpendGuard};
-use super::target::{
-    ResolvedNativeModelInfo, latest_learned_limits_from_blocks, resolve_native_model_info,
-};
+use super::target::{ResolvedNativeModelInfo, TargetResolutionError};
 use super::types::{
     NativeFinishReason, NativeStreamEvent, NativeStructuredOutput, NativeToolChoice,
     NativeToolSpec, NativeTurnError, NativeTurnRequest,
 };
+
+pub const MAX_COMPACTION_STREAM_BYTES: usize = 128 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionTargetSpec {
@@ -43,25 +44,19 @@ pub struct CompactionTargetSpec {
     pub effort: ReasoningEffortLevel,
 }
 
-pub(super) const fn wire_effort_to_core(effort: ReasoningEffortLevel) -> ReasoningEffort {
+pub fn try_wire_effort_to_core(
+    effort: ReasoningEffortLevel,
+) -> Result<ReasoningEffort, TargetResolutionError> {
     match effort {
-        ReasoningEffortLevel::None => ReasoningEffort::None,
-        ReasoningEffortLevel::Minimal => ReasoningEffort::Minimal,
-        ReasoningEffortLevel::Low => ReasoningEffort::Low,
-        ReasoningEffortLevel::Medium | ReasoningEffortLevel::Unknown => ReasoningEffort::Medium,
-        ReasoningEffortLevel::High => ReasoningEffort::High,
-        ReasoningEffortLevel::XHigh => ReasoningEffort::XHigh,
-        ReasoningEffortLevel::Maximum => ReasoningEffort::Maximum,
+        ReasoningEffortLevel::None => Ok(ReasoningEffort::None),
+        ReasoningEffortLevel::Minimal => Ok(ReasoningEffort::Minimal),
+        ReasoningEffortLevel::Low => Ok(ReasoningEffort::Low),
+        ReasoningEffortLevel::Medium => Ok(ReasoningEffort::Medium),
+        ReasoningEffortLevel::High => Ok(ReasoningEffort::High),
+        ReasoningEffortLevel::XHigh => Ok(ReasoningEffort::XHigh),
+        ReasoningEffortLevel::Maximum => Ok(ReasoningEffort::Maximum),
+        ReasoningEffortLevel::Unknown => Err(TargetResolutionError::InvalidEffort { effort }),
     }
-}
-
-pub(super) fn compaction_structured_output() -> Option<NativeStructuredOutput> {
-    let schema = serde_json::from_str(COMPACTION_SUMMARY_JSON_SCHEMA).ok()?;
-    Some(NativeStructuredOutput {
-        name: COMPACTION_SUMMARY_SCHEMA_NAME.to_owned(),
-        schema,
-        strict: true,
-    })
 }
 
 pub(super) fn parse_compaction_summary(raw: &str) -> Result<CompactionSummary, String> {
@@ -79,69 +74,6 @@ pub(super) fn parse_compaction_summary(raw: &str) -> Result<CompactionSummary, S
     };
     serde_json::from_str::<CompactionSummary>(candidate)
         .map_err(|err| format!("compaction summarizer returned invalid JSON summary: {err}"))
-}
-
-pub(super) async fn resolve_compaction_backend_and_info(
-    ctx: &NativeTurnContext,
-    blocks: &[Block],
-    spec: &CompactionTargetSpec,
-) -> Result<(Arc<dyn NativeProviderBackend>, ResolvedNativeModelInfo), NativeLoopError> {
-    let providers = Arc::clone(&ctx.providers);
-    let store = Arc::clone(&ctx.store);
-    let provider_id = spec.provider_instance_id.clone();
-    let model_id = spec.model_id.clone();
-    let wire_format = spec.wire_format;
-    let learned = latest_learned_limits_from_blocks(blocks, &provider_id, &model_id);
-    task::spawn_blocking(move || {
-        let backend = providers
-            .resolve_backend(&store, &provider_id)
-            .map_err(NativeLoopError::ProviderBuild)?
-            .ok_or_else(|| NativeLoopError::MissingProviderBackend {
-                provider_instance_id: provider_id.clone(),
-            })?;
-        let info = resolve_native_model_info(
-            &store,
-            &provider_id,
-            Some(backend.provider_kind()),
-            &model_id,
-            wire_format,
-            Some(&learned),
-        )
-        .map_err(NativeLoopError::Target)?;
-        Ok::<_, NativeLoopError>((backend, info))
-    })
-    .await
-    .map_err(|source| NativeLoopError::BlockingTask {
-        operation: "resolve compaction summarizer backend",
-        source,
-    })?
-}
-
-pub(super) async fn resolve_target_window_and_boundary(
-    ctx: &NativeTurnContext,
-    blocks: &[Block],
-    provider_id: &ProviderInstanceId,
-    model_id: &str,
-    wire_format: WireFormat,
-) -> (Option<u64>, Option<u64>) {
-    let store = Arc::clone(&ctx.store);
-    let pid = provider_id.clone();
-    let mid = model_id.to_owned();
-    let learned = latest_learned_limits_from_blocks(blocks, &pid, &mid);
-    let result = task::spawn_blocking(move || {
-        resolve_native_model_info(&store, &pid, None, &mid, wire_format, Some(&learned))
-    })
-    .await;
-    match result {
-        Ok(Ok(info)) => {
-            let window = info.capabilities.capabilities.context_window;
-            let boundary = info
-                .pricing
-                .and_then(|pricing| pricing.long_context.map(|lc| lc.boundary_tokens));
-            (window, boundary)
-        }
-        Ok(Err(_)) | Err(_) => (None, None),
-    }
 }
 
 pub(super) enum SummarizerAttempt {
@@ -179,6 +111,26 @@ pub(super) fn record_unpersisted_compaction_spend(
             pricing_snapshot: pricing,
             usage: usage.clone(),
         });
+}
+
+pub(super) fn record_failed_compaction_attempt(
+    ctx: &NativeTurnContext,
+    summarizer: &CompactionTargetSpec,
+    pricing: Option<ModelPricing>,
+    at_history_chars: u64,
+    usage: Option<RequestUsage>,
+    message: String,
+) -> CompactionEnd {
+    if let Some(u) = usage.as_ref() {
+        record_unpersisted_compaction_spend(ctx, summarizer, pricing, u);
+    }
+    ctx.providers
+        .record_compaction_failure(ctx.conversation_id, at_history_chars);
+    CompactionEnd::Failed {
+        at_history_chars,
+        summary_usage: usage,
+        message,
+    }
 }
 
 pub(super) struct CompactionDispatchInput<'a> {
@@ -275,8 +227,8 @@ pub(super) async fn dispatch_compaction_attempt(
 
 #[derive(Default)]
 struct CompactionStreamAcc {
-    delta_text: String,
-    segments: Vec<String>,
+    finalized_text: String,
+    pending_deltas: String,
     response_id: Option<String>,
     finish_reason: Option<NativeFinishReason>,
     received_finish: bool,
@@ -295,10 +247,32 @@ fn apply_compaction_event(
                 acc.response_id = Some(clean);
             }
         }
-        NativeStreamEvent::TextDelta { delta, .. } => acc.delta_text.push_str(&delta),
+        NativeStreamEvent::TextDelta { delta, .. } => {
+            let next_len = acc
+                .finalized_text
+                .len()
+                .saturating_add(acc.pending_deltas.len())
+                .saturating_add(delta.len());
+            if next_len > MAX_COMPACTION_STREAM_BYTES {
+                return Err(format!(
+                    "compaction summarizer output exceeded {MAX_COMPACTION_STREAM_BYTES} bytes"
+                ));
+            }
+            acc.pending_deltas.push_str(&delta);
+        }
         NativeStreamEvent::TextEnd { content, .. } => {
-            if !content.is_empty() {
-                acc.segments.push(content);
+            if content.is_empty() {
+                acc.finalized_text.push_str(&acc.pending_deltas);
+                acc.pending_deltas.clear();
+            } else {
+                acc.pending_deltas.clear();
+                let next_len = acc.finalized_text.len().saturating_add(content.len());
+                if next_len > MAX_COMPACTION_STREAM_BYTES {
+                    return Err(format!(
+                        "compaction summarizer output exceeded {MAX_COMPACTION_STREAM_BYTES} bytes"
+                    ));
+                }
+                acc.finalized_text.push_str(&content);
             }
         }
         NativeStreamEvent::ToolCallStart { name, .. } => {
@@ -388,11 +362,11 @@ pub(super) async fn collect_compaction_stream(
         return SummarizerAttempt::Cancelled { usage };
     }
     let usage = spend_guard.finalize(false).map(|rec| rec.usage);
-    let text = if acc.segments.is_empty() {
-        acc.delta_text
-    } else {
-        acc.segments.concat()
-    };
+    if !acc.pending_deltas.is_empty() {
+        acc.finalized_text.push_str(&acc.pending_deltas);
+        acc.pending_deltas.clear();
+    }
+    let text = acc.finalized_text;
     if text.trim().is_empty() {
         return SummarizerAttempt::Failed {
             usage,
@@ -406,20 +380,26 @@ pub(super) async fn collect_compaction_stream(
     }
 }
 
+pub(super) struct PersistCompactionInput<'a> {
+    pub(super) summarizer: &'a CompactionTargetSpec,
+    pub(super) pricing: Option<ModelPricing>,
+    pub(super) cut_block_id: BlockId,
+    pub(super) rendered_summary: String,
+    pub(super) parsed: &'a CompactionSummary,
+    pub(super) trigger: &'a CompactionTrigger,
+    pub(super) response_id: Option<String>,
+    pub(super) summary_usage: Option<&'a RequestUsage>,
+}
+
 pub(super) async fn persist_compaction_blocks(
     ctx: &NativeTurnContext,
-    cut_block_id: BlockId,
-    rendered_summary: String,
-    parsed: &CompactionSummary,
-    trigger: &CompactionTrigger,
-    response_id: Option<String>,
-    summary_usage: Option<&RequestUsage>,
+    input: PersistCompactionInput<'_>,
 ) -> Result<BlockId, NativeLoopError> {
-    let cause = trigger.to_compaction_cause();
-    let structured = compaction_summary_to_structured_state(parsed);
+    let cause = input.trigger.to_compaction_cause();
+    let structured = compaction_summary_to_structured_state(input.parsed);
     let compaction_block = ContextCompactionBlock {
-        cut_block_id: BlockRef::Stored(cut_block_id),
-        summary: rendered_summary,
+        cut_block_id: BlockRef::Stored(input.cut_block_id),
+        summary: input.rendered_summary,
         trigger: cause.clone(),
         outcome: CompactionOutcome::Succeeded,
         structured_state: (!structured.is_empty()).then_some(structured),
@@ -436,10 +416,23 @@ pub(super) async fn persist_compaction_blocks(
     })
     .await?;
     let compaction_block_id = ids[0];
-    if let Some(usage) = summary_usage.cloned() {
+    if let Some(pricing) = input.pricing {
+        ctx.providers.cache_pricing_snapshot(
+            input.summarizer.provider_instance_id.clone(),
+            input.summarizer.model_id.clone(),
+            pricing,
+        );
+    }
+    ctx.providers.record_block_attribution(
+        conv_id,
+        compaction_block_id,
+        input.summarizer.provider_instance_id.clone(),
+        input.summarizer.model_id.clone(),
+    );
+    if let Some(usage) = input.summary_usage.cloned() {
         let record = BlockRequestUsageRecord {
             block_id: compaction_block_id,
-            response_id,
+            response_id: input.response_id,
             usage,
         };
         if let Err(err) = run_store(&ctx.store, "attach compaction summary usage", move |s| {
@@ -458,4 +451,28 @@ pub(super) async fn persist_compaction_blocks(
     ctx.providers.clear_compaction_failure(conv_id);
     push_conversation_ledger(&ctx.store, &ctx.bus, conv_id).await;
     Ok(compaction_block_id)
+}
+
+pub(super) async fn commit_model_switch_config(
+    ctx: &NativeTurnContext,
+    next: &CompactionTargetSpec,
+    core_effort: ReasoningEffort,
+) -> Result<(), NativeLoopError> {
+    let conv_id = ctx.conversation_id;
+    let switch_block = NewBlock::hidden(BlockPayload::ConversationConfig {
+        harness: next.provider_instance_id.as_str().to_owned(),
+        model: next.model_id.clone(),
+        reasoning_effort: core_effort,
+    });
+    let ids = run_store(&ctx.store, "commit model switch config", move |s| {
+        s.append_blocks(conv_id, &[switch_block])
+    })
+    .await?;
+    debug!(
+        conversation_id = conv_id.as_i64(),
+        count = ids.len(),
+        "committed native model switch configuration after compaction"
+    );
+    push_conversation_ledger(&ctx.store, &ctx.bus, conv_id).await;
+    Ok(())
 }

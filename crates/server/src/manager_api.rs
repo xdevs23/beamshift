@@ -85,7 +85,7 @@ use crate::manager_attachments::{
 };
 use crate::manager_catalog::{
     CatalogSelectionError, ConversationConfig, catalog_response, config_block,
-    load_display_catalog_models, resolve_config,
+    load_display_catalog_models,
 };
 use crate::manager_conversation::{
     self, AllowedCatalog, ConversationServiceError, LoadedAllowedCatalog, MAX_CAS_ATTEMPTS,
@@ -168,6 +168,12 @@ pub enum ManagerApiError {
     },
     HarnessAuthRequired(Box<HarnessAuthRequiredDetails>),
     InvalidSelection(CatalogSelectionError),
+    InvalidCompactionRequest {
+        message: String,
+    },
+    ModelSwitchCompactionFailed {
+        message: String,
+    },
     CatalogRefreshFailed,
     UnsettledForkPrefix {
         conversation_id: i64,
@@ -388,6 +394,12 @@ impl ManagerApiError {
                 let (status, code, _) = selection_error_details(*err);
                 (status, code)
             }
+            Self::InvalidCompactionRequest { .. } => {
+                (StatusCode::BAD_REQUEST, "invalid_compaction_request")
+            }
+            Self::ModelSwitchCompactionFailed { .. } => {
+                (StatusCode::CONFLICT, "model_switch_compaction_failed")
+            }
             Self::CatalogRefreshFailed => {
                 (StatusCode::SERVICE_UNAVAILABLE, "catalog_refresh_failed")
             }
@@ -511,6 +523,9 @@ impl ManagerApiError {
                 format!("Block {block_id} is not a valid fork target.")
             }
             Self::InvalidSelection(err) => String::from(selection_error_details(*err).2),
+            Self::InvalidCompactionRequest { message }
+            | Self::ModelSwitchCompactionFailed { message }
+            | Self::SteerFailed { message } => message.clone(),
             Self::CatalogRefreshFailed => {
                 String::from("Failed to refresh manager models. Start a VM or retry.")
             }
@@ -539,7 +554,6 @@ impl ManagerApiError {
             Self::SteerConfigChangeNotSupported => String::from(
                 "Cannot change harness, model, or reasoning effort while steering an active turn. Queue the message instead.",
             ),
-            Self::SteerFailed { message } => message.clone(),
             Self::TurnNotRecoverable { id } => format!(
                 "Conversation {id} has no failed, interrupted, or unanswered turn to recover."
             ),
@@ -1870,29 +1884,22 @@ async fn send_message_for_kind(
     conversation_id: Option<i64>,
     payload: SendManagerMessageRequest,
 ) -> Result<(StatusCode, Json<SendManagerMessageResponse>), ManagerApiError> {
-    let delivery_mode = payload.delivery_mode;
-    let message_text = payload.content;
-    let attachment_ids = payload.attachment_ids;
-    let draft_target_id = payload.draft_target_id;
-    let draft_revision = payload.draft_revision;
-    validate_send_draft_fields(draft_target_id.as_deref(), draft_revision)?;
-    let actor_link_id = Some(session.session.link_id);
+    validate_send_draft_fields(payload.draft_target_id.as_deref(), payload.draft_revision)?;
     let selection = SelectionOverride {
         harness: payload.harness,
         model: payload.model,
         reasoning_effort: payload.reasoning_effort,
     };
-
     let steer_attempt = DirectSteerAttempt {
         project_id: project_id.as_ref(),
         kind,
         conversation_id,
-        delivery_mode,
-        message_text: &message_text,
-        attachment_ids: &attachment_ids,
+        delivery_mode: payload.delivery_mode,
+        message_text: &payload.content,
+        attachment_ids: &payload.attachment_ids,
         selection: &selection,
-        draft_target_id: draft_target_id.as_deref(),
-        draft_revision,
+        draft_target_id: payload.draft_target_id.as_deref(),
+        draft_revision: payload.draft_revision,
     };
     let steer_on_accept =
         match maybe_direct_steer_message(&session, &context, steer_attempt).await? {
@@ -1903,7 +1910,7 @@ async fn send_message_for_kind(
             DirectSteerOutcome::SendAsNewMessage => false,
         };
 
-    if message_text.trim().is_empty() && attachment_ids.is_empty() {
+    if payload.content.trim().is_empty() && payload.attachment_ids.is_empty() {
         return Err(ManagerApiError::EmptyMessage);
     }
 
@@ -1917,8 +1924,14 @@ async fn send_message_for_kind(
     )
     .await?;
 
-    let coding_lifecycle_guard =
-        lock_and_enforce_coding_mutex(&context, kind, project_id.as_ref(), conversation_id).await?;
+    let coding_lifecycle_guard = lock_and_enforce_coding_mutex(
+        &context,
+        kind,
+        project_id.as_ref(),
+        conversation_id,
+        &selection,
+    )
+    .await?;
 
     let harnesses = Arc::clone(&context.harnesses);
     let manager_attachments = Arc::clone(&context.manager_attachments);
@@ -1930,6 +1943,8 @@ async fn send_message_for_kind(
     });
 
     let project_id_for_draft = project_id.clone();
+    let message_text = payload.content;
+    let attachment_ids = payload.attachment_ids;
     let mut response = run_storage(&context.store, move |store| {
         commit_send_message(
             store,
@@ -1957,9 +1972,9 @@ async fn send_message_for_kind(
             kind,
             conversation_id: response.conversation_id,
             clear_new_slot: conversation_id.is_none(),
-            draft_target_id: draft_target_id.as_deref(),
-            draft_revision,
-            actor_link_id,
+            draft_target_id: payload.draft_target_id.as_deref(),
+            draft_revision: payload.draft_revision,
+            actor_link_id: Some(session.session.link_id),
         },
     )
     .await;
@@ -1981,15 +1996,26 @@ async fn lock_and_enforce_coding_mutex<'a>(
     kind: ConversationKind,
     project_id: Option<&ProjectId>,
     conversation_id: Option<i64>,
+    selection: &SelectionOverride,
 ) -> Result<Option<tokio::sync::MutexGuard<'a, ()>>, ManagerApiError> {
-    if kind != ConversationKind::Coding {
-        return Ok(None);
-    }
-    let guard = context.project_lifecycle_lock.lock().await;
-    if let Some(pid) = project_id {
-        enforce_coding_conversation_mutex_for_target(context, pid, conversation_id).await?;
-    }
-    Ok(Some(guard))
+    let guard = if kind == ConversationKind::Coding {
+        let guard = context.project_lifecycle_lock.lock().await;
+        if let Some(pid) = project_id {
+            enforce_coding_conversation_mutex_for_target(context, pid, conversation_id).await?;
+        }
+        Some(guard)
+    } else {
+        None
+    };
+    compaction::maybe_compact_before_message_selection_override(
+        context,
+        project_id,
+        kind,
+        conversation_id,
+        selection,
+    )
+    .await?;
+    Ok(guard)
 }
 
 async fn enforce_coding_conversation_mutex_for_target(
@@ -2362,8 +2388,14 @@ async fn send_command_for_kind(
     )
     .await?;
 
-    let coding_lifecycle_guard =
-        lock_and_enforce_coding_mutex(&context, kind, project_id.as_ref(), conversation_id).await?;
+    let coding_lifecycle_guard = lock_and_enforce_coding_mutex(
+        &context,
+        kind,
+        project_id.as_ref(),
+        conversation_id,
+        &selection,
+    )
+    .await?;
 
     let harnesses = Arc::clone(&context.harnesses);
     let manager_runner = Arc::clone(&context.manager_runner);
@@ -3318,7 +3350,7 @@ pub async fn update_settings(
     session
         .require_project(Permission::ProjectManagerWrite, &pid)
         .map_err(ManagerApiError::Auth)?;
-    update_settings_for_kind(
+    compaction::update_settings_with_compaction(
         context,
         Some(pid),
         ConversationKind::Manager,
@@ -3338,7 +3370,7 @@ pub async fn update_session_settings(
     session
         .require_project(Permission::ProjectVmUse, &pid)
         .map_err(ManagerApiError::Auth)?;
-    update_settings_for_kind(
+    compaction::update_settings_with_compaction(
         context,
         Some(pid),
         ConversationKind::Coding,
@@ -3357,7 +3389,7 @@ pub async fn update_scratch_settings(
     session
         .require_untargeted(Permission::HostScratchUse)
         .map_err(ManagerApiError::Auth)?;
-    update_settings_for_kind(
+    compaction::update_settings_with_compaction(
         context,
         None,
         ConversationKind::Scratch,
@@ -3365,45 +3397,6 @@ pub async fn update_scratch_settings(
         payload,
     )
     .await
-}
-
-async fn update_settings_for_kind(
-    context: Arc<ServerContext>,
-    project_id: Option<ProjectId>,
-    kind: ConversationKind,
-    conv_id: ConversationId,
-    payload: UpdateManagerSettingsRequest,
-) -> Result<Json<ManagerConversationSettingsDto>, ManagerApiError> {
-    let harnesses = Arc::clone(&context.harnesses);
-
-    let dto = run_storage(&context.store, move |store| {
-        let loaded = load_allowed_catalog_models(store, &harnesses)?;
-        let catalog = loaded.as_ref(&harnesses);
-        ensure_manager_harness_allowed(&harnesses, &loaded.allowed, &payload.harness)?;
-        let validated = resolve_config(
-            &catalog.selection_ctx(),
-            None,
-            Some(&payload.harness),
-            Some(&payload.model),
-            Some(payload.reasoning_effort),
-        )
-        .map_err(ManagerApiError::InvalidSelection)?;
-        ensure_manager_harness_allowed(&harnesses, &loaded.allowed, &validated.harness)?;
-        let block = config_block(validated.clone());
-        ensure_scope_exists(store, project_id.as_ref())?;
-        let conversation =
-            load_scoped_conversation_by_kind(store, project_id.as_ref(), kind, conv_id)?;
-        let ids = store
-            .append_blocks(conversation.id, &[block])
-            .map_err(|err| ManagerApiError::from_store(&err))?;
-        if ids.is_empty() {
-            return Err(ManagerApiError::Storage);
-        }
-        Ok(config_to_dto(validated))
-    })
-    .await?;
-
-    Ok(Json(dto))
 }
 
 async fn switch_session_worktree_record(
@@ -4349,7 +4342,7 @@ pub async fn delete_scratch_conversation(
             })
             .await?;
             if deleted.is_some() {
-                runner_for_cleanup.forget_conversation(conv_id);
+                runner_for_cleanup.forget_deleted_conversation(conv_id);
                 manager_vms.clear_conversation_access_binding(conv_id).await;
                 if let Err(err) = manager_vms
                     .remove_conversation_dirs(conv_id, ConversationDirScope::All)
@@ -4440,7 +4433,7 @@ async fn delete_project_conversation_for_kind(
             })
             .await?;
             if deleted {
-                runner_for_cleanup.forget_conversation(validated_conv_id);
+                runner_for_cleanup.forget_deleted_conversation(validated_conv_id);
                 manager_vms
                     .clear_conversation_access_binding(validated_conv_id)
                     .await;

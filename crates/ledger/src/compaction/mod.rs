@@ -16,6 +16,7 @@ pub use outcome::{
 pub use summary::{
     COMPACTION_ENVELOPE_CLOSE, COMPACTION_ENVELOPE_OPEN, compaction_summary_instructions,
     compaction_summary_to_structured_state, escape_html_entities, render_compaction_summary,
+    sanitize_compaction_text,
 };
 pub use threshold::{
     CharactersPerToken, CompactionFailureBackoff, HEADROOM_TOKENS, VERBATIM_SHARE_DENOMINATOR,

@@ -6,6 +6,7 @@ mod liveness;
 #[cfg(test)]
 pub(crate) mod liveness_tests;
 mod native;
+mod native_compaction;
 mod prompt;
 mod session;
 mod skill_injection;
@@ -14,6 +15,7 @@ pub(crate) use error::ManagerRunnerError;
 pub use events::SteerCommitLease;
 pub(crate) use liveness::BackgroundWorkFuture;
 pub use liveness::{BackgroundWorkController, WakeEligibility, WakeEligibilityError};
+pub use native_compaction::NativeCompactionError;
 pub(crate) use prompt::{
     format_subagent_notification, resolve_vm_launch_mode, resolve_vm_launch_mode_readonly,
     static_system_prompt_block_for_kind,

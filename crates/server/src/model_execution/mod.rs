@@ -32,7 +32,10 @@ use tokio_util::sync::CancellationToken;
 use crate::harness_policy::HarnessPolicy;
 
 pub use accounting::compute_conversation_accounting_dtos;
-pub use compaction::{CompactionTargetSpec, compact_for_model_switch, run_manual_compaction};
+pub use compaction::{
+    CompactionTargetSpec, compact_for_model_switch, compact_for_model_switch_with_commit,
+    history_exceeds_model_switch_threshold, run_manual_compaction, validate_compaction_effort,
+};
 pub use media::{MediaFallbackCache, MediaTransportResolver, WorkspaceMediaTransportResolver};
 pub use native_loop::{NativeLoopError, NativeTurnContext, run_native_turn};
 pub(crate) use native_recovery::LinkedCancelToken;

@@ -34,6 +34,12 @@ pub enum TargetResolutionError {
         harness: HarnessId,
         model_id: String,
     },
+    InvalidModel {
+        model_id: String,
+    },
+    InvalidEffort {
+        effort: ReasoningEffortLevel,
+    },
     UnsupportedRequestKind {
         provider_instance_id: ProviderInstanceId,
         request_kind: RequestKind,
@@ -67,6 +73,14 @@ impl fmt::Display for TargetResolutionError {
                 formatter,
                 "model '{model_id}' on '{harness}' is disabled or not allowed by model settings"
             ),
+            Self::InvalidModel { model_id } => write!(
+                formatter,
+                "model '{model_id}' is not a valid model identifier"
+            ),
+            Self::InvalidEffort { effort } => write!(
+                formatter,
+                "reasoning effort '{effort:?}' is invalid or unsupported for this model"
+            ),
             Self::UnsupportedRequestKind {
                 provider_instance_id,
                 request_kind,
@@ -91,6 +105,8 @@ impl Error for TargetResolutionError {
             | Self::ProviderDisabled { .. }
             | Self::ProviderKindMismatch { .. }
             | Self::ModelNotAllowed { .. }
+            | Self::InvalidModel { .. }
+            | Self::InvalidEffort { .. }
             | Self::UnsupportedRequestKind { .. } => None,
         }
     }

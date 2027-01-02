@@ -199,3 +199,63 @@ fn compaction_trigger_cause_and_end_side_request_usage_contract()
     );
     Ok(())
 }
+
+#[test]
+fn render_compaction_summary_neutralizes_setext_headings_unicode_separators_controls_and_bidi() {
+    let summary = CompactionSummary {
+        goal: String::from(
+            "Title\u{2028}===\u{2029}Sub\u{0085}---\x0b# ATX\x0c  ===  \n\x1b[31mRed\x1b[0m\u{009B}1;32mGreen\x00\x07\x7F\u{0090}\u{202E}bidi\u{2066}\u{200F}",
+        ),
+        decisions: vec![String::from("Keep safe\n---\nAnother\n===")],
+        entities: vec![String::from("file\x00.rs\u{202E}\x1b[33m")],
+        done: vec![String::from("step\u{2028}1\u{2066}")],
+        open: vec![String::from("question\u{0085}---")],
+        tool_results: vec![String::from("ok\n  ---\n  =")],
+    };
+
+    let rendered = render_compaction_summary(&summary);
+    assert!(!rendered.contains('\0'));
+    assert!(!rendered.contains('\x07'));
+    assert!(!rendered.contains('\x1B'));
+    assert!(!rendered.contains('\x7F'));
+    assert!(!rendered.contains('\u{0090}'));
+    assert!(!rendered.contains('\u{009B}'));
+    assert!(!rendered.contains('\u{2028}'));
+    assert!(!rendered.contains('\u{2029}'));
+    assert!(!rendered.contains('\u{0085}'));
+    assert!(!rendered.contains('\u{202E}'));
+    assert!(!rendered.contains('\u{2066}'));
+    assert!(!rendered.contains('\u{200F}'));
+    assert!(!rendered.contains("[31m"));
+    assert!(!rendered.contains("1;32m"));
+    assert!(rendered.contains("RedGreenbidi"));
+
+    assert!(rendered.contains("  \\==="));
+    assert!(rendered.contains("  \\---"));
+    assert!(rendered.contains("  \\# ATX"));
+    assert!(rendered.contains("    \\==="));
+    assert!(rendered.contains("    \\---"));
+    assert!(rendered.contains("    \\="));
+
+    for line in rendered.lines() {
+        let trimmed = line.trim();
+        assert!(
+            !(trimmed.len() >= 2 && trimmed.bytes().all(|b| b == b'=')),
+            "unescaped Setext '=' underline found: {line:?}"
+        );
+        assert!(
+            !(trimmed.len() >= 2 && trimmed.bytes().all(|b| b == b'-')),
+            "unescaped Setext '-' underline found: {line:?}"
+        );
+    }
+
+    let structured = compaction_summary_to_structured_state(&summary);
+    let goal = structured.goal.as_deref().unwrap_or_default();
+    assert!(!goal.contains('\0'));
+    assert!(!goal.contains('\x1B'));
+    assert!(!goal.contains('\u{202E}'));
+    assert!(!goal.contains('\u{2028}'));
+    assert_eq!(structured.key_files, vec!["file.rs"]);
+    assert_eq!(structured.completed_steps, vec!["step\n1"]);
+    assert_eq!(structured.open_questions, vec!["question\n---"]);
+}

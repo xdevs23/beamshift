@@ -3,31 +3,35 @@
 use std::collections::HashMap;
 
 use beamshift_contracts::llm::{ProviderInstanceId, WireFormat};
-use beamshift_core::ledger::{BlockId, BlockPayload, LedgerStore, NewBlock, RequestUsageStore};
+use beamshift_core::ledger::BlockId;
 use beamshift_ledger::compaction::{
-    CompactionCutLimits, CompactionCutOutcome, CompactionEnd, CompactionTrigger, HEADROOM_TOKENS,
-    NoCutReason, compaction_threshold, estimate_characters_per_token, render_compaction_summary,
+    CompactionCutLimits, CompactionCutOutcome, CompactionEnd, CompactionTrigger, NoCutReason,
+    render_compaction_summary,
 };
+use beamshift_ledger::projection::InlineMedia;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
-use crate::bus::push_conversation_ledger;
-
-use super::accounting::load_conversational_usages_from_blocks;
-use super::compaction_prepare::{PreparedCompaction, prepare_compaction};
+use super::compaction_prepare::{
+    PreparedCompaction, prepare_compaction, should_run_threshold_compaction,
+};
 use super::compaction_stream::{
-    CompactionDispatchInput, SummarizerAttempt, dispatch_compaction_attempt,
-    parse_compaction_summary, persist_compaction_blocks, record_unpersisted_compaction_spend,
-    wire_effort_to_core,
+    CompactionDispatchInput, PersistCompactionInput, SummarizerAttempt, commit_model_switch_config,
+    dispatch_compaction_attempt, parse_compaction_summary, persist_compaction_blocks,
+    record_failed_compaction_attempt, record_unpersisted_compaction_spend, try_wire_effort_to_core,
 };
 use super::native_loop::{NativeLoopError, NativeTurnContext};
-use super::native_stream::run_store;
 use super::projection::{compute_native_compaction_cut, fold_native_history_through};
 use super::target::ResolvedNativeModelInfo;
 
-pub use super::compaction_stream::CompactionTargetSpec;
+pub use super::compaction_prepare::history_exceeds_model_switch_threshold;
+pub use super::compaction_stream::{
+    CompactionTargetSpec, try_wire_effort_to_core as validate_compaction_effort,
+};
 
 const MAX_COMPACTION_HALVING_ATTEMPTS: u32 = 16;
+const MAX_COMPACTION_SUMMARY_BYTES: usize = 64 * 1024;
+const MIN_COMPACTION_LEAVING_CHARS: u64 = 512;
 
 struct AttemptSlice {
     cut_block_id: BlockId,
@@ -40,37 +44,45 @@ enum AttemptOutcome {
     RetryWithLimit(u64),
 }
 
+struct CompactionExecutionReport {
+    outcome: CompactionEnd,
+    current_history_chars: u64,
+    remaining_limit: Option<u64>,
+}
+
 fn select_cut_for_attempt(
     prep: &PreparedCompaction,
     covered_limit: Option<u64>,
-    halved: bool,
+    tool_media_by_block: &HashMap<BlockId, Vec<InlineMedia>>,
 ) -> CompactionCutOutcome {
-    let empty_media = HashMap::new();
     let limits = CompactionCutLimits {
         covered_limit,
-        remaining_limit: if halved { None } else { prep.remaining_limit },
+        remaining_limit: prep.remaining_limit,
     };
-    match compute_native_compaction_cut(
+    compute_native_compaction_cut(
         &prep.blocks,
         &prep.metadata,
-        &empty_media,
+        tool_media_by_block,
         &prep.summarizer_origin,
         limits,
-    ) {
-        CompactionCutOutcome::NoCut {
-            reason: NoCutReason::ExceedsRemainingLimit,
-        } => compute_native_compaction_cut(
-            &prep.blocks,
-            &prep.metadata,
-            &empty_media,
-            &prep.summarizer_origin,
-            CompactionCutLimits {
-                covered_limit,
-                remaining_limit: None,
-            },
-        ),
-        other => other,
-    }
+    )
+}
+
+fn fail_compaction_attempt(
+    ctx: &NativeTurnContext,
+    summarizer: &CompactionTargetSpec,
+    prep: &PreparedCompaction,
+    usage: Option<beamshift_contracts::llm::RequestUsage>,
+    message: String,
+) -> AttemptOutcome {
+    AttemptOutcome::Done(Box::new(record_failed_compaction_attempt(
+        ctx,
+        summarizer,
+        prep.summarizer_info.pricing.clone(),
+        prep.current_history_chars,
+        usage,
+        message,
+    )))
 }
 
 async fn conclude_attempt(
@@ -91,14 +103,37 @@ async fn conclude_attempt(
         } => match parse_compaction_summary(&text) {
             Ok(parsed) => {
                 let rendered = render_compaction_summary(&parsed);
+                let rendered_chars = u64::try_from(rendered.chars().count()).unwrap_or(u64::MAX);
+                let exceeds_covered = prep
+                    .covered_limit
+                    .is_some_and(|limit| rendered_chars >= limit)
+                    || slice
+                        .covered_limit
+                        .is_some_and(|limit| rendered_chars >= limit);
+                if rendered.len() > MAX_COMPACTION_SUMMARY_BYTES || exceeds_covered {
+                    let message = if rendered.len() > MAX_COMPACTION_SUMMARY_BYTES {
+                        format!(
+                            "rendered compaction summary exceeded {MAX_COMPACTION_SUMMARY_BYTES} bytes"
+                        )
+                    } else {
+                        String::from("rendered compaction summary exceeded covered limit")
+                    };
+                    return Ok(fail_compaction_attempt(
+                        ctx, summarizer, prep, usage, message,
+                    ));
+                }
                 let compaction_block_id = persist_compaction_blocks(
                     ctx,
-                    slice.cut_block_id,
-                    rendered,
-                    &parsed,
-                    trigger,
-                    response_id,
-                    usage.as_ref(),
+                    PersistCompactionInput {
+                        summarizer,
+                        pricing,
+                        cut_block_id: slice.cut_block_id,
+                        rendered_summary: rendered,
+                        parsed: &parsed,
+                        trigger,
+                        response_id,
+                        summary_usage: usage.as_ref(),
+                    },
                 )
                 .await?;
                 Ok(AttemptOutcome::Done(Box::new(CompactionEnd::Compacted {
@@ -107,23 +142,11 @@ async fn conclude_attempt(
                     summary_usage: usage,
                 })))
             }
-            Err(message) => {
-                if let Some(u) = usage.as_ref() {
-                    record_unpersisted_compaction_spend(ctx, summarizer, pricing, u);
-                }
-                ctx.providers
-                    .record_compaction_failure(conv_id, prep.current_history_chars);
-                Ok(AttemptOutcome::Done(Box::new(CompactionEnd::Failed {
-                    at_history_chars: prep.current_history_chars,
-                    summary_usage: usage,
-                    message,
-                })))
-            }
+            Err(message) => Ok(fail_compaction_attempt(
+                ctx, summarizer, prep, usage, message,
+            )),
         },
         SummarizerAttempt::Overflow { usage, message } => {
-            if let Some(u) = usage.as_ref() {
-                record_unpersisted_compaction_spend(ctx, summarizer, pricing, u);
-            }
             let next_limit = slice
                 .covered_limit
                 .unwrap_or(slice.leaving_chars)
@@ -135,15 +158,14 @@ async fn conclude_attempt(
                 next_limit,
                 "compaction summarizer overflowed; halving covered_limit"
             );
-            if next_limit == 0 {
-                ctx.providers
-                    .record_compaction_failure(conv_id, prep.current_history_chars);
-                Ok(AttemptOutcome::Done(Box::new(CompactionEnd::Failed {
-                    at_history_chars: prep.current_history_chars,
-                    summary_usage: usage,
-                    message,
-                })))
+            if next_limit < MIN_COMPACTION_LEAVING_CHARS {
+                Ok(fail_compaction_attempt(
+                    ctx, summarizer, prep, usage, message,
+                ))
             } else {
+                if let Some(u) = usage.as_ref() {
+                    record_unpersisted_compaction_spend(ctx, summarizer, pricing, u);
+                }
                 Ok(AttemptOutcome::RetryWithLimit(next_limit))
             }
         }
@@ -155,114 +177,180 @@ async fn conclude_attempt(
                 summary_usage: usage,
             })))
         }
-        SummarizerAttempt::Failed { usage, message } => {
-            if let Some(u) = usage.as_ref() {
-                record_unpersisted_compaction_spend(ctx, summarizer, pricing, u);
-            }
-            ctx.providers
-                .record_compaction_failure(conv_id, prep.current_history_chars);
-            Ok(AttemptOutcome::Done(Box::new(CompactionEnd::Failed {
-                at_history_chars: prep.current_history_chars,
-                summary_usage: usage,
-                message,
-            })))
+        SummarizerAttempt::Failed { usage, message } => Ok(fail_compaction_attempt(
+            ctx, summarizer, prep, usage, message,
+        )),
+    }
+}
+
+struct CompactionRunSpec<'a> {
+    summarizer: &'a CompactionTargetSpec,
+    target_provider: &'a ProviderInstanceId,
+    target_model: &'a str,
+    target_wire_format: WireFormat,
+    trigger: CompactionTrigger,
+    tool_media_by_block: &'a HashMap<BlockId, Vec<InlineMedia>>,
+}
+
+impl CompactionExecutionReport {
+    const fn from_prep(prep: &PreparedCompaction, outcome: CompactionEnd) -> Self {
+        Self {
+            outcome,
+            current_history_chars: prep.current_history_chars,
+            remaining_limit: prep.remaining_limit,
         }
     }
 }
 
+fn pick_attempt_cut(
+    ctx: &NativeTurnContext,
+    prep: &PreparedCompaction,
+    covered_limit: Option<u64>,
+    tool_media_by_block: &HashMap<BlockId, Vec<InlineMedia>>,
+    saw_overflow: bool,
+) -> Result<(BlockId, u64), NoCutReason> {
+    match select_cut_for_attempt(prep, covered_limit, tool_media_by_block) {
+        CompactionCutOutcome::Cut {
+            cut_block_id,
+            leaving_chars,
+            ..
+        } if leaving_chars >= MIN_COMPACTION_LEAVING_CHARS => Ok((cut_block_id, leaving_chars)),
+        outcome => {
+            let reason = match outcome {
+                CompactionCutOutcome::NoCut { reason } => reason,
+                CompactionCutOutcome::Cut { .. } => NoCutReason::NoSafeBoundary,
+            };
+            if saw_overflow {
+                ctx.providers
+                    .record_compaction_failure(ctx.conversation_id, prep.current_history_chars);
+            }
+            Err(reason)
+        }
+    }
+}
+
+async fn execute_compaction_attempt(
+    ctx: &NativeTurnContext,
+    spec: &CompactionRunSpec<'_>,
+    prep: &PreparedCompaction,
+    slice: AttemptSlice,
+    cancel: &CancellationToken,
+) -> Result<AttemptOutcome, NativeLoopError> {
+    let prefix = fold_native_history_through(
+        &prep.blocks,
+        slice.cut_block_id,
+        &prep.metadata,
+        spec.tool_media_by_block,
+        &prep.summarizer_origin,
+    );
+    let attempt_result = dispatch_compaction_attempt(
+        ctx,
+        &prep.backend,
+        &prep.summarizer_info,
+        CompactionDispatchInput {
+            summarizer: spec.summarizer,
+            prefix,
+            instructions_text: &prep.instructions_text,
+            session_tools: &prep.session_tools,
+            structured_output: &prep.structured_output,
+        },
+        cancel,
+    )
+    .await?;
+    conclude_attempt(
+        ctx,
+        spec.summarizer,
+        prep,
+        &spec.trigger,
+        slice,
+        attempt_result,
+    )
+    .await
+}
+
 async fn run_compaction_with_specs(
     ctx: &NativeTurnContext,
-    summarizer: &CompactionTargetSpec,
-    target_provider: &ProviderInstanceId,
-    target_model: &str,
-    target_wire_format: WireFormat,
-    trigger: CompactionTrigger,
+    spec: CompactionRunSpec<'_>,
     cancel: CancellationToken,
-) -> Result<CompactionEnd, NativeLoopError> {
+) -> Result<CompactionExecutionReport, NativeLoopError> {
     if cancel.is_cancelled() {
-        return Ok(CompactionEnd::Cancelled {
-            summary_usage: None,
+        return Ok(CompactionExecutionReport {
+            outcome: CompactionEnd::Cancelled {
+                summary_usage: None,
+            },
+            current_history_chars: 0,
+            remaining_limit: None,
         });
     }
     let prep = prepare_compaction(
         ctx,
-        summarizer,
-        target_provider,
-        target_model,
-        target_wire_format,
-        &trigger,
+        spec.summarizer,
+        spec.target_provider,
+        spec.target_model,
+        spec.target_wire_format,
+        &spec.trigger,
+        spec.tool_media_by_block,
     )
     .await?;
-    let empty_media = HashMap::new();
     let mut covered_limit = prep.covered_limit;
-    let mut halved = false;
+    let mut saw_overflow = false;
 
-    for _attempt in 0..MAX_COMPACTION_HALVING_ATTEMPTS {
+    for _ in 0..MAX_COMPACTION_HALVING_ATTEMPTS {
         if cancel.is_cancelled() {
-            return Ok(CompactionEnd::Cancelled {
-                summary_usage: None,
-            });
+            return Ok(CompactionExecutionReport::from_prep(
+                &prep,
+                CompactionEnd::Cancelled {
+                    summary_usage: None,
+                },
+            ));
         }
-        let (cut_block_id, leaving_chars) =
-            match select_cut_for_attempt(&prep, covered_limit, halved) {
-                CompactionCutOutcome::Cut {
-                    cut_block_id,
-                    leaving_chars,
-                    ..
-                } => (cut_block_id, leaving_chars),
-                CompactionCutOutcome::NoCut { reason } => {
-                    return Ok(CompactionEnd::NoCut { reason });
-                }
-            };
-
-        let prefix = fold_native_history_through(
-            &prep.blocks,
-            cut_block_id,
-            &prep.metadata,
-            &empty_media,
-            &prep.summarizer_origin,
-        );
-        let attempt_result = dispatch_compaction_attempt(
+        let (cut_block_id, leaving_chars) = match pick_attempt_cut(
             ctx,
-            &prep.backend,
-            &prep.summarizer_info,
-            CompactionDispatchInput {
-                summarizer,
-                prefix,
-                instructions_text: &prep.instructions_text,
-                session_tools: &prep.session_tools,
-                structured_output: &prep.structured_output,
-            },
-            &cancel,
-        )
-        .await?;
-
+            &prep,
+            covered_limit,
+            spec.tool_media_by_block,
+            saw_overflow,
+        ) {
+            Ok(cut) => cut,
+            Err(reason) => {
+                return Ok(CompactionExecutionReport::from_prep(
+                    &prep,
+                    CompactionEnd::NoCut { reason },
+                ));
+            }
+        };
         let slice = AttemptSlice {
             cut_block_id,
             leaving_chars,
             covered_limit,
         };
-        match conclude_attempt(ctx, summarizer, &prep, &trigger, slice, attempt_result).await? {
-            AttemptOutcome::Done(end) => return Ok(*end),
+        match execute_compaction_attempt(ctx, &spec, &prep, slice, &cancel).await? {
+            AttemptOutcome::Done(end) => {
+                return Ok(CompactionExecutionReport::from_prep(&prep, *end));
+            }
             AttemptOutcome::RetryWithLimit(next_limit) => {
                 covered_limit = Some(next_limit);
-                halved = true;
+                saw_overflow = true;
             }
         }
     }
 
     ctx.providers
         .record_compaction_failure(ctx.conversation_id, prep.current_history_chars);
-    Ok(CompactionEnd::Failed {
-        at_history_chars: prep.current_history_chars,
-        summary_usage: None,
-        message: String::from("compaction exceeded maximum overflow halving attempts"),
-    })
+    Ok(CompactionExecutionReport::from_prep(
+        &prep,
+        CompactionEnd::Failed {
+            at_history_chars: prep.current_history_chars,
+            summary_usage: None,
+            message: String::from("compaction exceeded maximum overflow halving attempts"),
+        },
+    ))
 }
 
-pub async fn run_native_compaction(
+pub async fn run_native_compaction_with_media(
     ctx: &NativeTurnContext,
     trigger: CompactionTrigger,
+    tool_media_by_block: &HashMap<BlockId, Vec<InlineMedia>>,
     cancel: CancellationToken,
 ) -> Result<CompactionEnd, NativeLoopError> {
     let summarizer = CompactionTargetSpec {
@@ -283,23 +371,38 @@ pub async fn run_native_compaction(
             (ctx.provider_instance_id.clone(), ctx.model_id.clone())
         }
     };
-    run_compaction_with_specs(
+    let report = run_compaction_with_specs(
         ctx,
-        &summarizer,
-        &target_provider,
-        &target_model,
-        ctx.wire_format,
-        trigger,
+        CompactionRunSpec {
+            summarizer: &summarizer,
+            target_provider: &target_provider,
+            target_model: &target_model,
+            target_wire_format: ctx.wire_format,
+            trigger,
+            tool_media_by_block,
+        },
         cancel,
     )
-    .await
+    .await?;
+    Ok(report.outcome)
 }
 
-pub async fn compact_for_model_switch(
+pub async fn run_native_compaction(
     ctx: &NativeTurnContext,
-    next: &CompactionTargetSpec,
+    trigger: CompactionTrigger,
     cancel: CancellationToken,
 ) -> Result<CompactionEnd, NativeLoopError> {
+    let empty_media = HashMap::new();
+    run_native_compaction_with_media(ctx, trigger, &empty_media, cancel).await
+}
+
+pub async fn compact_for_model_switch_with_commit(
+    ctx: &NativeTurnContext,
+    next: &CompactionTargetSpec,
+    commit_config: bool,
+    cancel: CancellationToken,
+) -> Result<CompactionEnd, NativeLoopError> {
+    let core_effort = try_wire_effort_to_core(next.effort).map_err(NativeLoopError::Target)?;
     let trigger = CompactionTrigger::ModelSwitch {
         previous_provider: ctx.provider_instance_id.clone(),
         previous_model: ctx.model_id.clone(),
@@ -312,87 +415,69 @@ pub async fn compact_for_model_switch(
         wire_format: ctx.wire_format,
         effort: ctx.effort,
     };
-    let outcome = run_compaction_with_specs(
+    let empty_media = HashMap::new();
+    let report = run_compaction_with_specs(
         ctx,
-        &summarizer,
-        &next.provider_instance_id,
-        &next.model_id,
-        next.wire_format,
-        trigger,
+        CompactionRunSpec {
+            summarizer: &summarizer,
+            target_provider: &next.provider_instance_id,
+            target_model: &next.model_id,
+            target_wire_format: next.wire_format,
+            trigger,
+            tool_media_by_block: &empty_media,
+        },
         cancel,
     )
     .await?;
 
-    if matches!(
-        outcome,
-        CompactionEnd::Compacted { .. } | CompactionEnd::NoCut { .. }
-    ) {
-        let conv_id = ctx.conversation_id;
-        let switch_block = NewBlock::hidden(BlockPayload::ConversationConfig {
-            harness: next.provider_instance_id.as_str().to_owned(),
-            model: next.model_id.clone(),
-            reasoning_effort: wire_effort_to_core(next.effort),
-        });
-        let ids = run_store(&ctx.store, "commit model switch config", move |s| {
-            s.append_blocks(conv_id, &[switch_block])
-        })
-        .await?;
-        debug!(
-            conversation_id = conv_id.as_i64(),
-            count = ids.len(),
-            "committed native model switch configuration after compaction"
-        );
-        push_conversation_ledger(&ctx.store, &ctx.bus, conv_id).await;
+    let fits_remaining_without_cut = report
+        .remaining_limit
+        .is_none_or(|limit| report.current_history_chars <= limit);
+    let can_switch = match &report.outcome {
+        CompactionEnd::Compacted { .. } => true,
+        CompactionEnd::NoCut {
+            reason: NoCutReason::NoAssistantTurn | NoCutReason::NoSafeBoundary,
+        } => fits_remaining_without_cut,
+        CompactionEnd::NoCut {
+            reason: NoCutReason::ExceedsRemainingLimit | NoCutReason::ExceedsCoveredLimit,
+        }
+        | CompactionEnd::Cancelled { .. }
+        | CompactionEnd::Failed { .. } => false,
+    };
+
+    if commit_config && can_switch {
+        commit_model_switch_config(ctx, next, core_effort).await?;
     }
 
-    Ok(outcome)
+    Ok(report.outcome)
+}
+
+pub async fn compact_for_model_switch(
+    ctx: &NativeTurnContext,
+    next: &CompactionTargetSpec,
+    cancel: CancellationToken,
+) -> Result<CompactionEnd, NativeLoopError> {
+    compact_for_model_switch_with_commit(ctx, next, true, cancel).await
 }
 
 pub async fn maybe_run_threshold_compaction(
     ctx: &NativeTurnContext,
     model_info: &ResolvedNativeModelInfo,
     history_chars: u64,
+    tool_media_by_block: &HashMap<BlockId, Vec<InlineMedia>>,
     cancel: CancellationToken,
 ) -> Result<Option<CompactionEnd>, NativeLoopError> {
-    let window = model_info.capabilities.capabilities.context_window;
-    let boundary = model_info
-        .pricing
-        .as_ref()
-        .and_then(|pricing| pricing.long_context.map(|lc| lc.boundary_tokens));
-    let Some(threshold) = compaction_threshold(window, boundary) else {
-        return Ok(None);
-    };
-    let conv_id = ctx.conversation_id;
-    let (blocks, usage_rows) = run_store(&ctx.store, "load usages for threshold check", move |s| {
-        let blocks = s.list_blocks(conv_id)?;
-        let usages = s.list_conversation_request_usage(conv_id)?;
-        Ok((blocks, usages))
-    })
-    .await?;
-    let conv_usages = load_conversational_usages_from_blocks(&blocks, &usage_rows);
-    let Some(cpt) = estimate_characters_per_token(conv_usages.iter().map(|entry| &entry.usage))
-    else {
-        return Ok(None);
-    };
-    if let Some(backoff) = ctx.providers.compaction_failure_backoff(conv_id)
-        && backoff.suppresses_threshold(history_chars, cpt)
-    {
-        debug!(
-            conversation_id = conv_id.as_i64(),
-            history_chars,
-            failed_at = backoff.failed_at_history_chars,
-            headroom = HEADROOM_TOKENS,
-            "suppressing automatic threshold compaction during failure backoff"
-        );
+    if !should_run_threshold_compaction(ctx, model_info, history_chars).await? {
         return Ok(None);
     }
-    let estimated_tokens = cpt.estimate_tokens_for_chars(history_chars);
-    if estimated_tokens < threshold {
-        return Ok(None);
-    }
-    run_native_compaction(ctx, CompactionTrigger::Threshold, cancel)
-        .await
-        .map(Some)
+    run_native_compaction_with_media(
+        ctx,
+        CompactionTrigger::Threshold,
+        tool_media_by_block,
+        cancel,
+    )
+    .await
+    .map(Some)
 }
 
 pub async fn run_manual_compaction(

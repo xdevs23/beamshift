@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::bus::ChangeHub;
 
-use super::compaction::{maybe_run_threshold_compaction, run_native_compaction};
+use super::compaction::{maybe_run_threshold_compaction, run_native_compaction_with_media};
 use super::frontier::{assert_forward_frontier_clean, history_character_count};
 use super::media::{MediaFallbackCache, MediaTransportResolver};
 use super::media_select::{MediaSelectionSummary, select_native_media};
@@ -230,7 +230,7 @@ async fn finish_round_stream(
     let finish_cancelled = matches!(round.finish_reason, Some(NativeFinishReason::Cancelled));
     if round.cancelled || cancel.is_cancelled() || finish_cancelled {
         close_committed_calls(ctx, round.committed_tool_calls, CANCELLED_TOOL_ERROR).await?;
-        finalize_and_persist_spend(&ctx.store, spend_guard, true, &mut state.total_usage).await;
+        finalize_and_persist_spend(ctx, spend_guard, true, &mut state.total_usage).await;
         state.final_response_id = Some(round.response_id);
         return Ok(RoundControl::Finish(Box::new(
             state.snapshot_outcome(false, true, None),
@@ -252,22 +252,7 @@ async fn finish_round_stream(
             && state.overflow_compactions < MAX_OVERFLOW_COMPACTIONS_PER_ROUND
         {
             drop(spend_guard.finalize(true));
-            state.overflow_compactions = state.overflow_compactions.saturating_add(1);
-            match run_native_compaction(ctx, CompactionTrigger::Overflow, cancel.clone()).await? {
-                CompactionEnd::Compacted { .. } => return Ok(RoundControl::Retry),
-                CompactionEnd::Cancelled { .. } => {
-                    return Ok(RoundControl::Finish(Box::new(
-                        state.snapshot_outcome(false, true, None),
-                    )));
-                }
-                CompactionEnd::NoCut { .. } | CompactionEnd::Failed { .. } => {
-                    return Ok(RoundControl::Finish(Box::new(state.snapshot_outcome(
-                        false,
-                        false,
-                        Some(err),
-                    ))));
-                }
-            }
+            return try_compact_on_overflow(ctx, err, state, cancel).await;
         }
         if can_recover
             && try_recover_error(
@@ -284,7 +269,7 @@ async fn finish_round_stream(
             return Ok(RoundControl::Retry);
         }
         close_committed_calls(ctx, round.committed_tool_calls, INTERRUPTED_TOOL_ERROR).await?;
-        finalize_and_persist_spend(&ctx.store, spend_guard, true, &mut state.total_usage).await;
+        finalize_and_persist_spend(ctx, spend_guard, true, &mut state.total_usage).await;
         state.final_response_id = Some(round.response_id);
         let cancelled = matches!(err, NativeTurnError::Cancelled);
         return Ok(RoundControl::Finish(Box::new(state.snapshot_outcome(
@@ -295,7 +280,7 @@ async fn finish_round_stream(
     }
 
     state.final_response_id = Some(round.response_id);
-    finalize_and_persist_spend(&ctx.store, spend_guard, false, &mut state.total_usage).await;
+    finalize_and_persist_spend(ctx, spend_guard, false, &mut state.total_usage).await;
     if round.committed_tool_calls.is_empty() {
         return Ok(RoundControl::Finish(Box::new(
             state.snapshot_outcome(true, false, None),
@@ -314,6 +299,39 @@ async fn finish_round_stream(
     Ok(RoundControl::ExecuteTools(round.committed_tool_calls))
 }
 
+async fn try_compact_on_overflow(
+    ctx: &NativeTurnContext,
+    err: NativeTurnError,
+    state: &mut LoopState,
+    cancel: &CancellationToken,
+) -> Result<RoundControl, NativeLoopError> {
+    state.overflow_compactions = state.overflow_compactions.saturating_add(1);
+    match run_native_compaction_with_media(
+        ctx,
+        CompactionTrigger::Overflow,
+        &state.tool_media_by_block,
+        cancel.clone(),
+    )
+    .await?
+    {
+        CompactionEnd::Compacted { .. } => Ok(RoundControl::Retry),
+        CompactionEnd::Cancelled { .. } => {
+            clear_tails(ctx).await;
+            Ok(RoundControl::Finish(Box::new(
+                state.snapshot_outcome(false, true, None),
+            )))
+        }
+        CompactionEnd::NoCut { .. } | CompactionEnd::Failed { .. } => {
+            clear_tails(ctx).await;
+            Ok(RoundControl::Finish(Box::new(state.snapshot_outcome(
+                false,
+                false,
+                Some(err),
+            ))))
+        }
+    }
+}
+
 async fn run_single_round(
     ctx: &NativeTurnContext,
     backend: &Arc<dyn NativeProviderBackend>,
@@ -330,6 +348,7 @@ async fn run_single_round(
             ctx,
             &prepared.model_info,
             prepared.history_chars,
+            &state.tool_media_by_block,
             cancel.clone(),
         )
         .await?
@@ -362,6 +381,7 @@ async fn run_single_round(
         prepared.history_chars,
         ctx.providers.spend_sink(),
     );
+    spend_guard.set_conversation_id(ctx.conversation_id);
     let stream_rx = match backend.stream_turn(prepared.request, cancel.clone()).await {
         Ok(rx) => rx,
         Err(err) => {
@@ -369,26 +389,7 @@ async fn run_single_round(
             if matches!(err, NativeTurnError::ContextOverflow { .. })
                 && state.overflow_compactions < MAX_OVERFLOW_COMPACTIONS_PER_ROUND
             {
-                state.overflow_compactions = state.overflow_compactions.saturating_add(1);
-                match run_native_compaction(ctx, CompactionTrigger::Overflow, cancel.clone())
-                    .await?
-                {
-                    CompactionEnd::Compacted { .. } => return Ok(RoundControl::Retry),
-                    CompactionEnd::Cancelled { .. } => {
-                        clear_tails(ctx).await;
-                        return Ok(RoundControl::Finish(Box::new(
-                            state.snapshot_outcome(false, true, None),
-                        )));
-                    }
-                    CompactionEnd::NoCut { .. } | CompactionEnd::Failed { .. } => {
-                        clear_tails(ctx).await;
-                        return Ok(RoundControl::Finish(Box::new(state.snapshot_outcome(
-                            false,
-                            false,
-                            Some(err),
-                        ))));
-                    }
-                }
+                return try_compact_on_overflow(ctx, err, state, cancel).await;
             }
             let recovered = try_recover_error(
                 ctx,

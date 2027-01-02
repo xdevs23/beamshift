@@ -13,6 +13,7 @@ pub enum SideRequestKind {
     TitleGeneration,
     SkillLensClassification,
     SystemOneDecision,
+    UnattachedTurn,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

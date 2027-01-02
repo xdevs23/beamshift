@@ -20,18 +20,66 @@ pub fn escape_html_entities(raw: &str) -> String {
     out
 }
 
-fn normalize_newlines(raw: &str) -> String {
-    raw.replace("\r\n", "\n").replace('\r', "\n")
+const fn is_bidi_override(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+const fn is_stripped_control(ch: char) -> bool {
+    matches!(ch, '\x00'..='\x1F' | '\x7F'..='\u{009F}')
+}
+
+fn consume_csi_tail(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while chars.next_if(|ch| ('\x30'..='\x3F').contains(ch)).is_some() {}
+    while chars.next_if(|ch| ('\x20'..='\x2F').contains(ch)).is_some() {}
+    if chars.next_if(|ch| ('\x40'..='\x7E').contains(ch)).is_some() {}
+}
+
+#[must_use]
+pub fn sanitize_compaction_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') && chars.next().is_none() {
+                    break;
+                }
+                out.push('\n');
+            }
+            '\n' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}' => {
+                out.push('\n');
+            }
+            '\t' => out.push(' '),
+            '\x1B' => {
+                if chars.peek() == Some(&'[') && chars.next().is_some() {
+                    consume_csi_tail(&mut chars);
+                }
+            }
+            '\u{009B}' => consume_csi_tail(&mut chars),
+            other if is_stripped_control(other) || is_bidi_override(other) => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn is_setext_underline(trimmed: &str) -> bool {
+    !trimmed.is_empty()
+        && (trimmed.bytes().all(|byte| byte == b'=') || trimmed.bytes().all(|byte| byte == b'-'))
 }
 
 fn escape_heading_line(line: &str) -> String {
-    let trimmed = line.trim_start_matches([' ', '\t']);
-    if trimmed.starts_with('#') {
-        let prefix_len = line.len().saturating_sub(trimmed.len());
+    let trimmed_start = line.trim_start_matches([' ', '\t']);
+    let trimmed = trimmed_start.trim_end_matches([' ', '\t']);
+    if trimmed.starts_with('#') || is_setext_underline(trimmed) {
+        let prefix_len = line.len().saturating_sub(trimmed_start.len());
         let mut out = String::with_capacity(line.len() + 1);
         out.push_str(&line[..prefix_len]);
         out.push('\\');
-        out.push_str(trimmed);
+        out.push_str(trimmed_start);
         out
     } else {
         line.to_owned()
@@ -39,8 +87,8 @@ fn escape_heading_line(line: &str) -> String {
 }
 
 fn push_indented_block(out: &mut String, text: &str) {
-    let normalized = normalize_newlines(text);
-    let escaped = escape_html_entities(&normalized);
+    let sanitized = sanitize_compaction_text(text);
+    let escaped = escape_html_entities(&sanitized);
     for (idx, line) in escaped.split('\n').enumerate() {
         if idx > 0 {
             out.push('\n');
@@ -51,8 +99,8 @@ fn push_indented_block(out: &mut String, text: &str) {
 }
 
 fn push_bullet_item(out: &mut String, item: &str) {
-    let normalized = normalize_newlines(item);
-    let escaped = escape_html_entities(&normalized);
+    let sanitized = sanitize_compaction_text(item);
+    let escaped = escape_html_entities(&sanitized);
     for (idx, line) in escaped.split('\n').enumerate() {
         if idx == 0 {
             out.push_str("- ");
@@ -82,10 +130,11 @@ pub fn render_compaction_summary(summary: &CompactionSummary) -> String {
     let mut out = String::new();
     out.push_str(COMPACTION_ENVELOPE_OPEN);
     out.push_str("\n## Goal\n");
-    if summary.goal.trim().is_empty() {
+    let sanitized_goal = sanitize_compaction_text(&summary.goal);
+    if sanitized_goal.trim().is_empty() {
         out.push_str("  (none)");
     } else {
-        push_indented_block(&mut out, &summary.goal);
+        push_indented_block(&mut out, &sanitized_goal);
     }
     push_section_list(&mut out, "Decisions", &summary.decisions);
     push_section_list(&mut out, "Entities", &summary.entities);
@@ -101,12 +150,25 @@ pub fn render_compaction_summary(summary: &CompactionSummary) -> String {
 pub fn compaction_summary_to_structured_state(
     summary: &CompactionSummary,
 ) -> CompactionStructuredState {
-    let goal = summary.goal.trim();
+    let sanitized_goal = sanitize_compaction_text(&summary.goal);
+    let goal = sanitized_goal.trim();
     CompactionStructuredState {
         goal: (!goal.is_empty()).then(|| goal.to_owned()),
-        completed_steps: summary.done.clone(),
-        open_questions: summary.open.clone(),
-        key_files: summary.entities.clone(),
+        completed_steps: summary
+            .done
+            .iter()
+            .map(|item| sanitize_compaction_text(item))
+            .collect(),
+        open_questions: summary
+            .open
+            .iter()
+            .map(|item| sanitize_compaction_text(item))
+            .collect(),
+        key_files: summary
+            .entities
+            .iter()
+            .map(|item| sanitize_compaction_text(item))
+            .collect(),
     }
 }
 

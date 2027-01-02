@@ -163,7 +163,7 @@ impl BackgroundWorkController for FakeBackgroundWork {
 }
 
 #[derive(Debug)]
-enum LivenessTestError {
+pub(super) enum LivenessTestError {
     Io(io::Error),
     Store(StoreError),
     Credentials(GuestCredentialsError),
@@ -308,12 +308,12 @@ impl Drop for TempDirGuard {
     }
 }
 
-struct LivenessFixture {
+pub(super) struct LivenessFixture {
     temp_dir: TempDirGuard,
-    store: Arc<SqliteStore>,
+    pub(super) store: Arc<SqliteStore>,
     bus: Arc<ChangeHub>,
     pool: Arc<ManagerVmPool>,
-    runner: Arc<ManagerRunner>,
+    pub(super) runner: Arc<ManagerRunner>,
     background: Arc<FakeBackgroundWork>,
     credentials: GuestCredentials,
     shutdown: CancellationToken,
@@ -323,7 +323,7 @@ struct LivenessFixture {
 }
 
 impl LivenessFixture {
-    async fn new(prefix: &str) -> Result<Self, LivenessTestError> {
+    pub(super) async fn new(prefix: &str) -> Result<Self, LivenessTestError> {
         let temp_dir = TempDirGuard::new(prefix)?;
         let store = Arc::new(SqliteStore::open(&temp_dir.path)?);
         let harnesses = test_harness_policy()?;
@@ -382,7 +382,7 @@ impl LivenessFixture {
         })
     }
 
-    fn create_project(&self, id: &str) -> Result<ProjectId, LivenessTestError> {
+    pub(super) fn create_project(&self, id: &str) -> Result<ProjectId, LivenessTestError> {
         let project_id = ProjectId::new(id);
         let root_path = self.temp_dir.path.join(id);
         fs::create_dir_all(&root_path)?;
@@ -397,7 +397,7 @@ impl LivenessFixture {
         Ok(project_id)
     }
 
-    async fn finish(self) {
+    pub(super) async fn finish(self) {
         self.shutdown.cancel();
         self.runner.shutdown().await;
         self.pool.shutdown_all().await;

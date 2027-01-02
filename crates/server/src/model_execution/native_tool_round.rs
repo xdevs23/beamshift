@@ -7,8 +7,8 @@ use beamshift_contracts::llm::RequestUsage;
 use beamshift_core::ledger::{
     BlockId, BlockPayload, BlockRef, LedgerStore, NewBlock, RenderVersion,
 };
+use beamshift_ledger::accounting::SideRequestKind;
 use beamshift_ledger::projection::InlineMedia;
-use beamshift_store::SqliteStore;
 use futures_util::future::join_all;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -21,7 +21,7 @@ use super::native_recovery::{
     NativeLoopError, append_unresolved_tool_errors, persist_recorded_spend_async,
 };
 use super::native_stream::run_store;
-use super::spend::RequestSpendGuard;
+use super::spend::{ConversationSideRequestRecord, RequestSpendGuard};
 use super::tools::NativeToolExecutionResult;
 use super::types::NativeToolCall;
 
@@ -49,13 +49,40 @@ pub(super) fn add_usage(total: &mut RequestUsage, delta: &RequestUsage) {
 }
 
 pub(super) async fn finalize_and_persist_spend(
-    store: &Arc<SqliteStore>,
+    ctx: &NativeTurnContext,
     spend_guard: RequestSpendGuard,
     interrupted: bool,
     total_usage: &mut RequestUsage,
 ) {
+    let pricing_snapshot = spend_guard.pricing_snapshot().cloned();
     if let Some(recorded) = spend_guard.finalize(interrupted) {
-        persist_recorded_spend_async(store, &recorded).await;
+        if let Some(pricing) = pricing_snapshot.clone() {
+            ctx.providers.cache_pricing_snapshot(
+                recorded.provider_instance_id.clone(),
+                recorded.model_id.clone(),
+                pricing,
+            );
+        }
+        if let Some(block_id) = recorded.block_id {
+            ctx.providers.record_block_attribution(
+                ctx.conversation_id,
+                block_id,
+                recorded.provider_instance_id.clone(),
+                recorded.model_id.clone(),
+            );
+            persist_recorded_spend_async(&ctx.store, &recorded).await;
+        } else {
+            ctx.providers
+                .record_side_request(ConversationSideRequestRecord {
+                    conversation_id: ctx.conversation_id,
+                    kind: SideRequestKind::UnattachedTurn,
+                    provider_instance_id: recorded.provider_instance_id.clone(),
+                    model_id: recorded.model_id.clone(),
+                    block_id: None,
+                    pricing_snapshot,
+                    usage: recorded.usage.clone(),
+                });
+        }
         add_usage(total_usage, &recorded.usage);
     }
 }

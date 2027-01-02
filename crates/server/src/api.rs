@@ -875,7 +875,7 @@ pub async fn delete_project(
             .map_err(|_| ApiError::internal("storage task failed"))??;
             if deleted {
                 for conv_id in conv_ids_to_evict {
-                    runner_for_cleanup.forget_conversation(conv_id);
+                    runner_for_cleanup.forget_deleted_conversation(conv_id);
                     manager_vms.clear_conversation_access_binding(conv_id).await;
                     if let Err(err) = manager_vms
                         .remove_conversation_dirs(conv_id, ConversationDirScope::All)

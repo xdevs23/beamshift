@@ -4,8 +4,8 @@ use std::error::Error;
 use std::sync::Arc;
 
 use beamshift_actor::lock_unpoison;
+use beamshift_contracts::ReasoningEffortLevel;
 use beamshift_contracts::llm::{ProviderInstanceId, RequestKind, WireFormat};
-use beamshift_contracts::{HarnessId, ReasoningEffortLevel};
 use beamshift_core::ledger::{
     BlockPayload, ConversationId, ConversationKind, NewBlock, StatusKind,
 };
@@ -20,10 +20,9 @@ use crate::manager_catalog::{ConversationConfig, effort_to_wire};
 use crate::manager_records::active_conversation_config;
 use crate::manager_vm::workspace_dir_for;
 use crate::model_execution::{
-    CompactionTargetSpec, LinkedCancelToken, ModelTarget, NativeLoopError, NativeToolExecutor,
-    NativeToolScope, NativeTurnContext, NoopNativeToolExecutor, ProviderRegistry,
-    TargetResolutionError, TurnExecutor, WorkspaceMediaTransportResolver, compact_for_model_switch,
-    run_manual_compaction,
+    CompactionTargetSpec, LinkedCancelToken, ModelTarget, NativeToolExecutor, NativeToolScope,
+    NativeTurnContext, NoopNativeToolExecutor, ProviderRegistry, TargetResolutionError,
+    TurnExecutor, WorkspaceMediaTransportResolver,
 };
 
 use super::events::TurnDispatchKind;
@@ -41,7 +40,7 @@ struct NativeResolvedTurnTarget {
     effort: ReasoningEffortLevel,
 }
 
-enum NativeTurnTargetResolution {
+pub(super) enum NativeTurnTargetResolution {
     NotNative,
     Native {
         cfg: ConversationConfig,
@@ -84,7 +83,7 @@ impl ManagerRunner {
             .unwrap_or_else(|| Arc::new(NoopNativeToolExecutor))
     }
 
-    async fn build_native_turn_context(
+    pub(super) async fn build_native_turn_context(
         &self,
         conv_id: ConversationId,
         kind: ConversationKind,
@@ -110,114 +109,6 @@ impl ManagerRunner {
             bus: Arc::clone(&self.bus),
             providers: Arc::clone(&self.providers),
         }
-    }
-
-    pub async fn run_manual_native_compaction(
-        &self,
-        conv_id: ConversationId,
-        instructions: Option<String>,
-        cancel: CancellationToken,
-    ) -> Result<Option<beamshift_ledger::compaction::CompactionEnd>, NativeLoopError> {
-        let Some(ctx) = self.load_native_candidate_context(conv_id).await else {
-            return Ok(None);
-        };
-        let NativeTurnTargetResolution::Native {
-            provider_instance_id,
-            model_id,
-            wire_format,
-            effort,
-            ..
-        } = self.resolve_native_turn_target(&ctx).await
-        else {
-            return Ok(None);
-        };
-        let native_ctx = self
-            .build_native_turn_context(
-                conv_id,
-                ctx.conversation.kind,
-                ctx.conversation.project_id.as_ref(),
-                CompactionTargetSpec {
-                    provider_instance_id,
-                    model_id,
-                    wire_format,
-                    effort,
-                },
-            )
-            .await;
-        run_manual_compaction(&native_ctx, instructions, cancel)
-            .await
-            .map(Some)
-    }
-
-    pub async fn run_native_model_switch_compaction(
-        &self,
-        conv_id: ConversationId,
-        next_harness: &HarnessId,
-        next_model: &str,
-        next_effort: ReasoningEffortLevel,
-        cancel: CancellationToken,
-    ) -> Result<Option<beamshift_ledger::compaction::CompactionEnd>, NativeLoopError> {
-        let Some(ctx) = self.load_native_candidate_context(conv_id).await else {
-            return Ok(None);
-        };
-        let NativeTurnTargetResolution::Native {
-            provider_instance_id,
-            model_id,
-            wire_format,
-            effort,
-            ..
-        } = self.resolve_native_turn_target(&ctx).await
-        else {
-            return Ok(None);
-        };
-        let executor = self.turn_executor();
-        let next_harness_clone = next_harness.clone();
-        let next_model_owned = next_model.to_owned();
-        let next_target = task::spawn_blocking(move || {
-            executor.resolve_target(
-                &next_harness_clone,
-                &next_model_owned,
-                next_effort,
-                RequestKind::Chat,
-            )
-        })
-        .await
-        .map_err(|source| NativeLoopError::BlockingTask {
-            operation: "resolve next model switch target",
-            source,
-        })?
-        .map_err(NativeLoopError::Target)?;
-        let ModelTarget::NativeProvider {
-            provider_instance_id: next_provider,
-            model_id: next_model_id,
-            wire_format: next_wire_format,
-            effort: next_resolved_effort,
-        } = next_target
-        else {
-            return Ok(None);
-        };
-        let native_ctx = self
-            .build_native_turn_context(
-                conv_id,
-                ctx.conversation.kind,
-                ctx.conversation.project_id.as_ref(),
-                CompactionTargetSpec {
-                    provider_instance_id,
-                    model_id,
-                    wire_format,
-                    effort,
-                },
-            )
-            .await;
-        let next_spec = CompactionTargetSpec {
-            provider_instance_id: next_provider,
-            model_id: next_model_id,
-            wire_format: next_wire_format,
-            effort: next_resolved_effort,
-        };
-        compact_for_model_switch(&native_ctx, &next_spec, cancel)
-            .await
-            .map(Some)
     }
 
     pub(super) async fn try_execute_native_turn(
@@ -358,14 +249,20 @@ impl ManagerRunner {
             .await;
     }
 
-    async fn load_native_candidate_context(&self, conv_id: ConversationId) -> Option<TurnContext> {
+    pub(super) async fn load_native_candidate_context(
+        &self,
+        conv_id: ConversationId,
+    ) -> Option<TurnContext> {
         match self.load_turn_context(conv_id).await {
             Ok(Some(ctx)) => Some(ctx),
             Ok(None) | Err(_) => None,
         }
     }
 
-    async fn resolve_native_turn_target(&self, ctx: &TurnContext) -> NativeTurnTargetResolution {
+    pub(super) async fn resolve_native_turn_target(
+        &self,
+        ctx: &TurnContext,
+    ) -> NativeTurnTargetResolution {
         let Some(cfg) = active_conversation_config(&ctx.blocks) else {
             return NativeTurnTargetResolution::NotNative;
         };

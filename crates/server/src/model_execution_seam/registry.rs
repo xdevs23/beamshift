@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use beamshift_actor::lock_unpoison;
-use beamshift_contracts::llm::{ProviderInstanceId, ProviderKind, ReasoningOrigin};
+use beamshift_contracts::llm::{ModelPricing, ProviderInstanceId, ProviderKind, ReasoningOrigin};
 use beamshift_core::ledger::{BlockId, ConversationId};
 use beamshift_core::llm::{ProviderInstanceRecord, ProviderInstanceStore, SecretString};
 use beamshift_ledger::projection::ReasoningPart;
@@ -18,7 +18,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use super::spend::{
-    ConversationAccountingState, ConversationSideRequestRecord, NoopSpendSink, SpendSink,
+    ConversationAccountingState, ConversationSideRequestRecord, ConversationSideRequestsSnapshot,
+    NoopSpendSink, SpendSink,
 };
 use super::types::{NativeStreamEvent, NativeTurnError, NativeTurnRequest};
 
@@ -294,11 +295,60 @@ impl ProviderRegistry {
     }
 
     #[must_use]
+    pub fn side_requests_snapshot(
+        &self,
+        conv_id: ConversationId,
+    ) -> ConversationSideRequestsSnapshot {
+        self.accounting.side_requests_snapshot(conv_id)
+    }
+
+    #[must_use]
     pub fn side_request_records(
         &self,
         conv_id: ConversationId,
     ) -> Vec<ConversationSideRequestRecord> {
         self.accounting.side_requests(conv_id)
+    }
+
+    pub fn cache_pricing_snapshot(
+        &self,
+        provider_instance_id: ProviderInstanceId,
+        model_id: String,
+        pricing: ModelPricing,
+    ) {
+        self.accounting
+            .cache_pricing_snapshot(provider_instance_id, model_id, pricing);
+    }
+
+    #[must_use]
+    pub fn cached_pricing_snapshot(
+        &self,
+        provider_instance_id: &ProviderInstanceId,
+        model_id: &str,
+        price_version: &str,
+    ) -> Option<ModelPricing> {
+        self.accounting
+            .cached_pricing_snapshot(provider_instance_id, model_id, price_version)
+    }
+
+    pub fn record_block_attribution(
+        &self,
+        conv_id: ConversationId,
+        block_id: BlockId,
+        provider_instance_id: ProviderInstanceId,
+        model_id: String,
+    ) {
+        self.accounting
+            .record_block_attribution(conv_id, block_id, provider_instance_id, model_id);
+    }
+
+    #[must_use]
+    pub fn block_attribution(
+        &self,
+        conv_id: ConversationId,
+        block_id: BlockId,
+    ) -> Option<(ProviderInstanceId, String)> {
+        self.accounting.block_attribution(conv_id, block_id)
     }
 
     pub fn record_compaction_failure(&self, conv_id: ConversationId, failed_at_history_chars: u64) {

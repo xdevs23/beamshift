@@ -71,8 +71,16 @@ fn retry_after_and_json_schema_validation_work() -> TestResult {
     assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(300)));
 
     assert!(JsonSchema::parse_str(r#"{"type":"object"}"#).is_ok());
-    assert!(JsonSchema::parse_str("[1, 2, 3]").is_err());
-    assert!(JsonSchema::parse_str("{bad").is_err());
+    let not_obj = JsonSchema::parse_str("[1, 2, 3]");
+    assert!(not_obj.is_err());
+    if let Err(err) = not_obj {
+        assert!(err.source().is_none());
+    }
+    let bad_json = JsonSchema::parse_str("{bad");
+    assert!(bad_json.is_err());
+    if let Err(err) = bad_json {
+        assert!(err.source().is_some());
+    }
     Ok(())
 }
 

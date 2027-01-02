@@ -124,6 +124,12 @@ async fn stream_boundary_raii_drop_clears_inflight_and_reports_health_before_fin
 
     drop(held_stream);
     assert_eq!(health.in_flight_count(), 0);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), chunk_tx.closed())
+            .await
+            .is_ok(),
+        "server should observe client disconnect immediately when StreamBoundary drops"
+    );
     drop(chunk_tx);
 
     health.record_error(

@@ -17,7 +17,9 @@ use crate::openai::{
     reasoning_effort_wire_str, validate_llm_request,
 };
 use crate::refusals::AppliedRefusals;
-use crate::types::{LlmRequest, ReasoningEncoding, StructuredOutputSpec, ToolDefinition};
+use crate::types::{
+    LlmRequest, ReasoningEncoding, ReasoningRequestConfig, StructuredOutputSpec, ToolDefinition,
+};
 
 pub fn render_chat_completions_json(
     request: &LlmRequest,
@@ -94,19 +96,7 @@ pub(crate) fn build_chat_completions_request(
         None => None,
     };
 
-    let (reasoning_effort, reasoning) = match &request.reasoning {
-        Some(cfg) => match cfg.encoding {
-            ReasoningEncoding::EffortField => (cfg.effort.map(reasoning_effort_wire_str), None),
-            ReasoningEncoding::EnabledField => (
-                None,
-                Some(ChatReasoningObject {
-                    enabled: cfg.enabled.unwrap_or(true),
-                    effort: cfg.effort.map(reasoning_effort_wire_str),
-                }),
-            ),
-        },
-        None => (None, None),
-    };
+    let (reasoning_effort, reasoning) = build_chat_reasoning_fields(request.reasoning.as_ref());
 
     let stream_options = if applied.omit_stream_options() {
         None
@@ -132,6 +122,37 @@ pub(crate) fn build_chat_completions_request(
             .as_ref()
             .map(|ctx| ctx.identity_tag().to_owned()),
     })
+}
+
+fn build_chat_reasoning_fields(
+    config: Option<&ReasoningRequestConfig>,
+) -> (Option<&'static str>, Option<ChatReasoningObject>) {
+    let Some(cfg) = config else {
+        return (None, None);
+    };
+    match cfg.encoding {
+        ReasoningEncoding::EffortField => {
+            if cfg.enabled == Some(false) {
+                (None, None)
+            } else {
+                (cfg.effort.map(reasoning_effort_wire_str), None)
+            }
+        }
+        ReasoningEncoding::EnabledField => {
+            let enabled = cfg.enabled.unwrap_or(true);
+            (
+                None,
+                Some(ChatReasoningObject {
+                    enabled,
+                    effort: if enabled {
+                        cfg.effort.map(reasoning_effort_wire_str)
+                    } else {
+                        None
+                    },
+                }),
+            )
+        }
+    }
 }
 
 fn flush_tool_media(

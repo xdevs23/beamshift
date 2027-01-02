@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use beamshift_contracts::llm::RequestUsage;
 use serde::Deserialize;
 
-use crate::error::LlmError;
-use crate::openai::validate_tool_arguments;
+use crate::error::{LlmError, ProtocolErrorDetail};
+use crate::error_classify::StringOrInt;
+use crate::openai::{
+    MAX_TOOL_CALL_TOTAL_BYTES, MAX_TOOL_CALLS_PER_STREAM, parse_reported_usd_cost,
+    validate_tool_arguments,
+};
 use crate::types::StreamEvent;
 
 #[derive(Debug, Deserialize)]
@@ -14,13 +18,14 @@ pub(crate) struct ResponsesEventEnvelope {
     #[serde(rename = "type")]
     pub event_type: Option<String>,
     pub delta: Option<String>,
+    pub refusal: Option<String>,
     pub arguments: Option<String>,
     pub item_id: Option<String>,
     pub output_index: Option<u32>,
     pub item: Option<ResponsesOutputItem>,
     pub response: Option<ResponsesResponseObject>,
     pub error: Option<ResponsesErrorObject>,
-    pub code: Option<String>,
+    pub code: Option<StringOrInt>,
     pub message: Option<String>,
 }
 
@@ -56,7 +61,7 @@ pub(crate) struct IncompleteDetails {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ResponsesErrorObject {
-    pub code: Option<String>,
+    pub code: Option<StringOrInt>,
     #[serde(rename = "type")]
     pub error_type: Option<String>,
     pub message: Option<String>,
@@ -66,33 +71,52 @@ pub(crate) struct ResponsesErrorObject {
 pub(crate) struct ResponsesUsage {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    pub cache_creation_input_tokens: Option<u64>,
     pub input_tokens_details: Option<ResponsesInputDetails>,
     pub output_tokens_details: Option<ResponsesOutputDetails>,
+    pub cost: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ResponsesInputDetails {
-    pub cached_tokens: Option<u64>,
+    #[serde(rename = "cached_tokens")]
+    pub cached: Option<u64>,
+    #[serde(rename = "cache_write_tokens")]
+    pub cache_write: Option<u64>,
+    #[serde(rename = "audio_tokens")]
+    pub audio: Option<u64>,
+    #[serde(rename = "image_tokens")]
+    pub image: Option<u64>,
+    #[serde(rename = "cached_audio_tokens")]
+    pub cached_audio: Option<u64>,
+    #[serde(rename = "cached_image_tokens")]
+    pub cached_image: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ResponsesOutputDetails {
     pub reasoning_tokens: Option<u64>,
+    pub audio_tokens: Option<u64>,
 }
 
 #[must_use]
 pub(crate) fn convert_responses_usage(raw: &ResponsesUsage) -> RequestUsage {
+    let input_details = raw.input_tokens_details.as_ref();
+    let output_details = raw.output_tokens_details.as_ref();
     RequestUsage {
         input_tokens: raw.input_tokens.unwrap_or(0),
         output_tokens: raw.output_tokens.unwrap_or(0),
-        reasoning_tokens: raw
-            .output_tokens_details
-            .as_ref()
-            .and_then(|d| d.reasoning_tokens),
-        cached_input: raw
-            .input_tokens_details
-            .as_ref()
-            .and_then(|d| d.cached_tokens),
+        reasoning_tokens: output_details.and_then(|d| d.reasoning_tokens),
+        cached_input: input_details.and_then(|d| d.cached),
+        cache_write: raw
+            .cache_creation_input_tokens
+            .or_else(|| input_details.and_then(|d| d.cache_write)),
+        audio_input: input_details.and_then(|d| d.audio),
+        image_input: input_details.and_then(|d| d.image),
+        cached_audio_input: input_details.and_then(|d| d.cached_audio),
+        cached_image_input: input_details.and_then(|d| d.cached_image),
+        audio_output: output_details.and_then(|d| d.audio_tokens),
+        reported_cost: parse_reported_usd_cost(raw.cost),
         ..RequestUsage::default()
     }
 }
@@ -104,22 +128,23 @@ struct PendingFunctionCall {
     name: String,
     arguments: String,
     output_index: u32,
-    emitted: bool,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct FunctionCallAccumulator {
     calls: BTreeMap<u32, PendingFunctionCall>,
+    finalized_indices: BTreeSet<u32>,
+    finalized_item_ids: HashSet<String>,
+    total_calls_seen: usize,
+    total_bytes: usize,
+    next_fallback_index: u32,
     emitted_any: bool,
 }
 
 impl FunctionCallAccumulator {
     #[must_use]
-    pub(crate) const fn new() -> Self {
-        Self {
-            calls: BTreeMap::new(),
-            emitted_any: false,
-        }
+    pub(crate) fn new() -> Self {
+        Self::default()
     }
 
     #[must_use]
@@ -127,13 +152,86 @@ impl FunctionCallAccumulator {
         self.emitted_any
     }
 
-    pub(crate) fn register(&mut self, output_index: Option<u32>, item: ResponsesOutputItem) {
-        let index =
-            output_index.unwrap_or_else(|| u32::try_from(self.calls.len()).unwrap_or(u32::MAX));
+    fn is_finalized(&self, output_index: Option<u32>, item_id: Option<&str>) -> bool {
+        if let Some(index) = output_index
+            && self.finalized_indices.contains(&index)
+        {
+            return true;
+        }
+        if let Some(id) = item_id
+            && !id.is_empty()
+            && self.finalized_item_ids.contains(id)
+        {
+            return true;
+        }
+        false
+    }
+
+    fn record_finalized(&mut self, output_index: u32, item_id: &str) {
+        self.finalized_indices.extend([output_index]);
+        if !item_id.is_empty() {
+            self.finalized_item_ids.extend([item_id.to_owned()]);
+        }
+    }
+
+    fn charge_new_call(&mut self) -> Result<(), LlmError> {
+        let next = self.total_calls_seen.saturating_add(1);
+        if next > MAX_TOOL_CALLS_PER_STREAM {
+            return Err(LlmError::ProtocolError {
+                operation: "accumulate_responses_tool_calls",
+                detail: ProtocolErrorDetail::TooManyToolCalls {
+                    limit: MAX_TOOL_CALLS_PER_STREAM,
+                },
+            });
+        }
+        self.total_calls_seen = next;
+        Ok(())
+    }
+
+    fn charge_bytes(&mut self, additional: usize) -> Result<(), LlmError> {
+        let next = self.total_bytes.saturating_add(additional);
+        if next > MAX_TOOL_CALL_TOTAL_BYTES {
+            return Err(LlmError::ProtocolError {
+                operation: "accumulate_responses_tool_calls",
+                detail: ProtocolErrorDetail::ToolCallBufferOverflow {
+                    limit_bytes: MAX_TOOL_CALL_TOTAL_BYTES,
+                },
+            });
+        }
+        self.total_bytes = next;
+        Ok(())
+    }
+
+    fn allocate_fallback_index(&mut self) -> u32 {
+        while self.calls.contains_key(&self.next_fallback_index)
+            || self.finalized_indices.contains(&self.next_fallback_index)
+        {
+            self.next_fallback_index = self.next_fallback_index.saturating_add(1);
+        }
+        let assigned = self.next_fallback_index;
+        self.next_fallback_index = self.next_fallback_index.saturating_add(1);
+        assigned
+    }
+
+    pub(crate) fn register(
+        &mut self,
+        output_index: Option<u32>,
+        item: ResponsesOutputItem,
+    ) -> Result<(), LlmError> {
+        let index = output_index.unwrap_or_else(|| self.allocate_fallback_index());
+        if !self.calls.contains_key(&index) {
+            self.charge_new_call()?;
+        }
         let item_id = item.id.unwrap_or_default();
         let call_id = item.call_id.unwrap_or_else(|| item_id.clone());
         let name = item.name.unwrap_or_default();
         let arguments = item.arguments.unwrap_or_default();
+        let byte_cost = item_id
+            .len()
+            .saturating_add(call_id.len())
+            .saturating_add(name.len())
+            .saturating_add(arguments.len());
+        self.charge_bytes(byte_cost)?;
         drop(self.calls.insert(
             index,
             PendingFunctionCall {
@@ -142,26 +240,25 @@ impl FunctionCallAccumulator {
                 name,
                 arguments,
                 output_index: index,
-                emitted: false,
             },
         ));
+        Ok(())
     }
 
-    fn find_mut(
-        &mut self,
-        output_index: Option<u32>,
-        item_id: Option<&str>,
-    ) -> Option<&mut PendingFunctionCall> {
+    fn find_key(&self, output_index: Option<u32>, item_id: Option<&str>) -> Option<u32> {
         if let Some(index) = output_index
             && self.calls.contains_key(&index)
         {
-            return self.calls.get_mut(&index);
+            return Some(index);
         }
-        if let Some(target_id) = item_id {
+        if let Some(target_id) = item_id
+            && !target_id.is_empty()
+        {
             return self
                 .calls
-                .values_mut()
-                .find(|entry| entry.item_id == target_id);
+                .iter()
+                .find(|(_, entry)| entry.item_id == target_id)
+                .map(|(&index, _)| index);
         }
         None
     }
@@ -171,10 +268,15 @@ impl FunctionCallAccumulator {
         output_index: Option<u32>,
         item_id: Option<&str>,
         delta: &str,
-    ) {
-        if let Some(call) = self.find_mut(output_index, item_id) {
+    ) -> Result<(), LlmError> {
+        let Some(key) = self.find_key(output_index, item_id) else {
+            return Ok(());
+        };
+        self.charge_bytes(delta.len())?;
+        if let Some(call) = self.calls.get_mut(&key) {
             call.arguments.push_str(delta);
         }
+        Ok(())
     }
 
     pub(crate) fn finalize_by_id(
@@ -183,22 +285,30 @@ impl FunctionCallAccumulator {
         item_id: Option<&str>,
         final_arguments: Option<&str>,
         events: &mut Vec<StreamEvent>,
-    ) -> Option<LlmError> {
-        let call = self.find_mut(output_index, item_id)?;
-        if call.emitted {
-            return None;
+    ) -> Result<Option<LlmError>, LlmError> {
+        if self.is_finalized(output_index, item_id) {
+            return Ok(None);
         }
+        let Some(key) = self.find_key(output_index, item_id) else {
+            return Ok(None);
+        };
+        let Some(mut call) = self.calls.remove(&key) else {
+            return Ok(None);
+        };
         if let Some(raw) = final_arguments
             && call.arguments.is_empty()
         {
+            self.charge_bytes(raw.len())?;
             raw.clone_into(&mut call.arguments);
         }
-        let call_id = call.call_id.clone();
-        let name = call.name.clone();
-        let raw_args = call.arguments.clone();
-        let position = call.output_index;
-        call.emitted = true;
-        self.emit_validated(call_id, name, raw_args, position, events)
+        self.record_finalized(call.output_index, &call.item_id);
+        Ok(self.emit_validated(
+            call.call_id,
+            call.name,
+            call.arguments,
+            call.output_index,
+            events,
+        ))
     }
 
     pub(crate) fn finalize_item(
@@ -206,51 +316,75 @@ impl FunctionCallAccumulator {
         output_index: Option<u32>,
         item: ResponsesOutputItem,
         events: &mut Vec<StreamEvent>,
-    ) -> Option<LlmError> {
-        if let Some(existing) = self.find_mut(output_index, item.id.as_deref()) {
-            if existing.emitted {
-                return None;
-            }
+    ) -> Result<Option<LlmError>, LlmError> {
+        if self.is_finalized(output_index, item.id.as_deref()) {
+            return Ok(None);
+        }
+        if let Some(key) = self.find_key(output_index, item.id.as_deref())
+            && let Some(mut existing) = self.calls.remove(&key)
+        {
             if let Some(raw) = item.arguments
                 && existing.arguments.is_empty()
             {
+                self.charge_bytes(raw.len())?;
                 existing.arguments = raw;
             }
-            let call_id = existing.call_id.clone();
-            let name = existing.name.clone();
-            let raw_args = existing.arguments.clone();
-            let position = existing.output_index;
-            existing.emitted = true;
-            return self.emit_validated(call_id, name, raw_args, position, events);
+            self.record_finalized(existing.output_index, &existing.item_id);
+            return Ok(self.emit_validated(
+                existing.call_id,
+                existing.name,
+                existing.arguments,
+                existing.output_index,
+                events,
+            ));
         }
-        let position = output_index.unwrap_or(0);
-        let call_id = item.call_id.or(item.id).unwrap_or_default();
+
+        self.charge_new_call()?;
+        let position = output_index.unwrap_or_else(|| self.allocate_fallback_index());
+        let item_id = item.id.unwrap_or_default();
+        let call_id = item.call_id.unwrap_or_else(|| item_id.clone());
         let name = item.name.unwrap_or_default();
         let raw_args = item.arguments.unwrap_or_default();
-        self.emit_validated(call_id, name, raw_args, position, events)
+        let byte_cost = item_id
+            .len()
+            .saturating_add(call_id.len())
+            .saturating_add(name.len())
+            .saturating_add(raw_args.len());
+        self.charge_bytes(byte_cost)?;
+        self.record_finalized(position, &item_id);
+        Ok(self.emit_validated(call_id, name, raw_args, position, events))
     }
 
     pub(crate) fn flush_remaining(&mut self, events: &mut Vec<StreamEvent>) -> Option<LlmError> {
-        let pending: Vec<(String, String, String, u32)> = self
-            .calls
-            .values_mut()
-            .filter(|call| !call.emitted)
-            .map(|call| {
-                call.emitted = true;
-                (
-                    call.call_id.clone(),
-                    call.name.clone(),
-                    call.arguments.clone(),
-                    call.output_index,
-                )
-            })
-            .collect();
-        for (call_id, name, raw_args, position) in pending {
-            if let Some(err) = self.emit_validated(call_id, name, raw_args, position, events) {
-                return Some(err);
+        let pending = std::mem::take(&mut self.calls);
+        let mut first_error = None;
+        for (_, call) in pending {
+            self.record_finalized(call.output_index, &call.item_id);
+            if let Some(err) = self.emit_validated(
+                call.call_id,
+                call.name,
+                call.arguments,
+                call.output_index,
+                events,
+            ) && first_error.is_none()
+            {
+                first_error = Some(err);
             }
         }
-        None
+        first_error
+    }
+
+    pub(crate) fn flush_incomplete(&mut self, events: &mut Vec<StreamEvent>) {
+        let pending = std::mem::take(&mut self.calls);
+        for (_, call) in pending {
+            self.record_finalized(call.output_index, &call.item_id);
+            events.push(StreamEvent::ToolCallError {
+                call_id: call.call_id,
+                name: call.name,
+                raw_arguments: call.arguments,
+                reason: String::from("tool call arguments truncated before completion"),
+            });
+        }
     }
 
     fn emit_validated(

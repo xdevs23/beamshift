@@ -2,108 +2,20 @@
 
 use std::collections::BTreeMap;
 
-use beamshift_contracts::llm::{
-    Currency, MoneyAmount, ProviderInstanceId, ReasoningOrigin, ReportedCost, RequestUsage,
-};
-use serde::Deserialize;
+use beamshift_contracts::llm::{ProviderInstanceId, ReasoningOrigin, RequestUsage};
+use beamshift_core::llm::SecretString;
 
 use crate::error::{LlmError, ProtocolErrorDetail};
-use crate::error_classify::classify_stream_error;
-use crate::openai::validate_tool_arguments;
+use crate::error_classify::{StringOrInt, classify_stream_error};
+use crate::openai::chat_stream_wire::{
+    ChatDeltaToolCall, ChatReasoningDetailDelta, ChatStreamChunk, ChatStreamDelta,
+    convert_chat_usage,
+};
+use crate::openai::{
+    MAX_TOOL_CALL_TOTAL_BYTES, MAX_TOOL_CALLS_PER_STREAM, validate_tool_arguments,
+};
 use crate::sse::SseFrame;
 use crate::types::{FinishReason, ReasoningDelta, StreamEvent};
-
-#[derive(Debug, Deserialize)]
-struct ChatStreamChunk {
-    id: Option<String>,
-    choices: Option<Vec<ChatStreamChoice>>,
-    usage: Option<ChatStreamUsage>,
-    error: Option<ChatInlineError>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ChatInlineError {
-    message: Option<String>,
-    code: Option<StringOrInt>,
-    #[serde(rename = "type")]
-    error_type: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum StringOrInt {
-    Text(String),
-    Int(i64),
-}
-
-impl StringOrInt {
-    fn into_string(self) -> String {
-        match self {
-            Self::Text(text) => text,
-            Self::Int(val) => val.to_string(),
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct ChatStreamChoice {
-    delta: Option<ChatStreamDelta>,
-    finish_reason: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ChatStreamDelta {
-    content: Option<String>,
-    reasoning_content: Option<String>,
-    reasoning: Option<String>,
-    reasoning_details: Option<Vec<ChatReasoningDetailDelta>>,
-    tool_calls: Option<Vec<ChatDeltaToolCall>>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ChatReasoningDetailDelta {
-    id: Option<String>,
-    text: Option<String>,
-    summary: Option<String>,
-    data: Option<String>,
-    signature: Option<String>,
-    format: Option<String>,
-    index: Option<u32>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ChatDeltaToolCall {
-    index: Option<u32>,
-    id: Option<String>,
-    function: Option<ChatDeltaFunction>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ChatDeltaFunction {
-    name: Option<String>,
-    arguments: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ChatStreamUsage {
-    prompt_tokens: Option<u64>,
-    completion_tokens: Option<u64>,
-    prompt_tokens_details: Option<PromptTokensDetails>,
-    completion_tokens_details: Option<CompletionTokensDetails>,
-    cost: Option<f64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct PromptTokensDetails {
-    cached_tokens: Option<u64>,
-    audio_tokens: Option<u64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CompletionTokensDetails {
-    reasoning_tokens: Option<u64>,
-    audio_tokens: Option<u64>,
-}
 
 #[derive(Debug, Default)]
 struct PendingToolCall {
@@ -132,12 +44,15 @@ pub(crate) struct ChatStreamParser {
     instance_id: ProviderInstanceId,
     model: String,
     reasoning_origin: Option<ReasoningOrigin>,
+    api_key: Option<SecretString>,
     response_id: Option<String>,
     pending_finish: Option<FinishReason>,
     last_usage: Option<RequestUsage>,
     tool_calls: BTreeMap<u32, PendingToolCall>,
+    total_tool_call_bytes: usize,
+    last_tool_call_index: Option<u32>,
     next_fallback_index: u32,
-    saw_any_chunk: bool,
+    saw_payload_chunk: bool,
     emitted_finish: bool,
 }
 
@@ -147,17 +62,21 @@ impl ChatStreamParser {
         instance_id: ProviderInstanceId,
         model: String,
         reasoning_origin: Option<ReasoningOrigin>,
+        api_key: Option<SecretString>,
     ) -> Self {
         Self {
             instance_id,
             model,
             reasoning_origin,
+            api_key,
             response_id: None,
             pending_finish: None,
             last_usage: None,
             tool_calls: BTreeMap::new(),
+            total_tool_call_bytes: 0,
+            last_tool_call_index: None,
             next_fallback_index: 0,
-            saw_any_chunk: false,
+            saw_payload_chunk: false,
             emitted_finish: false,
         }
     }
@@ -195,10 +114,10 @@ impl ChatStreamParser {
                 &self.model,
                 &self.instance_id,
                 self.reasoning_origin.as_ref(),
+                self.api_key.as_ref(),
             ));
         }
 
-        self.saw_any_chunk = true;
         if let Some(id) = chunk.id
             && !id.is_empty()
         {
@@ -210,7 +129,7 @@ impl ChatStreamParser {
         if let Some(choices) = chunk.choices {
             for choice in choices {
                 if let Some(delta) = choice.delta {
-                    self.apply_delta(delta, &mut outcome.events);
+                    self.apply_delta(delta, &mut outcome.events)?;
                 }
                 if let Some(reason) = choice.finish_reason
                     && !reason.is_empty()
@@ -221,6 +140,7 @@ impl ChatStreamParser {
         }
 
         if let Some(usage) = chunk.usage {
+            self.saw_payload_chunk = true;
             let parsed = convert_chat_usage(&usage);
             self.last_usage = Some(parsed.clone());
             outcome.events.push(StreamEvent::Usage(parsed));
@@ -229,69 +149,176 @@ impl ChatStreamParser {
         Ok(outcome)
     }
 
-    fn apply_delta(&mut self, delta: ChatStreamDelta, events: &mut Vec<StreamEvent>) {
+    fn apply_delta(
+        &mut self,
+        delta: ChatStreamDelta,
+        events: &mut Vec<StreamEvent>,
+    ) -> Result<(), LlmError> {
         if let Some(content) = delta.content
             && !content.is_empty()
         {
+            self.saw_payload_chunk = true;
             events.push(StreamEvent::TextDelta(content));
         }
-        if let Some(reasoning_text) = delta.reasoning_content.or(delta.reasoning)
+        if let Some(refusal) = delta.refusal
+            && !refusal.is_empty()
+        {
+            self.saw_payload_chunk = true;
+            events.push(StreamEvent::RefusalDelta(refusal));
+        }
+
+        let emitted_details = self.apply_reasoning_details(delta.reasoning_details, events);
+        if !emitted_details
+            && let Some(reasoning_text) = delta.reasoning_content.or(delta.reasoning)
             && !reasoning_text.is_empty()
         {
+            self.saw_payload_chunk = true;
             events.push(StreamEvent::ReasoningDelta(ReasoningDelta {
                 text: Some(reasoning_text),
                 ..ReasoningDelta::default()
             }));
         }
-        if let Some(details) = delta.reasoning_details {
-            for detail in details {
-                if detail.text.is_some()
-                    || detail.summary.is_some()
-                    || detail.data.is_some()
-                    || detail.signature.is_some()
-                {
-                    events.push(StreamEvent::ReasoningDelta(ReasoningDelta {
-                        id: detail.id,
-                        text: detail.text,
-                        summary: detail.summary,
-                        encrypted: detail.data,
-                        signature: detail.signature,
-                        scheme: detail.format,
-                        output_position: detail.index,
-                    }));
-                }
-            }
-        }
+
         if let Some(tool_calls) = delta.tool_calls {
             for call in tool_calls {
-                let index = call.index.unwrap_or_else(|| {
-                    let assigned = self.next_fallback_index;
-                    self.next_fallback_index = self.next_fallback_index.saturating_add(1);
-                    assigned
-                });
-                let entry = self.tool_calls.entry(index).or_default();
-                if let Some(id) = call.id
-                    && !id.is_empty()
-                {
-                    entry.id = id;
-                }
-                if let Some(function) = call.function {
-                    if let Some(name) = function.name {
-                        entry.name.push_str(&name);
-                    }
-                    if let Some(arguments) = function.arguments {
-                        entry.arguments.push_str(&arguments);
-                    }
-                }
+                self.saw_payload_chunk = true;
+                self.apply_tool_call_delta(call)?;
             }
         }
+        Ok(())
+    }
+
+    fn apply_reasoning_details(
+        &mut self,
+        details: Option<Vec<ChatReasoningDetailDelta>>,
+        events: &mut Vec<StreamEvent>,
+    ) -> bool {
+        let Some(details) = details else {
+            return false;
+        };
+        let mut emitted_any = false;
+        for detail in details {
+            let has_content = detail.text.as_deref().is_some_and(|s| !s.is_empty())
+                || detail.summary.as_deref().is_some_and(|s| !s.is_empty())
+                || detail.data.as_deref().is_some_and(|s| !s.is_empty())
+                || detail.signature.as_deref().is_some_and(|s| !s.is_empty());
+            if has_content {
+                emitted_any = true;
+                self.saw_payload_chunk = true;
+                events.push(StreamEvent::ReasoningDelta(ReasoningDelta {
+                    id: detail.id,
+                    text: detail.text,
+                    summary: detail.summary,
+                    encrypted: detail.data,
+                    signature: detail.signature,
+                    scheme: detail.format,
+                    output_position: detail.index,
+                }));
+            }
+        }
+        emitted_any
+    }
+
+    fn resolve_tool_call_index(&mut self, call: &ChatDeltaToolCall) -> u32 {
+        if let Some(explicit) = call.index {
+            return explicit;
+        }
+        if let Some(id) = call.id.as_deref()
+            && !id.is_empty()
+        {
+            if let Some((&existing_index, _)) =
+                self.tool_calls.iter().find(|(_, entry)| entry.id == id)
+            {
+                return existing_index;
+            }
+            return self.allocate_next_unused_index();
+        }
+        if let Some(last_index) = self.last_tool_call_index
+            && self.tool_calls.contains_key(&last_index)
+        {
+            return last_index;
+        }
+        self.allocate_next_unused_index()
+    }
+
+    fn allocate_next_unused_index(&mut self) -> u32 {
+        while self.tool_calls.contains_key(&self.next_fallback_index) {
+            self.next_fallback_index = self.next_fallback_index.saturating_add(1);
+        }
+        let assigned = self.next_fallback_index;
+        self.next_fallback_index = self.next_fallback_index.saturating_add(1);
+        assigned
+    }
+
+    fn add_tool_call_bytes(&mut self, additional: usize) -> Result<(), LlmError> {
+        let next = self.total_tool_call_bytes.saturating_add(additional);
+        if next > MAX_TOOL_CALL_TOTAL_BYTES {
+            return Err(LlmError::ProtocolError {
+                operation: "accumulate_chat_tool_calls",
+                detail: ProtocolErrorDetail::ToolCallBufferOverflow {
+                    limit_bytes: MAX_TOOL_CALL_TOTAL_BYTES,
+                },
+            });
+        }
+        self.total_tool_call_bytes = next;
+        Ok(())
+    }
+
+    fn apply_tool_call_delta(&mut self, call: ChatDeltaToolCall) -> Result<(), LlmError> {
+        let index = self.resolve_tool_call_index(&call);
+        if !self.tool_calls.contains_key(&index)
+            && self.tool_calls.len() >= MAX_TOOL_CALLS_PER_STREAM
+        {
+            return Err(LlmError::ProtocolError {
+                operation: "accumulate_chat_tool_calls",
+                detail: ProtocolErrorDetail::TooManyToolCalls {
+                    limit: MAX_TOOL_CALLS_PER_STREAM,
+                },
+            });
+        }
+        self.last_tool_call_index = Some(index);
+
+        let mut added_bytes = 0_usize;
+        if let Some(ref id) = call.id
+            && !id.is_empty()
+        {
+            added_bytes = added_bytes.saturating_add(id.len());
+        }
+        if let Some(ref function) = call.function {
+            if let Some(ref name) = function.name {
+                added_bytes = added_bytes.saturating_add(name.len());
+            }
+            if let Some(ref arguments) = function.arguments {
+                added_bytes = added_bytes.saturating_add(arguments.len());
+            }
+        }
+        self.add_tool_call_bytes(added_bytes)?;
+
+        let entry = self.tool_calls.entry(index).or_default();
+        if let Some(id) = call.id
+            && !id.is_empty()
+        {
+            entry.id = id;
+        }
+        if let Some(function) = call.function {
+            if let Some(name) = function.name {
+                entry.name.push_str(&name);
+            }
+            if let Some(arguments) = function.arguments {
+                entry.arguments.push_str(&arguments);
+            }
+        }
+        Ok(())
     }
 
     fn flush_terminal(&mut self, saw_done: bool) -> StreamStepOutcome {
         if self.emitted_finish {
             return StreamStepOutcome::empty();
         }
-        if !self.saw_any_chunk && !saw_done {
+        let has_valid_termination =
+            self.pending_finish.is_some() || (saw_done && self.saw_payload_chunk);
+        if !has_valid_termination {
+            self.emitted_finish = true;
             return StreamStepOutcome {
                 events: Vec::new(),
                 terminal_error: Some(LlmError::ProtocolError {
@@ -302,6 +329,7 @@ impl ChatStreamParser {
         }
 
         let mut outcome = StreamStepOutcome::empty();
+        let mut first_tool_error: Option<LlmError> = None;
         let pending = std::mem::take(&mut self.tool_calls);
         for (index, call) in pending {
             let call_id = if call.id.is_empty() {
@@ -326,62 +354,35 @@ impl ChatStreamParser {
                         raw_arguments: call.arguments,
                         reason,
                     });
-                    if outcome.terminal_error.is_none() {
-                        outcome.terminal_error = Some(err);
+                    if first_tool_error.is_none() {
+                        first_tool_error = Some(err);
                     }
                 }
             }
         }
 
-        if outcome.terminal_error.is_some() {
-            self.emitted_finish = true;
+        let reason = self.pending_finish.take().unwrap_or(FinishReason::Stop);
+        self.emitted_finish = true;
+
+        if reason == FinishReason::Length {
+            outcome.events.push(StreamEvent::Finish {
+                reason,
+                response_id: self.response_id.clone(),
+                usage: self.last_usage.clone(),
+            });
             return outcome;
         }
 
-        let reason = self.pending_finish.take().unwrap_or(FinishReason::Stop);
-        self.emitted_finish = true;
+        if let Some(err) = first_tool_error {
+            outcome.terminal_error = Some(err);
+            return outcome;
+        }
+
         outcome.events.push(StreamEvent::Finish {
             reason,
             response_id: self.response_id.clone(),
             usage: self.last_usage.clone(),
         });
         outcome
-    }
-}
-
-fn convert_chat_usage(raw: &ChatStreamUsage) -> RequestUsage {
-    let reported_cost = raw.cost.and_then(|cost_usd| {
-        if !cost_usd.is_finite() || cost_usd < 0.0 {
-            return None;
-        }
-        let formatted = format!("{cost_usd:.12}");
-        MoneyAmount::from_decimal_str(&formatted)
-            .ok()
-            .map(|amount| ReportedCost {
-                currency: Currency::Usd,
-                amount,
-            })
-    });
-    RequestUsage {
-        input_tokens: raw.prompt_tokens.unwrap_or(0),
-        output_tokens: raw.completion_tokens.unwrap_or(0),
-        reasoning_tokens: raw
-            .completion_tokens_details
-            .as_ref()
-            .and_then(|d| d.reasoning_tokens),
-        cached_input: raw
-            .prompt_tokens_details
-            .as_ref()
-            .and_then(|d| d.cached_tokens),
-        audio_input: raw
-            .prompt_tokens_details
-            .as_ref()
-            .and_then(|d| d.audio_tokens),
-        audio_output: raw
-            .completion_tokens_details
-            .as_ref()
-            .and_then(|d| d.audio_tokens),
-        reported_cost,
-        ..RequestUsage::default()
     }
 }

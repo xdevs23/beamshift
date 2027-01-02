@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use beamshift_contracts::llm::{
-    DeclaredCapabilities, HealthEndpointCategory, ProviderInstanceId, ReasoningOrigin, WireFormat,
+    CatalogCapabilityRecord, CatalogModelMetadata, DeclaredCapabilities, LearnedCapabilityLimits,
+    ProviderInstanceId, ReasoningOrigin, ResolvedCapabilities, WireFormat, resolve_capabilities,
 };
 use beamshift_core::llm::{NormalizedBaseUrl, ProviderHeader, SecretString};
 use bytes::Bytes;
@@ -13,15 +14,17 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::LlmError;
 use crate::error_classify::classify_http_error;
-use crate::health::ProviderHealthTracker;
+use crate::health::{ProviderHealthTracker, SharedInFlightGuard};
 use crate::http_client::{HttpClient, HttpRequestParams, HttpResponseStream, HttpTransportConfig};
 use crate::openai::chat_render::render_chat_completions_json;
 use crate::openai::models::parse_models_response;
 use crate::openai::responses_render::render_responses_json;
 use crate::openai::{extract_active_reasoning_origin, validate_llm_request};
-use crate::refusals::{AppliedRefusals, LearnedRefusalFlag, LearnedRefusals};
+use crate::refusals::{
+    AppliedRefusals, LearnedRefusalFlag, LearnedRefusals, quirk_applies_to_request,
+};
 use crate::stream_boundary::StreamBoundary;
-use crate::stream_driver::drive_sse_stream;
+use crate::stream_driver::{DriveStreamArgs, drive_sse_stream};
 use crate::types::{
     DefaultModelMetadataEnricher, DiscoveredModel, LlmRequest, ModelMetadataEnricher,
 };
@@ -105,6 +108,25 @@ impl ProviderWire {
     }
 
     #[must_use]
+    pub fn resolve_model_capabilities(
+        &self,
+        wire_format: WireFormat,
+        catalog: Option<&CatalogModelMetadata>,
+        learned_limits: Option<&LearnedCapabilityLimits>,
+    ) -> ResolvedCapabilities {
+        let catalog_record = catalog.map(|meta| CatalogCapabilityRecord {
+            source: meta.capability_source,
+            capabilities: meta.capabilities.clone(),
+        });
+        resolve_capabilities(
+            wire_format,
+            self.config.declared_capabilities.as_ref(),
+            catalog_record.as_ref(),
+            learned_limits,
+        )
+    }
+
+    #[must_use]
     pub(crate) const fn max_sse_event_bytes(&self) -> usize {
         self.http.config().max_sse_event_bytes
     }
@@ -131,11 +153,8 @@ impl ProviderWire {
         let mut raw_response = match response {
             Ok(resp) => resp,
             Err(err) => {
-                self.health.record_error(
-                    &self.config.instance_id,
-                    HealthEndpointCategory::Chat,
-                    &err,
-                );
+                self.health
+                    .record_discovery_error(&self.config.instance_id, &err);
                 return Err(err);
             }
         };
@@ -143,9 +162,8 @@ impl ProviderWire {
         if !raw_response.status.is_success() {
             let error_body = raw_response
                 .stream
-                .read_bounded(self.http.config().max_error_body_bytes)
-                .await
-                .unwrap_or_default();
+                .read_prefix_bounded(self.http.config().max_error_body_bytes)
+                .await?;
             let err = classify_http_error(
                 raw_response.status.as_u16(),
                 &raw_response.headers,
@@ -153,24 +171,32 @@ impl ProviderWire {
                 "",
                 &self.config.instance_id,
                 None,
+                self.config.api_key.as_ref(),
             );
             self.health
-                .record_error(&self.config.instance_id, HealthEndpointCategory::Chat, &err);
+                .record_discovery_error(&self.config.instance_id, &err);
             return Err(err);
         }
 
-        let body = raw_response
+        let body = match raw_response
             .stream
             .read_bounded(self.http.config().max_response_bytes)
-            .await?;
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.health
+                    .record_discovery_error(&self.config.instance_id, &err);
+                return Err(err);
+            }
+        };
         let models = parse_models_response(
             &body,
             self.enricher.as_ref(),
-            self.config.declared_capabilities.as_ref(),
             self.config.default_wire_format,
         )?;
         self.health
-            .record_success(&self.config.instance_id, HealthEndpointCategory::Chat);
+            .record_discovery_success(&self.config.instance_id);
         drop(in_flight_guard);
         Ok(models)
     }
@@ -183,7 +209,12 @@ impl ProviderWire {
         let in_flight_guard = self.health.acquire_in_flight();
 
         let (initial_stream, initial_applied) = match self
-            .open_stream_with_refusal_retry(&request, reasoning_origin.as_ref(), &child_cancel)
+            .open_stream_with_refusal_retry(
+                &request,
+                reasoning_origin.as_ref(),
+                &child_cancel,
+                &AppliedRefusals::default(),
+            )
             .await
         {
             Ok(pair) => pair,
@@ -195,19 +226,22 @@ impl ProviderWire {
             }
         };
 
+        let shared_guard = SharedInFlightGuard::new(in_flight_guard);
+        let driver_guard = shared_guard.clone();
         let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
         let driver_wire = self.clone();
         let driver_cancel = child_cancel.clone();
         let driver_handle = tokio::spawn(async move {
-            drive_sse_stream(
-                driver_wire,
+            drive_sse_stream(DriveStreamArgs {
+                wire: driver_wire,
                 request,
                 reasoning_origin,
-                initial_stream,
-                initial_applied,
-                driver_cancel,
+                http_stream: initial_stream,
+                applied: initial_applied,
+                cancel: driver_cancel,
                 tx,
-            )
+                in_flight: driver_guard,
+            })
             .await;
         });
 
@@ -217,7 +251,7 @@ impl ProviderWire {
             Arc::clone(&self.health),
             self.config.instance_id.clone(),
             category,
-            in_flight_guard,
+            shared_guard,
             driver_handle,
         ))
     }
@@ -227,12 +261,15 @@ impl ProviderWire {
         request: &LlmRequest,
         reasoning_origin: Option<&ReasoningOrigin>,
         cancellation: &CancellationToken,
+        base_flags: &AppliedRefusals,
     ) -> Result<(HttpResponseStream, AppliedRefusals), LlmError> {
+        let mut local_flags = base_flags.clone();
         let max_attempts = LearnedRefusalFlag::ALL.len() + 1;
         for _ in 0..max_attempts {
             let applied = self
                 .learned_refusals
-                .snapshot(&self.config.instance_id, &request.model);
+                .snapshot(&self.config.instance_id, &request.model)
+                .union(&local_flags);
             match self
                 .open_single_stream(request, &applied, reasoning_origin, cancellation)
                 .await
@@ -241,12 +278,19 @@ impl ProviderWire {
                 Err(err) => {
                     if let Some(flag) = err.wire_quirk_flag()
                         && !applied.contains(flag)
-                        && self.learned_refusals.learn(
+                        && quirk_applies_to_request(flag, request)
+                    {
+                        let newly_learned = self.learned_refusals.learn(
                             &self.config.instance_id,
                             &request.model,
                             flag,
-                        )
-                    {
+                        );
+                        tracing::debug!(
+                            flag = %flag,
+                            newly_learned,
+                            "learned pre-output wire quirk before retry"
+                        );
+                        local_flags = local_flags.with_flag(flag);
                         continue;
                     }
                     return Err(err);
@@ -255,7 +299,8 @@ impl ProviderWire {
         }
         let applied = self
             .learned_refusals
-            .snapshot(&self.config.instance_id, &request.model);
+            .snapshot(&self.config.instance_id, &request.model)
+            .union(&local_flags);
         let stream = self
             .open_single_stream(request, &applied, reasoning_origin, cancellation)
             .await?;
@@ -300,9 +345,8 @@ impl ProviderWire {
         if !response.status.is_success() {
             let body = response
                 .stream
-                .read_bounded(self.http.config().max_error_body_bytes)
-                .await
-                .unwrap_or_default();
+                .read_prefix_bounded(self.http.config().max_error_body_bytes)
+                .await?;
             return Err(classify_http_error(
                 response.status.as_u16(),
                 &response.headers,
@@ -310,6 +354,7 @@ impl ProviderWire {
                 &request.model,
                 &self.config.instance_id,
                 reasoning_origin,
+                self.config.api_key.as_ref(),
             ));
         }
 

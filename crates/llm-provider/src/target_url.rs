@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use beamshift_core::llm::NormalizedBaseUrl;
+use http::uri::PathAndQuery;
 
-use crate::error::{LlmError, TransportError};
+use crate::error::{LlmError, RequestValidationError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TargetScheme {
@@ -19,6 +20,14 @@ pub(crate) struct TargetEndpoint {
     pub path_and_query: String,
 }
 
+fn invalid_base_url(reason: &str) -> LlmError {
+    LlmError::InvalidRequest {
+        reason: RequestValidationError::InvalidBaseUrl {
+            reason: reason.to_owned(),
+        },
+    }
+}
+
 pub(crate) fn parse_target_endpoint(
     base_url: &NormalizedBaseUrl,
     endpoint_path: &str,
@@ -29,12 +38,7 @@ pub(crate) fn parse_target_endpoint(
     } else if let Some(after) = raw.strip_prefix("http://") {
         (TargetScheme::Http, after, 80_u16)
     } else {
-        return Err(LlmError::Connectivity {
-            operation: "parse_base_url",
-            source: TransportError::InvalidBaseUrl {
-                reason: String::from("unsupported scheme"),
-            },
-        });
+        return Err(invalid_base_url("unsupported scheme"));
     };
 
     let (authority, base_path) = match rest.find('/') {
@@ -43,6 +47,7 @@ pub(crate) fn parse_target_endpoint(
     };
 
     let (host, port, is_ipv6) = parse_authority(authority, default_port)?;
+    validate_base_path(base_path)?;
     let host_header = format_host_header(&host, port, default_port, is_ipv6);
 
     let trimmed_base = base_path.trim_end_matches('/');
@@ -53,6 +58,15 @@ pub(crate) fn parse_target_endpoint(
         format!("{trimmed_base}/{trimmed_endpoint}")
     };
 
+    if path_and_query.starts_with("//") {
+        return Err(invalid_base_url(
+            "path must not begin with authority-relative double slash",
+        ));
+    }
+    if PathAndQuery::try_from(path_and_query.as_str()).is_err() {
+        return Err(invalid_base_url("path contains invalid URI characters"));
+    }
+
     Ok(TargetEndpoint {
         scheme,
         host,
@@ -62,51 +76,71 @@ pub(crate) fn parse_target_endpoint(
     })
 }
 
+fn validate_base_path(base_path: &str) -> Result<(), LlmError> {
+    if base_path.is_empty() {
+        return Ok(());
+    }
+    let Some(without_leading) = base_path.strip_prefix('/') else {
+        return Err(invalid_base_url("base path must start with '/'"));
+    };
+    if without_leading.is_empty() {
+        return Ok(());
+    }
+    for segment in without_leading.split('/') {
+        if segment.is_empty() {
+            return Err(invalid_base_url(
+                "base path must not contain empty '//' segments",
+            ));
+        }
+        if segment == "."
+            || segment == ".."
+            || segment.eq_ignore_ascii_case("%2e")
+            || segment.eq_ignore_ascii_case("%2e%2e")
+            || segment.eq_ignore_ascii_case(".%2e")
+            || segment.eq_ignore_ascii_case("%2e.")
+        {
+            return Err(invalid_base_url(
+                "base path must not contain '.' or '..' traversal segments",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn parse_authority(authority: &str, default_port: u16) -> Result<(String, u16, bool), LlmError> {
+    if authority.is_empty() {
+        return Err(invalid_base_url("missing host"));
+    }
     if let Some(after_open) = authority.strip_prefix('[') {
         let Some(close_idx) = after_open.find(']') else {
-            return Err(LlmError::Connectivity {
-                operation: "parse_authority",
-                source: TransportError::InvalidBaseUrl {
-                    reason: String::from("unterminated IPv6 host"),
-                },
-            });
+            return Err(invalid_base_url("unterminated IPv6 host"));
         };
         let host = after_open[..close_idx].to_owned();
+        if host.is_empty() {
+            return Err(invalid_base_url("empty IPv6 host"));
+        }
         let remainder = &after_open[close_idx + 1..];
         let port = if remainder.is_empty() {
             default_port
         } else {
             let port_str = remainder
                 .strip_prefix(':')
-                .ok_or_else(|| LlmError::Connectivity {
-                    operation: "parse_authority",
-                    source: TransportError::InvalidBaseUrl {
-                        reason: String::from("invalid IPv6 port delimiter"),
-                    },
-                })?;
+                .ok_or_else(|| invalid_base_url("invalid IPv6 port delimiter"))?;
             port_str
                 .parse::<u16>()
-                .map_err(|_| LlmError::Connectivity {
-                    operation: "parse_authority",
-                    source: TransportError::InvalidBaseUrl {
-                        reason: String::from("invalid port number"),
-                    },
-                })?
+                .map_err(|_| invalid_base_url("invalid port number"))?
         };
         return Ok((host, port, true));
     }
 
     match authority.rsplit_once(':') {
         Some((host, port_str)) => {
+            if host.is_empty() {
+                return Err(invalid_base_url("missing host"));
+            }
             let port = port_str
                 .parse::<u16>()
-                .map_err(|_| LlmError::Connectivity {
-                    operation: "parse_authority",
-                    source: TransportError::InvalidBaseUrl {
-                        reason: String::from("invalid port number"),
-                    },
-                })?;
+                .map_err(|_| invalid_base_url("invalid port number"))?;
             Ok((host.to_owned(), port, false))
         }
         None => Ok((authority.to_owned(), default_port, false)),

@@ -2,6 +2,7 @@
 
 pub mod chat_render;
 pub mod chat_stream;
+mod chat_stream_wire;
 mod chat_wire;
 pub mod models;
 pub mod responses_render;
@@ -9,12 +10,16 @@ pub mod responses_stream;
 mod responses_wire;
 
 use base64::Engine as _;
-use beamshift_contracts::llm::ReasoningOrigin;
+use beamshift_contracts::llm::{Currency, MoneyAmount, ReasoningOrigin, ReportedCost};
 use beamshift_core::ledger::ReasoningEffort;
 use beamshift_ledger::projection::{ContentPart, FoldedHistory, InlineMedia, MediaReference};
 
 use crate::error::{LlmError, RequestValidationError};
 use crate::types::LlmRequest;
+
+pub(crate) const MAX_MODEL_NAME_BYTES: usize = 256;
+pub(crate) const MAX_TOOL_CALLS_PER_STREAM: usize = 256;
+pub(crate) const MAX_TOOL_CALL_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 
 #[must_use]
 pub(crate) const fn reasoning_effort_wire_str(effort: ReasoningEffort) -> &'static str {
@@ -33,6 +38,19 @@ pub(crate) fn validate_llm_request(request: &LlmRequest) -> Result<(), LlmError>
     if request.model.trim().is_empty() {
         return Err(LlmError::InvalidRequest {
             reason: RequestValidationError::EmptyModel,
+        });
+    }
+    if request.model.len() > MAX_MODEL_NAME_BYTES {
+        return Err(LlmError::InvalidRequest {
+            reason: RequestValidationError::ModelTooLong {
+                len: request.model.len(),
+                max: MAX_MODEL_NAME_BYTES,
+            },
+        });
+    }
+    if request.model.chars().any(char::is_control) {
+        return Err(LlmError::InvalidRequest {
+            reason: RequestValidationError::InvalidModelCharacter,
         });
     }
     if !request
@@ -115,6 +133,21 @@ pub(crate) fn validate_tool_arguments(
         });
     }
     Ok(trimmed.to_owned())
+}
+
+#[must_use]
+pub(crate) fn parse_reported_usd_cost(cost: Option<f64>) -> Option<ReportedCost> {
+    let cost_usd = cost?;
+    if !cost_usd.is_finite() || cost_usd < 0.0 {
+        return None;
+    }
+    let formatted = format!("{cost_usd:.12}");
+    MoneyAmount::from_decimal_str(&formatted)
+        .ok()
+        .map(|amount| ReportedCost {
+            currency: Currency::Usd,
+            amount,
+        })
 }
 
 #[must_use]

@@ -13,22 +13,29 @@ use tokio_util::sync::CancellationToken;
 
 use crate::request_context::RequestContext;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum JsonSchemaError {
-    InvalidJson { message: String },
+    InvalidJson(serde_json::Error),
     NotAnObject,
 }
 
 impl fmt::Display for JsonSchemaError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidJson { message } => write!(formatter, "invalid JSON schema: {message}"),
+            Self::InvalidJson(err) => write!(formatter, "invalid JSON schema: {err}"),
             Self::NotAnObject => formatter.write_str("JSON schema root must be a JSON object"),
         }
     }
 }
 
-impl Error for JsonSchemaError {}
+impl Error for JsonSchemaError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidJson(err) => Some(err),
+            Self::NotAnObject => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsonSchema {
@@ -38,16 +45,12 @@ pub struct JsonSchema {
 impl JsonSchema {
     pub fn parse_str(raw: &str) -> Result<Self, JsonSchemaError> {
         let parsed: serde_json::Value =
-            serde_json::from_str(raw).map_err(|err| JsonSchemaError::InvalidJson {
-                message: err.to_string(),
-            })?;
+            serde_json::from_str(raw).map_err(JsonSchemaError::InvalidJson)?;
         if !parsed.is_object() {
             return Err(JsonSchemaError::NotAnObject);
         }
         let canonical_json =
-            serde_json::to_string(&parsed).map_err(|err| JsonSchemaError::InvalidJson {
-                message: err.to_string(),
-            })?;
+            serde_json::to_string(&parsed).map_err(JsonSchemaError::InvalidJson)?;
         Ok(Self { canonical_json })
     }
 
@@ -206,6 +209,7 @@ pub struct ReasoningDelta {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamEvent {
     TextDelta(String),
+    RefusalDelta(String),
     ReasoningDelta(ReasoningDelta),
     ToolCall {
         call_id: String,

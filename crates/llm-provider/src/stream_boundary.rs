@@ -11,7 +11,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::LlmError;
-use crate::health::{InFlightGuard, ProviderHealthTracker};
+use crate::health::{ProviderHealthTracker, SharedInFlightGuard};
 use crate::types::StreamEvent;
 
 pub struct StreamBoundary {
@@ -20,7 +20,7 @@ pub struct StreamBoundary {
     health: Arc<ProviderHealthTracker>,
     instance_id: ProviderInstanceId,
     category: HealthEndpointCategory,
-    in_flight_guard: Option<InFlightGuard>,
+    in_flight_guard: SharedInFlightGuard,
     driver_handle: Option<JoinHandle<()>>,
     health_recorded: bool,
     terminated: bool,
@@ -33,7 +33,7 @@ impl StreamBoundary {
         health: Arc<ProviderHealthTracker>,
         instance_id: ProviderInstanceId,
         category: HealthEndpointCategory,
-        in_flight_guard: InFlightGuard,
+        in_flight_guard: SharedInFlightGuard,
         driver_handle: JoinHandle<()>,
     ) -> Self {
         Self {
@@ -42,7 +42,7 @@ impl StreamBoundary {
             health,
             instance_id,
             category,
-            in_flight_guard: Some(in_flight_guard),
+            in_flight_guard,
             driver_handle: Some(driver_handle),
             health_recorded: false,
             terminated: false,
@@ -64,7 +64,7 @@ impl StreamBoundary {
 
     fn release_resources(&mut self) {
         self.terminated = true;
-        drop(self.in_flight_guard.take());
+        self.in_flight_guard.release();
     }
 }
 
@@ -75,6 +75,10 @@ impl Stream for StreamBoundary {
         let this = self.get_mut();
         if this.terminated {
             return Poll::Ready(None);
+        }
+        if this.cancel.is_cancelled() {
+            this.release_resources();
+            return Poll::Ready(Some(Err(LlmError::Cancelled)));
         }
         match this.receiver.poll_recv(cx) {
             Poll::Pending => Poll::Pending,
@@ -111,6 +115,6 @@ impl Drop for StreamBoundary {
         if let Some(handle) = self.driver_handle.take() {
             handle.abort();
         }
-        drop(self.in_flight_guard.take());
+        self.in_flight_guard.release();
     }
 }

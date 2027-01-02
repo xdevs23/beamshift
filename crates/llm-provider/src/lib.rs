@@ -3,12 +3,15 @@
 
 pub mod error;
 pub mod error_classify;
+mod error_fmt;
+mod error_patterns;
 pub mod health;
 pub mod http_client;
 pub mod openai;
 pub mod provider;
 pub mod refusals;
 pub mod request_context;
+mod sanitize;
 pub mod sse;
 pub mod stream_boundary;
 mod stream_driver;

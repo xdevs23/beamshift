@@ -9,7 +9,8 @@ use axum::http::HeaderMap;
 use axum::http::header::AUTHORIZATION;
 use axum::routing::get;
 use beamshift_contracts::llm::{
-    CapabilityFeature, CapabilitySource, DeclaredCapabilities, ProviderInstanceId, WireFormat,
+    CapabilityFeature, CapabilitySource, DeclaredCapabilities, ProviderInstanceId, RequestKind,
+    WireFormat,
 };
 use beamshift_core::llm::{NormalizedBaseUrl, ProviderHeader, SecretString};
 use beamshift_llm_provider::{
@@ -124,11 +125,34 @@ async fn models_discovery_runs_custom_enricher_and_sends_redacted_auth_and_heade
     Ok(())
 }
 
+struct FullCatalogEnricher;
+
+impl ModelMetadataEnricher for FullCatalogEnricher {
+    fn enrich(&self, _raw: &RawModelEntry, model: &mut DiscoveredModel) {
+        model.metadata.capability_source = CapabilitySource::Fetched;
+        model
+            .metadata
+            .capabilities
+            .request_kinds
+            .extend([RequestKind::Chat, RequestKind::Decision]);
+        model.metadata.capabilities.supported_wire_formats.extend([
+            WireFormat::ChatCompletions,
+            WireFormat::Responses,
+            WireFormat::Decisions,
+        ]);
+        model
+            .metadata
+            .capabilities
+            .set_feature(CapabilityFeature::NativePdf, true);
+    }
+}
+
 #[tokio::test]
-async fn models_discovery_applies_declared_capabilities_override() -> TestResult {
+async fn models_discovery_preserves_catalog_capabilities_until_request_time_resolution()
+-> TestResult {
     let app = Router::new().route(
         "/v1/models",
-        get(|| async { r#"{"data":[{"id":"local-llama"}]}"# }),
+        get(|| async { r#"{"data":[{"id":"multi-wire-model"}]}"# }),
     );
     let addr = spawn_mock_server(app).await?;
 
@@ -143,15 +167,45 @@ async fn models_discovery_applies_declared_capabilities_override() -> TestResult
         ..DeclaredCapabilities::default()
     });
 
-    let wire = ProviderWire::new(config)?;
+    let wire = ProviderWire::with_shared_state(
+        config,
+        Arc::new(ProviderHealthTracker::new()),
+        Arc::new(LearnedRefusals::new()),
+        Arc::new(FullCatalogEnricher),
+    )?;
     let models = wire.list_models(CancellationToken::new()).await?;
     assert_eq!(models.len(), 1);
-    assert_eq!(models[0].id, "local-llama");
-    assert!(models[0].metadata.capabilities.supports_reasoning());
-    assert_eq!(models[0].metadata.capabilities.context_window, Some(65_536));
+    assert_eq!(models[0].id, "multi-wire-model");
     assert_eq!(
         models[0].metadata.capability_source,
+        CapabilitySource::Fetched
+    );
+    assert!(
+        models[0]
+            .metadata
+            .capabilities
+            .request_kinds
+            .contains(&RequestKind::Decision)
+    );
+    assert!(models[0].metadata.capabilities.supports_native_pdf());
+
+    let resolved_responses =
+        wire.resolve_model_capabilities(WireFormat::Responses, Some(&models[0].metadata), None);
+    assert!(resolved_responses.capabilities.supports_reasoning());
+    assert!(resolved_responses.capabilities.supports_native_pdf());
+    assert_eq!(resolved_responses.capabilities.context_window, Some(65_536));
+    assert_eq!(
+        resolved_responses.sources.supports_reasoning,
         CapabilitySource::Declared
+    );
+
+    let resolved_decisions =
+        wire.resolve_model_capabilities(WireFormat::Decisions, Some(&models[0].metadata), None);
+    assert!(
+        resolved_decisions
+            .capabilities
+            .request_kinds
+            .contains(&RequestKind::Decision)
     );
     Ok(())
 }

@@ -3,16 +3,19 @@
 use std::time::{Duration, SystemTime};
 
 use beamshift_contracts::llm::{ProviderInstanceId, ReasoningOrigin};
+use beamshift_core::llm::SecretString;
 use http::HeaderMap;
 use serde::Deserialize;
 
-use crate::error::{
-    LlmError, MediaCountLimit, MediaLimitKind, ProtocolErrorDetail, TransportError,
+use crate::error::{LlmError, ProtocolErrorDetail, TransportError};
+use crate::error_patterns::{
+    detect_too_many_images, is_context_overflow, is_quota_error, is_reasoning_refusal,
+    is_server_outage_code,
 };
 use crate::refusals::classify_pre_output_quirk;
+use crate::sanitize::{MAX_ERROR_CODE_CHARS, MAX_ERROR_MESSAGE_CHARS, sanitize_and_bound};
 
 const MAX_RETRY_AFTER_SECS: u64 = 300;
-const MAX_ERROR_MESSAGE_CHARS: usize = 512;
 
 #[derive(Debug, Deserialize)]
 struct ErrorEnvelope {
@@ -29,15 +32,16 @@ struct ErrorObject {
     error_type: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
-enum StringOrInt {
+pub(crate) enum StringOrInt {
     Text(String),
     Int(i64),
 }
 
 impl StringOrInt {
-    fn into_string(self) -> String {
+    #[must_use]
+    pub(crate) fn into_string(self) -> String {
         match self {
             Self::Text(text) => text,
             Self::Int(num) => num.to_string(),
@@ -53,22 +57,34 @@ pub(crate) struct ParsedRemoteError {
 }
 
 #[must_use]
-pub(crate) fn parse_error_body(body: &[u8]) -> ParsedRemoteError {
+pub(crate) fn parse_error_body(body: &[u8], api_key: Option<&SecretString>) -> ParsedRemoteError {
+    let secret = api_key.map(SecretString::expose_secret);
     if let Ok(envelope) = serde_json::from_slice::<ErrorEnvelope>(body) {
         if let Some(error) = envelope.error {
-            let message = truncate_message(error.message.as_deref().unwrap_or(""));
-            let code = error.code.map(StringOrInt::into_string);
+            let message = sanitize_and_bound(
+                error.message.as_deref().unwrap_or(""),
+                secret,
+                MAX_ERROR_MESSAGE_CHARS,
+            );
+            let code = error
+                .code
+                .map(|raw| sanitize_and_bound(&raw.into_string(), secret, MAX_ERROR_CODE_CHARS));
+            let error_type = error
+                .error_type
+                .map(|raw| sanitize_and_bound(&raw, secret, MAX_ERROR_CODE_CHARS));
             return ParsedRemoteError {
                 code,
-                error_type: error.error_type,
+                error_type,
                 message,
             };
         }
         if let Some(message) = envelope.message {
             return ParsedRemoteError {
-                code: envelope.code.map(StringOrInt::into_string),
+                code: envelope.code.map(|raw| {
+                    sanitize_and_bound(&raw.into_string(), secret, MAX_ERROR_CODE_CHARS)
+                }),
                 error_type: None,
-                message: truncate_message(&message),
+                message: sanitize_and_bound(&message, secret, MAX_ERROR_MESSAGE_CHARS),
             };
         }
     }
@@ -76,7 +92,7 @@ pub(crate) fn parse_error_body(body: &[u8]) -> ParsedRemoteError {
     ParsedRemoteError {
         code: None,
         error_type: None,
-        message: truncate_message(text.trim()),
+        message: sanitize_and_bound(text.trim(), secret, MAX_ERROR_MESSAGE_CHARS),
     }
 }
 
@@ -107,8 +123,9 @@ pub(crate) fn classify_http_error(
     model: &str,
     instance_id: &ProviderInstanceId,
     reasoning_origin: Option<&ReasoningOrigin>,
+    api_key: Option<&SecretString>,
 ) -> LlmError {
-    let parsed = parse_error_body(body);
+    let parsed = parse_error_body(body, api_key);
     classify_parsed_error(
         Some(status),
         headers
@@ -129,13 +146,22 @@ pub(crate) fn classify_stream_error(
     model: &str,
     instance_id: &ProviderInstanceId,
     reasoning_origin: Option<&ReasoningOrigin>,
+    api_key: Option<&SecretString>,
 ) -> LlmError {
+    let secret = api_key.map(SecretString::expose_secret);
     let parsed = ParsedRemoteError {
-        code: code.map(ToOwned::to_owned),
-        error_type: error_type.map(ToOwned::to_owned),
-        message: truncate_message(message),
+        code: code.map(|raw| sanitize_and_bound(raw, secret, MAX_ERROR_CODE_CHARS)),
+        error_type: error_type.map(|raw| sanitize_and_bound(raw, secret, MAX_ERROR_CODE_CHARS)),
+        message: sanitize_and_bound(message, secret, MAX_ERROR_MESSAGE_CHARS),
     };
     classify_parsed_error(None, None, &parsed, model, instance_id, reasoning_origin)
+}
+
+fn effective_inline_status(status: Option<u16>, code: Option<&str>) -> Option<u16> {
+    status.or_else(|| {
+        code.and_then(|raw| raw.trim().parse::<u16>().ok())
+            .filter(|val| matches!(val, 401 | 402 | 403 | 429 | 500..=599))
+    })
 }
 
 fn classify_parsed_error(
@@ -146,43 +172,44 @@ fn classify_parsed_error(
     instance_id: &ProviderInstanceId,
     reasoning_origin: Option<&ReasoningOrigin>,
 ) -> LlmError {
+    let effective_status = effective_inline_status(status, parsed.code.as_deref());
     let code_lower = parsed.code.as_deref().map(str::to_ascii_lowercase);
     let type_lower = parsed.error_type.as_deref().map(str::to_ascii_lowercase);
     let msg_lower = parsed.message.to_ascii_lowercase();
     let message = if parsed.message.is_empty() {
-        format!("provider error (status {})", status.unwrap_or(0))
+        format!("provider error (status {})", effective_status.unwrap_or(0))
     } else {
         parsed.message.clone()
     };
 
     if is_quota_error(
-        status,
+        effective_status,
         code_lower.as_deref(),
         type_lower.as_deref(),
         &msg_lower,
     ) {
         return LlmError::Quota {
-            status: status.unwrap_or(402),
+            status: effective_status.unwrap_or(402),
             message,
         };
     }
 
-    if matches!(status, Some(401 | 403))
+    if matches!(effective_status, Some(401 | 403))
         || code_lower.as_deref() == Some("invalid_api_key")
         || type_lower.as_deref() == Some("authentication_error")
     {
         return LlmError::Auth {
-            status: status.unwrap_or(401),
+            status: effective_status.unwrap_or(401),
             message,
         };
     }
 
-    if status == Some(429)
+    if effective_status == Some(429)
         || code_lower.as_deref() == Some("rate_limit_exceeded")
         || type_lower.as_deref() == Some("rate_limit_error")
     {
         return LlmError::Throttle {
-            status: status.unwrap_or(429),
+            status: effective_status.unwrap_or(429),
             retry_after,
             message,
         };
@@ -199,7 +226,7 @@ fn classify_parsed_error(
     if let Some(limit) = detect_too_many_images(code_lower.as_deref(), &msg_lower) {
         return LlmError::TooManyImages {
             limit,
-            origin: reasoning_origin.cloned(),
+            origin: ReasoningOrigin::try_new(instance_id.as_str(), model).ok(),
             message,
         };
     }
@@ -229,10 +256,53 @@ fn classify_parsed_error(
         };
     }
 
-    if let Some(status_code) = status {
+    classify_fallback_error(
+        status,
+        effective_status,
+        parsed.code.as_deref(),
+        code_lower.as_deref(),
+        type_lower.as_deref(),
+        message,
+    )
+}
+
+fn classify_fallback_error(
+    status: Option<u16>,
+    effective_status: Option<u16>,
+    raw_code: Option<&str>,
+    code_lower: Option<&str>,
+    type_lower: Option<&str>,
+    message: String,
+) -> LlmError {
+    if is_server_outage_code(code_lower, type_lower) {
+        let default_code = if code_lower == Some("service_unavailable")
+            || type_lower == Some("service_unavailable")
+        {
+            503
+        } else {
+            500
+        };
+        return LlmError::Connectivity {
+            operation: if status.is_some() {
+                "upstream_http_response"
+            } else {
+                "upstream_stream_error"
+            },
+            source: TransportError::UpstreamStatus {
+                status: effective_status.unwrap_or(default_code),
+                message,
+            },
+        };
+    }
+
+    if let Some(status_code) = effective_status {
         if status_code >= 500 {
             return LlmError::Connectivity {
-                operation: "upstream_http_response",
+                operation: if status.is_some() {
+                    "upstream_http_response"
+                } else {
+                    "upstream_stream_error"
+                },
                 source: TransportError::UpstreamStatus {
                     status: status_code,
                     message,
@@ -241,7 +311,7 @@ fn classify_parsed_error(
         }
         return LlmError::BadRequest {
             status: status_code,
-            code: parsed.code.clone(),
+            code: raw_code.map(ToOwned::to_owned),
             message,
         };
     }
@@ -249,7 +319,7 @@ fn classify_parsed_error(
     LlmError::ProtocolError {
         operation: "sse_stream",
         detail: ProtocolErrorDetail::RemoteStreamError {
-            code: parsed.code.clone(),
+            code: raw_code.map(ToOwned::to_owned),
             message,
         },
     }
@@ -265,103 +335,4 @@ fn build_reasoning_origin(
         model
     };
     ReasoningOrigin::try_new(instance_id.as_str(), model_name).ok()
-}
-
-fn is_quota_error(
-    status: Option<u16>,
-    code: Option<&str>,
-    error_type: Option<&str>,
-    msg: &str,
-) -> bool {
-    status == Some(402)
-        || matches!(
-            code,
-            Some("insufficient_quota" | "billing_hard_limit_reached" | "quota_exceeded")
-        )
-        || error_type == Some("insufficient_quota")
-        || msg.contains("insufficient quota")
-        || msg.contains("insufficient credits")
-        || msg.contains("exceeded your current quota")
-        || msg.contains("billing hard limit")
-}
-
-fn is_context_overflow(code: Option<&str>, msg: &str) -> bool {
-    matches!(
-        code,
-        Some("context_length_exceeded" | "max_tokens_exceeded" | "string_above_max_length")
-    ) || msg.contains("maximum context length")
-        || msg.contains("context length exceeded")
-        || msg.contains("context window")
-        || msg.contains("prompt is too long")
-        || msg.contains("too many tokens")
-}
-
-fn detect_too_many_images(code: Option<&str>, msg: &str) -> Option<MediaCountLimit> {
-    let matches_code = matches!(code, Some("too_many_images" | "image_limit_exceeded"));
-    let mentions_images = msg.contains("too many images")
-        || (msg.contains("image")
-            && (msg.contains("at most")
-                || msg.contains("maximum of")
-                || msg.contains("limit of")
-                || msg.contains("exceeds the maximum")));
-    if !matches_code && !mentions_images {
-        return None;
-    }
-    let kind = if msg.contains("document") || msg.contains("pdf") {
-        MediaLimitKind::ImagesAndDocuments
-    } else {
-        MediaLimitKind::Images
-    };
-    Some(MediaCountLimit {
-        max_items: extract_first_u32(msg),
-        kind,
-    })
-}
-
-fn is_reasoning_refusal(code: Option<&str>, msg: &str) -> bool {
-    matches!(
-        code,
-        Some("invalid_reasoning" | "invalid_encrypted_content" | "reasoning_not_supported")
-    ) || (msg.contains("encrypted_content")
-        && (msg.contains("invalid") || msg.contains("decrypt") || msg.contains("corrupt")))
-        || (msg.contains("reasoning")
-            && (msg.contains("invalid signature")
-                || msg.contains("cannot be decrypted")
-                || msg.contains("refused")
-                || msg.contains("signature mismatch")))
-}
-
-fn extract_first_u32(text: &str) -> Option<u32> {
-    let mut digits = String::new();
-    for ch in text.chars() {
-        if ch.is_ascii_digit() {
-            digits.push(ch);
-        } else if !digits.is_empty() {
-            if let Ok(value) = digits.parse::<u32>()
-                && value > 0
-            {
-                return Some(value);
-            }
-            digits.clear();
-        }
-    }
-    if !digits.is_empty()
-        && let Ok(value) = digits.parse::<u32>()
-        && value > 0
-    {
-        return Some(value);
-    }
-    None
-}
-
-fn truncate_message(raw: &str) -> String {
-    let mut out = String::new();
-    for (idx, ch) in raw.chars().enumerate() {
-        if idx >= MAX_ERROR_MESSAGE_CHARS {
-            out.push_str("...");
-            break;
-        }
-        out.push(ch);
-    }
-    out
 }

@@ -315,6 +315,7 @@ async fn responses_split_function_call_and_malformed_arguments() -> TestResult {
         "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"item_bad\",\"call_id\":\"call_bad\",\"name\":\"lookup\"}}\n\n",
         "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"item_bad\",\"delta\":\"not-json\"}\n\n",
         "event: response.function_call_arguments.done\ndata: {\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"item_id\":\"item_bad\"}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_fc_bad\",\"usage\":{\"input_tokens\":4,\"output_tokens\":6}}}\n\n",
     );
 
     let app = Router::new()
@@ -365,9 +366,14 @@ async fn responses_split_function_call_and_malformed_arguments() -> TestResult {
         .await?;
     let first = bad_stream.next_event().await.ok_or("expected tool error")?;
     assert!(matches!(first, Ok(StreamEvent::ToolCallError { .. })));
-    let second = bad_stream.next_event().await.ok_or("expected err")?;
+    let second = bad_stream.next_event().await.ok_or("expected usage")?;
     assert!(matches!(
         second,
+        Ok(StreamEvent::Usage(ref usage)) if usage.input_tokens == 4 && usage.output_tokens == 6
+    ));
+    let third = bad_stream.next_event().await.ok_or("expected err")?;
+    assert!(matches!(
+        third,
         Err(LlmError::MalformedToolArguments { .. })
     ));
     Ok(())

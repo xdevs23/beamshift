@@ -3,8 +3,7 @@
 use std::collections::BTreeSet;
 
 use beamshift_contracts::llm::{
-    CapabilitySource, CatalogCapabilityRecord, CatalogModelMetadata, DeclaredCapabilities,
-    Modality, ModelCapabilities, RequestKind, WireFormat, resolve_capabilities,
+    CapabilitySource, CatalogModelMetadata, Modality, ModelCapabilities, RequestKind, WireFormat,
 };
 use serde::Deserialize;
 
@@ -30,7 +29,6 @@ struct BasicModelFields {
 pub fn parse_models_response(
     body: &[u8],
     enricher: &dyn ModelMetadataEnricher,
-    declared_capabilities: Option<&DeclaredCapabilities>,
     default_wire_format: Option<WireFormat>,
 ) -> Result<Vec<DiscoveredModel>, LlmError> {
     let envelope: ModelsListEnvelope =
@@ -64,29 +62,6 @@ pub fn parse_models_response(
             metadata: baseline_openai_metadata(default_wire_format),
         };
         enricher.enrich(&raw_entry, &mut model);
-
-        if let Some(declared) = declared_capabilities {
-            let catalog_record = CatalogCapabilityRecord {
-                source: model.metadata.capability_source,
-                capabilities: model.metadata.capabilities.clone(),
-            };
-            let wire_format = default_wire_format
-                .or_else(|| {
-                    model
-                        .metadata
-                        .capabilities
-                        .supported_wire_formats
-                        .iter()
-                        .next()
-                        .copied()
-                })
-                .unwrap_or(WireFormat::ChatCompletions);
-            let resolved =
-                resolve_capabilities(wire_format, Some(declared), Some(&catalog_record), None);
-            model.metadata.capabilities = resolved.capabilities;
-            model.metadata.capability_source = CapabilitySource::Declared;
-        }
-
         discovered.push(model);
     }
 

@@ -20,8 +20,29 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
-use crate::error::{LlmError, TimeoutStage, TransportError};
+use crate::error::{LlmError, RequestValidationError, TimeoutStage, TransportError};
 use crate::target_url::{TargetEndpoint, TargetScheme, parse_target_endpoint};
+
+const FORBIDDEN_CUSTOM_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "te",
+    "trailer",
+    "upgrade",
+    "keep-alive",
+    "proxy-connection",
+    "accept",
+    "content-type",
+    "user-agent",
+    "authorization",
+    "proxy-authorization",
+    "x-api-key",
+    "api-key",
+    "cookie",
+    "set-cookie",
+];
 
 const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 15;
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 120;
@@ -121,11 +142,50 @@ impl HttpResponseStream {
             let bytes = chunk?;
             let next_len = collected.len().saturating_add(bytes.len());
             if next_len > max_bytes {
+                drop(self.conn_guard.take());
                 return Err(LlmError::ResponseTooLarge {
                     limit_bytes: max_bytes,
                 });
             }
             collected.extend_from_slice(&bytes);
+        }
+        Ok(collected)
+    }
+
+    pub(crate) async fn read_prefix_bounded(
+        &mut self,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, LlmError> {
+        if self.cancellation.is_cancelled() {
+            drop(self.conn_guard.take());
+            return Err(LlmError::Cancelled);
+        }
+        if max_bytes == 0 {
+            drop(self.conn_guard.take());
+            return Ok(Vec::new());
+        }
+        let mut collected = Vec::new();
+        while let Some(chunk) = self.next_chunk().await {
+            match chunk {
+                Ok(bytes) => {
+                    let remaining = max_bytes.saturating_sub(collected.len());
+                    if bytes.len() >= remaining {
+                        collected.extend_from_slice(&bytes[..remaining]);
+                        drop(self.conn_guard.take());
+                        return Ok(collected);
+                    }
+                    collected.extend_from_slice(&bytes);
+                }
+                Err(LlmError::Cancelled) => {
+                    drop(self.conn_guard.take());
+                    return Err(LlmError::Cancelled);
+                }
+                Err(read_err) => {
+                    tracing::debug!(error = %read_err, "error response body read failed");
+                    drop(self.conn_guard.take());
+                    return Ok(collected);
+                }
+            }
         }
         Ok(collected)
     }
@@ -273,31 +333,41 @@ fn build_http_request(
     if let Some(secret) = api_key
         && !secret.is_empty()
     {
-        let auth_value = HeaderValue::from_str(&format!("Bearer {}", secret.expose_secret()))
-            .map_err(|_| LlmError::Connectivity {
-                operation: "build_auth_header",
-                source: TransportError::InvalidHeader {
-                    name: String::from("authorization"),
-                },
-            })?;
+        let mut auth_value = HeaderValue::from_str(&format!("Bearer {}", secret.expose_secret()))
+            .map_err(|_| LlmError::InvalidRequest {
+            reason: RequestValidationError::InvalidCustomHeader {
+                name: String::from("authorization"),
+            },
+        })?;
+        auth_value.set_sensitive(true);
         builder = builder.header(AUTHORIZATION, auth_value);
     }
 
     for custom in custom_headers {
+        if FORBIDDEN_CUSTOM_HEADERS
+            .iter()
+            .any(|forbidden| custom.name().eq_ignore_ascii_case(forbidden))
+        {
+            return Err(LlmError::InvalidRequest {
+                reason: RequestValidationError::ForbiddenCustomHeader {
+                    name: custom.name().to_owned(),
+                },
+            });
+        }
         let name = HeaderName::from_bytes(custom.name().as_bytes()).map_err(|_| {
-            LlmError::Connectivity {
-                operation: "build_custom_header",
-                source: TransportError::InvalidHeader {
+            LlmError::InvalidRequest {
+                reason: RequestValidationError::InvalidCustomHeader {
                     name: custom.name().to_owned(),
                 },
             }
         })?;
-        let value = HeaderValue::from_str(custom.value()).map_err(|_| LlmError::Connectivity {
-            operation: "build_custom_header",
-            source: TransportError::InvalidHeader {
-                name: custom.name().to_owned(),
-            },
-        })?;
+        let mut value =
+            HeaderValue::from_str(custom.value()).map_err(|_| LlmError::InvalidRequest {
+                reason: RequestValidationError::InvalidCustomHeader {
+                    name: custom.name().to_owned(),
+                },
+            })?;
+        value.set_sensitive(true);
         builder = builder.header(name, value);
     }
 
